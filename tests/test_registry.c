@@ -983,6 +983,34 @@ TEST(resolve_suffix_match) {
     PASS();
 }
 
+TEST(registry_js_hoisted_local_is_exact_only) {
+    cbm_registry_t *r = cbm_registry_new();
+    const char *caller = "proj.lib.main";
+    const char *local = "proj.lib.show#local:hoisted:23";
+    cbm_registry_add_lang(r, "show", "proj.lib.show", "Function", CBM_LANG_JAVASCRIPT, false);
+    cbm_registry_add_lang(r, "show", "proj.other.show", "Function", CBM_LANG_JAVASCRIPT, false);
+    cbm_registry_add_lang(r, "show", "proj.callback.show#local:17", "Function",
+                          CBM_LANG_JAVASCRIPT, false);
+    cbm_resolution_t before = cbm_registry_resolve(r, "show", caller, NULL, NULL, 0);
+
+    cbm_registry_add_lang(r, "show", local, "Function", CBM_LANG_JAVASCRIPT, false);
+    ASSERT_TRUE(cbm_registry_exists(r, local));
+    const char **qns = NULL;
+    int count = 0;
+    cbm_registry_find_by_name(r, "show", &qns, &count);
+    ASSERT_EQ(count, 3);
+
+    cbm_resolution_t after = cbm_registry_resolve(r, "show", caller, NULL, NULL, 0);
+    ASSERT_STR_EQ(before.qualified_name, "proj.lib.show");
+    ASSERT_STR_EQ(before.strategy, "suffix_match");
+    ASSERT_STR_EQ(after.qualified_name, before.qualified_name);
+    ASSERT_STR_EQ(after.strategy, before.strategy);
+    ASSERT_EQ(after.candidate_count, before.candidate_count);
+    ASSERT_TRUE(after.confidence == before.confidence);
+    cbm_registry_free(r);
+    PASS();
+}
+
 /* A name with more than REG_MAX_CANDIDATES (256) registered definitions is
  * unresolvable by name alone: the candidate penalty floors its confidence to
  * ~3/count (noise), while walking the candidate array per file dominated
@@ -2266,6 +2294,15 @@ TEST(call_onto_field_follows_language_and_shape) {
               CBM_FIELD_CALL_BY_OWNER);
     /* The same language as the Field keeps its resolution too. */
     ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_GO, "s.fn", "Field", "pkg/s.go", NULL, NULL),
+              CBM_FIELD_CALL_KEEP);
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_RUST, "fallback.filter", "Field", "src/lib.rs",
+                                         NULL, NULL),
+              CBM_FIELD_CALL_DROP);
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_RUST, "fallback.filter", "Method", "src/lib.rs",
+                                         NULL, NULL),
+              CBM_FIELD_CALL_KEEP);
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_RUST, "(callbacks.run)", "Field", "src/lib.rs",
+                                         NULL, NULL),
               CBM_FIELD_CALL_KEEP);
     /* VB.NET writes indexing like a call: `items(0)` on a Field references it
      * (a USAGE, as C#'s `items[0]`), it calls nothing. */
@@ -4902,6 +4939,7 @@ SUITE(registry) {
     RUN_TEST(confidence_band_speculative);
     /* Suffix match + import map suffix */
     RUN_TEST(resolve_suffix_match);
+    RUN_TEST(registry_js_hoisted_local_is_exact_only);
     RUN_TEST(resolve_caps_unresolvably_ambiguous_names);
     RUN_TEST(resolve_qualified_callee_past_candidate_cap_issue2924);
     RUN_TEST(resolve_past_cap_rust_dependency_root_abstains_issue2924);

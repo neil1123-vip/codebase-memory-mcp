@@ -25,8 +25,15 @@
 #include "cbm.h"
 #include "../src/foundation/compat.h"
 #include "../src/pipeline/lsp_resolve.h"
+#include "test_helpers.h"
+#include "foundation/sha256.h"
+#include "pipeline/compiler_facts.h"
+#include "pipeline/pass_lsp_cross.h"
 #include "lsp/ts_lsp.h"
 #include <limits.h>
+
+extern char *test_compiler_facts_fixture_json(const char *root, bool go, const char *path,
+                                              const char *sha256);
 
 /* ── Helpers ───────────────────────────────────────────────────────────────── */
 
@@ -268,6 +275,14 @@ TEST(tslsp_scope_object_literal_methods_own_calls) {
     ASSERT_GTE(require_resolved(r, "main.resolveIt", "Opts.parentNode"), 0);
     ASSERT_GTE(require_resolved(r, "main.runIt", "Opts.parentNode"), 0);
     ASSERT_GTE(require_resolved(r, "main.processIt", "Opts.parentNode"), 0);
+    /* The initializer walk already visits top-level object members. */
+    int calls = 0;
+    for (int i = 0; i < r->resolved_calls.count; i++) {
+        const CBMResolvedCall *rc = &r->resolved_calls.items[i];
+        if (rc->confidence > 0 && rc->callee_qn && strstr(rc->callee_qn, "Opts.parentNode"))
+            calls++;
+    }
+    ASSERT_EQ(calls, 3);
     cbm_free_result(r);
     PASS();
 }
@@ -696,6 +711,39 @@ TEST(tslsp_await_promise_unwrap) {
                                   "async function go() { const c = await getConn(); c.ping(); }\n");
     ASSERT_NOT_NULL(r);
     ASSERT_GTE(require_resolved(r, ".go", "ping"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(tslsp_await_parenthesized_receiver_preserves_type) {
+    static const char source[] =
+        "class Receiver { ping() {} }\n"
+        "async function receiver() { return new Receiver(); }\n"
+        "async function method() { return await (await receiver()).ping(); }\n"
+        "function ordinary(await) { return await(new Receiver()).ping(); }\n";
+    CBMFileResult *r = extract_js(source);
+    ASSERT_NOT_NULL(r);
+    int resolved = require_resolved(r, ".method", ".Receiver.ping");
+    ASSERT_GTE(resolved, 0);
+    const char *operand = strstr(source, "(await receiver()).ping()");
+    uint32_t start = (uint32_t)(operand - source);
+    uint32_t end = start + (uint32_t)strlen("(await receiver()).ping()");
+    ASSERT_EQ(r->resolved_calls.items[resolved].site_start_byte, start);
+    ASSERT_EQ(r->resolved_calls.items[resolved].site_end_byte, end);
+    ASSERT_EQ(find_resolved(r, ".ordinary", ".Receiver.ping"), -1);
+    const char *ordinary_call = "await(new Receiver()).ping()";
+    const char *ordinary = strstr(source, ordinary_call);
+    int awaited_calls = 0, ordinary_calls = 0;
+    for (int i = 0; i < r->calls.count; i++) {
+        const CBMCall *call = &r->calls.items[i];
+        if (call->site_start_byte == start && call->site_end_byte == end)
+            awaited_calls++;
+        if (call->site_start_byte == (uint32_t)(ordinary - source) &&
+            call->site_end_byte == (uint32_t)(ordinary - source + strlen(ordinary_call)))
+            ordinary_calls++;
+    }
+    ASSERT_EQ(awaited_calls, 1);
+    ASSERT_EQ(ordinary_calls, 1);
     cbm_free_result(r);
     PASS();
 }
@@ -1352,6 +1400,27 @@ TEST(tslsp_jsx_exported_arrow_component_resolves_in_same_module) {
     PASS();
 }
 
+TEST(tslsp_window_function_bodies_keep_exact_callers) {
+    CBMFileResult *r =
+        extract_js("function target() {}\n"
+                   "window.profRename = function (d, p) {\n"
+                   "  target();\n"
+                   "  const show = () => target();\n"
+                   "  show();\n"
+                   "};\n"
+                   "window.signInsSaid = r => target();\n"
+                   "function caller() { profRename({}, {}); signInsSaid({}); }\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_GTE(require_resolved(r, "main.profRename", "main.target"), 0);
+    ASSERT_GTE(require_resolved(r, "main.show", "main.target"), 0);
+    ASSERT_GTE(require_resolved(r, "main.signInsSaid", "main.target"), 0);
+    ASSERT_GTE(require_resolved(r, "main.caller", "main.profRename"), 0);
+    ASSERT_GTE(require_resolved(r, "main.caller", "main.signInsSaid"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
 /* A callable value named like a module component owns the JSX tag.  The LSP
  * pass must not confidently redirect it to the module function, and the
  * carrier must require semantic resolution so graph construction cannot do
@@ -1575,11 +1644,15 @@ TEST(tslsp_jsdoc_ignored_in_ts_mode) {
 TEST(tslsp_real_express_handler) {
     CBMFileResult *r = extract_ts(
         "interface Request { params: { [key: string]: string }; }\n"
-        "interface Response { send(body: string): Response; status(code: number): Response; }\n"
-        "function handle(req: Request, res: Response) { res.status(200).send('ok'); }\n");
+        "interface ErrorResponse { fail(): void; }\n"
+        "interface Response { send(body: string): Response;\n"
+        "  status(code: number): Response; status(code: string): ErrorResponse; }\n"
+        "function handle(req: Request, res: Response) { res.status(200).send('ok'); }\n"
+        "function handleError(res: Response) { res.status('bad').fail(); }\n");
     ASSERT_NOT_NULL(r);
     ASSERT_GTE(require_resolved(r, "handle", "status"), 0);
     ASSERT_GTE(require_resolved(r, "handle", "send"), 0);
+    ASSERT_GTE(require_resolved(r, "handleError", "fail"), 0);
     cbm_free_result(r);
     PASS();
 }
@@ -2393,6 +2466,911 @@ static bool has_exact_resolved(const CBMResolvedCallArray *arr, const char *call
             return true;
     }
     return false;
+}
+
+TEST(tslsp_property_declarations_do_not_bind_lexical_values) {
+    static const char *declarations[] = {
+        "type Shape = { handler: () => void };",
+        "interface Shape { handler: () => void; }",
+        "class Shape { handler: () => void; }",
+    };
+    static const char *markers[] = {
+        "{ key: handler }", "{ param: handler }", "{ early: handler }", "{ late: handler }",
+    };
+    static const char *callers[] = {"test.main.keep", "test.main.param", "test.main.local",
+                                    "test.main.local"};
+    for (int jsx = 0; jsx < 2; jsx++) {
+        for (size_t declaration = 0; declaration < sizeof(declarations) / sizeof(declarations[0]);
+             declaration++) {
+            char source[1024];
+            int written = snprintf(
+                source, sizeof(source),
+                "%s\nfunction handler(): void {}\n"
+                "function accept(value: unknown): void {}\n"
+                "function keep(): void { accept({ key: handler }); }\n"
+                "function param(handler: unknown): void { accept({ param: handler }); }\n"
+                "function local(): void { accept({ early: handler }); "
+                "const handler = 1; accept({ late: handler }); }\n",
+                declarations[declaration]);
+            ASSERT_TRUE(written > 0 && (size_t)written < sizeof(source));
+            CBMFileResult *result = jsx ? extract_tsx(source) : extract_ts(source);
+            ASSERT_NOT_NULL(result);
+            ASSERT_FALSE(result->has_error || result->parse_incomplete);
+            for (size_t site = 0; site < sizeof(markers) / sizeof(markers[0]); site++) {
+                const char *marker = strstr(source, markers[site]);
+                ASSERT_NOT_NULL(marker);
+                const char *identifier = strstr(marker, "handler");
+                ASSERT_NOT_NULL(identifier);
+                uint32_t start = (uint32_t)(identifier - source);
+                int matches = 0;
+                for (int u = 0; u < result->usages.count; u++) {
+                    const CBMUsage *usage = &result->usages.items[u];
+                    if (usage->site_start_byte != start ||
+                        usage->site_end_byte != start + strlen("handler") ||
+                        !usage->ref_name || strcmp(usage->ref_name, "handler") != 0 ||
+                        !usage->enclosing_func_qn ||
+                        strcmp(usage->enclosing_func_qn, callers[site]) != 0)
+                        continue;
+                    matches++;
+                    ASSERT_EQ(usage->kind, CBM_USAGE_VALUE);
+                    ASSERT_FALSE(usage->may_be_call_reference);
+                    ASSERT_EQ(usage->semantic_reference_blocked, site != 0);
+                    ASSERT_EQ(usage->semantic_reference_local_shadow, site != 0);
+                }
+                ASSERT_EQ(matches, 1);
+            }
+            cbm_free_result(result);
+        }
+    }
+    PASS();
+}
+
+TEST(tslsp_const_callable_values_keep_exact_identity) {
+    const char *source =
+        "function target() {}\n"
+        "function consume(cb) {}\n"
+        "const top = () => {};\n"
+        "function go() {\n"
+        "  const alias = target;\n"
+        "  const chain = alias;\n"
+        "  alias(); chain(); top(); consume(chain);\n"
+        "}\n";
+    CBMFileResult *result = extract_js(source);
+    ASSERT_NOT_NULL(result);
+    ASSERT_GTE(require_resolved(result, ".go", ".target"), 0);
+    ASSERT_GTE(require_resolved(result, ".go", ".top"), 0);
+    CBMLSPDef defs[] = {
+        {.qualified_name = "test.main.target", .short_name = "target", .label = "Function",
+         .lang = CBM_LANG_JAVASCRIPT, .def_module_qn = "test.main"},
+        {.qualified_name = "test.main.consume", .short_name = "consume", .label = "Function",
+         .lang = CBM_LANG_JAVASCRIPT, .def_module_qn = "test.main"},
+        {.qualified_name = "test.main.top", .short_name = "top", .label = "Function",
+         .lang = CBM_LANG_JAVASCRIPT, .def_module_qn = "test.main"},
+        {.qualified_name = "test.main.go", .short_name = "go", .label = "Function",
+         .lang = CBM_LANG_JAVASCRIPT, .def_module_qn = "test.main"},
+    };
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMTypeRegistry *registry = cbm_ts_build_cross_registry(&arena, defs, 4);
+    ASSERT_NOT_NULL(registry);
+    CBMResolvedCallArray out = {0};
+    cbm_run_ts_lsp_cross_with_registry(&arena, source, (int)strlen(source), "test.main",
+                                       true, false, false, registry, defs, 4, NULL, NULL, 0,
+                                       NULL, &out);
+    int exact_joins = 0;
+    for (int i = 0; i < result->calls.count; i++) {
+        const CBMCall *call = &result->calls.items[i];
+        if (!call->callee_name || (strcmp(call->callee_name, "alias") != 0 &&
+                                  strcmp(call->callee_name, "chain") != 0 &&
+                                  strcmp(call->callee_name, "top") != 0))
+            continue;
+        const CBMResolvedCall *resolved = cbm_pipeline_find_lsp_resolution(&out, call, false);
+        ASSERT_NOT_NULL(resolved);
+        ASSERT_STR_EQ(resolved->callee_qn, strcmp(call->callee_name, "top") == 0
+                                               ? "test.main.top" : "test.main.target");
+        ASSERT_EQ(resolved->site_start_byte, call->site_start_byte);
+        ASSERT_EQ(resolved->site_end_byte, call->site_end_byte);
+        exact_joins++;
+    }
+    ASSERT_EQ(exact_joins, 3);
+    const char *reference = strstr(source, "consume(chain)") + strlen("consume(");
+    const CBMResolvedCallArray *arrays[] = {&result->resolved_calls, &out};
+    for (size_t mode = 0; mode < sizeof(arrays) / sizeof(arrays[0]); mode++) {
+        int exact_references = 0;
+        for (int i = 0; i < arrays[mode]->count; i++) {
+            const CBMResolvedCall *call = &arrays[mode]->items[i];
+            if (call->kind == CBM_RESOLVED_CALL_REFERENCE && call->callee_qn &&
+                strcmp(call->callee_qn, "test.main.target") == 0 &&
+                call->site_start_byte == (uint32_t)(reference - source) &&
+                call->site_end_byte == (uint32_t)(reference - source + strlen("chain")))
+                exact_references++;
+        }
+        ASSERT_EQ(exact_references, 1);
+    }
+    cbm_arena_destroy(&arena);
+    cbm_free_result(result);
+    PASS();
+}
+
+TEST(tslsp_written_function_values_do_not_keep_stale_aliases) {
+    const char *sources[] = {
+        "function target() {}\n"
+        "function other() {}\n"
+        "target = other;\n"
+        "const cb = target;\n"
+        "function use() { cb(); }\n",
+        "function target() {}\n"
+        "function other() {}\n"
+        "({target = other} = {});\n"
+        "const cb = target;\n"
+        "function use() { cb(); }\n",
+    };
+    for (size_t mode = 0; mode < sizeof(sources) / sizeof(sources[0]); mode++) {
+        CBMFileResult *result = extract_js(sources[mode]);
+        ASSERT_NOT_NULL(result);
+        ASSERT_EQ(find_resolved(result, ".use", ".target"), -1);
+        ASSERT_EQ(find_resolved(result, ".use", ".other"), -1);
+        int diagnostic = 0;
+        for (int i = 0; i < result->resolved_calls.count; i++) {
+            const CBMResolvedCall *call = &result->resolved_calls.items[i];
+            if (call->caller_qn && strstr(call->caller_qn, ".use") &&
+                call->reason && strcmp(call->reason, "dynamic_callable_target_unknown") == 0)
+                diagnostic++;
+        }
+        ASSERT_EQ(diagnostic, 1);
+        cbm_free_result(result);
+    }
+    PASS();
+}
+
+TEST(tslsp_hoisted_locals_block_function_value_aliases) {
+    const char *source =
+        "function target() {}\n"
+        "function other() {}\n"
+        "const arrow = () => {};\n"
+        "const rootAlias = other;\n"
+        "function viaVar() { const cb = target; var target; cb(); }\n"
+        "function viaFunction() { function target() {} const cb = target; cb(); }\n"
+        "function viaParentConst() { const cb = arrow; var arrow; cb(); }\n"
+        "function viaLet() { const cb = target; let target; cb(); }\n"
+        "function viaConst() { const cb = target; const target = other; cb(); }\n"
+        "function viaClass() { const cb = target; class target {} cb(); }\n"
+        "function viaRootLet() { const cb = rootAlias; let rootAlias; cb(); }\n"
+        "function viaRootConst() { const cb = rootAlias; const rootAlias = other; cb(); }\n"
+        "function viaRootClass() { const cb = rootAlias; class rootAlias {} cb(); }\n"
+        "function exact() { const alias = other; const chain = alias; chain(); }\n";
+    const char *blocked_callers[] = {
+        ".viaVar", ".viaFunction", ".viaParentConst", ".viaLet", ".viaConst", ".viaClass",
+        ".viaRootLet", ".viaRootConst", ".viaRootClass"
+    };
+    for (int mode = 0; mode < 2; mode++) {
+        CBMFileResult *result = mode == 0 ? extract_js(source) : extract_ts(source);
+        ASSERT_NOT_NULL(result);
+        for (size_t c = 0; c < sizeof(blocked_callers) / sizeof(blocked_callers[0]); c++) {
+            int diagnostic = 0;
+            for (int i = 0; i < result->resolved_calls.count; i++) {
+                const CBMResolvedCall *call = &result->resolved_calls.items[i];
+                if (!call->caller_qn || !strstr(call->caller_qn, blocked_callers[c]))
+                    continue;
+                ASSERT_EQ(call->confidence, 0);
+                ASSERT_STR_EQ(call->reason, "dynamic_callable_target_unknown");
+                diagnostic++;
+            }
+            ASSERT_EQ(diagnostic, 1);
+        }
+        ASSERT_GTE(require_resolved(result, ".exact", ".other"), 0);
+        cbm_free_result(result);
+    }
+    PASS();
+}
+
+TEST(tslsp_dynamic_callbacks_keep_diagnostic_spans) {
+    const char *source =
+        "function target() {}\n"
+        "function go(callback) {\n"
+        "  callback();\n"
+        "  let mutable = target;\n"
+        "  mutable = callback;\n"
+        "  const fromMutable = mutable;\n"
+        "  fromMutable();\n"
+        "  const exact = target;\n"
+        "  { let exact; exact(); }\n"
+        "}\n";
+    CBMFileResult *result = extract_js(source);
+    ASSERT_NOT_NULL(result);
+    const char *sites[] = {"callback()", "fromMutable()", "exact()"};
+    for (size_t i = 0; i < sizeof(sites) / sizeof(sites[0]); i++) {
+        const char *site = strstr(source, sites[i]);
+        ASSERT_NOT_NULL(site);
+        int diagnostics = 0;
+        for (int j = 0; j < result->resolved_calls.count; j++) {
+            const CBMResolvedCall *call = &result->resolved_calls.items[j];
+            if (call->site_start_byte != (uint32_t)(site - source) ||
+                call->site_end_byte != (uint32_t)(site - source + strlen(sites[i])))
+                continue;
+            ASSERT_EQ(call->confidence, 0);
+            ASSERT_STR_EQ(call->reason, "dynamic_callable_target_unknown");
+            diagnostics++;
+        }
+        ASSERT_EQ(diagnostics, 1);
+        int gated_calls = 0;
+        for (int j = 0; j < result->calls.count; j++) {
+            const CBMCall *call = &result->calls.items[j];
+            if (call->site_start_byte == (uint32_t)(site - source) &&
+                call->site_end_byte == (uint32_t)(site - source + strlen(sites[i])) &&
+                call->requires_lsp_resolution)
+                gated_calls++;
+        }
+        ASSERT_EQ(gated_calls, 1);
+    }
+    ASSERT_EQ(find_resolved(result, ".go", ".target"), -1);
+    cbm_free_result(result);
+    PASS();
+}
+
+TEST(tslsp_js_parameter_patterns_shadow_same_name_functions) {
+    const char *source =
+        "function cb() {}\n"
+        "function objectCb() {}\n"
+        "function arrayCb() {}\n"
+        "function bare(cb) { cb(); }\n"
+        "const single = cb => cb();\n"
+        "function defaults(cb = null, ...rest) { cb(); rest(); }\n"
+        "function destructured({cb: objectCb}, [arrayCb]) { objectCb(); arrayCb(); }\n"
+        "function unshadowed() { cb(); }\n";
+    for (int mode = 0; mode < 2; mode++) {
+        CBMFileResult *result = mode == 0 ? extract_js(source) : extract_ts(source);
+        ASSERT_NOT_NULL(result);
+        ASSERT_EQ(find_resolved(result, ".bare", ".cb"), -1);
+        ASSERT_EQ(find_resolved(result, ".single", ".cb"), -1);
+        ASSERT_EQ(find_resolved(result, ".defaults", ".cb"), -1);
+        ASSERT_EQ(find_resolved(result, ".destructured", ".objectCb"), -1);
+        ASSERT_EQ(find_resolved(result, ".destructured", ".arrayCb"), -1);
+        ASSERT_GTE(require_resolved(result, ".unshadowed", ".cb"), 0);
+        int guarded = 0;
+        for (int i = 0; i < result->calls.count; i++) {
+            const CBMCall *call = &result->calls.items[i];
+            if (!call->enclosing_func_qn ||
+                (!strstr(call->enclosing_func_qn, ".bare") &&
+                 !strstr(call->enclosing_func_qn, ".single") &&
+                 !strstr(call->enclosing_func_qn, ".defaults") &&
+                 !strstr(call->enclosing_func_qn, ".destructured")))
+                continue;
+            ASSERT_TRUE(call->requires_lsp_resolution);
+            int diagnostics = 0;
+            for (int j = 0; j < result->resolved_calls.count; j++) {
+                const CBMResolvedCall *resolved = &result->resolved_calls.items[j];
+                if (resolved->site_start_byte == call->site_start_byte &&
+                    resolved->site_end_byte == call->site_end_byte && resolved->reason &&
+                    strcmp(resolved->reason, "dynamic_callable_target_unknown") == 0)
+                    diagnostics++;
+            }
+            ASSERT_EQ(diagnostics, 1);
+            guarded++;
+        }
+        ASSERT_EQ(guarded, 6);
+        cbm_free_result(result);
+    }
+    PASS();
+}
+
+TEST(tslsp_catch_parameters_block_function_value_aliases) {
+    const char *source =
+        "function target() {}\n"
+        "function viaCatch() {\n"
+        "  try {} catch (target) { const cb = target; cb(); }\n"
+        "  const restored = target; restored();\n"
+        "}\n"
+        "function viaObject() {\n"
+        "  try {} catch ({target}) { const cb = target; cb(); }\n"
+        "}\n"
+        "function viaArray() {\n"
+        "  try {} catch ([target]) { const cb = target; cb(); }\n"
+        "}\n"
+        "function withoutParameter() {\n"
+        "  try {} catch { const cb = target; cb(); }\n"
+        "}\n";
+    const char *blocked_callers[] = {".viaCatch", ".viaObject", ".viaArray"};
+    for (int mode = 0; mode < 2; mode++) {
+        CBMFileResult *result = mode == 0 ? extract_js(source) : extract_ts(source);
+        ASSERT_NOT_NULL(result);
+        ASSERT_FALSE(result->has_error || result->parse_incomplete);
+        for (size_t c = 0; c < sizeof(blocked_callers) / sizeof(blocked_callers[0]); c++) {
+            int guarded = 0;
+            for (int i = 0; i < result->calls.count; i++) {
+                const CBMCall *call = &result->calls.items[i];
+                if (!call->enclosing_func_qn ||
+                    !strstr(call->enclosing_func_qn, blocked_callers[c]) ||
+                    !call->callee_name || strcmp(call->callee_name, "cb") != 0)
+                    continue;
+                ASSERT_TRUE(call->requires_lsp_resolution);
+                int diagnostics = 0;
+                for (int j = 0; j < result->resolved_calls.count; j++) {
+                    const CBMResolvedCall *resolved = &result->resolved_calls.items[j];
+                    if (resolved->site_start_byte != call->site_start_byte ||
+                        resolved->site_end_byte != call->site_end_byte)
+                        continue;
+                    ASSERT_EQ(resolved->confidence, 0);
+                    ASSERT_STR_EQ(resolved->reason, "dynamic_callable_target_unknown");
+                    diagnostics++;
+                }
+                ASSERT_EQ(diagnostics, 1);
+                guarded++;
+            }
+            ASSERT_EQ(guarded, 1);
+        }
+        ASSERT_GTE(require_resolved(result, ".viaCatch", ".target"), 0);
+        ASSERT_GTE(require_resolved(result, ".withoutParameter", ".target"), 0);
+        cbm_free_result(result);
+    }
+    PASS();
+}
+
+TEST(tslsp_node_import_diagnostics_preserve_internal_misses) {
+    const char *source =
+        "import * as fs from 'node:fs';\n"
+        "import { readFile as read } from 'node:fs';\n"
+        "import { missing } from './local';\n"
+        "const path = require('path');\n"
+        "function go() { fs.readFile('x'); read('x'); path.join('x'); missing(); }\n"
+        "function shadow(fs) { fs.readFile('x'); }\n";
+    CBMLSPDef defs[] = {
+        {.qualified_name = "test.main.go", .short_name = "go", .label = "Function",
+         .lang = CBM_LANG_TYPESCRIPT, .def_module_qn = "test.main"},
+        {.qualified_name = "test.main.shadow", .short_name = "shadow", .label = "Function",
+         .lang = CBM_LANG_TYPESCRIPT, .def_module_qn = "test.main"},
+    };
+    const char *names[] = {"fs", "read", "missing", "path"};
+    const char *modules[] = {"node:fs", "node:fs", "test.local", "path"};
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMResolvedCallArray out = {0};
+    cbm_run_ts_lsp_cross(&arena, source, (int)strlen(source), "test.main", false, false, false,
+                         defs, 2, names, modules, 4, NULL, &out);
+    int external = 0;
+    int internal = 0;
+    int shadowed = 0;
+    for (int i = 0; i < out.count; i++) {
+        const CBMResolvedCall *call = &out.items[i];
+        ASSERT_EQ(call->confidence, 0);
+        ASSERT_GTE(call->site_end_byte, call->site_start_byte + 1);
+        if (call->reason && strcmp(call->reason, "external_symbol_not_indexed") == 0)
+            external++;
+        if (call->reason && strcmp(call->reason, "import_symbol_not_in_registry") == 0 &&
+            call->callee_qn && strcmp(call->callee_qn, "test.local.missing") == 0)
+            internal++;
+        if (call->caller_qn && strcmp(call->caller_qn, "test.main.shadow") == 0 &&
+            call->reason && strcmp(call->reason, "method_not_in_registry") == 0 &&
+            call->callee_qn && strcmp(call->callee_qn, "fs.readFile") == 0)
+            shadowed++;
+    }
+    ASSERT_EQ(external, 3);
+    ASSERT_EQ(internal, 1);
+    ASSERT_EQ(shadowed, 1);
+    CBMFileResult *result = extract_ts(source);
+    ASSERT_NOT_NULL(result);
+    const char *require_site = strstr(source, "require('path')");
+    ASSERT_NOT_NULL(require_site);
+    int gated = 0, soft = 0;
+    for (int i = 0; i < result->calls.count; i++) {
+        const CBMCall *call = &result->calls.items[i];
+        if (call->requires_lsp_resolution) {
+            ASSERT_STR_EQ(call->callee_name, "require");
+            ASSERT_STR_EQ(call->enclosing_func_qn, "test.main");
+            ASSERT_EQ(call->source_origin, CBM_SOURCE_ORIGIN_RAW);
+            ASSERT_EQ(call->site_start_byte, (uint32_t)(require_site - source));
+            ASSERT_EQ(call->site_end_byte,
+                      (uint32_t)(require_site - source + strlen("require('path')")));
+            gated++;
+        }
+        if (call->suppress_name_fallback)
+            soft++;
+    }
+    ASSERT_EQ(gated, 1);
+    ASSERT_EQ(soft, 5);
+    cbm_free_result(result);
+    cbm_arena_destroy(&arena);
+    PASS();
+}
+
+TEST(tslsp_module_initializers_keep_exact_external_call_boundaries) {
+    const char *source =
+        "import { chromium } from 'playwright';\n"
+        "import path from 'node:path';\n"
+        "import { fileURLToPath } from 'node:url';\n"
+        "const here = path.dirname(fileURLToPath(import.meta.url));\n";
+    const char *sites[] = {
+        "path.dirname(fileURLToPath(import.meta.url))", "fileURLToPath(import.meta.url)"};
+    const char *callees[] = {"path.dirname", "fileURLToPath"};
+    const char *names[] = {"chromium", "path", "fileURLToPath"};
+    const char *modules[] = {"playwright", "node:path", "node:url"};
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMTypeRegistry *registry = cbm_ts_build_cross_registry(&arena, NULL, 0);
+    ASSERT_NOT_NULL(registry);
+    CBMTypeRegistry before = *registry;
+    for (int js = 0; js < 2; js++) {
+        CBMFileResult *result = js ? extract_js(source) : extract_ts(source);
+        ASSERT_NOT_NULL(result);
+        ASSERT_FALSE(result->has_error || result->parse_incomplete);
+        ASSERT_EQ(result->calls.count, 2);
+        for (int mode = 0; mode < 2; mode++) {
+            CBMResolvedCallArray out = result->resolved_calls;
+            if (mode) {
+                out = (CBMResolvedCallArray){0};
+                cbm_run_ts_lsp_cross_with_registry(&arena, source, (int)strlen(source),
+                    "test.main", js != 0, false, false, registry, NULL, 0, names, modules,
+                    3, NULL, &out);
+            }
+            ASSERT_EQ(out.count, 2);
+            for (size_t i = 0; i < sizeof(sites) / sizeof(sites[0]); i++) {
+                const char *position = strstr(source, sites[i]);
+                ASSERT_NOT_NULL(position);
+                uint32_t start = (uint32_t)(position - source);
+                uint32_t end = start + (uint32_t)strlen(sites[i]);
+                const CBMCall *carrier = NULL;
+                const CBMResolvedCall *row = NULL;
+                for (int j = 0; j < result->calls.count; j++) {
+                    const CBMCall *call = &result->calls.items[j];
+                    if (call->site_start_byte == start && call->site_end_byte == end)
+                        carrier = call;
+                }
+                for (int j = 0; j < out.count; j++) {
+                    const CBMResolvedCall *call = &out.items[j];
+                    if (call->site_start_byte == start && call->site_end_byte == end)
+                        row = call;
+                }
+                ASSERT_NOT_NULL(carrier);
+                ASSERT_NOT_NULL(row);
+                ASSERT_STR_EQ(carrier->callee_name, callees[i]);
+                ASSERT_STR_EQ(carrier->enclosing_func_qn, "test.main");
+                ASSERT_FALSE(carrier->requires_lsp_resolution);
+                ASSERT_TRUE(carrier->suppress_name_fallback);
+                ASSERT_STR_EQ(row->caller_qn, carrier->enclosing_func_qn);
+                ASSERT_TRUE(row->confidence == 0.0f);
+                ASSERT_STR_EQ(row->reason, "external_symbol_not_indexed");
+                ASSERT_NULL(cbm_pipeline_find_lsp_resolution(&out, carrier, false));
+            }
+        }
+        ASSERT_EQ(memcmp(registry, &before, sizeof(before)), 0);
+        cbm_free_result(result);
+    }
+    cbm_arena_destroy(&arena);
+    PASS();
+}
+
+TEST(tslsp_module_control_statements_preserve_lexical_call_boundaries) {
+    const char *source =
+        "const {test, opaqueExport: renamed}=require('node:test');\n"
+        "function exact(){}\n"
+        "for(const engine of ['chromium']) {\n"
+        "  test('loop',()=>{}); renamed('alias',()=>{}); loose(); exact();\n"
+        "}\n"
+        "if(flag) { test('branch',()=>{}); }\n"
+        "try { renamed('try',()=>{}); } catch {}\n";
+    const char *sites[] = {"test('loop',()=>{})", "renamed('alias',()=>{})",
+                           "test('branch',()=>{})", "renamed('try',()=>{})",
+                           "loose()", "exact()"};
+    CBMLSPDef defs[] = {
+        {.qualified_name = "test.Makefile.test", .short_name = "test", .label = "Function",
+         .lang = CBM_LANG_JAVASCRIPT, .def_module_qn = "test.Makefile"},
+        {.qualified_name = "test.Makefile.renamed", .short_name = "renamed", .label = "Function",
+         .lang = CBM_LANG_JAVASCRIPT, .def_module_qn = "test.Makefile"},
+        {.qualified_name = "test.Makefile.loose", .short_name = "loose", .label = "Function",
+         .lang = CBM_LANG_JAVASCRIPT, .def_module_qn = "test.Makefile"},
+        {.qualified_name = "test.main.exact", .short_name = "exact", .label = "Function",
+         .lang = CBM_LANG_JAVASCRIPT, .def_module_qn = "test.main"},
+    };
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMTypeRegistry *registry = cbm_ts_build_cross_registry(&arena, defs, 4);
+    ASSERT_NOT_NULL(registry);
+    CBMTypeRegistry before = *registry;
+    for (int js = 0; js < 2; js++) {
+        CBMFileResult *result = js ? extract_js(source) : extract_ts(source);
+        ASSERT_NOT_NULL(result);
+        ASSERT_FALSE(result->has_error || result->parse_incomplete);
+        for (int mode = 0; mode < 3; mode++) {
+            CBMResolvedCallArray out = result->resolved_calls;
+            if (mode == 1) {
+                out = (CBMResolvedCallArray){0};
+                cbm_run_ts_lsp_cross(&arena, source, (int)strlen(source), "test.main",
+                    js != 0, false, false, defs, 4, NULL, NULL, 0, NULL, &out);
+            } else if (mode == 2) {
+                out = (CBMResolvedCallArray){0};
+                cbm_run_ts_lsp_cross_with_registry(&arena, source, (int)strlen(source),
+                    "test.main", js != 0, false, false, registry, defs, 4, NULL, NULL,
+                    0, NULL, &out);
+            }
+            for (size_t i = 0; i < sizeof(sites) / sizeof(sites[0]); i++) {
+                const char *position = strstr(source, sites[i]);
+                if (i == 5)
+                    position = strstr(position + strlen(sites[i]), sites[i]);
+                ASSERT_NOT_NULL(position);
+                uint32_t start = (uint32_t)(position - source);
+                uint32_t end = start + (uint32_t)strlen(sites[i]);
+                const CBMCall *carrier = NULL;
+                const CBMResolvedCall *row = NULL;
+                int matches = 0;
+                for (int j = 0; j < result->calls.count; j++) {
+                    const CBMCall *call = &result->calls.items[j];
+                    if (call->site_start_byte == start && call->site_end_byte == end)
+                        carrier = call;
+                }
+                for (int j = 0; j < out.count; j++) {
+                    const CBMResolvedCall *call = &out.items[j];
+                    if (call->site_start_byte == start && call->site_end_byte == end) {
+                        row = call;
+                        matches++;
+                    }
+                }
+                ASSERT_NOT_NULL(carrier);
+                ASSERT_NOT_NULL(row);
+                ASSERT_EQ(matches, 1);
+                ASSERT_STR_EQ(carrier->enclosing_func_qn, "test.main");
+                ASSERT_STR_EQ(row->caller_qn, "test.main");
+                ASSERT_EQ(carrier->requires_lsp_resolution, i < 4);
+                ASSERT_FALSE(carrier->suppress_name_fallback);
+                if (i < 5) {
+                    ASSERT_TRUE(row->confidence == 0.0f);
+                    ASSERT_STR_EQ(row->reason, i < 4 ? "dynamic_callable_target_unknown"
+                                                     : "func_not_in_registry");
+                    ASSERT_NULL(cbm_pipeline_find_lsp_resolution(&out, carrier, false));
+                } else {
+                    ASSERT_TRUE(row->confidence > 0.0f);
+                    ASSERT_STR_EQ(row->callee_qn, "test.main.exact");
+                }
+            }
+        }
+        ASSERT_EQ(memcmp(registry, &before, sizeof(before)), 0);
+        cbm_free_result(result);
+    }
+    cbm_arena_destroy(&arena);
+    PASS();
+}
+
+TEST(tslsp_named_assignment_bodies_keep_external_import_calls) {
+    const char *source =
+        "import http2 from 'node:http2';\n"
+        "import tls from 'node:tls';\n"
+        "import net from 'node:net';\n"
+        "function local(){}\n"
+        "http2.connect=function connect(options){\n"
+        "  const createConnection=()=>tls.connect(options);\n"
+        "  net.connect(options); local();\n"
+        "};\n"
+        "window.session=function(options){tls.connect(options);local();};\n"
+        "function tunnel(){tls.connect({});net.connect({});local();}\n";
+    const char *sites[] = {"tls.connect(options)", "net.connect(options)",
+                           "tls.connect(options)", "tls.connect({})", "net.connect({})"};
+    const char *callers[] = {"test.main.createConnection", "test.main.connect",
+                             "test.main.session", "test.main.tunnel", "test.main.tunnel"};
+    const char *names[] = {"http2", "tls", "net"};
+    const char *modules[] = {"node:http2", "node:tls", "node:net"};
+    CBMLSPDef defs[] = {
+        {.qualified_name = "test.main.local", .short_name = "local", .label = "Function",
+         .lang = CBM_LANG_JAVASCRIPT, .def_module_qn = "test.main"},
+        {.qualified_name = "test.main.connect", .short_name = "connect", .label = "Function",
+         .lang = CBM_LANG_JAVASCRIPT, .def_module_qn = "test.main"},
+        {.qualified_name = "test.main.createConnection", .short_name = "createConnection",
+         .label = "Function", .lang = CBM_LANG_JAVASCRIPT, .def_module_qn = "test.main"},
+        {.qualified_name = "test.main.session", .short_name = "session", .label = "Function",
+         .lang = CBM_LANG_JAVASCRIPT, .def_module_qn = "test.main"},
+        {.qualified_name = "test.main.tunnel", .short_name = "tunnel", .label = "Function",
+         .lang = CBM_LANG_JAVASCRIPT, .def_module_qn = "test.main"},
+    };
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMTypeRegistry *registry = cbm_ts_build_cross_registry(&arena, defs, 5);
+    ASSERT_NOT_NULL(registry);
+    CBMTypeRegistry before = *registry;
+    for (int js = 0; js < 2; js++) {
+        CBMFileResult *result = js ? extract_js(source) : extract_ts(source);
+        ASSERT_NOT_NULL(result);
+        ASSERT_FALSE(result->has_error || result->parse_incomplete);
+        for (int mode = 0; mode < 3; mode++) {
+            CBMResolvedCallArray out = result->resolved_calls;
+            if (mode == 1) {
+                out = (CBMResolvedCallArray){0};
+                cbm_run_ts_lsp_cross(&arena, source, (int)strlen(source), "test.main",
+                    js != 0, false, false, defs, 5, names, modules, 3, NULL, &out);
+            } else if (mode == 2) {
+                out = (CBMResolvedCallArray){0};
+                cbm_run_ts_lsp_cross_with_registry(&arena, source, (int)strlen(source),
+                    "test.main", js != 0, false, false, registry, defs, 5, names, modules,
+                    3, NULL, &out);
+            }
+            for (size_t i = 0; i < sizeof(sites) / sizeof(sites[0]); i++) {
+                const char *position = strstr(source, sites[i]);
+                ASSERT_NOT_NULL(position);
+                if (i == 2)
+                    position = strstr(position + strlen(sites[i]), sites[i]);
+                ASSERT_NOT_NULL(position);
+                uint32_t start = (uint32_t)(position - source);
+                uint32_t end = start + (uint32_t)strlen(sites[i]);
+                const CBMCall *carrier = NULL;
+                const CBMResolvedCall *row = NULL;
+                int matches = 0;
+                for (int j = 0; j < result->calls.count; j++) {
+                    const CBMCall *call = &result->calls.items[j];
+                    if (call->site_start_byte == start && call->site_end_byte == end)
+                        carrier = call;
+                }
+                for (int j = 0; j < out.count; j++) {
+                    const CBMResolvedCall *call = &out.items[j];
+                    if (call->site_start_byte == start && call->site_end_byte == end) {
+                        row = call;
+                        matches++;
+                    }
+                }
+                ASSERT_NOT_NULL(carrier);
+                ASSERT_NOT_NULL(row);
+                ASSERT_EQ(matches, 1);
+                ASSERT_STR_EQ(carrier->enclosing_func_qn, callers[i]);
+                ASSERT_STR_EQ(row->caller_qn, callers[i]);
+                ASSERT_FALSE(carrier->requires_lsp_resolution);
+                ASSERT_TRUE(carrier->suppress_name_fallback);
+                ASSERT_TRUE(row->confidence == 0.0f);
+                ASSERT_STR_EQ(row->reason, "external_symbol_not_indexed");
+                ASSERT_STR_EQ(row->callee_qn, i == 1 || i == 4 ? "net.connect" : "tls.connect");
+                ASSERT_NULL(cbm_pipeline_find_lsp_resolution(&out, carrier, false));
+            }
+            const char *local_callers[] = {"test.main.connect", "test.main.session",
+                                           "test.main.tunnel"};
+            for (size_t i = 0; i < sizeof(local_callers) / sizeof(local_callers[0]); i++)
+                ASSERT_TRUE(has_exact_resolved(&out, local_callers[i], "test.main.local",
+                                                "lsp_ts_local"));
+        }
+        ASSERT_EQ(memcmp(registry, &before, sizeof(before)), 0);
+        cbm_free_result(result);
+    }
+    cbm_arena_destroy(&arena);
+    PASS();
+}
+
+TEST(tslsp_unresolved_members_require_exact_cross_file_evidence) {
+    const char *source =
+        "function get() {}\n"
+        "function toggle() {}\n"
+        "function add() {}\n"
+        "function literalCall() { const context = { get }; return context.get(); }\n"
+        "function selfCall() { return this.get(); }\n"
+        "class Internal { get() {} toggle() {} add() {} selfCall() { this.get(); } }\n"
+        "function run() {\n"
+        "  const params = new URLSearchParams('?mode=x');\n"
+        "  params.get('mode');\n"
+        "  params.notAnAPI('/not-a-route');\n"
+        "  const c = document.documentElement.classList;\n"
+        "  c.toggle('dark'); c.add('ready');\n"
+        "  const local = new Internal();\n"
+        "  local.get(); local.toggle(); local.add();\n"
+        "  get(); toggle(); add();\n"
+        "  const exact = get; exact();\n"
+        "}\n";
+    CBMLSPDef defs[] = {
+        {.qualified_name = "test.main.Internal", .short_name = "Internal", .label = "Class",
+         .lang = CBM_LANG_JAVASCRIPT, .def_module_qn = "test.main"},
+        {.qualified_name = "test.main.Internal.get", .short_name = "get", .label = "Method",
+         .lang = CBM_LANG_JAVASCRIPT, .def_module_qn = "test.main",
+         .receiver_type = "test.main.Internal"},
+        {.qualified_name = "test.main.Internal.toggle", .short_name = "toggle", .label = "Method",
+         .lang = CBM_LANG_JAVASCRIPT, .def_module_qn = "test.main",
+         .receiver_type = "test.main.Internal"},
+        {.qualified_name = "test.main.Internal.add", .short_name = "add", .label = "Method",
+         .lang = CBM_LANG_JAVASCRIPT, .def_module_qn = "test.main",
+         .receiver_type = "test.main.Internal"},
+        {.qualified_name = "test.main.Internal.selfCall", .short_name = "selfCall",
+         .label = "Method", .lang = CBM_LANG_JAVASCRIPT, .def_module_qn = "test.main",
+         .receiver_type = "test.main.Internal"},
+        {.qualified_name = "test.main.get", .short_name = "get", .label = "Function",
+         .lang = CBM_LANG_JAVASCRIPT, .def_module_qn = "test.main"},
+        {.qualified_name = "test.main.toggle", .short_name = "toggle", .label = "Function",
+         .lang = CBM_LANG_JAVASCRIPT, .def_module_qn = "test.main"},
+        {.qualified_name = "test.main.add", .short_name = "add", .label = "Function",
+         .lang = CBM_LANG_JAVASCRIPT, .def_module_qn = "test.main"},
+        {.qualified_name = "test.main.run", .short_name = "run", .label = "Function",
+         .lang = CBM_LANG_JAVASCRIPT, .def_module_qn = "test.main"},
+        {.qualified_name = "test.main.literalCall", .short_name = "literalCall",
+         .label = "Function", .lang = CBM_LANG_JAVASCRIPT, .def_module_qn = "test.main"},
+        {.qualified_name = "test.main.selfCall", .short_name = "selfCall", .label = "Function",
+         .lang = CBM_LANG_JAVASCRIPT, .def_module_qn = "test.main"},
+    };
+    const char *sites[] = {"params.get('mode')", "c.toggle('dark')", "c.add('ready')",
+                           "params.notAnAPI('/not-a-route')", "context.get()", "this.get()"};
+    const char *callees[] = {"__cbm_lib.web.URLSearchParams.get", "c.toggle", "c.add",
+                             "params.notAnAPI", "context.get", "this.get"};
+    const char *callers[] = {"test.main.run", "test.main.run", "test.main.run", "test.main.run",
+                             "test.main.literalCall", "test.main.selfCall"};
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMTypeRegistry *registry = cbm_ts_build_cross_registry(&arena, defs, 11);
+    ASSERT_NOT_NULL(registry);
+    CBMTypeRegistry before = *registry;
+    for (int lang = 0; lang < 3; lang++) {
+        CBMFileResult *result = lang == 0 ? extract_js(source)
+                               : lang == 1 ? extract_ts(source) : extract_tsx(source);
+        ASSERT_NOT_NULL(result);
+        ASSERT_FALSE(result->has_error || result->parse_incomplete);
+        for (int mode = 0; mode < 2; mode++) {
+            CBMResolvedCallArray out = result->resolved_calls;
+            if (mode) {
+                out = (CBMResolvedCallArray){0};
+                cbm_run_ts_lsp_cross_with_registry(&arena, source, (int)strlen(source),
+                    "test.main", lang == 0, lang == 2, false, registry, defs, 11, NULL, NULL,
+                    0, NULL, &out);
+            }
+            for (size_t i = 0; i < sizeof(sites) / sizeof(sites[0]); i++) {
+                const char *position = strstr(source, sites[i]);
+                ASSERT_NOT_NULL(position);
+                uint32_t start = (uint32_t)(position - source);
+                uint32_t end = start + (uint32_t)strlen(sites[i]);
+                const CBMCall *carrier = NULL;
+                const CBMResolvedCall *row = NULL;
+                for (int j = 0; j < result->calls.count; j++) {
+                    const CBMCall *call = &result->calls.items[j];
+                    if (call->site_start_byte == start && call->site_end_byte == end)
+                        carrier = call;
+                }
+                for (int j = 0; j < out.count; j++) {
+                    const CBMResolvedCall *call = &out.items[j];
+                    if (call->site_start_byte == start && call->site_end_byte == end)
+                        row = call;
+                }
+                ASSERT_NOT_NULL(carrier);
+                ASSERT_NOT_NULL(row);
+                bool external = i == 0 || i == 3;
+                ASSERT_STR_EQ(carrier->enclosing_func_qn, callers[i]);
+                ASSERT_STR_EQ(row->caller_qn, callers[i]);
+                ASSERT_STR_EQ(row->callee_qn, callees[i]);
+                ASSERT_EQ(row->kind, CBM_RESOLVED_INVOCATION);
+                ASSERT_FALSE(carrier->requires_lsp_resolution);
+                ASSERT_TRUE(carrier->suppress_name_fallback);
+                ASSERT_TRUE(row->confidence == 0.0f);
+                ASSERT_STR_EQ(row->reason, external ? "external_symbol_not_indexed"
+                                                    : "method_not_in_registry");
+                ASSERT_NULL(cbm_pipeline_find_lsp_resolution(&out, carrier, false));
+            }
+            const char *methods[] = {"get", "toggle", "add"};
+            for (size_t i = 0; i < sizeof(methods) / sizeof(methods[0]); i++) {
+                const char *member = cbm_arena_sprintf(&arena, "test.main.Internal.%s", methods[i]);
+                const char *function = cbm_arena_sprintf(&arena, "test.main.%s", methods[i]);
+                ASSERT_TRUE(has_exact_resolved(&out, "test.main.run", member, "lsp_ts_method"));
+                ASSERT_TRUE(has_exact_resolved(&out, "test.main.run", function, "lsp_ts_local"));
+            }
+            ASSERT_TRUE(has_exact_resolved(&out, "test.main.Internal.selfCall",
+                                           "test.main.Internal.get", "lsp_ts_method"));
+            ASSERT_TRUE(has_exact_resolved(&out, "test.main.run", "test.main.get",
+                                           "lsp_import_alias"));
+        }
+        ASSERT_EQ(memcmp(registry, &before, sizeof(before)), 0);
+        cbm_free_result(result);
+    }
+    cbm_arena_destroy(&arena);
+    PASS();
+}
+
+TEST(tslsp_shared_global_constructor_respects_local_class) {
+    const char *source = "class URLSearchParams { get() {} }\n"
+                         "function run() { const p = new URLSearchParams(); p.get(); }\n";
+    CBMLSPDef defs[] = {
+        {.qualified_name = "test.main.URLSearchParams", .short_name = "URLSearchParams",
+         .label = "Class", .lang = CBM_LANG_JAVASCRIPT, .def_module_qn = "test.main"},
+        {.qualified_name = "test.main.URLSearchParams.get", .short_name = "get",
+         .label = "Method", .lang = CBM_LANG_JAVASCRIPT, .def_module_qn = "test.main",
+         .receiver_type = "test.main.URLSearchParams"},
+        {.qualified_name = "test.main.run", .short_name = "run", .label = "Function",
+         .lang = CBM_LANG_JAVASCRIPT, .def_module_qn = "test.main"},
+    };
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMTypeRegistry *registry = cbm_ts_build_cross_registry(&arena, defs, 3);
+    ASSERT_NOT_NULL(registry);
+    CBMTypeRegistry before = *registry;
+    for (int js = 0; js < 2; js++) {
+        CBMFileResult *result = js ? extract_js(source) : extract_ts(source);
+        ASSERT_NOT_NULL(result);
+        for (int mode = 0; mode < 2; mode++) {
+            CBMResolvedCallArray out = result->resolved_calls;
+            if (mode) {
+                out = (CBMResolvedCallArray){0};
+                cbm_run_ts_lsp_cross_with_registry(&arena, source, (int)strlen(source),
+                    "test.main", js != 0, false, false, registry, defs, 3, NULL, NULL,
+                    0, NULL, &out);
+            }
+            ASSERT_TRUE(has_exact_resolved(&out, "test.main.run",
+                                           "test.main.URLSearchParams.get", "lsp_ts_method"));
+        }
+        ASSERT_EQ(memcmp(registry, &before, sizeof(before)), 0);
+        cbm_free_result(result);
+    }
+    cbm_arena_destroy(&arena);
+    PASS();
+}
+
+TEST(tslsp_crossfile_using_member_callbacks_without_cached_tree) {
+    const char *source =
+        "import { target } from './target.js';\n"
+        "function render(back) {\n"
+        "  const using = {};\n"
+        "  if (back) using.title = target();\n"
+        "  using.onclick = () => target();\n"
+        "}\n";
+    CBMLSPDef defs[] = {
+        {.qualified_name = "test.main.render",
+         .short_name = "render",
+         .label = "Function",
+         .lang = CBM_LANG_JAVASCRIPT,
+         .def_module_qn = "test.main"},
+        {.qualified_name = "test.target.target",
+         .short_name = "target",
+         .label = "Function",
+         .lang = CBM_LANG_JAVASCRIPT,
+         .def_module_qn = "test.target"},
+    };
+    const char *names[] = {"target"};
+    const char *modules[] = {"test.target"};
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMTypeRegistry *registry = cbm_ts_build_cross_registry(&arena, defs, 2);
+    ASSERT_NOT_NULL(registry);
+    for (int mode = 0; mode < 2; mode++) {
+        CBMResolvedCallArray out = {0};
+        if (mode == 0) {
+            cbm_run_ts_lsp_cross(&arena, source, (int)strlen(source), "test.main", true,
+                                 false, false, defs, 2, names, modules, 1, NULL, &out);
+        } else {
+            cbm_run_ts_lsp_cross_with_registry(&arena, source, (int)strlen(source),
+                                               "test.main", true, false, false, registry,
+                                               defs, 2, names, modules, 1, NULL, &out);
+        }
+        int exact = 0;
+        for (int i = 0; i < out.count; i++) {
+            const CBMResolvedCall *call = &out.items[i];
+            if (call->confidence > 0 && call->caller_qn && call->callee_qn &&
+                strcmp(call->caller_qn, "test.main.render") == 0 &&
+                strcmp(call->callee_qn, "test.target.target") == 0)
+                exact++;
+        }
+        ASSERT_EQ(exact, 2);
+        ASSERT_EQ(find_resolved_arr(&out, "main.onclick", "target.target"), -1);
+    }
+    cbm_arena_destroy(&arena);
+    PASS();
+}
+
+TEST(tslsp_crossfile_same_name_function_module_and_symbol_imports) {
+    const char *source =
+        "import { target } from './target.js';\n"
+        "function render() { target(); }\n";
+    CBMLSPDef defs[] = {
+        {.qualified_name = "test.main.render",
+         .short_name = "render",
+         .label = "Function",
+         .lang = CBM_LANG_JAVASCRIPT,
+         .def_module_qn = "test.main"},
+        {.qualified_name = "test.target.target",
+         .short_name = "target",
+         .label = "Function",
+         .lang = CBM_LANG_JAVASCRIPT,
+         .def_module_qn = "test.target"},
+    };
+    const char *names[] = {"target"};
+    const char *modules[] = {"test.target"};
+    const char *symbols[] = {"test.target.target"};
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMTypeRegistry *registry = cbm_ts_build_cross_registry(&arena, defs, 2);
+    ASSERT_NOT_NULL(registry);
+    for (int mode = 0; mode < 2; mode++) {
+        CBMResolvedCallArray out = {0};
+        cbm_run_ts_lsp_cross_with_registry(&arena, source, (int)strlen(source), "test.main",
+                                           true, false, false, registry, defs, 2, names,
+                                           mode == 0 ? modules : symbols, 1, NULL, &out);
+        ASSERT_TRUE(has_exact_resolved(&out, "test.main.render", "test.target.target",
+                                       "lsp_ts_import"));
+    }
+    cbm_arena_destroy(&arena);
+    PASS();
 }
 
 /* Issue #1354: `new ImportedClass()` typed the instance as a phantom
@@ -4480,6 +5458,118 @@ TEST(tslsp_nocrash_top_level_await) {
     PASS();
 }
 
+TEST(tslsp_nested_await_keeps_only_real_invocation_spans) {
+    const char *sources[] = {
+        "function handler(){}\n"
+        "async function open(browser,obj){\n"
+        "const page=await (await browser.newContext(options())).newPage();\n"
+        "await (handler).call();obj.await();}\n",
+        "function handler(){}\n"
+        "const open=async(browser,obj)=>{\n"
+        "const page=await (await browser.newContext(options())).newPage();\n"
+        "await (handler).call();obj.await();};\n",
+        "function handler(){}\n"
+        "const service={async open(browser,obj){\n"
+        "const page=await (await browser.newContext(options())).newPage();\n"
+        "await (handler).call();obj.await();}};\n",
+        "function handler(){}\n"
+        "import browser from 'opaque';const obj=browser;\n"
+        "const page=await (await browser.newContext(options())).newPage();obj.await();\n",
+    };
+    CBMLSPDef handler = {.qualified_name = "test.main.handler", .short_name = "handler",
+                         .label = "Function", .lang = CBM_LANG_JAVASCRIPT,
+                         .def_module_qn = "test.main"};
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMTypeRegistry *registry = cbm_ts_build_cross_registry(&arena, &handler, 1);
+    ASSERT_NOT_NULL(registry);
+    for (size_t f = 0; f < sizeof(sources) / sizeof(sources[0]); f++) {
+        const char *source = sources[f];
+        for (int js = 0; js < 2; js++) {
+            CBMFileResult *result = js ? extract_js(source) : extract_ts(source);
+            ASSERT_NOT_NULL(result);
+            ASSERT_FALSE(result->has_error || result->parse_incomplete);
+            int expected = f == 3 ? 4 : 5;
+            ASSERT_EQ(result->calls.count, expected);
+            for (int mode = 0; mode < 3; mode++) {
+                CBMResolvedCallArray out = result->resolved_calls;
+                if (mode == 1) {
+                    out = (CBMResolvedCallArray){0};
+                    cbm_run_ts_lsp_cross(&arena, source, (int)strlen(source), "test.main",
+                        js != 0, false, false, &handler, 1, NULL, NULL, 0, NULL, &out);
+                } else if (mode == 2) {
+                    out = (CBMResolvedCallArray){0};
+                    cbm_run_ts_lsp_cross_with_registry(&arena, source, (int)strlen(source),
+                        "test.main", js != 0, false, false, registry, &handler, 1, NULL, NULL,
+                        0, NULL, &out);
+                }
+                int invocations = 0;
+                for (int i = 0; i < out.count; i++) {
+                    const CBMResolvedCall *row = &out.items[i];
+                    invocations += row->kind == CBM_RESOLVED_INVOCATION;
+                    ASSERT_FALSE(row->kind == CBM_RESOLVED_INVOCATION && row->callee_qn &&
+                                 strcmp(row->callee_qn, "await") == 0);
+                    ASSERT_FALSE(row->kind == CBM_RESOLVED_CALL_REFERENCE && row->callee_qn &&
+                                 strcmp(row->callee_qn, "test.main.handler") == 0);
+                }
+                ASSERT_EQ(invocations, expected);
+                for (int i = 0; i < result->calls.count; i++) {
+                    const CBMCall *call = &result->calls.items[i];
+                    ASSERT_TRUE(call->site_end_byte > call->site_start_byte);
+                    ASSERT_NOT_NULL(call->callee_name);
+                    const char *leaf = strrchr(call->callee_name, '.');
+                    leaf = leaf ? leaf + 1 : call->callee_name;
+                    int matches = 0;
+                    for (int j = 0; j < out.count; j++) {
+                        const CBMResolvedCall *row = &out.items[j];
+                        if (row->kind == CBM_RESOLVED_INVOCATION &&
+                            row->site_start_byte == call->site_start_byte &&
+                            row->site_end_byte == call->site_end_byte) {
+                            ASSERT_NOT_NULL(row->callee_qn);
+                            ASSERT_NOT_NULL(strstr(row->callee_qn, leaf));
+                            matches++;
+                        }
+                    }
+                    ASSERT_EQ(matches, 1);
+                }
+            }
+            cbm_free_result(result);
+        }
+    }
+    cbm_arena_destroy(&arena);
+    PASS();
+}
+
+TEST(tslsp_nonasync_await_identifiers_remain_callable) {
+    const char *sources[] = {
+        "function await(value){return value;}\n"
+        "const page=await({}).newPage();\n",
+        "function await(value){return value;}\n"
+        "async function outer(){function inner(){await({}).newPage();}}\n",
+    };
+    for (size_t f = 0; f < sizeof(sources) / sizeof(sources[0]); f++) {
+        const char *source = sources[f], *position = strstr(source, "await({})");
+        ASSERT_NOT_NULL(position);
+        CBMFileResult *result = extract_js(source);
+        ASSERT_NOT_NULL(result);
+        ASSERT_FALSE(result->has_error || result->parse_incomplete);
+        int matches = 0;
+        for (int i = 0; i < result->resolved_calls.count; i++) {
+            const CBMResolvedCall *row = &result->resolved_calls.items[i];
+            if (row->kind == CBM_RESOLVED_INVOCATION &&
+                row->site_start_byte == (uint32_t)(position - source) &&
+                row->site_end_byte == (uint32_t)(position - source + strlen("await({})"))) {
+                ASSERT_TRUE(row->confidence > 0.0f);
+                ASSERT_STR_EQ(row->callee_qn, "test.main.await");
+                matches++;
+            }
+        }
+        ASSERT_EQ(matches, 1);
+        cbm_free_result(result);
+    }
+    PASS();
+}
+
 TEST(tslsp_nocrash_assertion_function) {
     CBMFileResult *r =
         extract_ts("function assertNotNull<T>(v: T | null): asserts v is T { if (!v) throw new "
@@ -5264,6 +6354,97 @@ TEST(tslsp_eval_memo_bounds_spread_bomb_work) {
     PASS();
 }
 
+TEST(tslsp_type_budget_default_saturates_before_overflow) {
+    const char *value = getenv("CBM_TS_TYPE_BUDGET");
+    char *saved = value ? strdup(value) : NULL;
+    ASSERT_TRUE(!value || saved);
+    cbm_unsetenv("CBM_TS_TYPE_BUDGET");
+    const uint64_t max_len = ((uint64_t)INT64_MAX - 1000000u) / 64u;
+    const uint64_t lengths[] = {0, 1, max_len, max_len + 1, UINT64_MAX};
+    const int64_t expected[] = {1000000, 1000064, INT64_MAX - 63, INT64_MAX, INT64_MAX};
+    bool valid = true;
+    for (size_t i = 0; i < sizeof(lengths) / sizeof(lengths[0]); i++) {
+        cbm_ts_lsp_test_reset_budget(lengths[i]);
+        valid = valid && cbm_ts_lsp_test_budget_remaining() == expected[i] &&
+                !cbm_ts_lsp_test_budget_warned();
+    }
+    if (saved)
+        cbm_setenv("CBM_TS_TYPE_BUDGET", saved, 1);
+    else
+        cbm_unsetenv("CBM_TS_TYPE_BUDGET");
+    free(saved);
+    ASSERT_TRUE(valid);
+    PASS();
+}
+
+TEST(tslsp_type_text_budget_exhaustion_stays_unknown) {
+    const char *value = getenv("CBM_TS_TYPE_BUDGET");
+    char *saved = value ? strdup(value) : NULL;
+    ASSERT_TRUE(!value || saved);
+    cbm_setenv("CBM_TS_TYPE_BUDGET", "1", 1);
+    CBMLSPDef defs[] = {
+        {.qualified_name = "test.main.first", .short_name = "first", .label = "Function",
+         .lang = CBM_LANG_TYPESCRIPT, .def_module_qn = "test.main", .return_types = "Target"},
+        {.qualified_name = "test.main.second", .short_name = "second", .label = "Function",
+         .lang = CBM_LANG_TYPESCRIPT, .def_module_qn = "test.main", .return_types = "Target"},
+        {.qualified_name = "test.main.third", .short_name = "third", .label = "Function",
+         .lang = CBM_LANG_TYPESCRIPT, .def_module_qn = "test.main", .return_types = "Target"},
+    };
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMTypeRegistry *registry = cbm_ts_build_cross_registry(&arena, defs, 3);
+    bool valid = registry && cbm_ts_lsp_test_budget_remaining() == 0 &&
+                 cbm_ts_lsp_test_budget_warned();
+    for (int i = 0; registry && i < 3; i++) {
+        const CBMRegisteredFunc *function =
+            cbm_registry_lookup_func(registry, defs[i].qualified_name);
+        const CBMType *signature = function ? function->signature : NULL;
+        const CBMType *result = signature && signature->kind == CBM_TYPE_FUNC &&
+                                       signature->data.func.return_types
+                                   ? signature->data.func.return_types[0] : NULL;
+        valid = valid && result && (i ? result->kind == CBM_TYPE_UNKNOWN
+                                                     : result->kind == CBM_TYPE_NAMED);
+    }
+    cbm_arena_destroy(&arena);
+    if (saved)
+        cbm_setenv("CBM_TS_TYPE_BUDGET", saved, 1);
+    else
+        cbm_unsetenv("CBM_TS_TYPE_BUDGET");
+    free(saved);
+    ASSERT_TRUE(valid);
+    PASS();
+}
+
+TEST(tslsp_eval_budget_exhaustion_stays_unknown) {
+    const char *value = getenv("CBM_TS_TYPE_BUDGET");
+    char *saved = value ? strdup(value) : NULL;
+    ASSERT_TRUE(!value || saved);
+    cbm_setenv("CBM_TS_TYPE_BUDGET", "16", 1);
+    CBMFileResult *result = extract_ts(
+        "class Box { go() {} }\n"
+        "function probe(box: Box) { box.go(); box.go(); box.go(); box.go(); }\n");
+    bool valid = result && !result->has_error && !result->parse_incomplete &&
+                 cbm_ts_lsp_test_budget_remaining() == 0 && cbm_ts_lsp_test_budget_warned();
+    int unknown = 0;
+    for (int i = 0; result && i < result->resolved_calls.count; i++) {
+        const CBMResolvedCall *call = &result->resolved_calls.items[i];
+        if (call->confidence > 0 && call->callee_qn && strstr(call->callee_qn, ".Box.go"))
+            valid = false;
+        if (call->confidence == 0 && call->callee_qn && strcmp(call->callee_qn, "box.go") == 0)
+            unknown++;
+    }
+    valid = valid && unknown == 4;
+    if (result)
+        cbm_free_result(result);
+    if (saved)
+        cbm_setenv("CBM_TS_TYPE_BUDGET", saved, 1);
+    else
+        cbm_unsetenv("CBM_TS_TYPE_BUDGET");
+    free(saved);
+    ASSERT_TRUE(valid);
+    PASS();
+}
+
 /* The type-text budget is 64-bit on every platform. A cross registry build
  * arms it from the definition count, 1024 units of source per definition and
  * 64 budget units per unit of source, so from 32,768 definitions on it passes
@@ -5275,19 +6456,28 @@ TEST(tslsp_eval_memo_bounds_spread_bomb_work) {
  * without the fix (macOS and Linux have a 64-bit `long`). */
 TEST(tslsp_type_budget_is_64_bit_on_every_platform) {
     enum { NDEFS = 40000 };
+    const char *value = getenv("CBM_TS_TYPE_BUDGET");
+    char *saved = value ? strdup(value) : NULL;
+    ASSERT_TRUE(!value || saved);
     CBMLSPDef *defs = (CBMLSPDef *)calloc(NDEFS, sizeof(*defs));
+    if (!defs)
+        free(saved);
     ASSERT_NOT_NULL(defs);
     for (int i = 0; i < NDEFS; i++) {
         defs[i].lang = CBM_LANG_PHP;
     }
+    cbm_unsetenv("CBM_TS_TYPE_BUDGET");
     CBMArena arena;
     cbm_arena_init(&arena);
-    CBMTypeRegistry *reg = cbm_ts_build_cross_registry(&arena, defs, NDEFS);
+    bool built = cbm_ts_build_cross_registry(&arena, defs, NDEFS) != NULL;
     int64_t remaining = cbm_ts_lsp_test_budget_remaining();
     bool warned = cbm_ts_lsp_test_budget_warned();
     cbm_arena_destroy(&arena);
     free(defs);
-    ASSERT_NOT_NULL(reg);
+    if (saved)
+        cbm_setenv("CBM_TS_TYPE_BUDGET", saved, 1);
+    free(saved);
+    ASSERT_TRUE(built);
     ASSERT_FALSE(warned);
     ASSERT_EQ(remaining, 1000000 + (int64_t)NDEFS * 1024 * 64); /* 2,622,440,000 */
     PASS();
@@ -5358,8 +6548,13 @@ TEST(tslsp_scope_destructured_member_calls_method) {
                                   "    insert(3);\n"
                                   "}\n");
     ASSERT_NOT_NULL(r);
-    ASSERT_GTE(require_resolved(r, "run", "Ops.insert"), 0);
-    ASSERT_GTE(require_resolved(r, "run", "Ops.remove"), 0);
+    int direct = require_resolved(r, "run", "Ops.insert");
+    int renamed = require_resolved(r, "run", "Ops.remove");
+    ASSERT_GTE(direct, 0);
+    ASSERT_GTE(renamed, 0);
+    ASSERT_STR_EQ(r->resolved_calls.items[direct].strategy, "lsp_ts_destructured_member");
+    ASSERT_STR_EQ(r->resolved_calls.items[renamed].strategy, "lsp_callable_alias");
+    ASSERT_STR_EQ(r->resolved_calls.items[renamed].reason, "del");
     ASSERT_GTE(require_resolved(r, "walk", "Ops.insert"), 0);
     cbm_free_result(r);
     PASS();
@@ -6206,15 +7401,3083 @@ TEST(tslsp_getter_setter_pair_cross_file) {
     PASS();
 }
 
+typedef struct {
+    const char *site, *caller, *callee, *reason;
+    CBMResolvedKind kind;
+    int token_offset, token_length;
+} TSLibrarySite;
+
+static bool ts_library_sites_match(const CBMResolvedCallArray *calls, const char *source,
+                                    const TSLibrarySite *sites, size_t count, int mode) {
+    bool valid = true;
+    for (size_t i = 0; i < count; i++) {
+        const TSLibrarySite *site = &sites[i];
+        if (mode == 0 && site->kind == CBM_RESOLVED_CALL_REFERENCE)
+            continue;
+        const char *text = strstr(source, site->site);
+        if (!text)
+            return false;
+        uint32_t start = (uint32_t)(text - source + site->token_offset);
+        uint32_t end = start + (uint32_t)(site->token_length ? site->token_length
+                                                                     : strlen(site->site));
+        int matches = 0, other = 0;
+        for (int j = 0; j < calls->count; j++) {
+            const CBMResolvedCall *call = &calls->items[j];
+            if (call->kind != site->kind || call->site_start_byte != start ||
+                call->site_end_byte != end)
+                continue;
+            if (call->confidence == 0 && call->caller_qn && call->callee_qn && call->reason &&
+                strcmp(call->caller_qn, site->caller) == 0 &&
+                strcmp(call->callee_qn, site->callee) == 0 &&
+                strcmp(call->reason, site->reason) == 0)
+                matches++;
+            else
+                other++;
+        }
+        if (matches != 1 || other) {
+            printf("  library mode %d: %s at %u:%u: expected 1, got %d (+%d other)\n",
+                   mode, site->site, start, end, matches, other);
+            for (int j = 0; j < calls->count; j++) {
+                const CBMResolvedCall *call = &calls->items[j];
+                if (call->site_start_byte == start)
+                    printf("    %s -> %s [%s %.2f] %u:%u\n",
+                           call->caller_qn ? call->caller_qn : "?",
+                           call->callee_qn ? call->callee_qn : "?",
+                           call->reason ? call->reason : "-", call->confidence,
+                           call->site_start_byte, call->site_end_byte);
+            }
+            valid = false;
+        }
+    }
+    for (int j = 0; j < calls->count; j++) {
+        const CBMResolvedCall *call = &calls->items[j];
+        if (call->confidence > 0 && call->callee_qn &&
+            strncmp(call->callee_qn, "__cbm_lib.", 10) == 0)
+            valid = false;
+    }
+    return valid;
+}
+
+static bool ts_library_sites_in_all_modes_with_imports(const char *source, const TSLibrarySite *sites,
+                                                       size_t count, const char **import_names,
+                                                       const char **import_qns, int import_count) {
+    CBMFileResult *result = extract_js(source);
+    if (!result)
+        return false;
+    bool valid = !result->has_error && !result->parse_incomplete &&
+                 !result->resolved_calls.callback_context_limited &&
+                 ts_library_sites_match(&result->resolved_calls, source, sites, count, 0);
+    CBMArena shared;
+    cbm_arena_init(&shared);
+    CBMTypeRegistry *registry = cbm_ts_build_cross_registry(&shared, NULL, 0);
+    if (!registry) {
+        cbm_arena_destroy(&shared);
+        cbm_free_result(result);
+        return false;
+    }
+    for (int mode = 1; mode <= 2; mode++) {
+        CBMArena arena;
+        cbm_arena_init(&arena);
+        CBMResolvedCallArray calls = {0};
+        if (mode == 1)
+            cbm_run_ts_lsp_cross_for_file(&arena, source, (int)strlen(source), "test.main", true,
+                                          false, false, NULL, 0, import_names, import_qns,
+                                          import_count, NULL, &calls, &result->defs);
+        else
+            cbm_run_ts_lsp_cross_with_compiler(&arena, source, (int)strlen(source), "test.main",
+                                               true, false, false, registry, NULL, 0, import_names,
+                                               import_qns, import_count, NULL, &calls, NULL, NULL,
+                                               NULL, &result->defs);
+        valid = !calls.callback_context_limited &&
+                ts_library_sites_match(&calls, source, sites, count, mode) && valid;
+        cbm_arena_destroy(&arena);
+    }
+    cbm_arena_destroy(&shared);
+    cbm_free_result(result);
+    return valid;
+}
+
+static bool ts_library_sites_in_all_modes(const char *source, const TSLibrarySite *sites,
+                                          size_t count) {
+    return ts_library_sites_in_all_modes_with_imports(source, sites, count, NULL, NULL, 0);
+}
+
+TEST(tslsp_node_named_constructors_require_unshadowed_value_imports) {
+    static const char source[] =
+        "import { AsyncLocalStorage as Store } from 'node:async_hooks';\n"
+        "import { Duplex as Pipe } from 'node:stream';\n"
+        "const store = new Store();\n"
+        "function make() { return new Pipe({}); }\n"
+        "function parameter(Pipe) { return new Pipe(0); }\n";
+    static const TSLibrarySite sites[] = {
+        {"new Store()", "test.main", "Store", "external_symbol_not_indexed",
+         CBM_RESOLVED_INVOCATION, 0, 0},
+        {"new Pipe({})", "test.main.make", "Pipe", "external_symbol_not_indexed",
+         CBM_RESOLVED_INVOCATION, 0, 0},
+    };
+    ASSERT_TRUE(ts_library_sites_in_all_modes(source, sites, sizeof(sites) / sizeof(sites[0])));
+    static const char *const negative[] = {
+        source,
+        "import { Duplex as Pipe } from 'node:stream';\n"
+        "function block() { { const pipe = new Pipe(1); let Pipe; } }\n",
+        "import type { Duplex } from 'node:stream';\nconst d = new Duplex();\n",
+        "import { type Duplex } from 'node:stream';\nconst d = new Duplex();\n",
+        "import { Duplex } from 'node:stream';\n"
+        "import { PassThrough as Duplex } from 'node:stream';\nconst d = new Duplex();\n",
+        "import { Duplex } from 'node:stream';\n"
+        "import { PassThrough as D\\u0075plex } from 'node:stream';\nconst d = new Duplex();\n",
+        "import { Duplex } from 'node:stream';\n"
+        "function run() { D\\u0075plex = Local; return new Duplex(); }\n",
+        "import { Duplex } from 'node:stream';\n"
+        "function run(D\\u0075plex) { return new Duplex(); }\n",
+        "import { Duplex } from './stream';\nconst d = new Duplex();\n",
+        "import { Duplex } from 'node:fake-stream';\nconst d = new Duplex();\n",
+        "import { createHash } from 'node:crypto';\nconst d = new createHash('sha256');\n",
+    };
+    for (size_t i = 0; i < sizeof(negative) / sizeof(negative[0]); i++) {
+        CBMFileResult *result = extract_ts(negative[i]);
+        ASSERT_NOT_NULL(result);
+        ASSERT_FALSE(result->has_error);
+        ASSERT_FALSE(result->parse_incomplete);
+        int external = 0;
+        for (int j = 0; j < result->resolved_calls.count; j++) {
+            const CBMResolvedCall *call = &result->resolved_calls.items[j];
+            if (call->reason && strcmp(call->reason, "external_symbol_not_indexed") == 0)
+                external++;
+        }
+        cbm_free_result(result);
+        ASSERT_EQ(external, i == 0 ? 2 : 0);
+    }
+    PASS();
+}
+
+TEST(tslsp_anonymous_default_export_keeps_module_and_nested_callers) {
+    static const char source[] =
+        "import { readFileSync } from 'node:fs';\n"
+        "import { join } from 'node:path';\n"
+        "export default async function (join) {\n"
+        "  readFileSync('module.txt');\n"
+        "  join('parameter');\n"
+        "  function login() { readFileSync('login.txt'); }\n"
+        "}\n"
+        "const file = join('module', 'after');\n";
+    static const TSLibrarySite sites[] = {
+        {"readFileSync('module.txt')", "test.main", "readFileSync", "external_symbol_not_indexed",
+         CBM_RESOLVED_INVOCATION, 0, 0},
+        {"join('parameter')", "test.main", "join", "dynamic_callable_target_unknown",
+         CBM_RESOLVED_INVOCATION, 0, 0},
+        {"readFileSync('login.txt')", "test.main.login", "readFileSync", "external_symbol_not_indexed",
+         CBM_RESOLVED_INVOCATION, 0, 0},
+        {"join('module', 'after')", "test.main", "join", "external_symbol_not_indexed",
+         CBM_RESOLVED_INVOCATION, 0, 0},
+    };
+    const char *imports[] = {"readFileSync", "join"};
+    const char *modules[] = {"node:fs", "node:path"};
+    ASSERT_TRUE(ts_library_sites_in_all_modes_with_imports(
+        source, sites, sizeof(sites) / sizeof(sites[0]), imports, modules, 2));
+    PASS();
+}
+
+TEST(tslsp_node_path_defaults_use_parameter_scope) {
+    static const char source[] =
+        "import 'node:path';\n"
+        "import { /* named binding */ join, join as pathJoin } from 'node:path';\n"
+        "export function excluded(file = join(here, 'exclude.txt')) { return file; }\n"
+        "async function cmdWall(out = join(here, 'public', 'contributors.json')) {}\n"
+        "function earlier(join, value = join('earlier')) {}\n"
+        "function later(value = join('later'), join) {}\n"
+        "function self(join = join('self')) {}\n"
+        "function object({ join }, value = join('object')) {}\n"
+        "function array(value = join('array'), [join]) {}\n"
+        "function escaped(value = join('escaped'), { j\\u006fin }) {}\n"
+        "function escapedDirect(value = join('escaped-direct'), j\\u006fin) {}\n"
+        "function escapedPair(value = join('escaped-pair'), { other: j\\u006fin }) {}\n"
+        "function nested(value = join('outer'), { inner = join('nested') } = {}) {}\n"
+        "function computed(value = join('outer-key'), { [join('key')]: item } = {}) {}\n"
+        "function bodyVar(value = join('var')) { var join = () => ''; }\n"
+        "function bodyHoist(value = join('hoisted')) { function join() {} }\n"
+        "function renamed(value = pathJoin('renamed')) {}\n";
+    static const TSLibrarySite sites[] = {
+        {"join(here, 'exclude.txt')", "test.main.excluded", "join", "external_symbol_not_indexed",
+         CBM_RESOLVED_INVOCATION, 0, 0},
+        {"join(here, 'public', 'contributors.json')", "test.main.cmdWall", "join",
+         "external_symbol_not_indexed", CBM_RESOLVED_INVOCATION, 0, 0},
+        {"join('earlier')", "test.main.earlier", "join", "dynamic_callable_target_unknown",
+         CBM_RESOLVED_INVOCATION, 0, 0},
+        {"join('later')", "test.main.later", "join", "dynamic_callable_target_unknown",
+         CBM_RESOLVED_INVOCATION, 0, 0},
+        {"join('self')", "test.main.self", "join", "dynamic_callable_target_unknown",
+         CBM_RESOLVED_INVOCATION, 0, 0},
+        {"join('object')", "test.main.object", "join", "dynamic_callable_target_unknown",
+         CBM_RESOLVED_INVOCATION, 0, 0},
+        {"join('array')", "test.main.array", "join", "dynamic_callable_target_unknown",
+         CBM_RESOLVED_INVOCATION, 0, 0},
+        {"join('escaped')", "test.main.escaped", "join", "dynamic_callable_target_unknown",
+         CBM_RESOLVED_INVOCATION, 0, 0},
+        {"join('escaped-direct')", "test.main.escapedDirect", "join", "dynamic_callable_target_unknown",
+         CBM_RESOLVED_INVOCATION, 0, 0},
+        {"join('escaped-pair')", "test.main.escapedPair", "join", "dynamic_callable_target_unknown",
+         CBM_RESOLVED_INVOCATION, 0, 0},
+        {"join('outer')", "test.main.nested", "join", "external_symbol_not_indexed",
+         CBM_RESOLVED_INVOCATION, 0, 0},
+        {"join('outer-key')", "test.main.computed", "join", "external_symbol_not_indexed",
+         CBM_RESOLVED_INVOCATION, 0, 0},
+        {"join('var')", "test.main.bodyVar", "join", "external_symbol_not_indexed",
+         CBM_RESOLVED_INVOCATION, 0, 0},
+        {"join('hoisted')", "test.main.bodyHoist", "join", "external_symbol_not_indexed",
+         CBM_RESOLVED_INVOCATION, 0, 0},
+        {"pathJoin('renamed')", "test.main.renamed", "pathJoin", "external_symbol_not_indexed",
+         CBM_RESOLVED_INVOCATION, 0, 0},
+    };
+    const char *imports[] = {"join", "pathJoin"};
+    const char *modules[] = {"node:path", "node:path"};
+    ASSERT_TRUE(ts_library_sites_in_all_modes_with_imports(
+        source, sites, sizeof(sites) / sizeof(sites[0]), imports, modules, 2));
+
+    static const char *const unrelated[] = {
+        "import join from 'node:path';\nfunction run(value = join('x')) {}\n",
+        "import { join } from './path.js';\nfunction run(value = join('x')) {}\n",
+        "import { resolve as join } from 'node:path';\nfunction run(value = join('x')) {}\n",
+        ("import { join } from 'node:path';\n"
+         "import { resolve as j\\u006fin } from 'node:path';\nfunction run(value = join('x')) {}\n"),
+    };
+    for (size_t i = 0; i < sizeof(unrelated) / sizeof(unrelated[0]); i++) {
+        CBMFileResult *result = extract_js(unrelated[i]);
+        ASSERT_NOT_NULL(result);
+        ASSERT_FALSE(result->has_error || result->parse_incomplete);
+        bool external = false;
+        for (int j = 0; j < result->resolved_calls.count; j++) {
+            const CBMResolvedCall *call = &result->resolved_calls.items[j];
+            external |= call->reason && strcmp(call->reason, "external_symbol_not_indexed") == 0;
+        }
+        cbm_free_result(result);
+        ASSERT_FALSE(external);
+    }
+    PASS();
+}
+
+TEST(tslsp_library_declarations_callback_factory_exact_sites) {
+    static const char source[] =
+        "const {test}=require('@playwright/test');\n"
+        "const json=r=>r.fulfill({body:'json'});\n"
+        "const serve=()=>async route=>{\n"
+        "  const url=new URL(route.request().url());\n"
+        "  url.pathname.startsWith('/');\n"
+        "  route.fulfill({body:'ok'});\n"
+        "};\n"
+        "const where=page=>page.evaluate(()=>document.querySelector('#inside'));\n"
+        "function nodeProbe(){\n"
+        "  process.cwd();\n"
+        "  const bytes=Buffer.from('x');\n"
+        "  bytes.toString();\n"
+        "}\n"
+        "function outside(){document.querySelector('#outside');}\n"
+        "function sink(value){}\n"
+        "const referenced=page=>sink(page.goto);\n"
+        "async function named(route){route.abort();}\n"
+        "test('case',async({page})=>{\n"
+        "  const handler=serve();\n"
+        "  const stable=handler;\n"
+        "  await page.route('**/*',stable);\n"
+        "  await page.route('**/json',json);\n"
+        "  await page.route('**/named',named);\n"
+        "  await where(page);\n"
+        "  referenced(page);\n"
+        "});\n";
+    static const TSLibrarySite sites[] = {
+        {"r.fulfill({body:'json'})", "test.main.json",
+         "__cbm_lib.playwright.Route.fulfill", "external_symbol_not_indexed",
+         CBM_RESOLVED_INVOCATION, 0, 0},
+        {"route.request()", "test.main.serve",
+         "__cbm_lib.playwright.Route.request", "external_symbol_not_indexed",
+         CBM_RESOLVED_INVOCATION, 0, 0},
+        {"route.request().url()", "test.main.serve",
+         "__cbm_lib.playwright.Request.url", "external_symbol_not_indexed",
+         CBM_RESOLVED_INVOCATION, 0, 0},
+        {"url.pathname.startsWith('/')", "test.main.serve",
+         "__cbm_lib.ecma.String.startsWith", "external_symbol_not_indexed",
+         CBM_RESOLVED_INVOCATION, 0, 0},
+        {"route.fulfill({body:'ok'})", "test.main.serve",
+         "__cbm_lib.playwright.Route.fulfill", "external_symbol_not_indexed",
+         CBM_RESOLVED_INVOCATION, 0, 0},
+        {"document.querySelector('#inside')", "test.main.where",
+         "__cbm_lib.dom.Document.querySelector", "external_symbol_not_indexed",
+         CBM_RESOLVED_INVOCATION, 0, 0},
+        {"process.cwd()", "test.main.nodeProbe",
+         "__cbm_lib.node.Process.cwd", "external_symbol_not_indexed",
+         CBM_RESOLVED_INVOCATION, 0, 0},
+        {"Buffer.from('x')", "test.main.nodeProbe",
+         "__cbm_lib.node.BufferConstructor.from", "external_symbol_not_indexed",
+         CBM_RESOLVED_INVOCATION, 0, 0},
+        {"bytes.toString()", "test.main.nodeProbe",
+         "__cbm_lib.node.Buffer.toString", "external_symbol_not_indexed",
+         CBM_RESOLVED_INVOCATION, 0, 0},
+        {"document.querySelector('#outside')", "test.main.outside",
+         "document.querySelector", "method_not_in_registry", CBM_RESOLVED_INVOCATION, 0, 0},
+        {"page.goto", "test.main.referenced", "__cbm_lib.playwright.Page.goto",
+         "external_symbol_not_indexed", CBM_RESOLVED_CALL_REFERENCE, 5, 4},
+        {"route.abort()", "test.main.named",
+         "__cbm_lib.playwright.Route.abort", "external_symbol_not_indexed",
+         CBM_RESOLVED_INVOCATION, 0, 0},
+    };
+    ASSERT_TRUE(ts_library_sites_in_all_modes(source, sites, sizeof(sites) / sizeof(sites[0])));
+    static const char native_require[] =
+        "function probe(){\n"
+        "  const {test}=require('@playwright/test');\n"
+        "  test('case',({page})=>page.route('**/*',route=>route.abort()));\n"
+        "}\n";
+    static const TSLibrarySite native_sites[] = {
+        {"route.abort()", "test.main.probe",
+         "__cbm_lib.playwright.Route.abort", "external_symbol_not_indexed",
+         CBM_RESOLVED_INVOCATION, 0, 0},
+    };
+    ASSERT_TRUE(ts_library_sites_in_all_modes(native_require, native_sites,
+                                              sizeof(native_sites) / sizeof(native_sites[0])));
+    static const char custom_require[] =
+        "function require(name){return unknown;}\n"
+        "function probe(){\n"
+        "  const fs=require('node:fs');\n"
+        "  fs.readFileSync('x');\n"
+        "  const {test}=require('@playwright/test');\n"
+        "  test('case',({page})=>page.route('**/*',route=>route.abort()));\n"
+        "}\n";
+    static const TSLibrarySite custom_sites[] = {
+        {"fs.readFileSync('x')", "test.main.probe",
+         "fs.readFileSync", "method_not_in_registry", CBM_RESOLVED_INVOCATION, 0, 0},
+        {"route.abort()", "test.main.probe",
+         "route.abort", "method_not_in_registry", CBM_RESOLVED_INVOCATION, 0, 0},
+    };
+    ASSERT_TRUE(ts_library_sites_in_all_modes(custom_require, custom_sites,
+                                              sizeof(custom_sites) / sizeof(custom_sites[0])));
+    PASS();
+}
+
+TEST(tslsp_library_callback_object_arguments_reach_fixed_point) {
+    static const char source[] =
+        "const {chromium}=require('playwright');\n"
+        "const serve=(lang,web)=>async route=>{\n"
+        "  const json=data=>route.fulfill({json:data});\n"
+        "  if(lang) json({nested:{},items:[{}]});\n"
+        "  else json({nested:{},items:[{}]});\n"
+        "  await route.fulfill({body:'served'});\n"
+        "};\n"
+        "function install(page,handler){return page.route('**/*',handler);}\n"
+        "function conflict(value){value.resource.route('**/conflict',r=>r.abort());}\n"
+        "async function run(){\n"
+        "  const browser=await chromium.launch();\n"
+        "  const page=await browser.newPage();\n"
+        "  const handler=serve('en',true);\n"
+        "  const stable=handler;\n"
+        "  const register=install;\n"
+        "  await register(page,stable);\n"
+        "  conflict({resource:page});\n"
+        "  conflict({resource:unknown});\n"
+        "}\n"
+        "run();\n";
+    static const TSLibrarySite sites[] = {
+        {"route.fulfill({json:data})", "test.main.json",
+         "__cbm_lib.playwright.Route.fulfill", "external_symbol_not_indexed",
+         CBM_RESOLVED_INVOCATION, 0, 0},
+        {"route.fulfill({body:'served'})", "test.main.serve",
+         "__cbm_lib.playwright.Route.fulfill", "external_symbol_not_indexed",
+         CBM_RESOLVED_INVOCATION, 0, 0},
+        {"page.route('**/*',handler)", "test.main.install",
+         "__cbm_lib.playwright.Page.route", "external_symbol_not_indexed",
+         CBM_RESOLVED_INVOCATION, 0, 0},
+        {"value.resource.route('**/conflict',r=>r.abort())", "test.main.conflict",
+         "value.resource.route", "method_not_in_registry", CBM_RESOLVED_INVOCATION, 0, 0},
+        {"r.abort()", "test.main.conflict", "r.abort",
+         "method_not_in_registry", CBM_RESOLVED_INVOCATION, 0, 0},
+    };
+    ASSERT_TRUE(ts_library_sites_in_all_modes(source, sites, sizeof(sites) / sizeof(sites[0])));
+    PASS();
+}
+
+TEST(tslsp_library_parenthesized_await_result_types_route_callback) {
+    static const char source[] =
+        "const {chromium,webkit}=require('playwright');\n"
+        "async function run(engine){\n"
+        "  const browser=await (engine==='webkit' ? webkit.launch() : chromium.launch());\n"
+        "  const page=await (await browser.newContext()).newPage();\n"
+        "  await page.route('**/ready', (r, req)=>{ req.url(); return r.fulfill({body:'ok'}); });\n"
+        "  await (await browser.newContext()).newPage().route('**/early', r=>r.abort());\n"
+        "}\n";
+    static const TSLibrarySite sites[] = {
+        {"page.route('**/ready', (r, req)=>{ req.url(); return r.fulfill({body:'ok'}); })",
+         "test.main.run", "__cbm_lib.playwright.Page.route", "external_symbol_not_indexed",
+         CBM_RESOLVED_INVOCATION, 0, 0},
+        {"req.url()", "test.main.run", "__cbm_lib.playwright.Request.url",
+         "external_symbol_not_indexed", CBM_RESOLVED_INVOCATION, 0, 0},
+        {"r.fulfill({body:'ok'})", "test.main.run", "__cbm_lib.playwright.Route.fulfill",
+         "external_symbol_not_indexed", CBM_RESOLVED_INVOCATION, 0, 0},
+        {"(await browser.newContext()).newPage().route('**/early', r=>r.abort())",
+         "test.main.run", "await (await browser.newContext()).newPage().route",
+         "method_not_in_registry", CBM_RESOLVED_INVOCATION, 0, 0},
+        {"r.abort()", "test.main.run", "r.abort", "method_not_in_registry", CBM_RESOLVED_INVOCATION,
+         0, 0},
+    };
+    ASSERT_TRUE(ts_library_sites_in_all_modes(source, sites, sizeof(sites) / sizeof(sites[0])));
+    PASS();
+}
+
+TEST(tslsp_library_callback_conflicts_and_writes_remain_unknown) {
+    static const char source[] =
+        "const {test}=require('@playwright/test');\n"
+        "const conflict=route=>route.fulfill({body:'conflict'});\n"
+        "let mutable=route=>route.fulfill({body:'mutable'});\n"
+        "const written=route=>route.fulfill({body:'written'});\n"
+        "written=other;\n"
+        "function untyped(route){route.fulfill({body:'untyped'});}\n"
+        "function changed(route){route.fulfill({body:'changed'});}\n"
+        "changed=other;\n"
+        "test('case',async({page})=>{\n"
+        "  await page.route('**/conflict',conflict);\n"
+        "  consume(conflict);\n"
+        "  await page.route('**/mutable',mutable);\n"
+        "  await page.route('**/written',written);\n"
+        "  await page.route('**/changed',changed);\n"
+        "});\n";
+    static const TSLibrarySite sites[] = {
+        {"route.fulfill({body:'conflict'})", "test.main.conflict",
+         "route.fulfill", "method_not_in_registry", CBM_RESOLVED_INVOCATION, 0, 0},
+        {"route.fulfill({body:'mutable'})", "test.main.mutable",
+         "route.fulfill", "method_not_in_registry", CBM_RESOLVED_INVOCATION, 0, 0},
+        {"route.fulfill({body:'written'})", "test.main.written",
+         "route.fulfill", "method_not_in_registry", CBM_RESOLVED_INVOCATION, 0, 0},
+        {"route.fulfill({body:'untyped'})", "test.main.untyped",
+         "route.fulfill", "method_not_in_registry", CBM_RESOLVED_INVOCATION, 0, 0},
+        {"route.fulfill({body:'changed'})", "test.main.changed",
+         "route.fulfill", "method_not_in_registry", CBM_RESOLVED_INVOCATION, 0, 0},
+    };
+    ASSERT_TRUE(ts_library_sites_in_all_modes(source, sites, sizeof(sites) / sizeof(sites[0])));
+    PASS();
+}
+
+TEST(tslsp_library_callback_parameters_forward_exact_values) {
+    static const char source[] =
+        "const {test}=require('@playwright/test');\n"
+        "const serve=()=>{\n"
+        "  const callback=async route=>route.fulfill({body:'forwarded'});\n"
+        "  const copy=callback; return copy;\n"
+        "};\n"
+        "function install(page,handler){return page.route('**/*',handler);}\n"
+        "test('case',async({page})=>{\n"
+        "  const handler=serve();\n"
+        "  const stable=handler;\n"
+        "  const register=install;\n"
+        "  const chosen=flag ? stable : handler;\n"
+        "  await register(page,chosen || stable);\n"
+        "});\n";
+    static const TSLibrarySite sites[] = {
+        {"route.fulfill({body:'forwarded'})", "test.main.callback",
+         "__cbm_lib.playwright.Route.fulfill", "external_symbol_not_indexed",
+         CBM_RESOLVED_INVOCATION, 0, 0},
+        {"page.route('**/*',handler)", "test.main.install",
+         "__cbm_lib.playwright.Page.route", "external_symbol_not_indexed",
+         CBM_RESOLVED_INVOCATION, 0, 0},
+    };
+    ASSERT_TRUE(ts_library_sites_in_all_modes(source, sites, sizeof(sites) / sizeof(sites[0])));
+    static const char shadow[] =
+        "const {test}=require('@playwright/test');\n"
+        "const origin=route=>route.fulfill({body:'scope'});\n"
+        "const stable=origin;\n"
+        "function install(page,origin){return page.route('**/*',stable);}\n"
+        "test('scope',({page})=>install(page,unknown));\n";
+    static const TSLibrarySite shadow_sites[] = {
+        {"route.fulfill({body:'scope'})", "test.main.origin",
+         "__cbm_lib.playwright.Route.fulfill", "external_symbol_not_indexed",
+         CBM_RESOLVED_INVOCATION, 0, 0},
+    };
+    ASSERT_TRUE(ts_library_sites_in_all_modes(shadow, shadow_sites,
+                                              sizeof(shadow_sites) / sizeof(shadow_sites[0])));
+    PASS();
+}
+
+TEST(tslsp_library_nested_callback_aliases_keep_binding_identity) {
+    static const char source[] =
+        "const {test}=require('@playwright/test');\n"
+        "const callback=route=>route.fulfill({body:'outer'});\n"
+        "function install(page){\n"
+        "  const callback=route=>route.fulfill({body:'nested'});\n"
+        "  const stable=callback;\n"
+        "  page.route('**/direct',callback);\n"
+        "  return page.route('**/alias',stable);\n"
+        "}\n"
+        "test('case',({page})=>install(page));\n";
+    static const TSLibrarySite sites[] = {
+        {"route.fulfill({body:'outer'})", "test.main.callback",
+         "route.fulfill", "method_not_in_registry", CBM_RESOLVED_INVOCATION, 0, 0},
+        {"route.fulfill({body:'nested'})", "test.main.callback",
+         "__cbm_lib.playwright.Route.fulfill", "external_symbol_not_indexed",
+         CBM_RESOLVED_INVOCATION, 0, 0},
+        {"page.route('**/direct',callback)", "test.main.install",
+         "__cbm_lib.playwright.Page.route", "external_symbol_not_indexed",
+         CBM_RESOLVED_INVOCATION, 0, 0},
+        {"page.route('**/alias',stable)", "test.main.install",
+         "__cbm_lib.playwright.Page.route", "external_symbol_not_indexed",
+         CBM_RESOLVED_INVOCATION, 0, 0},
+    };
+    ASSERT_TRUE(ts_library_sites_in_all_modes(source, sites, sizeof(sites) / sizeof(sites[0])));
+    PASS();
+}
+
+TEST(tslsp_library_nested_callback_aliases_reject_writes_and_escapes) {
+    const char *bodies[] = {
+        "callback=other;",
+        "stable=other;",
+        "consume(stable);",
+        "saved.handler=stable;",
+    };
+    for (size_t i = 0; i < sizeof(bodies) / sizeof(bodies[0]); i++) {
+        char source[2048];
+        snprintf(source, sizeof(source),
+                 "const {test}=require('@playwright/test');\n"
+                 "function install(page){\n"
+                 "  const callback=route=>route.fulfill({body:'nested'});\n"
+                 "  const stable=callback; %s\n"
+                 "  return page.route('**/*',stable);\n"
+                 "}\n"
+                 "test('case',({page})=>install(page));\n", bodies[i]);
+        static const TSLibrarySite sites[] = {
+            {"route.fulfill({body:'nested'})", "test.main.callback",
+             "route.fulfill", "method_not_in_registry", CBM_RESOLVED_INVOCATION, 0, 0},
+        };
+        ASSERT_TRUE(ts_library_sites_in_all_modes(source, sites,
+                                                  sizeof(sites) / sizeof(sites[0])));
+    }
+    PASS();
+}
+
+TEST(tslsp_library_callback_parameters_taint_unknown_writes_and_escapes) {
+    const char *bodies[] = {
+        "return page.route('**/*',handler);",
+        "handler=other; return page.route('**/*',handler);",
+        "consume(handler); return page.route('**/*',handler);",
+        "saved.callback=handler; return page.route('**/*',handler);",
+        "const bag={handler}; return page.route('**/*',handler);",
+        "page.route('**/*',handler); return handler;",
+        "consume(flag ? handler : unknown); return page.route('**/*',handler);",
+        "consume(handler || unknown); return page.route('**/*',handler);",
+        ("const leaked=flag ? handler : unknown; consume(leaked); "
+         "return page.route('**/*',handler);"),
+        "new Sink(handler); return page.route('**/*',handler);",
+        "page.route('**/*',handler); return flag ? handler : unknown;",
+    };
+    for (size_t i = 0; i < sizeof(bodies) / sizeof(bodies[0]); i++) {
+        char source[2048];
+        snprintf(source, sizeof(source),
+                 "const {test}=require('@playwright/test');\n"
+                 "const serve=()=>async route=>route.fulfill({body:'tainted'});\n"
+                 "function install(page,handler){%s}\n"
+                 "test('case',async({page})=>{\n"
+                 "  const chosen=serve(); await install(page,chosen);\n"
+                 "  %s\n"
+                 "});\n",
+                 bodies[i], i == 0 ? "await install(page,unknown);" : "");
+        static const TSLibrarySite sites[] = {
+            {"route.fulfill({body:'tainted'})", "test.main.serve", "route.fulfill",
+             "method_not_in_registry", CBM_RESOLVED_INVOCATION, 0, 0},
+        };
+        ASSERT_TRUE(ts_library_sites_in_all_modes(source, sites,
+                                                  sizeof(sites) / sizeof(sites[0])));
+    }
+    PASS();
+}
+
+TEST(tslsp_library_callback_factory_aliases_reject_unknowns_and_effects) {
+    const char *bodies[] = {
+        "const handler=outside; return handler;",
+        ("const handler=route=>route.fulfill({body:'factory'}); "
+         "consume(handler); return handler;"),
+        ("const handler=route=>route.fulfill({body:'factory'}); "
+         "handler=other; return handler;"),
+    };
+    for (size_t i = 0; i < sizeof(bodies) / sizeof(bodies[0]); i++) {
+        char source[2048];
+        snprintf(source, sizeof(source),
+                 "const {test}=require('@playwright/test');\n"
+                 "const serve=()=>{%s};\n"
+                 "test('case',({page})=>{\n"
+                 "  const outside=route=>route.fulfill({body:'caller'});\n"
+                 "  page.route('**/*',serve());\n"
+                 "});\n", bodies[i]);
+        const TSLibrarySite site = {
+            i ? "route.fulfill({body:'factory'})" : "route.fulfill({body:'caller'})",
+            i ? "test.main.handler" : "test.main.outside", "route.fulfill",
+            "method_not_in_registry", CBM_RESOLVED_INVOCATION, 0, 0};
+        ASSERT_TRUE(ts_library_sites_in_all_modes(source, &site, 1));
+    }
+    PASS();
+}
+
+TEST(tslsp_library_async_factory_results_stay_unknown) {
+    static const char source[] =
+        "const {test}=require('@playwright/test');\n"
+        "const promised=async()=>route=>route.fulfill({body:'promise'});\n"
+        "async function named(){return route=>route.abort();}\n"
+        "test('case',({page})=>{\n"
+        "  page.route('**/promise',promised());\n"
+        "  page.route('**/named',named());\n"
+        "});\n";
+    static const TSLibrarySite sites[] = {
+        {"route.fulfill({body:'promise'})", "test.main.promised",
+         "route.fulfill", "method_not_in_registry", CBM_RESOLVED_INVOCATION, 0, 0},
+        {"route.abort()", "test.main.named",
+         "route.abort", "method_not_in_registry", CBM_RESOLVED_INVOCATION, 0, 0},
+        {"page.route('**/promise',promised())", "test.main",
+         "__cbm_lib.playwright.Page.route", "external_symbol_not_indexed",
+         CBM_RESOLVED_INVOCATION, 0, 0},
+        {"page.route('**/named',named())", "test.main",
+         "__cbm_lib.playwright.Page.route", "external_symbol_not_indexed",
+         CBM_RESOLVED_INVOCATION, 0, 0},
+    };
+    ASSERT_TRUE(ts_library_sites_in_all_modes(source, sites, sizeof(sites) / sizeof(sites[0])));
+    PASS();
+}
+
+TEST(tslsp_library_known_callback_consumers_conflict) {
+    static const char source[] =
+        "const {test}=require('@playwright/test');\n"
+        "const serve=()=>async route=>route.fulfill({body:'conflict'});\n"
+        "function install(page,handler){\n"
+        "  page.route('**/*',handler); page.evaluate(handler);\n"
+        "}\n"
+        "test('case',async({page})=>{const chosen=serve();await install(page,chosen);});\n";
+    static const TSLibrarySite sites[] = {
+        {"route.fulfill({body:'conflict'})", "test.main.serve", "route.fulfill",
+         "method_not_in_registry", CBM_RESOLVED_INVOCATION, 0, 0},
+        {"page.route('**/*',handler)", "test.main.install",
+         "__cbm_lib.playwright.Page.route", "external_symbol_not_indexed",
+         CBM_RESOLVED_INVOCATION, 0, 0},
+        {"page.evaluate(handler)", "test.main.install", "__cbm_lib.playwright.Page.evaluate",
+         "external_symbol_not_indexed", CBM_RESOLVED_INVOCATION, 0, 0},
+    };
+    ASSERT_TRUE(ts_library_sites_in_all_modes(source, sites, sizeof(sites) / sizeof(sites[0])));
+    PASS();
+}
+
+TEST(tslsp_library_imported_function_fields_keep_exact_identity) {
+    static const char source[] =
+        "import {test} from '@playwright/test';\n"
+        "import {test as suite} from '@playwright/test';\n"
+        "import {chromium} from 'playwright';\n"
+        "test('plain',()=>{});\n"
+        "suite('alias',()=>{});\n"
+        "chromium();\n"
+        "function shadow(test,suite){test('shadow',()=>{});suite('shadowAlias',()=>{});}\n";
+    static const TSLibrarySite sites[] = {
+        {"test('plain',()=>{})", "test.main", "__cbm_lib.playwright.TestModule.test",
+         "external_symbol_not_indexed", CBM_RESOLVED_INVOCATION, 0, 0},
+        {"suite('alias',()=>{})", "test.main", "__cbm_lib.playwright.TestModule.test",
+         "external_symbol_not_indexed", CBM_RESOLVED_INVOCATION, 0, 0},
+        {"chromium()", "test.main", "playwright.chromium",
+         "import_symbol_not_in_registry", CBM_RESOLVED_INVOCATION, 0, 0},
+        {"test('shadow',()=>{})", "test.main.shadow", "test",
+         "dynamic_callable_target_unknown", CBM_RESOLVED_INVOCATION, 0, 0},
+        {"suite('shadowAlias',()=>{})", "test.main.shadow", "suite",
+         "dynamic_callable_target_unknown", CBM_RESOLVED_INVOCATION, 0, 0},
+    };
+    const char *import_names[] = {"test", "suite", "chromium"};
+    const char *import_qns[] = {"@playwright/test", "@playwright/test", "playwright"};
+    CBMArena shared;
+    cbm_arena_init(&shared);
+    CBMTypeRegistry *registry = cbm_ts_build_cross_registry(&shared, NULL, 0);
+    ASSERT_NOT_NULL(registry);
+    CBMTypeRegistry before = *registry;
+    const char *sources[] = {
+        source,
+        ("import * as test from '@playwright/test';\n"
+         "test('namespace',({page})=>page.route('**/namespace',route=>route.abort()));\n"),
+        ("import test from '@playwright/test';\n"
+         "test('default',({page})=>page.route('**/default',route=>route.abort()));\n"),
+    };
+    const TSLibrarySite non_named[][3] = {
+        {
+            {"test('namespace',({page})=>page.route('**/namespace',route=>route.abort()))",
+             "test.main", "@playwright/test.test", "import_symbol_not_in_registry",
+             CBM_RESOLVED_INVOCATION, 0, 0},
+            {"page.route('**/namespace',route=>route.abort())", "test.main", "page.route",
+             "method_not_in_registry", CBM_RESOLVED_INVOCATION, 0, 0},
+            {"route.abort()", "test.main", "route.abort", "method_not_in_registry",
+             CBM_RESOLVED_INVOCATION, 0, 0},
+        },
+        {
+            {"test('default',({page})=>page.route('**/default',route=>route.abort()))",
+             "test.main", "@playwright/test.test", "import_symbol_not_in_registry",
+             CBM_RESOLVED_INVOCATION, 0, 0},
+            {"page.route('**/default',route=>route.abort())", "test.main", "page.route",
+             "method_not_in_registry", CBM_RESOLVED_INVOCATION, 0, 0},
+            {"route.abort()", "test.main", "route.abort", "method_not_in_registry",
+             CBM_RESOLVED_INVOCATION, 0, 0},
+        },
+    };
+    for (int fixture = 0; fixture < 3; fixture++) {
+        const char *text = sources[fixture];
+        CBMFileResult *result = extract_js(text);
+        ASSERT_NOT_NULL(result);
+        ASSERT_FALSE(result->has_error || result->parse_incomplete);
+        for (int mode = 0; mode < 3; mode++) {
+            CBMArena arena;
+            cbm_arena_init(&arena);
+            CBMResolvedCallArray calls = result->resolved_calls;
+            if (mode) {
+                calls = (CBMResolvedCallArray){0};
+                if (mode == 1)
+                    cbm_run_ts_lsp_cross(&arena, text, (int)strlen(text), "test.main", true,
+                        false, false, NULL, 0, import_names, import_qns, fixture ? 1 : 3,
+                        NULL, &calls);
+                else
+                    cbm_run_ts_lsp_cross_with_registry(&arena, text, (int)strlen(text),
+                        "test.main", true, false, false, registry, NULL, 0,
+                        import_names, import_qns, fixture ? 1 : 3, NULL, &calls);
+            }
+            ASSERT_FALSE(calls.callback_context_limited);
+            ASSERT_TRUE(ts_library_sites_match(&calls, text, fixture ? non_named[fixture - 1]
+                                                                   : sites,
+                fixture ? 3 : sizeof(sites) / sizeof(sites[0]), mode));
+            cbm_arena_destroy(&arena);
+            ASSERT_EQ(memcmp(registry, &before, sizeof(before)), 0);
+        }
+        cbm_free_result(result);
+    }
+    cbm_arena_destroy(&shared);
+    PASS();
+}
+
+TEST(tslsp_library_callback_limits_keep_exact_calls_and_empty_outputs) {
+    static const char source[] =
+        "const {test}=require('@playwright/test');\n"
+        "function exact(){}\n"
+        "const c0=route=>route.fulfill({body:'limited'});\n"
+        "const c1=c0,c2=c1,c3=c2,c4=c3,c5=c4,c6=c5,c7=c6,c8=c7,c9=c8,c10=c9;\n"
+        "function probe(){exact();test('budget',({page})=>page.route('**/*',c10));}\n";
+    static const char arguments[] =
+        "import {test} from '@playwright/test';\n"
+        "test('budget',()=>{},0,0,0,0,0,0,0,0,0,0,0,0,0,0);\n";
+    static const char objects[] =
+        "const {test}=require('@playwright/test');\n"
+        "function observe(value){}\n"
+        "observe({a:{a:{a:{a:{a:{a:{a:{a:{a:{a:{}}}}}}}}}}});\n";
+    char empty[8192];
+    size_t used = (size_t)snprintf(empty, sizeof(empty),
+                                 "import {test} from '@playwright/test';\n");
+    for (int i = 0; i < 257; i++)
+        used += (size_t)snprintf(empty + used, sizeof(empty) - used, "const v%d=0;\n", i);
+    CBMLSPDef defs[] = {
+        {.qualified_name = "test.main.exact", .short_name = "exact", .label = "Function",
+         .lang = CBM_LANG_JAVASCRIPT, .def_module_qn = "test.main"},
+        {.qualified_name = "test.main.probe", .short_name = "probe", .label = "Function",
+         .lang = CBM_LANG_JAVASCRIPT, .def_module_qn = "test.main"},
+    };
+    static const TSLibrarySite sites[] = {
+        {"route.fulfill({body:'limited'})", "test.main.c0", "route.fulfill",
+         "method_not_in_registry", CBM_RESOLVED_INVOCATION, 0, 0},
+    };
+    static const TSLibrarySite argument_site = {
+        "test('budget',()=>{},0,0,0,0,0,0,0,0,0,0,0,0,0,0)", "test.main",
+        "__cbm_lib.playwright.TestModule.test", "external_symbol_not_indexed",
+        CBM_RESOLVED_INVOCATION, 0, 0};
+    const char *import_names[] = {"test"};
+    const char *import_qns[] = {"@playwright/test"};
+    CBMArena shared;
+    cbm_arena_init(&shared);
+    CBMTypeRegistry *registry = cbm_ts_build_cross_registry(&shared, defs, 2);
+    ASSERT_NOT_NULL(registry);
+    CBMTypeRegistry before = *registry;
+    for (int fixture = 0; fixture < 4; fixture++) {
+        const char *text = fixture == 1 ? empty : fixture == 2 ? arguments
+                                            : fixture == 3 ? objects : source;
+        CBMFileResult *result = extract_js(text);
+        ASSERT_NOT_NULL(result);
+        ASSERT_FALSE(result->has_error || result->parse_incomplete);
+        if (fixture == 0)
+            ASSERT_GTE(result->defs.count, 3);
+        for (int mode = 0; mode < 3; mode++) {
+            CBMArena arena;
+            cbm_arena_init(&arena);
+            CBMResolvedCallArray calls = result->resolved_calls;
+            if (mode) {
+                calls = (CBMResolvedCallArray){0};
+                if (mode == 1)
+                    cbm_run_ts_lsp_cross(&arena, text, (int)strlen(text), "test.main", true,
+                        false, false, defs, 2, fixture ? import_names : NULL,
+                        fixture ? import_qns : NULL, fixture ? 1 : 0, NULL, &calls);
+                else
+                    cbm_run_ts_lsp_cross_with_registry(&arena, text, (int)strlen(text),
+                        "test.main", true, false, false, registry, defs, 2,
+                        fixture ? import_names : NULL, fixture ? import_qns : NULL,
+                        fixture ? 1 : 0, NULL, &calls);
+            }
+            ASSERT_TRUE(calls.callback_context_limited);
+            if (fixture == 1)
+                ASSERT_EQ(calls.count, 0);
+            else if (fixture == 2)
+                ASSERT_TRUE(ts_library_sites_match(&calls, text, &argument_site, 1, mode));
+            else if (fixture == 3) {
+                for (int i = 0; i < calls.count; i++)
+                    ASSERT_FALSE(calls.items[i].callee_qn &&
+                                 strncmp(calls.items[i].callee_qn, "__cbm_lib.", 10) == 0 &&
+                                 calls.items[i].confidence > 0);
+            }
+            else {
+                ASSERT_TRUE(has_exact_resolved(&calls, "test.main.probe", "test.main.exact",
+                                               "lsp_ts_local"));
+                ASSERT_TRUE(ts_library_sites_match(&calls, text, sites,
+                                                   sizeof(sites) / sizeof(sites[0]), mode));
+            }
+            cbm_arena_destroy(&arena);
+        }
+        cbm_free_result(result);
+        ASSERT_EQ(memcmp(registry, &before, sizeof(before)), 0);
+    }
+    cbm_arena_destroy(&shared);
+    PASS();
+}
+
+TEST(tslsp_library_page_context_isolates_node_and_captures) {
+    static const char source[] =
+        "const {test}=require('@playwright/test');\n"
+        "const fs=require('node:fs');\n"
+        "const where=page=>page.evaluate(()=>{\n"
+        "  document.querySelector('#inside');\n"
+        "  process.cwd();\n"
+        "  fs.readFileSync('x');\n"
+        "});\n"
+        "const masked=page=>page.evaluate(document=>document.querySelector('#masked'));\n"
+        "class NodeBase{local(){}}\n"
+        "class NodeOnly extends NodeBase{\n"
+        "  async run(){\n"
+        "    const {chromium}=require('playwright');\n"
+        "    const browser=await chromium.launch();\n"
+        "    const page=await browser.newPage();\n"
+        "    await page.evaluate(()=>{\n"
+        "      this.local();\n"
+        "      super.local();\n"
+        "      new NodeBase().local();\n"
+        "    });\n"
+        "  }\n"
+        "}\n"
+        "function shadow(require){const {test}=require('@playwright/test');\n"
+        "  test('shadow',({page})=>page.route('**/*',r=>r.abort()));\n"
+        "}\n"
+        "test('case',({page})=>{where(page);masked(page);});\n";
+    static const TSLibrarySite sites[] = {
+        {"document.querySelector('#inside')", "test.main.where",
+         "__cbm_lib.dom.Document.querySelector", "external_symbol_not_indexed",
+         CBM_RESOLVED_INVOCATION, 0, 0},
+        {"process.cwd()", "test.main.where",
+         "process.cwd", "dynamic_callable_target_unknown", CBM_RESOLVED_INVOCATION, 0, 0},
+        {"fs.readFileSync('x')", "test.main.where",
+         "fs.readFileSync", "dynamic_callable_target_unknown", CBM_RESOLVED_INVOCATION, 0, 0},
+        {"document.querySelector('#masked')", "test.main.masked",
+         "document.querySelector", "dynamic_callable_target_unknown",
+         CBM_RESOLVED_INVOCATION, 0, 0},
+        {"this.local()", "test.main.NodeOnly.run",
+         "this.local", "dynamic_callable_target_unknown", CBM_RESOLVED_INVOCATION, 0, 0},
+        {"super.local()", "test.main.NodeOnly.run",
+         "super.local", "dynamic_callable_target_unknown", CBM_RESOLVED_INVOCATION, 0, 0},
+        {"new NodeBase().local()", "test.main.NodeOnly.run",
+         "new NodeBase().local", "dynamic_callable_target_unknown",
+         CBM_RESOLVED_INVOCATION, 0, 0},
+        {"r.abort()", "test.main.shadow", "r.abort", "method_not_in_registry",
+         CBM_RESOLVED_INVOCATION, 0, 0},
+    };
+    ASSERT_TRUE(ts_library_sites_in_all_modes(source, sites, sizeof(sites) / sizeof(sites[0])));
+    PASS();
+}
+
+TEST(tslsp_library_page_fetch_then_types_response) {
+    static const char source[] =
+        "const {test}=require('@playwright/test');\n"
+        "test('case',({page})=>{\n"
+        "  page.evaluate(()=>fetch('/settings').then(r=>r.json()).then(data=>data.json()));\n"
+        "  page.evaluate(()=>{const fetch=factory(); return fetch('/local').then(v=>v.json());});\n"
+        "  page.evaluate(fetch=>fetch('/parameter').then(p=>p.json()), null);\n"
+        "});\n"
+        "function outside(){return fetch('/outside').then(o=>o.json());}\n";
+    static const TSLibrarySite sites[] = {
+        {"r.json()", "test.main", "Response.json", "external_symbol_not_indexed",
+         CBM_RESOLVED_INVOCATION, 0, 0},
+        {"data.json()", "test.main", "data.json", "dynamic_callable_target_unknown",
+         CBM_RESOLVED_INVOCATION, 0, 0},
+        {"v.json()", "test.main", "v.json", "dynamic_callable_target_unknown",
+         CBM_RESOLVED_INVOCATION, 0, 0},
+        {"p.json()", "test.main", "p.json", "dynamic_callable_target_unknown",
+         CBM_RESOLVED_INVOCATION, 0, 0},
+        {"o.json()", "test.main.outside", "o.json", "method_not_in_registry",
+         CBM_RESOLVED_INVOCATION, 0, 0},
+    };
+    ASSERT_TRUE(ts_library_sites_in_all_modes(source, sites, sizeof(sites) / sizeof(sites[0])));
+    PASS();
+}
+
+TEST(tslsp_library_page_fetch_requires_unmodified_global) {
+    static const char source[] =
+        "const {test}=require('@playwright/test');\n"
+        "test('case',({page})=>{\n"
+        "  page.evaluate(()=>{fetch('/hoisted').then(h=>h.json()); function fetch() {}});\n"
+        "  page.evaluate(()=>{fetch('/tdz').then(t=>t.json()); const fetch=loader;});\n"
+        "  page.evaluate(()=>{fetch('/var').then(v=>v.json()); if (ready) { var fetch=loader; }});\n"
+        "  page.evaluate(()=>{window.fetch=loader; return fetch('/patch').then(p=>p.json());});\n"
+        "  page.evaluate(()=>{const {fetch}=loader; return fetch('/pattern').then(d=>d.json());});\n"
+        "  page.evaluate(function fetch(){return fetch('/function').then(f=>f.json());});\n"
+        "  page.evaluate(()=>{try{throw loader}catch(fetch){fetch('/catch').then(c=>c.json());}});\n"
+        "  page.evaluate(()=>{Object.defineProperty(window,'fetch',{value:loader});\n"
+        "    return fetch('/property').then(x=>x.json());});\n"
+        "  page.evaluate(()=>{Reflect.set(globalThis,'fetch',loader);\n"
+        "    return fetch('/reflect').then(y=>y.json());});\n"
+        "  page.evaluate(()=>fetch('/separate').then(g=>g.json()));\n"
+        "});\n";
+    static const TSLibrarySite sites[] = {
+        {"fetch('/hoisted')", "test.main", "fetch", "dynamic_callable_target_unknown",
+         CBM_RESOLVED_INVOCATION, 0, 0},
+        {"h.json()", "test.main", "h.json", "dynamic_callable_target_unknown",
+         CBM_RESOLVED_INVOCATION, 0, 0},
+        {"t.json()", "test.main", "t.json", "dynamic_callable_target_unknown",
+         CBM_RESOLVED_INVOCATION, 0, 0},
+        {"v.json()", "test.main", "v.json", "dynamic_callable_target_unknown",
+         CBM_RESOLVED_INVOCATION, 0, 0},
+        {"p.json()", "test.main", "p.json", "dynamic_callable_target_unknown",
+         CBM_RESOLVED_INVOCATION, 0, 0},
+        {"d.json()", "test.main", "d.json", "dynamic_callable_target_unknown",
+         CBM_RESOLVED_INVOCATION, 0, 0},
+        {"f.json()", "test.main", "f.json", "dynamic_callable_target_unknown",
+         CBM_RESOLVED_INVOCATION, 0, 0},
+        {"c.json()", "test.main", "c.json", "dynamic_callable_target_unknown",
+         CBM_RESOLVED_INVOCATION, 0, 0},
+        {"x.json()", "test.main", "x.json", "dynamic_callable_target_unknown",
+         CBM_RESOLVED_INVOCATION, 0, 0},
+        {"y.json()", "test.main", "y.json", "dynamic_callable_target_unknown",
+         CBM_RESOLVED_INVOCATION, 0, 0},
+        {"g.json()", "test.main", "Response.json", "external_symbol_not_indexed",
+         CBM_RESOLVED_INVOCATION, 0, 0},
+    };
+    ASSERT_TRUE(ts_library_sites_in_all_modes(source, sites, sizeof(sites) / sizeof(sites[0])));
+    PASS();
+}
+
+TEST(tslsp_compiler_await_span_joins_signature_and_target) {
+    static const char source[] =
+        "function Target() {}\n"
+        "async function run(load) {\n"
+        "  Target();\n"
+        "  await (await load()).use(value => { value.run(); });\n"
+        "}\n";
+    char root[4096], hash[65], pattern[] = ".tmp-resolution-tests/ts-await-span-XXXXXX";
+    ASSERT_TRUE(cbm_mkdir_p(".tmp-resolution-tests", 0755) && cbm_mkdtemp(pattern) &&
+                cbm_canonical_path(pattern, root, sizeof(root)));
+    cbm_normalize_path_sep(root);
+    const char *path = "fixture.cjs";
+    ASSERT_EQ(th_write_file(TH_PATH(root, path), source), 0);
+    cbm_sha256_hex(source, strlen(source), hash);
+    cbm_gbuf_t *graph = cbm_gbuf_new("fixture", root);
+    ASSERT_NOT_NULL(graph);
+    char *seed = test_compiler_facts_fixture_json(root, false, path, hash);
+    ASSERT_NOT_NULL(seed);
+    yyjson_doc *parsed = yyjson_read(seed, strlen(seed), 0);
+    free(seed);
+    ASSERT_NOT_NULL(parsed);
+    yyjson_mut_doc *doc = yyjson_doc_mut_copy(parsed, NULL);
+    yyjson_doc_free(parsed);
+    ASSERT_NOT_NULL(doc);
+    yyjson_mut_val *sites = yyjson_mut_obj_get(yyjson_mut_doc_get_root(doc), "sites");
+    yyjson_mut_val *row = yyjson_mut_arr_add_obj(doc, sites);
+    const char *operand = strstr(source, "(await load()).use");
+    uint32_t start = (uint32_t)(operand - source);
+    uint32_t end = (uint32_t)(strstr(operand, "});") + 2 - source);
+    yyjson_mut_obj_add_str(doc, row, "package_id", "project:fixture");
+    yyjson_mut_obj_add_str(doc, row, "path", path);
+    yyjson_mut_obj_add_str(doc, row, "sha256", hash);
+    yyjson_mut_obj_add_uint(doc, row, "start", start);
+    yyjson_mut_obj_add_uint(doc, row, "end", end);
+    yyjson_mut_obj_add_uint(doc, row, "callee_start", start);
+    yyjson_mut_obj_add_uint(doc, row, "callee_end", start + strlen("(await load()).use"));
+    yyjson_mut_obj_add_str(doc, row, "dispatch", "unknown");
+    char *json = yyjson_mut_write(doc, 0, NULL), error[256] = {0};
+    yyjson_mut_doc_free(doc);
+    CBMCompilerInput input = {path, hash, strlen(source)};
+    CBMCompilerFacts *facts = json ? cbm_compiler_facts_parse(
+        json, strlen(json), root, "typescript", &input, 1, graph, error, sizeof(error)) : NULL;
+    free(json);
+    if (!facts)
+        printf("  await fixture rejected: %s\n", error);
+    ASSERT_NOT_NULL(facts);
+    CBMCompilerSite *site = (CBMCompilerSite *)cbm_compiler_facts_find_occurrence(
+        facts, path, hash, start, end);
+    ASSERT_NOT_NULL(site);
+
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMTypeRegistry registry;
+    cbm_registry_init(&registry, &arena);
+    const char *item_qn = "fixture.Item";
+    const CBMType *item = cbm_type_named(&arena, item_qn);
+    const CBMType *returns_void[] = {cbm_type_builtin(&arena, "void"), NULL};
+    const CBMType *run_signature = cbm_type_func(&arena, NULL, NULL, returns_void);
+    cbm_registry_add_type(&registry, (CBMRegisteredType){
+        .qualified_name = item_qn, .short_name = "Item"});
+    cbm_registry_add_func(&registry, (CBMRegisteredFunc){
+        .qualified_name = "fixture.Item.run", .short_name = "run", .receiver_type = item_qn,
+        .signature = run_signature, .min_params = 0});
+    cbm_registry_finalize(&registry);
+    registry.read_only = true;
+    const CBMType *callback_params[] = {item, NULL};
+    const CBMType *params[] = {cbm_type_func(&arena, NULL, callback_params, returns_void), NULL};
+    site->signature = cbm_type_func(&arena, NULL, params, returns_void);
+    CBMFileResult *result = extract_with(source, CBM_LANG_JAVASCRIPT, path);
+    ASSERT_NOT_NULL(result);
+    cbm_run_ts_lsp_cross_with_compiler(&result->arena, source, (int)strlen(source), "fixture",
+        true, false, false, &registry, NULL, 0, NULL, NULL, 0, NULL, &result->resolved_calls,
+        facts, path, hash, NULL);
+    ASSERT_GTE(find_resolved(result, ".run", "fixture.Item.run"), 0);
+
+    site->dispatch = "external";
+    site->external_symbol = true;
+    site->target_package = "external-test";
+    site->symbol_name = "use";
+    memcpy(result->raw_source_sha256, hash, sizeof(hash));
+    ASSERT_TRUE(cbm_pxc_apply_compiler_facts(facts, result, path));
+    int matches = 0;
+    for (int i = 0; i < result->resolved_calls.count; i++) {
+        const CBMResolvedCall *call = &result->resolved_calls.items[i];
+        if (call->kind == CBM_RESOLVED_INVOCATION && call->site_end_byte == end) {
+            ASSERT_EQ(call->site_start_byte, start);
+            ASSERT_STR_EQ(call->strategy, "lsp_compiler_external");
+            ASSERT_STR_EQ(call->callee_qn, "external-test.use");
+            matches++;
+        }
+    }
+    ASSERT_EQ(matches, 1);
+    cbm_free_result(result);
+    cbm_arena_destroy(&arena);
+    cbm_compiler_facts_free(facts);
+    cbm_gbuf_free(graph);
+    th_cleanup(root);
+    PASS();
+}
+
+TEST(tslsp_compiler_partial_authority_preserves_native_fallbacks) {
+    static const char source[] =
+        "class Native { run() {} }\n"
+        "interface Native { (): void; run(): void }\n"
+        "class Proof { run() {} }\n"
+        "function Target() { return new Native(); }\n"
+        "function each(callback: (value: Native, other: Native) => void) {}\n"
+        "function factory() {\n"
+        "  return (callback: (value: Native) => void): Native => new Native();\n"
+        "}\n"
+        "function hybrid(callback: (value: { (): void; run(): void }) => void) {}\n"
+        "function Caller(value: Native) {\n"
+        "  Target().run();\n"
+        "  value.run();\n"
+        "  each((item, other) => { item.run(); other.run(); });\n"
+        "  factory()(returned => { returned.run(); }).run();\n"
+        "  hybrid(hybridValue => { hybridValue.run(); });\n"
+        "}\n";
+    const char *texts[] = {"Target()", "value.run()",
+        "each((item, other) => { item.run(); other.run(); })", "factory()",
+        "hybrid(hybridValue => { hybridValue.run(); })"};
+    const size_t callee_lengths[] = {6, 9, 4, 7, 6};
+    char root[4096], hash[65], pattern[] = ".tmp-resolution-tests/ts-authority-XXXXXX";
+    ASSERT_TRUE(cbm_mkdir_p(".tmp-resolution-tests", 0755) && cbm_mkdtemp(pattern) &&
+                cbm_canonical_path(pattern, root, sizeof(root)));
+    cbm_normalize_path_sep(root);
+    ASSERT_EQ(th_write_file(TH_PATH(root, "fixture.ts"), source), 0);
+    cbm_sha256_hex(source, strlen(source), hash);
+    cbm_gbuf_t *graph = cbm_gbuf_new("fixture", root);
+    ASSERT_NOT_NULL(graph);
+    char *seed = test_compiler_facts_fixture_json(root, false, "fixture.ts", hash);
+    yyjson_doc *parsed = seed ? yyjson_read(seed, strlen(seed), 0) : NULL;
+    yyjson_mut_doc *doc = parsed ? yyjson_doc_mut_copy(parsed, NULL) : NULL;
+    free(seed);
+    yyjson_doc_free(parsed);
+    ASSERT_NOT_NULL(doc);
+    yyjson_mut_val *object = yyjson_mut_doc_get_root(doc);
+    yyjson_mut_obj_remove_key(object, "symbols");
+    yyjson_mut_obj_add_arr(doc, object, "symbols");
+    yyjson_mut_obj_remove_key(object, "sites");
+    yyjson_mut_val *sites = yyjson_mut_obj_add_arr(doc, object, "sites");
+    uint32_t starts[5], ends[5];
+    for (size_t i = 0; i < 5; i++) {
+        const char *position = strstr(strstr(source, "function Caller"), texts[i]);
+        ASSERT_NOT_NULL(position);
+        starts[i] = (uint32_t)(position - source);
+        ends[i] = starts[i] + (uint32_t)strlen(texts[i]);
+        yyjson_mut_val *site = yyjson_mut_arr_add_obj(doc, sites);
+        yyjson_mut_obj_add_str(doc, site, "package_id", "project:fixture");
+        yyjson_mut_obj_add_str(doc, site, "path", "fixture.ts");
+        yyjson_mut_obj_add_str(doc, site, "sha256", hash);
+        yyjson_mut_obj_add_uint(doc, site, "start", starts[i]);
+        yyjson_mut_obj_add_uint(doc, site, "end", ends[i]);
+        yyjson_mut_obj_add_uint(doc, site, "callee_start", starts[i]);
+        yyjson_mut_obj_add_uint(doc, site, "callee_end", starts[i] + callee_lengths[i]);
+        yyjson_mut_obj_add_str(doc, site, "dispatch", "unknown");
+    }
+    char *json = yyjson_mut_write(doc, 0, NULL), error[256] = {0};
+    CBMCompilerInput input = {"fixture.ts", hash, strlen(source)};
+    CBMCompilerFacts *facts = json ? cbm_compiler_facts_parse(
+        json, strlen(json), root, "typescript", &input, 1, graph, error, sizeof(error)) : NULL;
+    if (!facts)
+        printf("  authority fixture rejected: %s\n", error);
+    ASSERT_NOT_NULL(facts);
+    CBMCompilerSite *models[5];
+    for (size_t i = 0; i < 5; i++) {
+        models[i] = (CBMCompilerSite *)cbm_compiler_facts_find_occurrence(
+            facts, "fixture.ts", hash, starts[i], ends[i]);
+        ASSERT_NOT_NULL(models[i]);
+    }
+    CBMArena shared;
+    cbm_arena_init(&shared);
+    CBMTypeRegistry registry;
+    cbm_registry_init(&registry, &shared);
+    const CBMType *native = cbm_type_named(&shared, "fixture.Native");
+    const CBMType *proof = cbm_type_named(&shared, "fixture.Proof");
+    const CBMType *returns_void[] = {cbm_type_builtin(&shared, "void"), NULL};
+    const CBMType *plain = cbm_type_func(&shared, NULL, NULL, returns_void);
+    const char *type_qns[] = {"fixture.Native", "fixture.Proof"};
+    const char *method_qns[] = {"fixture.Native.run", "fixture.Proof.run"};
+    for (size_t i = 0; i < 2; i++) {
+        cbm_registry_add_type(&registry, (CBMRegisteredType){
+            .qualified_name = type_qns[i], .short_name = i ? "Proof" : "Native",
+            .call_signature = i ? NULL : plain});
+        cbm_registry_add_func(&registry, (CBMRegisteredFunc){
+            .qualified_name = method_qns[i], .short_name = "run", .receiver_type = type_qns[i],
+            .signature = plain, .min_params = 0});
+    }
+    const CBMType *native_returns[] = {native, NULL}, *proof_returns[] = {proof, NULL};
+    cbm_registry_add_func(&registry, (CBMRegisteredFunc){
+        .qualified_name = "fixture.Target", .short_name = "Target", .min_params = 0,
+        .signature = cbm_type_func(&shared, NULL, NULL, native_returns)});
+    const CBMType *callback_params[] = {native, native, NULL};
+    const CBMType *each_params[] = {
+        cbm_type_func(&shared, NULL, callback_params, returns_void), NULL};
+    cbm_registry_add_func(&registry, (CBMRegisteredFunc){
+        .qualified_name = "fixture.each", .short_name = "each", .min_params = 1,
+        .signature = cbm_type_func(&shared, NULL, each_params, returns_void)});
+    const CBMType *factory_callback_params[] = {native, NULL};
+    const CBMType *factory_params[] = {
+        cbm_type_func(&shared, NULL, factory_callback_params, returns_void), NULL};
+    const CBMType *factory_returns[] = {
+        cbm_type_func(&shared, NULL, factory_params, native_returns), NULL};
+    cbm_registry_add_func(&registry, (CBMRegisteredFunc){
+        .qualified_name = "fixture.factory", .short_name = "factory", .min_params = 0,
+        .signature = cbm_type_func(&shared, NULL, NULL, factory_returns)});
+    cbm_registry_add_func(&registry, (CBMRegisteredFunc){
+        .qualified_name = "fixture.hybrid", .short_name = "hybrid", .min_params = 1,
+        .signature = cbm_type_func(&shared, NULL, factory_params, returns_void)});
+    cbm_registry_finalize(&registry);
+    registry.read_only = true;
+    models[0]->signature = cbm_type_func(&shared, NULL, NULL, proof_returns);
+    models[1]->receiver = proof;
+    const char *parameter_names[] = {"item", "other"};
+    const CBMType *parameter_types[] = {proof, proof};
+    CBMCompilerContextParams context = {0, 2, parameter_names, parameter_types};
+    models[2]->contextual_params = &context;
+    models[2]->contextual_param_count = 1;
+    const CBMType *proof_factory_callback_params[] = {proof, NULL};
+    const CBMType *proof_factory_params[] = {
+        cbm_type_func(&shared, NULL, proof_factory_callback_params, returns_void), NULL};
+    const CBMType *proof_factory_returns[] = {
+        cbm_type_func(&shared, NULL, proof_factory_params, proof_returns), NULL};
+    models[3]->signature = cbm_type_func(&shared, NULL, NULL, proof_factory_returns);
+    models[4]->signature = cbm_type_func(&shared, NULL, proof_factory_params, returns_void);
+    CBMCompilerContextParams hybrid_context = {0, 1, parameter_names, parameter_types};
+    models[4]->contextual_params = &hybrid_context;
+    models[4]->contextual_param_count = 1;
+    const char *expected_calls[] = {"Target().run()", "value.run()", "item.run()", "other.run()",
+        "returned.run()", "factory()(returned => { returned.run(); }).run()", "hybridValue.run()"};
+    for (int mode = 0; mode < 5; mode++) {
+        for (size_t i = 0; i < 5; i++) {
+            models[i]->proof_partial = mode != 0;
+            models[i]->types_authoritative = mode >= 2;
+        }
+        if (mode == 3) {
+            const CBMType *unknown_returns[] = {cbm_type_unknown(), NULL};
+            const CBMType *shallow_callback_params[] = {cbm_type_unknown(), proof, NULL};
+            const CBMType *shallow_params[] = {
+                cbm_type_func(&shared, NULL, shallow_callback_params, unknown_returns), NULL};
+            const CBMType *shallow_factory_params[] = {cbm_type_unknown(), NULL};
+            const CBMType *shallow_factory_returns[] = {
+                cbm_type_func(&shared, NULL, shallow_factory_params, unknown_returns), NULL};
+            models[0]->signature = cbm_type_func(&shared, NULL, NULL, unknown_returns);
+            models[1]->receiver = cbm_type_unknown();
+            models[2]->signature = cbm_type_func(&shared, NULL, shallow_params, unknown_returns);
+            models[2]->contextual_param_count = 0;
+            models[3]->signature = cbm_type_func(&shared, NULL, NULL, shallow_factory_returns);
+            models[4]->signature = cbm_type_func(&shared, NULL, shallow_factory_params, returns_void);
+            models[4]->contextual_param_count = 0;
+        } else if (mode == 4) {
+            const CBMType *no_callback_returns[] = {
+                cbm_type_func(&shared, NULL, NULL, proof_returns), NULL};
+            models[0]->signature = cbm_type_func(&shared, NULL, NULL, proof_returns);
+            models[1]->receiver = proof;
+            models[2]->signature = plain;
+            models[2]->contextual_param_count = 0;
+            models[3]->signature = cbm_type_func(&shared, NULL, NULL, no_callback_returns);
+            models[4]->signature = cbm_type_func(&shared, NULL, proof_factory_params, returns_void);
+            models[4]->contextual_param_count = 1;
+        }
+        CBMArena scratch;
+        cbm_arena_init(&scratch);
+        CBMResolvedCallArray out = {0};
+        cbm_run_ts_lsp_cross_with_compiler(&scratch, source, (int)strlen(source), "fixture",
+            false, false, false, &registry, NULL, 0, NULL, NULL, 0, NULL, &out,
+            facts, "fixture.ts", hash, NULL);
+        for (size_t i = 0; i < sizeof(expected_calls) / sizeof(*expected_calls); i++) {
+            uint32_t start = (uint32_t)(strstr(source, expected_calls[i]) - source);
+            size_t expected_type = mode == 1 || (mode == 3 && i != 3) ? 0 : 1;
+            bool has_parameter = !(mode == 4 && i >= 2 && i <= 4);
+            int matched = 0, resolved = 0;
+            for (int j = 0; j < out.count; j++) {
+                const CBMResolvedCall *row = &out.items[j];
+                if (row->kind == CBM_RESOLVED_INVOCATION && row->site_start_byte == start &&
+                    row->site_end_byte == start + strlen(expected_calls[i]) &&
+                    row->confidence > 0) {
+                    resolved++;
+                    if (row->callee_qn &&
+                        strcmp(row->callee_qn, method_qns[expected_type]) == 0)
+                        matched++;
+                }
+            }
+            if ((has_parameter && matched != 1) || (!has_parameter && resolved != 0))
+                printf("  type authority mode=%d site=%s matched=%d\n",
+                       mode, expected_calls[i], matched);
+            ASSERT_EQ(has_parameter ? matched : resolved, has_parameter ? 1 : 0);
+        }
+        cbm_arena_destroy(&scratch);
+    }
+    models[0]->proof_partial = true;
+    models[0]->dispatch = "static";
+    models[0]->target_qn = "fixture.ProofTarget";
+    for (int authority = 0; authority < 2; authority++) {
+        models[0]->target_authoritative = authority != 0;
+        CBMFileResult result = {0};
+        cbm_arena_init(&result.arena);
+        memcpy(result.raw_source_sha256, hash, sizeof(hash));
+        cbm_resolvedcall_push(&result.resolved_calls, &result.arena, (CBMResolvedCall){
+            .caller_qn = "fixture.Caller", .callee_qn = "fixture.NativeTarget",
+            .strategy = "lsp_ts_local", .confidence = 0.95f,
+            .site_start_byte = starts[0], .site_end_byte = ends[0]});
+        ASSERT_TRUE(cbm_pxc_apply_compiler_facts(facts, &result, "fixture.ts"));
+        ASSERT_EQ(result.calls.count, authority);
+        ASSERT_EQ(result.resolved_calls.count, 1);
+        ASSERT_STR_EQ(result.resolved_calls.items[0].callee_qn,
+                      authority ? "fixture.ProofTarget" : "fixture.NativeTarget");
+        ASSERT_STR_EQ(result.resolved_calls.items[0].strategy,
+                      authority ? "lsp_compiler_static" : "lsp_ts_local");
+        cbm_arena_destroy(&result.arena);
+    }
+    cbm_compiler_facts_free(facts);
+    cbm_arena_destroy(&shared);
+    free(json);
+    yyjson_mut_doc_free(doc);
+    cbm_gbuf_free(graph);
+    th_rmtree(root);
+    PASS();
+}
+
+TEST(tslsp_function_body_const_calls_require_exact_lexical_target) {
+    static const char source[] =
+        "function render(label) {\n"
+        "  const wrap = (text) => '[' + text + ']';\n"
+        "  wrap(label);\n"
+        "  if (label) { wrap('nested'); }\n"
+        "  if (label) wrap('unbraced');\n"
+        "  if (label) { { wrap('deeper'); } }\n"
+        "  { let wrap = label; wrap('shadow'); }\n"
+        "  { wrap('late shadow'); let wrap = label; }\n"
+        "  { wrap('destructured shadow'); const {inner: wrap} = label; }\n"
+        "  for (const wrap of label) { wrap('loop shadow'); }\n"
+        "  for (let wrap = label; label; ) { wrap('for shadow'); }\n"
+        "  try { throw label; } catch (wrap) { wrap('catch shadow'); }\n"
+        "  if (label) { early('tdz outside'); }\n"
+        "  const early = (text) => text;\n"
+        "  if (label) {\n"
+        "    const decorate = (text) => '[' + text + ']';\n"
+        "    decorate(label);\n"
+        "    { let decorate = label; decorate('inner shadow'); }\n"
+        "    const deferred = () => decorate('closure');\n"
+        "    const same = () => label, combined = same();\n"
+        "  }\n"
+        "  if (label) { const repeat = () => label; repeat(); }\n"
+        "  if (!label) { const repeat = () => ''; repeat(); }\n"
+        "  let replaceable = (text) => text;\n"
+        "  replaceable = label; replaceable('mutable');\n"
+        "  before('tdz'); const before = (text) => text;\n"
+        "  return () => wrap('closure');\n"
+        "}\n"
+        "function direct(label) {\n"
+        "  const prefix = (text) => 'item: ' + text;\n"
+        "  return prefix(label);\n"
+        "}\n";
+    static const struct { const char *call, *target; } expected[] = {
+        {"wrap(label)", "test.main.wrap"},
+        {"wrap('nested')", "test.main.wrap"},
+        {"wrap('unbraced')", "test.main.wrap"},
+        {"wrap('deeper')", "test.main.wrap"},
+        {"decorate(label)", "test.main.decorate"},
+        {"prefix(label)", "test.main.prefix"},
+    };
+    CBMFileResult *result = extract_js(source);
+    ASSERT_NOT_NULL(result);
+    ASSERT_FALSE(result->has_error || result->parse_incomplete);
+    unsigned matched = 0;
+    for (int i = 0; i < result->resolved_calls.count; i++) {
+        const CBMResolvedCall *row = &result->resolved_calls.items[i];
+        if (!row->strategy || (strcmp(row->strategy, "lsp_ts_local_const") != 0 &&
+                               strcmp(row->strategy, "lsp_ts_nested_const") != 0))
+            continue;
+        ASSERT_TRUE(matched < sizeof(expected) / sizeof(expected[0]));
+        const char *call = expected[matched].call;
+        ASSERT_STR_EQ(row->callee_qn, expected[matched].target);
+        ASSERT_EQ(row->site_start_byte, (uint32_t)(strstr(source, call) - source));
+        ASSERT_EQ(row->site_end_byte, row->site_start_byte + (uint32_t)strlen(call));
+        matched++;
+    }
+    ASSERT_EQ(matched, sizeof(expected) / sizeof(expected[0]));
+    cbm_free_result(result);
+    PASS();
+}
+
+TEST(tslsp_function_body_const_calls_in_tdz_block_name_fallback) {
+    static const char source[] = "function earlyDisplay(label) {\n"
+                                 "  const display = formatLabel(label);\n"
+                                 "  const formatLabel = text => '[' + text + ']';\n"
+                                 "  return display;\n"
+                                 "}\n"
+                                 "function earlyValue() {\n"
+                                 "  let output;\n"
+                                 "  output = makeValue();\n"
+                                 "  const makeValue = () => 'value';\n"
+                                 "  return output;\n"
+                                 "}\n"
+                                 "function lateValue() {\n"
+                                 "  const read = () => currentValue();\n"
+                                 "  const currentValue = () => 'value';\n"
+                                 "  return read();\n"
+                                 "}\n"
+                                 "function hoisted() {\n"
+                                 "  const output = buildValue();\n"
+                                 "  function buildValue() { return 'value'; }\n"
+                                 "  return output;\n"
+                                 "}\n";
+    const char *sites[] = {"formatLabel(label)", "makeValue()"};
+    CBMFileResult *result = extract_js(source);
+    ASSERT_NOT_NULL(result);
+    ASSERT_FALSE(result->has_error || result->parse_incomplete);
+    for (size_t i = 0; i < sizeof(sites) / sizeof(sites[0]); i++) {
+        uint32_t start = (uint32_t)(strstr(source, sites[i]) - source);
+        uint32_t end = start + (uint32_t)strlen(sites[i]);
+        int diagnostics = 0, guarded = 0;
+        for (int j = 0; j < result->resolved_calls.count; j++) {
+            const CBMResolvedCall *row = &result->resolved_calls.items[j];
+            if (row->site_start_byte != start || row->site_end_byte != end ||
+                row->kind != CBM_RESOLVED_INVOCATION)
+                continue;
+            ASSERT_EQ(row->source_origin, CBM_SOURCE_ORIGIN_RAW);
+            ASSERT_TRUE(row->confidence == 0);
+            ASSERT_STR_EQ(row->reason, "dynamic_callable_target_unknown");
+            diagnostics++;
+        }
+        for (int j = 0; j < result->calls.count; j++) {
+            const CBMCall *call = &result->calls.items[j];
+            if (call->site_start_byte == start && call->site_end_byte == end &&
+                call->requires_lsp_resolution)
+                guarded++;
+        }
+        ASSERT_EQ(diagnostics, 1);
+        ASSERT_EQ(guarded, 1);
+    }
+    ASSERT_GTE(require_resolved(result, ".read", ".currentValue"), 0);
+    ASSERT_GTE(require_resolved(result, ".hoisted", ".buildValue"), 0);
+    cbm_free_result(result);
+    PASS();
+}
+
+TEST(tslsp_switch_const_calls_respect_case_scope_and_initialization) {
+    static const char source[] =
+        "'use strict';\n"
+        "function initialized(kind) {\n"
+        "  const render = value => value;\n"
+        "  switch (kind) {\n"
+        "    case 1: return render('case');\n"
+        "    default: { return render('default'); }\n"
+        "  }\n"
+        "}\n"
+        "function shadowed(kind) {\n"
+        "  const format = value => value;\n"
+        "  switch (kind) {\n"
+        "    case 1: return format('shadowed');\n"
+        "    case format('case test'): return kind;\n"
+        "    case 2: const { format } = kind; return format;\n"
+        "  }\n"
+        "}\n"
+        "function discriminant(kind) {\n"
+        "  const selectCase = value => value;\n"
+        "  switch (selectCase('discriminant')) {\n"
+        "    case 'shadowed': const { selectCase } = kind; return selectCase;\n"
+        "    default: return kind;\n"
+        "  }\n"
+        "}\n"
+        "function uninitialized(kind) {\n"
+        "  switch (kind) {\n"
+        "    case 1: return renderEarly('tdz');\n"
+        "  }\n"
+        "  const renderEarly = value => value;\n"
+        "  return renderEarly('ready');\n"
+        "}\n"
+        "function shadowedUninitialized(kind) {\n"
+        "  switch (kind) {\n"
+        "    case 1: return renderLate('shadowed tdz');\n"
+        "    case 2: const { renderLate } = kind; return renderLate;\n"
+        "  }\n"
+        "  const renderLate = value => value;\n"
+        "  return renderLate;\n"
+        "}\n";
+    static const struct { const char *call, *caller, *target; } expected[] = {
+        {"render('case')", "test.main.initialized", "test.main.render"},
+        {"render('default')", "test.main.initialized", "test.main.render"},
+        {"format('case test')", "test.main.shadowed", NULL},
+        {"format('shadowed')", "test.main.shadowed", NULL},
+        {"selectCase('discriminant')", "test.main.discriminant", "test.main.selectCase"},
+        {"renderEarly('tdz')", "test.main.uninitialized", NULL},
+        {"renderEarly('ready')", "test.main.uninitialized", "test.main.renderEarly"},
+        {"renderLate('shadowed tdz')", "test.main.shadowedUninitialized", NULL},
+    };
+    CBMFileResult *result = extract_js(source);
+    ASSERT_NOT_NULL(result);
+    ASSERT_FALSE(result->has_error || result->parse_incomplete);
+    unsigned matched = 0;
+    for (size_t i = 0; i < sizeof(expected) / sizeof(expected[0]); i++) {
+        uint32_t start = (uint32_t)(strstr(source, expected[i].call) - source);
+        uint32_t end = start + (uint32_t)strlen(expected[i].call);
+        const char *target = expected[i].target;
+        int rows = 0, correct = 0;
+        for (int j = 0; j < result->resolved_calls.count; j++) {
+            const CBMResolvedCall *row = &result->resolved_calls.items[j];
+            if (row->site_start_byte != start || row->site_end_byte != end ||
+                row->kind != CBM_RESOLVED_INVOCATION)
+                continue;
+            rows++;
+            if (row->source_origin == CBM_SOURCE_ORIGIN_RAW && row->caller_qn &&
+                strcmp(row->caller_qn, expected[i].caller) == 0 &&
+                (target ? row->confidence > 0 && row->callee_qn && strcmp(row->callee_qn, target) == 0
+                        : row->confidence == 0 && row->reason &&
+                              strcmp(row->reason, "dynamic_callable_target_unknown") == 0))
+                correct++;
+        }
+        int guarded = 0;
+        for (int j = 0; !target && j < result->calls.count; j++) {
+            const CBMCall *call = &result->calls.items[j];
+            if (call->site_start_byte == start && call->site_end_byte == end &&
+                call->requires_lsp_resolution)
+                guarded++;
+        }
+        if (rows == 1 && correct == 1 && (target || guarded == 1))
+            matched++;
+        else
+            printf("  %s at %u:%u: %d rows, %d correct, %d guarded\n",
+                   expected[i].call, start, end, rows, correct, guarded);
+    }
+    cbm_free_result(result);
+    ASSERT_EQ(matched, sizeof(expected) / sizeof(expected[0]));
+    PASS();
+}
+
+TEST(tslsp_parameter_const_requires_same_value_at_every_entry) {
+    static const char *entry = "chart([], 0, 0, show)";
+    static const struct {
+        const char *prefix, *before, *after, *entry, *tail;
+        bool resolves;
+    } cases[] = {
+        {"'use strict';", "", "", NULL, "", true},
+        {"/* directive */ \"use strict\";", "", "", "chart([], /* slot */ 0, 0, show)", "", true},
+        {"'use strict';", "", "", "first ? chart([], 0, 0, show) : chart([], 0, 0, show, false)", "", true},
+        {"", "", "", NULL, "", false},
+        {"'use strict';", "", "", "chart([], 0, 0, other)", "", false},
+        {"'use strict';", "", "", "chart([], 0, 0)", "", false},
+        {"'use strict';", "", "", "chart(...[[], 0, 0], show)", "", false},
+        {"'use strict';", "", "", "chart?.([], 0, 0, show)", "", false},
+        {"'use strict';", "", "", NULL, "return chart;", false},
+        {"'use strict';", "show = x => 'other';", "", NULL, "", false},
+        {"'use strict';", "arguments[3] = x => 'other';", "", NULL, "", false},
+        {"'use strict';", "", "", NULL, "eval(input);", false},
+        {"'use strict';", "", "", NULL, "var \\u0063hart;", false},
+        {"'use strict';", "", "", NULL, "for (const show of [other]) chart([], 0, 0, show);", false},
+        {"'use strict';", "", "", NULL, "for (const chart of [other]) chart([], 0, 0, show);", false},
+        {"'use strict';", "", "", NULL, "try { throw other; } catch (show) { chart([], 0, 0, show); }", false},
+        {"'use strict';", "", "", NULL,
+         "switch (first) { case chart([], 0, 0, show): break; default: const show = other; }", false},
+        {"'use strict';", "", "", NULL, "switch (chart([], 0, 0, show)) {}", false},
+        {"'use strict';", "", "const early = chart([], 0, 0, show);", NULL, "", false},
+        {"'use strict';", "{ const show = input; show(5); }", "", NULL, "", false},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char source[1024];
+        int length = snprintf(source, sizeof(source),
+                              "%s\n"
+                              "(() => {\n"
+                              "  function chart(pts, current, best, show, timed) {\n"
+                              "    %s\n"
+                              "    const at = () => [show(1), show(2), show(3)];\n"
+                              "    return [...at(), show(4)];\n"
+                              "  }\n"
+                              "  function adviceRow() {\n"
+                              "    %s\n"
+                              "    const show = x => 'target';\n"
+                              "    const other = x => 'other';\n"
+                              "    const first = chart([], 0, 0, show, true);\n"
+                              "    const second = %s;\n"
+                              "    %s\n"
+                              "    return [first, second];\n"
+                              "  }\n"
+                              "  return adviceRow();\n"
+                              "})();\n",
+                              cases[i].prefix, cases[i].before, cases[i].after,
+                              cases[i].entry ? cases[i].entry : entry, cases[i].tail);
+        ASSERT_TRUE(length > 0 && (size_t)length < sizeof(source));
+        CBMFileResult *result = extract_js(source);
+        ASSERT_NOT_NULL(result);
+        ASSERT_FALSE(result->has_error || result->parse_incomplete);
+        const char *sites[] = {"show(1)", "show(2)", "show(3)", "show(4)"};
+        const char *target = "test.main.show";
+        unsigned matched = 0;
+        for (int j = 0; j < result->resolved_calls.count; j++) {
+            const CBMResolvedCall *row = &result->resolved_calls.items[j];
+            if (!cases[i].resolves && row->callee_qn && strcmp(row->callee_qn, target) == 0) {
+                for (size_t site = 0; site < sizeof(sites) / sizeof(sites[0]); site++) {
+                    uint32_t start = (uint32_t)(strstr(source, sites[site]) - source);
+                    uint32_t end = start + (uint32_t)strlen(sites[site]);
+                    ASSERT_FALSE(row->site_start_byte == start && row->site_end_byte == end);
+                }
+            }
+            if (!row->strategy || strcmp(row->strategy, "lsp_ts_parameter_const") != 0)
+                continue;
+            ASSERT_TRUE(cases[i].resolves && matched < sizeof(sites) / sizeof(sites[0]));
+            ASSERT_EQ(row->kind, CBM_RESOLVED_INVOCATION);
+            ASSERT_EQ(row->source_origin, CBM_SOURCE_ORIGIN_RAW);
+            ASSERT_STR_EQ(row->caller_qn, matched < 3 ? "test.main.at" : "test.main.chart");
+            ASSERT_STR_EQ(row->callee_qn, target);
+            ASSERT_EQ(row->site_start_byte, (uint32_t)(strstr(source, sites[matched]) - source));
+            ASSERT_EQ(row->site_end_byte, row->site_start_byte + (uint32_t)strlen(sites[matched]));
+            matched++;
+        }
+        ASSERT_EQ(matched, cases[i].resolves ? 4 : 0);
+        cbm_free_result(result);
+    }
+    PASS();
+}
+
+TEST(tslsp_arrow_closures_require_initialized_callables) {
+    static const char *sources[] = {
+        "function setup(register, input) {\n"
+        "  register(() => before('early'));\n"
+        "  const before = x => x;\n"
+        "  const label = x => x;\n"
+        "  const format = x => label(x);\n"
+        "  register(() => { label('ready'); });\n"
+        "  register(() => { if (input) label('branch'); });\n"
+        "  const first = () => late('same'), late = x => x;\n"
+        "  const defaults = (x = label('default')) => x;\n"
+        "  const shadowed = label => label('param');\n"
+        "  const inner = () => { label('tdz'); const { label } = input; };\n"
+        "  const varShadow = () => { label('hoisted var'); if (input) { var label = input; } };\n"
+        "  const fnLabel = x => x;\n"
+        "  const hoisted = () => { fnLabel('hoisted function'); if (input) { function fnLabel() {} } };\n"
+        "  const forShadow = () => { label('hoisted loop'); for (var label of input) {} };\n"
+        "  const double = () => () => label('two arrows');\n"
+        "  const escaping = () => { const inner = () => label('escaped'); return inner; };\n"
+        "  register(() => { if (input) (() => label('synchronous'))(); });\n"
+        "  const initializer = () => { const local = x => x; return () => { local('inside'); }; };\n"
+        "  const early = () => () => target('outer created early');\n"
+        "  const target = x => x;\n"
+        "  const outerDefault = (x = () => label('outer default')) => x;\n"
+        "  const innerDefault = () => (x = label('inner default')) => x;\n"
+        "  const outerShadow = label => () => label('outer parameter');\n"
+        "  const innerShadow = () => label => label('inner parameter');\n"
+        "  const outerVar = () => { if (input) { var label = input; } return () => label('outer var'); };\n"
+        "  const innerVar = () => () => { label('inner var'); if (input) { var label = input; } };\n"
+        "  const outerBlock = () => { if (input) { const { label } = input; return () => label('block'); } };\n"
+        "  const triple = () => () => () => label('three arrows');\n"
+        "  const tripleDefault = () => () => (x = label('third default')) => x;\n"
+        "  const tripleMiddle = () => label => () => label('middle parameter');\n"
+        "  const tripleShadow = () => () => () => { label('third var'); if (input) { var label = input; } };\n"
+        "  const tripleBlock = () => () => { if (input) { const { label } = input; return () => label('middle block'); } };\n"
+        "  const tripleEarly = () => () => () => tripleLater('triple TDZ');\n"
+        "  const tripleLater = x => x;\n"
+        "  const deep = () => () => () => () => label('four arrows');\n"
+        "  const deeper = () => () => () => () => () => label('five arrows');\n"
+        "  const deepShadow = () => () => label => () => () => label('deep parameter');\n"
+        "  const deepDefault = () => () => () => (x = () => label('deep default')) => x;\n"
+        "  const optionalNested = () => () => label?.('nested optional');\n"
+        "  function hoistedOuter() { return () => label('hoisted outer'); }\n"
+        "  const hoistedInner = () => { function inner() { label('hoisted inner'); } return inner; };\n"
+        "  const optional = () => label?.('optional');\n"
+        "  function lifted() { label('hoisted'); }\n"
+        "  return format;\n"
+        "}\n",
+        "function setup(input) { const label = x => x; (eval)(input); "
+        "return () => label('eval'); }\n",
+        "function setup(input) { const label = x => x; input = \\u0065val(input); "
+        "return () => label('escaped eval'); }\n",
+        "function setup(input) { const label = x => x; "
+        "with (input) { return () => label('with'); } }\n",
+        "register(() => { const label = x => x; "
+        "register(() => () => label('module caller')); });\n",
+    };
+    static const struct { const char *call, *target; } positive[] = {
+        {"label(x)", "test.main.label"},
+        {"label('ready')", "test.main.label"},
+        {"label('branch')", "test.main.label"},
+        {"label('two arrows')", "test.main.label"},
+        {"label('escaped')", "test.main.label"},
+        {"label('synchronous')", "test.main.label"},
+        {"local('inside')", "test.main.local"},
+        {"label('three arrows')", "test.main.label"},
+        {"label('four arrows')", "test.main.label"},
+        {"label('five arrows')", "test.main.label"},
+    };
+    for (size_t j = 0; j < sizeof(sources) / sizeof(sources[0]); j++) {
+        const char *source = sources[j];
+        CBMFileResult *result = extract_js(source);
+        ASSERT_NOT_NULL(result);
+        ASSERT_FALSE(result->has_error || result->parse_incomplete);
+        size_t matched = 0;
+        for (int i = 0; i < result->resolved_calls.count; i++) {
+            const CBMResolvedCall *row = &result->resolved_calls.items[i];
+            if (!row->strategy || strcmp(row->strategy, "lsp_ts_closure_const") != 0)
+                continue;
+            ASSERT_TRUE(j == 0 && matched < sizeof(positive) / sizeof(positive[0]));
+            const char *call = positive[matched].call;
+            ASSERT_STR_EQ(row->callee_qn, positive[matched++].target);
+            ASSERT_EQ(row->source_origin, CBM_SOURCE_ORIGIN_RAW);
+            ASSERT_EQ(row->site_start_byte, (uint32_t)(strstr(source, call) - source));
+            ASSERT_EQ(row->site_end_byte, row->site_start_byte + (uint32_t)strlen(call));
+        }
+        ASSERT_EQ(matched, j == 0 ? sizeof(positive) / sizeof(positive[0]) : 0);
+        cbm_free_result(result);
+    }
+    PASS();
+}
+
+TEST(tslsp_hoisted_closures_require_initialized_callables) {
+    static const char *source =
+        "function setup() {\n"
+        "  const target = x => x;\n"
+        "  function direct() { return target('direct'); }\n"
+        "  function nested() { return (() => target('nested'))(); }\n"
+        "  direct();\n"
+        "  nested();\n"
+        "}\n"
+        "function early(enter) {\n"
+        "  arguments[0]();\n"
+        "  const uninitialized = x => x;\n"
+        "  function enter() { return uninitialized('mapped'); }\n"
+        "}\n"
+        "function asyncReady() {\n"
+        "  const ready = x => x;\n"
+        "  async function launch() { return afterInit(); }\n"
+        "  function afterInit() { return (() => ready('async ready'))(); }\n"
+        "  return launch();\n"
+        "}\n"
+        "function asyncEarly() {\n"
+        "  launch();\n"
+        "  const pending = x => x;\n"
+        "  async function launch() { return beforeInit(); }\n"
+        "  function beforeInit() { return (() => pending('async early'))(); }\n"
+        "}\n"
+        "function asyncDefault() {\n"
+        "  launch();\n"
+        "  const pendingDefault = x => x;\n"
+        "  async function launch(x = beforeDefaultInit()) { return x; }\n"
+        "  function beforeDefaultInit() { return pendingDefault('async default'); }\n"
+        "}\n"
+        "function asyncGenerator() {\n"
+        "  const yielded = x => x;\n"
+        "  async function* launch() { yield afterGenerator(); }\n"
+        "  function afterGenerator() { return yielded('generator'); }\n"
+        "  return launch().next();\n"
+        "}\n"
+        "setup();\n"
+        "early(() => 0);\n";
+    static const struct {
+        const char *call, *caller, *target;
+    } sites[] = {
+        {"target('direct')", "test.main.direct", "test.main.target"},
+        {"target('nested')", "test.main.nested", "test.main.target"},
+        {"uninitialized('mapped')", "test.main.enter", NULL},
+        {"ready('async ready')", "test.main.afterInit", "test.main.ready"},
+        {"pending('async early')", "test.main.beforeInit", NULL},
+        {"pendingDefault('async default')", "test.main.beforeDefaultInit", NULL},
+        {"yielded('generator')", "test.main.afterGenerator", NULL},
+    };
+    CBMFileResult *result = extract_js(source);
+    ASSERT_NOT_NULL(result);
+    ASSERT_FALSE(result->has_error || result->parse_incomplete);
+    for (size_t i = 0; i < sizeof(sites) / sizeof(sites[0]); i++) {
+        const char *site = strstr(source, sites[i].call);
+        ASSERT_NOT_NULL(site);
+        uint32_t start = (uint32_t)(site - source);
+        uint32_t end = start + (uint32_t)strlen(sites[i].call);
+        int seen = 0;
+        for (int j = 0; j < result->resolved_calls.count; j++) {
+            const CBMResolvedCall *row = &result->resolved_calls.items[j];
+            if (row->kind != CBM_RESOLVED_INVOCATION || row->site_start_byte != start ||
+                row->site_end_byte != end)
+                continue;
+            ASSERT_EQ(row->source_origin, CBM_SOURCE_ORIGIN_RAW);
+            ASSERT_STR_EQ(row->caller_qn, sites[i].caller);
+            if (sites[i].target) {
+                ASSERT_TRUE(row->confidence > 0);
+                ASSERT_STR_EQ(row->callee_qn, sites[i].target);
+                ASSERT_STR_EQ(row->strategy, "lsp_ts_hoisted_const");
+            } else {
+                ASSERT_TRUE(row->confidence == 0);
+                ASSERT_STR_EQ(row->reason, "dynamic_callable_target_unknown");
+            }
+            seen++;
+        }
+        ASSERT_EQ(seen, 1);
+    }
+    cbm_free_result(result);
+    PASS();
+}
+
+TEST(tslsp_hoisted_factory_requires_private_initialization_prefix) {
+    static const char jsx_pragma[] = "/** @jsx enter */\n/** @jsxFrag fragment */\n";
+    static const struct {
+        const char *target;
+        const char *outer;
+        const char *params;
+        const char *prefix;
+        const char *declarators;
+        const char *tail;
+        bool resolved;
+    } cases[] = {
+        {"target", "", "ctx", "let value = ''; try { value = storage.read() || value; } catch {}\n"
+                              "const seen = new Set(); const missing = undefined;\n", "", "", true},
+        {"target", "", "ctx", "enter();\n", "", "", false},
+        {"target", "", "ctx", "var callback = enter; publish(callback);\n", "", "", false},
+        {"target", "", "ctx", "invoke({enter});\n", "", "", false},
+        {"target", "", "ctx = enter()", "", "", "", false},
+        {"target", "", "ctx", "new Set();\n", "", "function Set() { enter(); }\n", false},
+        {"target", "", "ctx", "probe();\n", "", "label: function probe() { enter(); }\n", false},
+        {"target", "", "ctx", "undefined();\n", "", "function undefined() { enter(); }\n", false},
+        {"target", jsx_pragma, "ctx", "const view = <div />;\n", "", "", false},
+        {"target", jsx_pragma, "ctx", "const fragment = 'fragment'; const view = <></>;\n", "", "", false},
+        {"target", "", "ctx", "const value = { get callback() { return enter(); } }.callback;\n",
+         "", "", false},
+        {"target", "", "ctx", "eval('enter()');\n", "", "", false},
+        {"target", "", "ctx", "", "early = enter(), ", "", false},
+        {"target", "with (scope) ", "ctx", "", "", "", false},
+        {"target", "", "ctx", "", "", "function Set() { enter(); }\n", true},
+        {"arguments", "", "ctx", "", "", "", false},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char source[1024], marker[32], target_qn[32];
+        int target_size = snprintf(target_qn, sizeof(target_qn), "test.main.%s", cases[i].target);
+        ASSERT_TRUE(target_size > 0 && (size_t)target_size < sizeof(target_qn));
+        int marker_size = snprintf(marker, sizeof(marker), "%s('site')", cases[i].target);
+        ASSERT_TRUE(marker_size > 0 && (size_t)marker_size < sizeof(marker));
+        int size = snprintf(source, sizeof(source),
+                            "%spublish((%s) => {\n%sconst %s%s = value => value;\n"
+                            "function enter() { return %s; }\n%s"
+                            "class Exported { run() { return enter(); } }\n"
+                            "return new Exported();\n});\n",
+                            cases[i].outer, cases[i].params, cases[i].prefix,
+                            cases[i].declarators, cases[i].target, marker, cases[i].tail);
+        ASSERT_TRUE(size > 0 && (size_t)size < sizeof(source));
+        const char *site = strstr(source, marker);
+        ASSERT_NOT_NULL(site);
+        uint32_t start = (uint32_t)(site - source), end = start + (uint32_t)marker_size;
+        bool jsx = cases[i].outer == jsx_pragma;
+        CBMFileResult *result =
+            jsx ? extract_with(source, CBM_LANG_JAVASCRIPT, "main.jsx") : extract_js(source);
+        ASSERT_NOT_NULL(result);
+        ASSERT_FALSE(result->has_error || result->parse_incomplete);
+        CBMLSPDef defs[] = {
+            {.qualified_name = target_qn, .short_name = cases[i].target, .label = "Function",
+             .lang = CBM_LANG_JAVASCRIPT, .def_module_qn = "test.main"},
+            {.qualified_name = "test.main.enter", .short_name = "enter", .label = "Function",
+             .lang = CBM_LANG_JAVASCRIPT, .def_module_qn = "test.main"},
+        };
+        CBMArena shared;
+        cbm_arena_init(&shared);
+        CBMTypeRegistry *registry = cbm_ts_build_cross_registry(&shared, defs, 2);
+        ASSERT_NOT_NULL(registry);
+        for (int mode = 0; mode < 3; mode++) {
+            CBMArena arena;
+            cbm_arena_init(&arena);
+            CBMResolvedCallArray cross_calls = {0};
+            if (mode == 1)
+                cbm_run_ts_lsp_cross_for_file(&arena, source, size, "test.main", true, jsx,
+                                              false, defs, 2, NULL, NULL, 0, NULL, &cross_calls,
+                                              &result->defs);
+            if (mode == 2)
+                cbm_run_ts_lsp_cross_with_compiler(&arena, source, size, "test.main", true, jsx,
+                                                   false, registry, defs, 2, NULL, NULL, 0, NULL,
+                                                   &cross_calls, NULL, NULL, NULL, &result->defs);
+            const CBMResolvedCallArray *calls = mode == 0 ? &result->resolved_calls : &cross_calls;
+            unsigned matches = 0;
+            for (int j = 0; j < calls->count; j++) {
+                const CBMResolvedCall *row = &calls->items[j];
+                if (row->kind != CBM_RESOLVED_INVOCATION || row->site_start_byte != start ||
+                    row->site_end_byte != end)
+                    continue;
+                ASSERT_EQ(row->source_origin, CBM_SOURCE_ORIGIN_RAW);
+                ASSERT_STR_EQ(row->caller_qn, "test.main.enter");
+                if (cases[i].resolved) {
+                    ASSERT_TRUE(row->confidence > 0);
+                    ASSERT_STR_EQ(row->callee_qn, target_qn);
+                    ASSERT_STR_EQ(row->strategy, "lsp_ts_hoisted_const");
+                } else {
+                    ASSERT_TRUE(row->confidence == 0);
+                    ASSERT_STR_EQ(row->reason, "dynamic_callable_target_unknown");
+                }
+                matches++;
+            }
+            ASSERT_EQ(matches, 1);
+            cbm_arena_destroy(&arena);
+        }
+        cbm_arena_destroy(&shared);
+        cbm_free_result(result);
+    }
+    PASS();
+}
+
+TEST(tslsp_hoisted_factory_resolves_direct_iife) {
+    static const struct {
+        const char *opening;
+        const char *prefix;
+        const char *closing;
+        bool resolved;
+    } cases[] = {
+        {"publish(() => {\n", "", "});", true},
+        {"publish(() => {\n", "const pending = enter; publish(pending);\n", "});", false},
+        {"(() => {\n", "", "})();", true},
+        {"((() => {\n", "", "}))();", true},
+        {"(() => {\n", "const pending = enter; publish(pending);\n", "})();", false},
+        {"(() => {\n", "eval('enter()');\n", "})();", false},
+        {"(() => {\n", "", "})?.();", false},
+        {"(0, () => {\n", "", "})();", false},
+        {"(async () => {\n", "", "})();", false},
+        {"((value = enter()) => {\n", "", "})();", false},
+    };
+    static const char site_text[] = "partName('site')";
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char source[512];
+        int size = snprintf(source, sizeof(source),
+                            "%s%sconst labels = {site: 'data'};\n"
+                            "const partName = key => labels[key] || key;\n"
+                            "function enter() { return %s; }\n"
+                            "class Exported { run() { return enter(); } }\n"
+                            "return new Exported();\n%s\n",
+                            cases[i].opening, cases[i].prefix, site_text, cases[i].closing);
+        ASSERT_TRUE(size > 0 && (size_t)size < sizeof(source));
+        const char *site = strstr(source, site_text);
+        ASSERT_NOT_NULL(site);
+        uint32_t start = (uint32_t)(site - source), end = start + sizeof(site_text) - 1;
+        CBMFileResult *result = extract_js(source);
+        ASSERT_NOT_NULL(result);
+        ASSERT_FALSE(result->has_error || result->parse_incomplete);
+        unsigned matches = 0;
+        for (int j = 0; j < result->resolved_calls.count; j++) {
+            const CBMResolvedCall *row = &result->resolved_calls.items[j];
+            if (row->kind != CBM_RESOLVED_INVOCATION || row->site_start_byte != start ||
+                row->site_end_byte != end)
+                continue;
+            ASSERT_EQ(row->source_origin, CBM_SOURCE_ORIGIN_RAW);
+            ASSERT_STR_EQ(row->caller_qn, "test.main.enter");
+            if (cases[i].resolved) {
+                ASSERT_TRUE(row->confidence > 0);
+                ASSERT_STR_EQ(row->callee_qn, "test.main.partName");
+                ASSERT_STR_EQ(row->strategy, "lsp_ts_hoisted_const");
+            } else {
+                ASSERT_TRUE(row->confidence == 0);
+                ASSERT_STR_EQ(row->reason, "dynamic_callable_target_unknown");
+            }
+            matches++;
+        }
+        ASSERT_EQ(matches, 1);
+        cbm_free_result(result);
+    }
+    PASS();
+}
+
+TEST(tslsp_hoisted_iife_const_handler_requires_initialized_capture) {
+    static const struct {
+        const char *prefix;
+        const char *handler;
+        bool resolved;
+    } cases[] = {
+        {"", "const handler = () => MARKER;\nhandlers.onclick = handler;\n", true},
+        {"const consume = ctxCard; publish(consume().onclick);\n",
+         "const handler = () => MARKER;\nhandlers.onclick = handler;\n", false},
+        {"", "handlers.onclick = () => MARKER;\n", false},
+        {"", "let handler = () => MARKER;\nhandlers.onclick = handler;\n", false},
+        {"", "const wrapper = () => { const handler = () => MARKER; return handler; };\n"
+             "handlers.onclick = wrapper();\n", false},
+        {"", "const handler = (partName) => MARKER;\nhandlers.onclick = handler;\n", false},
+    };
+    static const char site_text[] = "partName('site')";
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        const char *marker = strstr(cases[i].handler, "MARKER");
+        ASSERT_NOT_NULL(marker);
+        char source[1024];
+        int size = snprintf(source, sizeof(source),
+                            "(() => {\n%sconst labels = {site: 'data'};\n"
+                            "const partName = key => labels[key] || key;\n"
+                            "function ctxCard(opts = {}) { const handlers = {};\n"
+                            "%.*s%s%sreturn handlers; }\n"
+                            "class Exported { open() { return ctxCard(); } }\n"
+                            "return new Exported();\n})();\n",
+                            cases[i].prefix, (int)(marker - cases[i].handler), cases[i].handler,
+                            site_text, marker + sizeof("MARKER") - 1);
+        ASSERT_TRUE(size > 0 && (size_t)size < sizeof(source));
+        const char *site = strstr(source, site_text);
+        ASSERT_NOT_NULL(site);
+        uint32_t start = (uint32_t)(site - source), end = start + sizeof(site_text) - 1;
+        CBMFileResult *result = extract_js(source);
+        ASSERT_NOT_NULL(result);
+        ASSERT_FALSE(result->has_error || result->parse_incomplete);
+        unsigned matches = 0;
+        for (int j = 0; j < result->resolved_calls.count; j++) {
+            const CBMResolvedCall *row = &result->resolved_calls.items[j];
+            if (row->kind != CBM_RESOLVED_INVOCATION || row->site_start_byte != start ||
+                row->site_end_byte != end)
+                continue;
+            ASSERT_EQ(row->source_origin, CBM_SOURCE_ORIGIN_RAW);
+            if (cases[i].resolved) {
+                ASSERT_TRUE(row->confidence > 0);
+                ASSERT_STR_EQ(row->caller_qn, "test.main.handler");
+                ASSERT_STR_EQ(row->callee_qn, "test.main.partName");
+                ASSERT_STR_EQ(row->strategy, "lsp_ts_hoisted_const");
+            } else {
+                ASSERT_TRUE(row->confidence == 0);
+                ASSERT_STR_EQ(row->reason, "dynamic_callable_target_unknown");
+            }
+            matches++;
+        }
+        ASSERT_EQ(matches, 1);
+        cbm_free_result(result);
+    }
+    PASS();
+}
+
+TEST(tslsp_hoisted_iife_named_capture_checks_early_publication) {
+    enum { SLOPPY = 1, WITH_ARGUMENT = 2, NESTED_IIFE = 4, SHADOWED_TARGET = 8 };
+    static const char independent[] =
+        "const published = bridge.onReady = () => outsideRows.map(row => row.target);\n";
+    static const struct {
+        const char *name, *prefix, *later;
+        unsigned flags;
+        bool resolved;
+    } cases[] = {
+        {"independent nested arrow and static property", independent, "", 0, true},
+        {"setter receives owner capture",
+         "const published = bridge.onReady = () => enter();\n", "", 0, false},
+        {"setter receives aliased owner capture",
+         "const alias = () => enter();\n"
+         "const published = bridge.onReady = () => alias();\n", "", 0, false},
+        {"getter supplies assignment receiver",
+         "const published = ({ get receiver() { return enter(); } }).receiver.onReady = () => 0;\n",
+         "", 0, false},
+        {"getter executes inside published arrow",
+         "const published = bridge.onReady = () => ({ get value() { return enter(); } }).value;\n",
+         "", 0, false},
+        {"computed publication key",
+         "const published = bridge[(enter(), 'onReady')] = () => 0;\n", "", 0, false},
+        {"computed key in published arrow",
+         "const published = bridge.onReady = () => outsideRows[enter()];\n", "", 0, false},
+        {"shorthand property in published arrow",
+         "const published = bridge.onReady = () => ({enter});\n", "", 0, false},
+        {"default parameter enters owner",
+         "const published = bridge.onReady = (invoke = enter) => invoke();\n", "", 0, false},
+        {"nested arrow reaches owner",
+         "const published = bridge.onReady = () => outsideRows.map(() => enter());\n", "", 0, false},
+        {"returned function reaches owner",
+         "const published = bridge.onReady = () => function () { return enter(); };\n",
+         "", 0, false},
+        {"nested direct eval",
+         "const published = bridge.onReady = () => (() => eval('enter()'))();\n", "", 0, false},
+        {"factory var shadows outside receiver",
+         independent, "if (false) { var {bridge} = outsideRows; }\n", 0, false},
+        {"factory var shadows published reference",
+         independent, "for (var outsideRows of []) {}\n", 0, false},
+        {"factory lexical binding shadows undefined",
+         "const published = bridge.onReady = () => undefined();\n",
+         "const undefined = enter;\n", 0, false},
+        {"early owner publication",
+         "bridge.early = enter;\n"
+         "const published = bridge.onReady = () => 0;\n", "", 0, false},
+        {"second publication",
+         "const first = bridge.early = () => 0;\n"
+         "const published = bridge.onReady = () => 1;\n", "", 0, false},
+        {"caller parameter shadows target", independent, "", SHADOWED_TARGET, false},
+        {"sloppy script", independent, "", SLOPPY, false},
+        {"IIFE has an argument", independent, "", WITH_ARGUMENT, false},
+        {"IIFE is nested inside a function", independent, "", NESTED_IIFE, false},
+    };
+    static const struct {
+        const char *call, *caller;
+        bool named_capture;
+    } sites[] = {
+        {"target('before')", "test.main.enter", false},
+        {"target('named')", "test.main.handler", true},
+        {"target('after')", "test.main.enter", false},
+    };
+    CBMLSPDef defs[] = {
+        {.qualified_name = "test.main.target", .short_name = "target", .label = "Function",
+         .lang = CBM_LANG_JAVASCRIPT, .def_module_qn = "test.main"},
+        {.qualified_name = "test.main.enter", .short_name = "enter", .label = "Function",
+         .lang = CBM_LANG_JAVASCRIPT, .def_module_qn = "test.main"},
+        {.qualified_name = "test.main.handler", .short_name = "handler", .label = "Function",
+         .lang = CBM_LANG_JAVASCRIPT, .def_module_qn = "test.main"},
+    };
+    CBMArena shared;
+    cbm_arena_init(&shared);
+    CBMTypeRegistry *registry = cbm_ts_build_cross_registry(&shared, defs, 3);
+    ASSERT_NOT_NULL(registry);
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        const unsigned flags = cases[i].flags;
+        char source[1536];
+        int size = snprintf(source, sizeof(source),
+                            "%sconst outsideRows = [{target: 1}];\n"
+                            "const bridge = { set onReady(callback) { const result = callback(); "
+                            "if (typeof result === 'function') result(); } };\n%s"
+                            "(() => {\n"
+                            "const privateArrow = () => enter();\n%s"
+                            "const target = value => value;\n"
+                            "function enter() {\n"
+                            "  target('before');\n"
+                            "  const handler = (%s) => target('named');\n"
+                            "  target('after');\n"
+                            "  return handler;\n"
+                            "}\n"
+                            "%s"
+                            "class Exported { open() { return enter(); } }\n"
+                            "return new Exported();\n"
+                            "})(%s);\n%s",
+                            flags & SLOPPY ? "" : "'use strict';\n",
+                            flags & NESTED_IIFE ? "function container() {\n" : "",
+                            cases[i].prefix, flags & SHADOWED_TARGET ? "target" : "",
+                            cases[i].later, flags & WITH_ARGUMENT ? "0" : "",
+                            flags & NESTED_IIFE ? "}\ncontainer();\n" : "");
+        ASSERT_TRUE(size > 0 && (size_t)size < sizeof(source));
+        CBMFileResult *result = extract_js(source);
+        ASSERT_NOT_NULL(result);
+        ASSERT_FALSE(result->has_error || result->parse_incomplete);
+        for (int mode = 0; mode < 3; mode++) {
+            CBMArena arena;
+            cbm_arena_init(&arena);
+            CBMResolvedCallArray cross_calls = {0};
+            if (mode == 1)
+                cbm_run_ts_lsp_cross_for_file(&arena, source, size, "test.main", true, false,
+                                              false, defs, 3, NULL, NULL, 0, NULL, &cross_calls,
+                                              &result->defs);
+            if (mode == 2)
+                cbm_run_ts_lsp_cross_with_compiler(&arena, source, size, "test.main", true, false,
+                                                   false, registry, defs, 3, NULL, NULL, 0, NULL,
+                                                   &cross_calls, NULL, NULL, NULL, &result->defs);
+            const CBMResolvedCallArray *calls = mode == 0 ? &result->resolved_calls : &cross_calls;
+            for (size_t s = 0; s < sizeof(sites) / sizeof(sites[0]); s++) {
+                const char *site = strstr(source, sites[s].call);
+                ASSERT_NOT_NULL(site);
+                uint32_t start = (uint32_t)(site - source);
+                uint32_t end = start + (uint32_t)strlen(sites[s].call);
+                const CBMResolvedCall *row = NULL;
+                unsigned matches = 0;
+                for (int j = 0; j < calls->count; j++) {
+                    const CBMResolvedCall *candidate = &calls->items[j];
+                    if (candidate->kind == CBM_RESOLVED_INVOCATION &&
+                        candidate->site_start_byte == start && candidate->site_end_byte == end) {
+                        row = candidate;
+                        matches++;
+                    }
+                }
+                bool expected = cases[i].resolved && sites[s].named_capture;
+                if (matches != 1 || (row && (row->confidence > 0) != expected))
+                    fprintf(stderr, "IIFE publication: %s, mode %d, call %s, matches %u\n",
+                            cases[i].name, mode, sites[s].call, matches);
+                ASSERT_EQ(matches, 1);
+                ASSERT_NOT_NULL(row);
+                ASSERT_EQ(row->source_origin, CBM_SOURCE_ORIGIN_RAW);
+                ASSERT_STR_EQ(row->caller_qn, sites[s].caller);
+                if (expected) {
+                    ASSERT_TRUE(row->confidence > 0);
+                    ASSERT_STR_EQ(row->callee_qn, "test.main.target");
+                    ASSERT_STR_EQ(row->strategy, "lsp_ts_hoisted_const");
+                } else {
+                    ASSERT_TRUE(row->confidence == 0);
+                    ASSERT_STR_EQ(row->strategy, "lsp_unresolved");
+                    ASSERT_STR_EQ(row->reason, "dynamic_callable_target_unknown");
+                }
+            }
+            cbm_arena_destroy(&arena);
+        }
+        cbm_free_result(result);
+    }
+    cbm_arena_destroy(&shared);
+    PASS();
+}
+
+TEST(tslsp_hoisted_foreach_requires_initialized_capture) {
+    static const char independent[] = "() => outsideRows";
+    static const struct {
+        const char *name, *published, *binding, *before, *parameter, *inside;
+        bool fmtk, pct, direct_iife;
+    } cases[] = {
+        {"synchronous custom forEach", independent, "const", "", "row", "", true, true, true},
+        {"callback parameter shadows target", independent, "const", "", "fmtK", "", false, true, true},
+        {"callback block shadows target", independent, "const", "", "row",
+         "const fmtK = row.format;\n", false, true, true},
+        {"direct overwrite", independent, "let", "fmtK = replacement;\n", "row", "", false, true, true},
+        {"overwrite through aliased closure", independent, "let",
+         "const overwrite = () => { fmtK = replacement; };\n"
+         "const invoke = overwrite; invoke();\n", "row", "", false, true, true},
+        {"setter calls owner early", "() => render(outsideRows, outsideReplacement)", "const",
+         "", "row", "", false, false, true},
+        {"setter calls aliased owner early", "() => privateArrow()", "const",
+         "", "row", "", false, false, true},
+        {"factory stored for later", independent, "const", "", "row", "", false, false, false},
+    };
+    static const struct { const char *text, *target; bool pct; } sites[] = {
+        {"fmtK(1)", "test.main.fmtK", false},
+        {"fmtK(2)", "test.main.fmtK", false},
+        {"pct(3)", "test.main.pct", true},
+        {"fmtK(4)", "test.main.fmtK", false},
+    };
+    CBMLSPDef defs[] = {
+        {.qualified_name = "test.main.fmtK", .short_name = "fmtK", .label = "Function",
+         .lang = CBM_LANG_JAVASCRIPT, .def_module_qn = "test.main"},
+        {.qualified_name = "test.main.pct", .short_name = "pct", .label = "Function",
+         .lang = CBM_LANG_JAVASCRIPT, .def_module_qn = "test.main"},
+        {.qualified_name = "test.main.render", .short_name = "render", .label = "Function",
+         .lang = CBM_LANG_JAVASCRIPT, .def_module_qn = "test.main"},
+    };
+    CBMArena shared;
+    cbm_arena_init(&shared);
+    CBMTypeRegistry *registry = cbm_ts_build_cross_registry(&shared, defs, 3);
+    ASSERT_NOT_NULL(registry);
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char source[1536];
+        int size = snprintf(source, sizeof(source),
+                            "'use strict';\n"
+                            "const outsideReplacement = value => value;\n"
+                            "outsideReplacement.format = outsideReplacement;\n"
+                            "const outsideRows = { forEach(visit) { visit(outsideReplacement, 0); } };\n"
+                            "const bridge = { set onReady(visit) { visit(); } };\n"
+                            "%s(() => {\n"
+                            "const privateArrow = () => render(outsideRows, outsideReplacement);\n"
+                            "const published = bridge.onReady = %s;\n"
+                            "const pct = value => value;\n"
+                            "%s fmtK = value => value;\n"
+                            "function render(rows, replacement) {\n"
+                            "%srows.forEach((%s, i) => {\n%s"
+                            "return [fmtK(1), fmtK(2), pct(3), fmtK(4)];\n"
+                            "});\n}\n"
+                            "class Exported { open() { return render(outsideRows, outsideReplacement); } }\n"
+                            "return new Exported().open();\n"
+                            "})%s;\n",
+                            cases[i].direct_iife ? "" : "const factory = ", cases[i].published,
+                            cases[i].binding, cases[i].before, cases[i].parameter, cases[i].inside,
+                            cases[i].direct_iife ? "()" : "");
+        ASSERT_TRUE(size > 0 && (size_t)size < sizeof(source));
+        const char *foreach = strstr(source, "rows.forEach(");
+        ASSERT_NOT_NULL(foreach);
+        const uint32_t foreach_start = (uint32_t)(foreach - source);
+        CBMFileResult *result = extract_js(source);
+        ASSERT_NOT_NULL(result);
+        ASSERT_FALSE(result->has_error || result->parse_incomplete);
+        for (int mode = 0; mode < 3; mode++) {
+            CBMArena arena;
+            cbm_arena_init(&arena);
+            CBMResolvedCallArray cross_calls = {0};
+            if (mode == 1)
+                cbm_run_ts_lsp_cross_for_file(&arena, source, size, "test.main", true, false,
+                                              false, defs, 3, NULL, NULL, 0, NULL, &cross_calls,
+                                              &result->defs);
+            if (mode == 2)
+                cbm_run_ts_lsp_cross_with_compiler(&arena, source, size, "test.main", true, false,
+                                                   false, registry, defs, 3, NULL, NULL, 0, NULL,
+                                                   &cross_calls, NULL, NULL, NULL, &result->defs);
+            const CBMResolvedCallArray *calls = mode == 0 ? &result->resolved_calls : &cross_calls;
+            for (int j = 0; j < calls->count; j++) {
+                const CBMResolvedCall *row = &calls->items[j];
+                if (row->kind == CBM_RESOLVED_INVOCATION && row->site_start_byte == foreach_start &&
+                    row->confidence > 0 && row->callee_qn)
+                    ASSERT_FALSE(strcmp(row->callee_qn, "Array.forEach") == 0);
+            }
+            for (size_t j = 0; j < sizeof(sites) / sizeof(sites[0]); j++) {
+                const char *site = strstr(source, sites[j].text);
+                ASSERT_NOT_NULL(site);
+                uint32_t start = (uint32_t)(site - source);
+                uint32_t end = start + (uint32_t)strlen(sites[j].text);
+                bool expected = sites[j].pct ? cases[i].pct : cases[i].fmtk;
+                const CBMResolvedCall *row = NULL;
+                unsigned matches = 0;
+                for (int k = 0; k < calls->count; k++) {
+                    const CBMResolvedCall *candidate = &calls->items[k];
+                    if (candidate->kind == CBM_RESOLVED_INVOCATION &&
+                        candidate->site_start_byte == start && candidate->site_end_byte == end) {
+                        row = candidate;
+                        matches++;
+                    }
+                }
+                if (matches != 1 || (row && (row->confidence > 0) != expected))
+                    fprintf(stderr, "IIFE forEach: %s, mode %d, call %s, matches %u\n",
+                            cases[i].name, mode, sites[j].text, matches);
+                ASSERT_EQ(matches, 1);
+                ASSERT_NOT_NULL(row);
+                ASSERT_EQ(row->source_origin, CBM_SOURCE_ORIGIN_RAW);
+                ASSERT_STR_EQ(row->caller_qn, "test.main.render");
+                if (expected) {
+                    ASSERT_TRUE(row->confidence > 0);
+                    ASSERT_STR_EQ(row->callee_qn, sites[j].target);
+                    ASSERT_STR_EQ(row->strategy, "lsp_ts_hoisted_const");
+                } else {
+                    ASSERT_TRUE(row->confidence == 0);
+                    ASSERT_STR_EQ(row->reason, "dynamic_callable_target_unknown");
+                }
+            }
+            cbm_arena_destroy(&arena);
+        }
+        cbm_free_result(result);
+    }
+    cbm_arena_destroy(&shared);
+    PASS();
+}
+
+TEST(tslsp_hoisted_factory_keeps_interleaved_prefix_results) {
+    enum { REPEATS = 10, PADDING_STATEMENTS = 1200 };
+    static const char pair[] = "first(0), second(0), ", statement[] = "0;\n";
+    char calls[REPEATS * (sizeof(pair) - 1) + 1] = {0};
+    char padding[PADDING_STATEMENTS * (sizeof(statement) - 1) + 1] = {0};
+    for (size_t i = 0; i < REPEATS; i++)
+        memcpy(calls + i * (sizeof(pair) - 1), pair, sizeof(pair) - 1);
+    // Repeated full scans of these statements would exhaust the file-wide prefix budget.
+    for (size_t i = 0; i < PADDING_STATEMENTS; i++)
+        memcpy(padding + i * (sizeof(statement) - 1), statement, sizeof(statement) - 1);
+    char source[4096];
+    int size = snprintf(source, sizeof(source),
+                        "publish(() => {\nconst first = x => x;\nconsume(enter);\n"
+                        "const second = x => x;\nfunction enter() { return [%sfirst(1)]; }\n"
+                        "class Exported { run() { return enter(); } }\n%sreturn new Exported();\n});\n",
+                        calls, padding);
+    ASSERT_TRUE(size > 0 && (size_t)size < sizeof(source));
+    CBMFileResult *result = extract_js(source);
+    ASSERT_NOT_NULL(result);
+    ASSERT_FALSE(result->has_error || result->parse_incomplete);
+    unsigned first = 0, second = 0;
+    for (int i = 0; i < result->resolved_calls.count; i++) {
+        const CBMResolvedCall *row = &result->resolved_calls.items[i];
+        if (row->kind != CBM_RESOLVED_INVOCATION || row->site_end_byte > (uint32_t)size ||
+            row->site_end_byte <= row->site_start_byte || row->site_end_byte - row->site_start_byte < 8)
+            continue;
+        const char *site = source + row->site_start_byte;
+        if (memcmp(site, "first(", sizeof("first(") - 1) == 0) {
+            ASSERT_TRUE(row->confidence > 0);
+            ASSERT_STR_EQ(row->callee_qn, "test.main.first");
+            ASSERT_STR_EQ(row->strategy, "lsp_ts_hoisted_const");
+            first++;
+        } else if (memcmp(site, "second(", sizeof("second(") - 1) == 0) {
+            ASSERT_TRUE(row->confidence == 0);
+            ASSERT_STR_EQ(row->reason, "dynamic_callable_target_unknown");
+            second++;
+        }
+    }
+    ASSERT_EQ(first, REPEATS + 1);
+    ASSERT_EQ(second, REPEATS);
+    cbm_free_result(result);
+    PASS();
+}
+
+TEST(tslsp_large_hoisted_closures_require_direct_entry) {
+    static const char tail[] =
+        "  requestAnimationFrame(earlyFrame);\n"
+        "  earlyFrameEntry();\n"
+        "  launchEarly();\n"
+        "  document.addEventListener('visibilitychange', earlyVisibility);\n"
+        "  mapEarly();\n"
+        "  memberMapEarly();\n"
+        "  new MutationObserver(earlyObserver).observe(sink);\n"
+        "  beforeObserver();\n"
+        "  const alias = aliasObserver;\n"
+        "  new MutationObserver(alias).observe(sink);\n"
+        "  const ready = x => x, pending = x => x, escaped = x => x, held = x => x;\n"
+        "  const observed = x => x, tooEarly = x => x, aliased = x => x;\n"
+        "  const duplicate = x => x, extraArgument = x => x, targetValue = x => x;\n"
+        "  const nestedTarget = x => x, earlyDirect = x => x, defaultTarget = x => x;\n"
+        "  const rows = [], mapped = x => x, preInitMapped = x => x, ownerMapTarget = x => x;\n"
+        "  const optionalTarget = x => x, optionalCallTarget = x => x;\n"
+        "  const holder = {}, parts = ['x'], memberMapped = x => x, callMapped = x => x;\n"
+        "  const arrowMapped = x => x, earlyMemberMapped = x => x, shadowMapped = x => x;\n"
+        "  const optionalMemberMapped = x => x, optionalReceiverCallMapped = x => x;\n"
+        "  const nestedMemberMapped = x => x, nestedCallMapped = x => x;\n"
+        "  function readyOwner() { return ready('closed'); }\n"
+        "  async function launchReady() { return readyOwner(); }\n"
+        "  function earlyOwner() { return pending('early'); }\n"
+        "  function launchEarly() { return earlyOwner(); }\n"
+        "  function escapedOwner() { return escaped('target escape'); }\n"
+        "  function heldOwner() { return held('owner escape'); }\n"
+        "  function mapOwner() { return mapped('map read'); }\n"
+        "  function mapEarly() { return preInitMapped('early map read'); }\n"
+        "  function ownerMap() { return ownerMapTarget('map owner escape'); }\n"
+        "  function optionalMap() { return optionalTarget('optional member'); }\n"
+        "  function optionalCall() { return optionalCallTarget('optional map call'); }\n"
+        "  function makeItems() { return []; }\n"
+        "  function memberMapOwner() { return memberMapped('member map read'); }\n"
+        "  function callMapOwner() { return callMapped('call map read'); }\n"
+        "  function arrowMapOwner() { return rows.map(() => arrowMapped('identifier map arrow')); }\n"
+        "  function memberMapEarly() { return earlyMemberMapped('early member map'); }\n"
+        "  function shadowMapOwner(shadowMapped) { return shadowMapped('shadow member map'); }\n"
+        "  function optionalMemberMap() { return optionalMemberMapped('nested optional member'); }\n"
+        "  function optionalReceiverCallMap() { return optionalReceiverCallMapped('nested optional call'); }\n"
+        "  function nestedMemberMap() { return rows.map(() => nestedMemberMapped('nested member map')); }\n"
+        "  function nestedCallMap() { return rows.map(() => nestedCallMapped('nested call map')); }\n"
+        "  mapOwner(); rows.map(mapped); rows.map(preInitMapped); rows.map(ownerMap);\n"
+        "  optionalMap(); optionalCall(); rows?.map(optionalTarget); rows.map?.(optionalCallTarget);\n"
+        "  memberMapOwner(); holder.items.map(memberMapped);\n"
+        "  callMapOwner(); parts[0].split('|').map(callMapped);\n"
+        "  arrowMapOwner(); rows.map(arrowMapped); holder.items.map(earlyMemberMapped);\n"
+        "  shadowMapOwner(); holder.items.map(shadowMapped);\n"
+        "  optionalMemberMap(); holder?.items.map(optionalMemberMapped);\n"
+        "  optionalReceiverCallMap(); makeItems?.().map(optionalReceiverCallMapped);\n"
+        "  nestedMemberMap(); holder.items.map(nestedMemberMapped);\n"
+        "  nestedCallMap(); parts[0].split('|').map(nestedCallMapped);\n"
+        "  launchReady(); escapedOwner(); [].map(escaped);\n"
+        "  const handle = heldOwner; handle();\n"
+        "  function observeReady() { return observed('constructor'); }\n"
+        "  function earlyObserver() { return tooEarly('early constructor'); }\n"
+        "  function aliasObserver() { return aliased('early alias'); }\n"
+        "  function duplicateObserver() { return duplicate('multiple registrations'); }\n"
+        "  function extraObserver() { return extraArgument('multiple arguments'); }\n"
+        "  function retainObserver() { return targetValue('target value'); }\n"
+        "  function nestedObserver() { return [1].map(() => nestedTarget('nested')); }\n"
+        "  function beforeObserver() { return earlyDirect('early direct'); }\n"
+        "  function defaultObserver() { return defaultTarget('outer default'); }\n"
+        "  new MutationObserver(observeReady).observe(sink);\n"
+        "  new MutationObserver(duplicateObserver).observe(sink);\n"
+        "  new MutationObserver(duplicateObserver).observe(sink);\n"
+        "  new MutationObserver(extraObserver, sink).observe(sink);\n"
+        "  new MutationObserver(retainObserver).observe(sink);\n"
+        "  new MutationObserver(nestedObserver).observe(sink);\n"
+        "  new MutationObserver(beforeObserver).observe(sink);\n"
+        "  new MutationObserver(defaultObserver).observe(sink);\n"
+        "  [].map(targetValue);\n"
+        "  function shadowParameter(observeReady) { return [observeReady]; }\n"
+        "  function shadowConst() { const observeReady = 42; return [observeReady]; }\n"
+        "  function notShadowed(value = defaultObserver) { const defaultObserver = 42; return value; }\n"
+        "  observeReady();\n"
+        "  const frameValue = x => x, frameTooSoon = x => x, frameEarlyChain = x => x;\n"
+        "  const frameUnknown = x => x, frameOptional = x => x, frameMember = x => x;\n"
+        "  const frameSpread = x => x, frameMultiple = x => x, frameCaptured = x => x, frameShadow = x => x;\n"
+        "  function frameTick() { const value = frameValue('frame');\n"
+        "    if (more) requestAnimationFrame(frameTick); return value; }\n"
+        "  function frameFlight() { return new Promise(resolve => {\n"
+        "    requestAnimationFrame(frameTick); resolve(); }).finally(() => {}); }\n"
+        "  async function frameEntry() { return frameFlight(); }\n"
+        "  frameEntry();\n"
+        "  function earlyFrame() { return frameTooSoon('early RAF'); }\n"
+        "  function earlyFrameTick() { return frameEarlyChain('early RAF chain'); }\n"
+        "  function earlyFrameEntry() { requestAnimationFrame(earlyFrameTick); }\n"
+        "  function unknownFrame() { return frameUnknown('unknown RAF escape'); }\n"
+        "  requestAnimationFrame(unknownFrame); consume(unknownFrame);\n"
+        "  function optionalFrame() { return frameOptional('optional RAF'); }\n"
+        "  requestAnimationFrame?.(optionalFrame);\n"
+        "  function memberFrame() { return frameMember('member RAF'); }\n"
+        "  window.requestAnimationFrame(memberFrame);\n"
+        "  function spreadFrame() { return frameSpread('spread RAF'); }\n"
+        "  requestAnimationFrame(...spreadFrame);\n"
+        "  function multipleFrame() { return frameMultiple('multiple RAF arguments'); }\n"
+        "  requestAnimationFrame(multipleFrame, sink);\n"
+        "  function capturedFrame() { return frameCaptured('RAF target transfer'); }\n"
+        "  capturedFrame(); requestAnimationFrame(frameCaptured);\n"
+        "  function shadowedFrame() { return frameShadow('RAF owner shadow'); }\n"
+        "  function captureShadow(shadowedFrame) { requestAnimationFrame(shadowedFrame); }\n"
+        "  const newest = () => 1;\n"
+        "  const earlyNewest = () => 1, injectedNewest = () => 1;\n"
+        "  const unknownEvent = () => 1, unknownReceiver = () => 1, listenerAlias = () => 1;\n"
+        "  const optionalListener = () => 1, spreadListener = () => 1, nestedListener = () => 1;\n"
+        "  function backToPick() { return newest(); }\n"
+        "  function start() { return backToPick(); }\n"
+        "  new MutationObserver(start).observe(sink);\n"
+        "  document.addEventListener(\"visibilitychange\", start);\n"
+        "  window.addEventListener('focus', () => { start(); });\n"
+        "  function earlyPick() { return earlyNewest(); }\n"
+        "  function earlyVisibility() { return earlyPick(); }\n"
+        "  function injectedPick() { return injectedNewest(); }\n"
+        "  document.addEventListener('visibilitychange', injectedPick);\n"
+        "  document.addEventListener('visibilitychange', injectedNewest);\n"
+        "  function eventPick() { return unknownEvent(); }\n"
+        "  document.addEventListener('click', eventPick);\n"
+        "  function receiverPick() { return unknownReceiver(); }\n"
+        "  window.addEventListener('visibilitychange', receiverPick);\n"
+        "  function aliasPick() { return listenerAlias(); }\n"
+        "  const aliasOfPick = aliasPick; document.addEventListener('visibilitychange', aliasOfPick);\n"
+        "  function optionalPick() { return optionalListener(); }\n"
+        "  document.addEventListener?.('visibilitychange', optionalPick);\n"
+        "  function spreadPick() { return spreadListener(); }\n"
+        "  document.addEventListener('visibilitychange', ...spreadPick);\n"
+        "  function nestedPick() { return nestedListener(); }\n"
+        "  if (more) { document.addEventListener('visibilitychange', nestedPick); }\n"
+        "}\n";
+    static const char head[] = "function setup() {\n";
+    static const char padding[] = "0;\n";
+    enum { PADDING_STATEMENTS = 24000 };
+    char *source = malloc(sizeof(head) - 1 + PADDING_STATEMENTS * (sizeof(padding) - 1) + sizeof(tail));
+    ASSERT_NOT_NULL(source);
+    memcpy(source, head, sizeof(head) - 1);
+    char *next = source + sizeof(head) - 1;
+    for (unsigned i = 0; i < PADDING_STATEMENTS; i++, next += sizeof(padding) - 1)
+        memcpy(next, padding, sizeof(padding) - 1);
+    memcpy(next, tail, sizeof(tail));
+    CBMFileResult *result = extract_js(source);
+    ASSERT_NOT_NULL(result);
+    ASSERT_FALSE(result->has_error || result->parse_incomplete);
+    static const struct {
+        const char *call, *caller, *target;
+    } sites[] = {
+        {"ready('closed')", "test.main.readyOwner", "test.main.ready"},
+        {"pending('early')", "test.main.earlyOwner", NULL},
+        {"escaped('target escape')", "test.main.escapedOwner", NULL},
+        {"held('owner escape')", "test.main.heldOwner", NULL},
+        {"mapped('map read')", "test.main.mapOwner", "test.main.mapped"},
+        {"preInitMapped('early map read')", "test.main.mapEarly", NULL},
+        {"ownerMapTarget('map owner escape')", "test.main.ownerMap", NULL},
+        {"optionalTarget('optional member')", "test.main.optionalMap", NULL},
+        {"optionalCallTarget('optional map call')", "test.main.optionalCall", NULL},
+        {"memberMapped('member map read')", "test.main.memberMapOwner", "test.main.memberMapped"},
+        {"callMapped('call map read')", "test.main.callMapOwner", "test.main.callMapped"},
+        {"arrowMapped('identifier map arrow')", "test.main.arrowMapOwner", "test.main.arrowMapped"},
+        {"earlyMemberMapped('early member map')", "test.main.memberMapEarly", NULL},
+        {"shadowMapped('shadow member map')", "test.main.shadowMapOwner", NULL},
+        {"optionalMemberMapped('nested optional member')", "test.main.optionalMemberMap", NULL},
+        {"optionalReceiverCallMapped('nested optional call')", "test.main.optionalReceiverCallMap", NULL},
+        {"nestedMemberMapped('nested member map')", "test.main.nestedMemberMap", NULL},
+        {"nestedCallMapped('nested call map')", "test.main.nestedCallMap", NULL},
+        {"observed('constructor')", "test.main.observeReady", "test.main.observed"},
+        {"tooEarly('early constructor')", "test.main.earlyObserver", NULL},
+        {"aliased('early alias')", "test.main.aliasObserver", NULL},
+        {"duplicate('multiple registrations')", "test.main.duplicateObserver", NULL},
+        {"extraArgument('multiple arguments')", "test.main.extraObserver", NULL},
+        {"targetValue('target value')", "test.main.retainObserver", NULL},
+        {"nestedTarget('nested')", "test.main.nestedObserver", NULL},
+        {"earlyDirect('early direct')", "test.main.beforeObserver", NULL},
+        {"defaultTarget('outer default')", "test.main.defaultObserver", NULL},
+        {"frameValue('frame')", "test.main.frameTick", "test.main.frameValue"},
+        {"frameTooSoon('early RAF')", "test.main.earlyFrame", NULL},
+        {"frameEarlyChain('early RAF chain')", "test.main.earlyFrameTick", NULL},
+        {"frameUnknown('unknown RAF escape')", "test.main.unknownFrame", NULL},
+        {"frameOptional('optional RAF')", "test.main.optionalFrame", NULL},
+        {"frameMember('member RAF')", "test.main.memberFrame", NULL},
+        {"frameSpread('spread RAF')", "test.main.spreadFrame", NULL},
+        {"frameMultiple('multiple RAF arguments')", "test.main.multipleFrame", NULL},
+        {"frameCaptured('RAF target transfer')", "test.main.capturedFrame", NULL},
+        {"frameShadow('RAF owner shadow')", "test.main.shadowedFrame", NULL},
+        {"newest()", "test.main.backToPick", "test.main.newest"},
+        {"earlyNewest()", "test.main.earlyPick", NULL},
+        {"injectedNewest()", "test.main.injectedPick", NULL},
+        {"unknownEvent()", "test.main.eventPick", NULL},
+        {"unknownReceiver()", "test.main.receiverPick", NULL},
+        {"listenerAlias()", "test.main.aliasPick", NULL},
+        {"optionalListener()", "test.main.optionalPick", NULL},
+        {"spreadListener()", "test.main.spreadPick", NULL},
+        {"nestedListener()", "test.main.nestedPick", NULL},
+    };
+    for (size_t i = 0; i < sizeof(sites) / sizeof(sites[0]); i++) {
+        const char *site = strstr(next, sites[i].call);
+        ASSERT_NOT_NULL(site);
+        uint32_t start = (uint32_t)(site - source);
+        uint32_t end = start + (uint32_t)strlen(sites[i].call);
+        int seen = 0;
+        for (int j = 0; j < result->resolved_calls.count; j++) {
+            const CBMResolvedCall *row = &result->resolved_calls.items[j];
+            if (row->kind != CBM_RESOLVED_INVOCATION || row->site_start_byte != start ||
+                row->site_end_byte != end)
+                continue;
+            ASSERT_EQ(row->source_origin, CBM_SOURCE_ORIGIN_RAW);
+            ASSERT_STR_EQ(row->caller_qn, sites[i].caller);
+            if (sites[i].target) {
+                if (row->confidence <= 0)
+                    fprintf(stderr, "Expected %s to resolve to %s, got %s\n", sites[i].call,
+                            sites[i].target, row->reason ? row->reason : "no reason");
+                ASSERT_TRUE(row->confidence > 0);
+                ASSERT_STR_EQ(row->callee_qn, sites[i].target);
+                ASSERT_STR_EQ(row->strategy, "lsp_ts_hoisted_const");
+            } else {
+                ASSERT_TRUE(row->confidence == 0);
+                ASSERT_STR_EQ(row->reason, "dynamic_callable_target_unknown");
+            }
+            seen++;
+        }
+        ASSERT_EQ(seen, 1);
+    }
+    cbm_free_result(result);
+    free(source);
+    PASS();
+}
+
+TEST(tslsp_large_hoisted_closures_check_timer_and_sibling_bindings) {
+    static const struct {
+        const char *head, *tail;
+        bool resolves;
+    } fixtures[] = {
+        {"function setup() {\n",
+         "const listed = () => 1; function owner() { return listed(); } owner();\n"
+         "function draw() { const listed = []; sink(listed); } }\n", true},
+        {"function setup() {\n",
+         "const listed = () => 1; function owner() { return listed(); } owner();\n"
+         "function draw() { if (ok) { const listed = []; } sink(listed); } }\n", false},
+        {"function setup() {\n",
+         "const listed = () => 1; let timer = 0;\n"
+         "function owner() { timer ||= setInterval(() => { listed(); }, 1000); }\n"
+         "function entry() { owner(); } new MutationObserver(entry).observe(sink); }\n", true},
+        {"function setup() {\n",
+         "new MutationObserver(owner).observe(sink); const listed = () => 1; let timer = 0;\n"
+         "function owner() { timer ||= setInterval(() => { listed(); }, 1000); } }\n", false},
+        {"function setup(setInterval) {\n",
+         "const listed = () => 1; let timer = 0;\n"
+         "function owner() { timer ||= setInterval(() => { listed(); }, 1000); }\n"
+         "function entry() { owner(); } new MutationObserver(entry).observe(sink); }\n", false},
+        {"function setup() {\n",
+         "const listed = () => 1; let timer = 0;\n"
+         "function owner() { timer ||= setInterval(() => { unknown(() => { listed(); }); }, 1000); }\n"
+         "function entry() { owner(); } new MutationObserver(entry).observe(sink); }\n", false},
+        {"function setup() {\n",
+         "const listed = () => 1; let timer = 0;\n"
+         "function owner() { if (more) { timer ||= setInterval(() => { listed(); }, 1000); } }\n"
+         "function entry() { owner(); } new MutationObserver(entry).observe(sink); }\n", false},
+        {"function setup() {\n",
+         "const listed = () => 1; let timer = 0;\n"
+         "function owner() { timer ||= setInterval(() => { listed(); }, 1000); }\n"
+         "function entry() { owner(); } new MutationObserver(entry).observe(sink);\n"
+         "document.addEventListener('visibilitychange', entry); owner();\n"
+         "function draw() { const listed = []; sink(listed); } }\n", true},
+        {"function setup() {\n",
+         "const listed = () => 1; let timer = 0;\n"
+         "function owner() { timer ||= setInterval(() => { listed(); }, 1000); }\n"
+         "function entry() { owner(); } new MutationObserver(entry).observe(sink);\n"
+         "items.values().map(listed); }\n", false},
+    };
+    enum { PADDING_STATEMENTS = 24000 };
+    static const char padding[] = "0;\n";
+    for (size_t i = 0; i < sizeof(fixtures) / sizeof(fixtures[0]); i++) {
+        size_t head = strlen(fixtures[i].head), tail = strlen(fixtures[i].tail);
+        char *source = malloc(head + PADDING_STATEMENTS * (sizeof(padding) - 1) + tail + 1);
+        ASSERT_NOT_NULL(source);
+        memcpy(source, fixtures[i].head, head);
+        char *next = source + head;
+        for (unsigned j = 0; j < PADDING_STATEMENTS; j++, next += sizeof(padding) - 1)
+            memcpy(next, padding, sizeof(padding) - 1);
+        memcpy(next, fixtures[i].tail, tail + 1);
+        const char *site = strstr(next, "listed()");
+        ASSERT_NOT_NULL(site);
+        uint32_t start = (uint32_t)(site - source), end = start + sizeof("listed()") - 1;
+        CBMFileResult *result = extract_js(source);
+        ASSERT_NOT_NULL(result);
+        ASSERT_FALSE(result->has_error || result->parse_incomplete);
+        int seen = 0;
+        for (int j = 0; j < result->resolved_calls.count; j++) {
+            const CBMResolvedCall *row = &result->resolved_calls.items[j];
+            if (row->kind != CBM_RESOLVED_INVOCATION || row->source_origin != CBM_SOURCE_ORIGIN_RAW ||
+                row->site_start_byte != start || row->site_end_byte != end)
+                continue;
+            if ((row->confidence > 0) != fixtures[i].resolves)
+                fprintf(stderr, "Fixture %zu expected resolved=%d, got %s\n", i,
+                        fixtures[i].resolves, row->reason ? row->reason : row->strategy);
+            ASSERT_EQ(row->confidence > 0, fixtures[i].resolves);
+            if (fixtures[i].resolves) {
+                ASSERT_STR_EQ(row->caller_qn, "test.main.owner");
+                ASSERT_STR_EQ(row->callee_qn, "test.main.listed");
+                ASSERT_STR_EQ(row->strategy, "lsp_ts_hoisted_const");
+            } else {
+                ASSERT_STR_EQ(row->reason, "dynamic_callable_target_unknown");
+            }
+            seen++;
+        }
+        ASSERT_EQ(seen, 1);
+        cbm_free_result(result);
+        free(source);
+    }
+    PASS();
+}
+
+TEST(tslsp_timer_scans_preserve_earlier_hoisted_proofs) {
+    enum { COMMENT_BYTES = 800 * 1024, PADDING_STATEMENTS = 24000, TIMER_CALLS = 200 };
+    static const char head[] = "function setup() {\n/*";
+    static const char padding[] = "0;\n";
+    static const char comment_end[] = "*/\n";
+    static const char declaration[] =
+        "const listed = () => 1; const stable = () => 2; let timer = 0;\n"
+        "function owner() { timer ||= setInterval(() => {\n";
+    static const char call[] = "listed();\n";
+    static const char tail[] = "}, 1000); }\nnew MutationObserver(owner).observe(sink);\n"
+                               "function stableOwner() { return stable(); }\nstableOwner();\n}\n"
+                               "setup();\n";
+    char *source = malloc(sizeof(head) - 1 + COMMENT_BYTES + sizeof(comment_end) - 1 +
+                          PADDING_STATEMENTS * (sizeof(padding) - 1) + sizeof(declaration) - 1 +
+                          TIMER_CALLS * (sizeof(call) - 1) + sizeof(tail));
+    ASSERT_NOT_NULL(source);
+    memcpy(source, head, sizeof(head) - 1);
+    char *next = source + sizeof(head) - 1;
+    memset(next, 'x', COMMENT_BYTES);
+    next += COMMENT_BYTES;
+    memcpy(next, comment_end, sizeof(comment_end) - 1);
+    next += sizeof(comment_end) - 1;
+    for (unsigned i = 0; i < PADDING_STATEMENTS; i++, next += sizeof(padding) - 1)
+        memcpy(next, padding, sizeof(padding) - 1);
+    memcpy(next, declaration, sizeof(declaration) - 1);
+    next += sizeof(declaration) - 1;
+    uint32_t first_timer = (uint32_t)(next - source);
+    for (unsigned i = 0; i < TIMER_CALLS; i++, next += sizeof(call) - 1)
+        memcpy(next, call, sizeof(call) - 1);
+    memcpy(next, tail, sizeof(tail));
+    const char *stable = strstr(next, "stable()");
+    ASSERT_NOT_NULL(stable);
+
+    CBMFileResult *result = extract_js(source);
+    ASSERT_NOT_NULL(result);
+    ASSERT_FALSE(result->has_error || result->parse_incomplete);
+    static const char *targets[] = {"test.main.listed", "test.main.stable"};
+    uint32_t starts[] = {first_timer, (uint32_t)(stable - source)};
+    int seen[] = {0, 0};
+    for (int i = 0; i < result->resolved_calls.count; i++) {
+        const CBMResolvedCall *row = &result->resolved_calls.items[i];
+        if (row->kind != CBM_RESOLVED_INVOCATION || row->source_origin != CBM_SOURCE_ORIGIN_RAW)
+            continue;
+        for (size_t j = 0; j < sizeof(starts) / sizeof(starts[0]); j++) {
+            if (row->site_start_byte != starts[j])
+                continue;
+            ASSERT_STR_EQ(row->callee_qn, targets[j]);
+            ASSERT_STR_EQ(row->strategy, "lsp_ts_hoisted_const");
+            seen[j]++;
+        }
+    }
+    ASSERT_EQ(seen[0], 1);
+    ASSERT_EQ(seen[1], 1);
+    cbm_free_result(result);
+    free(source);
+    PASS();
+}
+
+TEST(tslsp_hoisted_inline_map_requires_initialized_lexical_targets) {
+    static const struct {
+        const char *before, *body, *after;
+        bool resolves;
+    } cases[] = {
+        {"", "out.replaceChildren(...rows.map((id) => { return target(id); }));", "", true},
+        {"new MutationObserver(entry).observe(sink);",
+         "out.replaceChildren(...rows.map((id) => { return target(id); }));", "", false},
+        {"", "out.replaceChildren(...rows.map((id) => { const target = unknown; return target(id); }));",
+         "", false},
+        {"", "out.replaceChildren(...rows.map((id) => { return target(id); }));",
+         "sink(target);", false},
+        {"", "out.replaceChildren(...rows.map((id) => { return target(id); }));",
+         "items.values().map(target);", false},
+        {"", "out.replaceChildren(...rows?.map((id) => { return target(id); }));", "", false},
+        {"", "out.replaceChildren(...rows.map?.((id) => { return target(id); }));", "", false},
+        {"", "out.replaceChildren(...obj.rows.map((id) => { return target(id); }));", "", false},
+        {"", "out.replaceChildren(...rows.map((id) => { return target(id); }, obj));", "", false},
+        {"", "out.replaceChildren(...rows.map((id) => { return defer(() => target(id)); }));", "", false},
+        {"", "out.append(...rows.map((id) => { return target(id); }));", "", false},
+    };
+    enum { PADDING_STATEMENTS = 24000 };
+    static const char head[] = "function setup() {\n";
+    static const char tail[] = "function entry() { draw(); } new MutationObserver(entry).observe(sink); }\n";
+    static const char needle[] = "target(id)";
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        size_t capacity = sizeof(head) + 3 * PADDING_STATEMENTS + sizeof(tail) +
+                          strlen(cases[i].before) + strlen(cases[i].body) + strlen(cases[i].after) + 100;
+        char *source = malloc(capacity);
+        ASSERT_NOT_NULL(source);
+        memcpy(source, head, sizeof(head) - 1);
+        char *next = source + sizeof(head) - 1;
+        for (unsigned j = 0; j < PADDING_STATEMENTS; j++, next += 3)
+            memcpy(next, "0;\n", 3);
+        size_t remaining = capacity - (size_t)(next - source);
+        int written = snprintf(next, remaining, "%s const target = (x) => x; function draw() { %s } %s %s",
+                               cases[i].before, cases[i].body, cases[i].after, tail);
+        ASSERT(written > 0 && (size_t)written < remaining);
+        const char *position = strstr(next, needle);
+        ASSERT_NOT_NULL(position);
+        uint32_t start = (uint32_t)(position - source);
+        CBMFileResult *result = extract_js(source);
+        ASSERT_NOT_NULL(result);
+        ASSERT_FALSE(result->has_error || result->parse_incomplete);
+        unsigned seen = 0;
+        for (int j = 0; j < result->resolved_calls.count; j++) {
+            const CBMResolvedCall *row = &result->resolved_calls.items[j];
+            if (row->kind != CBM_RESOLVED_INVOCATION || row->source_origin != CBM_SOURCE_ORIGIN_RAW ||
+                row->site_start_byte != start || row->site_end_byte != start + sizeof(needle) - 1)
+                continue;
+            bool exact = row->callee_qn && !strcmp(row->callee_qn, "test.main.target") &&
+                         row->strategy && !strcmp(row->strategy, "lsp_ts_hoisted_const");
+            if (exact != cases[i].resolves)
+                fprintf(stderr, "Inline map case %zu expected exact=%d, got %s\n", i,
+                        cases[i].resolves, row->reason ? row->reason : row->strategy);
+            ASSERT_EQ(exact, cases[i].resolves);
+            seen++;
+        }
+        // A scope-local shadow may be handled before this proof and leave no raw row.
+        if (i != 2)
+            ASSERT_EQ(seen, 1);
+        cbm_free_result(result);
+        free(source);
+    }
+    PASS();
+}
+
+TEST(tslsp_hoisted_inline_callbacks_require_late_publication) {
+    static const char head[] = "function setup() {\n";
+    static const char publication[] = "new MutationObserver(entry).observe(sink);";
+    static const char title[] = "if (g.rules) { out.title = prefix + g.rules.map((r, i) => `${target(r)}`).join('\\n'); }";
+    static const char children[] = "out.replaceChildren(...rows.map((r) => { return target(r); }));";
+    static const char click[] = "const button = el('button'); button.onclick = (r) => { return target(r); };"
+                                "button.onclick = null;";
+    static const struct {
+        const char *body, *before, *render;
+        bool resolved;
+    } cases[] = {
+        {title, "", "steady(draw, view);", true},
+        {children, "", "steady(draw, view);", true},
+        {title, publication, "steady(draw, view);", false},
+        {children, publication, "steady(draw, view);", false},
+        {title, "", "publish(draw);", false},
+        {children, "", "publish(draw);", false},
+        {"if (g.rules) { out.title = prefix + g.rules?.map((r, i) => `${target(r)}`).join('\\n'); }",
+         "", "steady(draw, view);", false},
+        {"out.replaceChildren(...rows.map?.((r) => { return target(r); }));", "", "steady(draw, view);", false},
+        {click, "", "steady(draw, view);", true},
+        {click, publication, "steady(draw, view);", false},
+        {click, "publish(el);", "steady(draw, view);", false},
+        {"const button = el('div'); button.onclick = (r) => { return target(r); };",
+         "", "steady(draw, view);", false},
+        {"const button = el('button'); if (allow) { button.onclick = (r) => { return target(r); }; }",
+         "", "steady(draw, view);", false},
+        {"const button = el('button'); button.onclick = (r) => { return target(r); };"
+         "out.replaceChildren(...rows.map((r) => { return target(r); }));", "", "steady(draw, view);", true},
+    };
+    enum { PADDING_STATEMENTS = 24000 };
+    static const char needle[] = "target(r)";
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        size_t capacity = sizeof(head) + 3 * PADDING_STATEMENTS + 512 + strlen(cases[i].body);
+        char *source = malloc(capacity);
+        ASSERT_NOT_NULL(source);
+        memcpy(source, head, sizeof(head) - 1);
+        char *next = source + sizeof(head) - 1;
+        for (unsigned j = 0; j < PADDING_STATEMENTS; j++, next += 3)
+            memcpy(next, "0;\n", 3);
+        size_t remaining = capacity - (size_t)(next - source);
+        int written = snprintf(next, remaining,
+                               "%s const target = (x) => x; function steady(fn, view) { return fn(); } "
+                               "function render() { %s } function draw() { %s } "
+                               "function entry() { render(); } %s }\n",
+                               cases[i].before, cases[i].render, cases[i].body, publication);
+        ASSERT(written > 0 && (size_t)written < remaining);
+        CBMFileResult *result = extract_js(source);
+        ASSERT_NOT_NULL(result);
+        ASSERT_FALSE(result->has_error || result->parse_incomplete);
+        const char *site = strstr(next, needle);
+        ASSERT_NOT_NULL(site);
+        for (; site; site = strstr(site + sizeof(needle) - 1, needle)) {
+            uint32_t start = (uint32_t)(site - source), end = start + sizeof(needle) - 1;
+            unsigned seen = 0;
+            for (int j = 0; j < result->resolved_calls.count; j++) {
+                const CBMResolvedCall *row = &result->resolved_calls.items[j];
+                if (row->kind != CBM_RESOLVED_INVOCATION || row->source_origin != CBM_SOURCE_ORIGIN_RAW ||
+                    row->site_start_byte != start || row->site_end_byte != end)
+                    continue;
+                if ((row->confidence > 0) != cases[i].resolved)
+                    fprintf(stderr, "Inline publication case %zu expected resolved=%d, got %s\n", i,
+                            cases[i].resolved, row->reason ? row->reason : row->strategy);
+                ASSERT_EQ(row->confidence > 0, cases[i].resolved);
+                if (cases[i].resolved) {
+                    ASSERT_STR_EQ(row->caller_qn, "test.main.draw");
+                    ASSERT_STR_EQ(row->callee_qn, "test.main.target");
+                    ASSERT_STR_EQ(row->strategy, "lsp_ts_hoisted_const");
+                } else {
+                    ASSERT_STR_EQ(row->reason, "dynamic_callable_target_unknown");
+                }
+                seen++;
+            }
+            ASSERT_EQ(seen, 1);
+        }
+        cbm_free_result(result);
+        free(source);
+    }
+    PASS();
+}
+
+TEST(tslsp_groups_publication_requires_local_bindings_and_late_entries) {
+    static const char head[] = "function setup() {\n";
+    static const char padding[] = "0;\n";
+    static const char common[] =
+        "function drawGroups() { return target(); }\n"
+        "function closeImport() { renderGroups(); }\n";
+    static const struct {
+        const char *before, *wrapper, *handoff, *after;
+        bool resolved;
+    } cases[] = {
+        {"", "(fn, view = fallback()) { const top = view.scrollTop; try { return fn(); } finally { view.scrollTop = top; } }",
+         "steady(drawGroups, view());",
+         "function draw() { if (click) { const drawGroups = []; publish(drawGroups); } }", true},
+        {"", "(fn, view) { return fn(); }", "steady(drawGroups, currentView);", "", true},
+        {"install();", "(fn, view) { return fn(); }", "steady(drawGroups, view());", "", false},
+        {"", "(fn, view) { return fn(); }", "steady(view(), drawGroups);", "", false},
+        {"", "(fn, view) { return fn(); }", "steady(drawGroups, ...views);", "", false},
+        {"", "(fn, view) { return fn(); }", "steady?.(drawGroups, view());", "", false},
+        {"", "(fn, view) { return fn(); }", "const steady = unknown; steady(drawGroups, view());", "", false},
+        {"", "(fn, view = publish(fn)) { return fn(); }", "steady(drawGroups, view());", "", false},
+        {"", "(fn, view) { arguments[0] = unknown; return fn(); }", "steady(drawGroups, view());", "", false},
+        {"", "(fn, view) { steady = unknown; return fn(); }", "steady(drawGroups, view());", "", false},
+        {"", "(fn, view) { return fn(); }", "steady(drawGroups, view());",
+         "function draw(x = drawGroups) { const drawGroups = []; publish(drawGroups); }", false},
+        {"", "(fn, view) { return fn(); }", "steady(drawGroups, view());",
+         "function draw() { const el = unknown; return el('button'); }", false},
+        {"", "(fn, view) { return fn(); }", "steady(drawGroups, view());",
+         "function draw() { publish({ closeImport }); }", false},
+    };
+    enum { PADDING_STATEMENTS = 24000 };
+    const size_t capacity = sizeof(head) + PADDING_STATEMENTS * (sizeof(padding) - 1) + 2048;
+    char *source = malloc(capacity);
+    ASSERT_NOT_NULL(source);
+    memcpy(source, head, sizeof(head) - 1);
+    char *tail = source + sizeof(head) - 1;
+    for (unsigned i = 0; i < PADDING_STATEMENTS; i++, tail += sizeof(padding) - 1)
+        memcpy(tail, padding, sizeof(padding) - 1);
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        int length = snprintf(tail, 2048,
+                              "%s\nconst target = () => 1;\nfunction steady%s\n"
+                              "function renderGroups() { %s }\n%s"
+                              "function install() { const button = el('button'); button.onclick = closeImport;"
+                              " button.onclick = null; }\ninstall();\n%s\n}\n",
+                              cases[i].before, cases[i].wrapper, cases[i].handoff, common, cases[i].after);
+        ASSERT_TRUE(length > 0 && length < 2048);
+        const char *site = strstr(tail, "target()");
+        ASSERT_NOT_NULL(site);
+        uint32_t start = (uint32_t)(site - source), end = start + sizeof("target()") - 1;
+        CBMFileResult *result = extract_js(source);
+        ASSERT_NOT_NULL(result);
+        ASSERT_FALSE(result->has_error || result->parse_incomplete);
+        int seen = 0;
+        for (int j = 0; j < result->resolved_calls.count; j++) {
+            const CBMResolvedCall *row = &result->resolved_calls.items[j];
+            if (row->kind != CBM_RESOLVED_INVOCATION || row->source_origin != CBM_SOURCE_ORIGIN_RAW ||
+                row->site_start_byte != start || row->site_end_byte != end)
+                continue;
+            if ((row->confidence > 0) != cases[i].resolved)
+                fprintf(stderr, "Groups case %zu expected resolved=%d, got %s\n", i,
+                        cases[i].resolved, row->reason ? row->reason : row->strategy);
+            ASSERT_EQ(row->confidence > 0, cases[i].resolved);
+            ASSERT_STR_EQ(row->caller_qn, "test.main.drawGroups");
+            if (cases[i].resolved) {
+                ASSERT_STR_EQ(row->callee_qn, "test.main.target");
+                ASSERT_STR_EQ(row->strategy, "lsp_ts_hoisted_const");
+            } else {
+                ASSERT_STR_EQ(row->reason, "dynamic_callable_target_unknown");
+            }
+            seen++;
+        }
+        ASSERT_EQ(seen, 1);
+        cbm_free_result(result);
+    }
+    free(source);
+    PASS();
+}
+
+TEST(tslsp_hoisted_map_reads_late_lexical_receiver_before_callback) {
+    static const char receiver[] = "const out = sink, other = null;";
+    static const char needle[] = "target(id)";
+    static const struct {
+        const char *before, *after, *params, *prefix, *object, *callback, *tail;
+        bool resolves;
+    } cases[] = {
+        {"", receiver, "", "", "out", "", "data.values().map(target);", true},
+        {receiver, "", "", "", "out", "", "", false},
+        {"", "let out = sink;", "", "", "out", "", "", false},
+        {"", receiver, "out", "", "out", "", "", false},
+        {"", receiver, "\\u006fut", "", "out", "", "", false},
+        {"", receiver, "", "const out = sink;", "out", "", "", false},
+        {"", receiver, "", "const \\u006fut = sink;", "out", "", "", false},
+        {"", receiver, "", "if (ready) { var out = sink; }", "out", "", "", false},
+        {"", receiver, "", "", "\\u006fut", "", "", false},
+        {"", "const arguments = sink;", "", "", "arguments", "", "", false},
+        {"", receiver, "", "", "out", "const target = unknown;", "", false},
+        {"", receiver, "", "", "out", "", "const out = sink;", false},
+        {"", "const out = sink, \\u006fut = sink;", "", "", "out", "", "", false},
+        {"", receiver, "", "", "out", "", "if (ready) { var out = sink; }", false},
+        {"", receiver, "", "", "out", "", "let target = unknown;", false},
+        {"", receiver, "", "", "out", "", "const broken = ;", false},
+        {"", receiver, "", "eval('0');", "out", "", "", false},
+        {"", receiver, "", "with (scope)", "out", "", "", false},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char source[1024];
+        const int len = snprintf(
+            source, sizeof(source),
+            "function setup() { %s publish(draw); const target = (id) => id; %s\n"
+            "function draw(%s) { %s %s.replaceChildren(...rows.map((id) => { %s return %s; })); }\n"
+            "%s }\n",
+            cases[i].before, cases[i].after, cases[i].params, cases[i].prefix, cases[i].object,
+            cases[i].callback, needle, cases[i].tail);
+        ASSERT(len > 0 && (size_t)len < sizeof(source));
+        const char *site = strstr(source, needle);
+        ASSERT_NOT_NULL(site);
+        const uint32_t start = (uint32_t)(site - source);
+        CBMFileResult *result = extract_js(source);
+        ASSERT_NOT_NULL(result);
+        unsigned resolved = 0;
+        for (int j = 0; j < result->resolved_calls.count; j++) {
+            const CBMResolvedCall *row = &result->resolved_calls.items[j];
+            if (row->kind != CBM_RESOLVED_INVOCATION || row->source_origin != CBM_SOURCE_ORIGIN_RAW ||
+                row->site_start_byte != start || row->site_end_byte != start + sizeof(needle) - 1 ||
+                !row->callee_qn || strcmp(row->callee_qn, "test.main.target") != 0)
+                continue;
+            resolved++;
+            if (cases[i].resolves) {
+                ASSERT_STR_EQ(row->caller_qn, "test.main.draw");
+                ASSERT_STR_EQ(row->strategy, "lsp_ts_hoisted_const");
+            }
+        }
+        if (resolved != (unsigned)cases[i].resolves)
+            fprintf(stderr, "Inline map receiver case %zu expected %d exact targets, got %u\n", i,
+                    cases[i].resolves, resolved);
+        ASSERT_EQ(resolved, (unsigned)cases[i].resolves);
+        cbm_free_result(result);
+    }
+    PASS();
+}
+
+TEST(tslsp_commonjs_builtin_callable_requires_a_proven_capture) {
+    static const struct { const char *source, *call, *target; } fixtures[] = {
+        {"const assert = require('node:assert/strict'); let deferred;\n"
+         "function check() { assert(42); }\n", "assert(42)", "__cbm_lib.node.assert/strict.assert"},
+        {"const {test} = require('node:test'); test('run', () => {});\n",
+         "test('run', () => {})", "__cbm_lib.node.test.test"},
+        {"const test = require(\"node:test\"); test('run', () => {});\n",
+         "test('run', () => {})", "__cbm_lib.node.test.test"},
+        {"const prior = require('./earlier.cjs');\n"
+         "const assert = require('node:assert/strict'); assert(42);\n", "assert(42)", NULL},
+        {"const assert = require('./assert.cjs'); assert(42);\n", "assert(42)", NULL},
+        {"const assert = require('node:assert/strict'); const alias = assert; alias(42);\n",
+         "alias(42)", NULL},
+        {"const assert = require('node:assert/strict'); assert = () => {}; assert(42);\n",
+         "assert(42)", NULL},
+        {"const assert = require('node:assert/strict');\n"
+         "function check() { assert(42); let assert = () => {}; }\n", "assert(42)", NULL},
+        {"const assert = require('node:assert/strict');\n"
+         "function check(other) { with (other) { assert(42); } }\n", "assert(42)", NULL},
+        {"const assert = require('node:assert/strict');\n"
+         "function check() { eval('var assert'); assert(42); }\n", "assert(42)", NULL},
+        {"const assert = require('node:assert/strict'); assert?.(42);\n", "assert?.(42)", NULL},
+        {"const {test} = require('node:test'); export {}; test('run', () => {});\n",
+         "test('run', () => {})", NULL},
+        {"const {test} = require('node:test'); import 'node:fs'; test('run', () => {});\n",
+         "test('run', () => {})", NULL},
+        {"const {test} = require('node:test'); function meta() { return import.meta; }\n"
+         "test('run', () => {});\n", "test('run', () => {})", NULL},
+        {"const {test} = require('node:test'); await 1; test('run', () => {});\n",
+         "test('run', () => {})", NULL},
+        {"const {test} = require('node:test'); for await (const item of []) {}\n"
+         "test('run', () => {});\n", "test('run', () => {})", NULL},
+        {"const {test} = require('node:test'); await using resource = null;\n"
+         "test('run', () => {});\n", "test('run', () => {})", NULL},
+        {"const {test} = require('node:test'); class Check { [await 1]() {} }\n"
+         "test('run', () => {});\n", "test('run', () => {})", NULL},
+        {"const {test} = require('node:test');\n"
+         "test('run', async () => { class Check { [await 1]() {} } });\n",
+         "test('run', async () => { class Check { [await 1]() {} } })", "__cbm_lib.node.test.test"},
+        {"const {test} = require('node:test'); import('node:fs');\n"
+         "test('run', async () => await 1);\n", "test('run', async () => await 1)",
+         "__cbm_lib.node.test.test"},
+        {"const {test} = require('node:test'); const await = () => 1; await();\n"
+         "test('run', () => {});\n", "test('run', () => {})", "__cbm_lib.node.test.test"},
+    };
+    for (size_t i = 0; i < sizeof(fixtures) / sizeof(fixtures[0]); i++) {
+        const char *source = fixtures[i].source, *site = strstr(source, fixtures[i].call);
+        ASSERT_NOT_NULL(site);
+        uint32_t start = (uint32_t)(site - source), end = start + (uint32_t)strlen(fixtures[i].call);
+        CBMFileResult *result = extract_with(source, CBM_LANG_JAVASCRIPT, "main.cjs");
+        ASSERT_NOT_NULL(result);
+        ASSERT_FALSE(result->has_error || result->parse_incomplete);
+        int exact_external = 0, guarded = 0;
+        for (int j = 0; j < result->resolved_calls.count; j++) {
+            const CBMResolvedCall *call = &result->resolved_calls.items[j];
+            if (call->kind != CBM_RESOLVED_INVOCATION || call->site_start_byte != start ||
+                call->site_end_byte != end || !call->reason ||
+                strcmp(call->reason, "external_symbol_not_indexed") != 0)
+                continue;
+            ASSERT_NOT_NULL(fixtures[i].target);
+            ASSERT_EQ(call->source_origin, CBM_SOURCE_ORIGIN_RAW);
+            ASSERT_STR_EQ(call->strategy, "lsp_unresolved");
+            ASSERT_STR_EQ(call->callee_qn, fixtures[i].target);
+            exact_external++;
+        }
+        for (int j = 0; j < result->calls.count; j++) {
+            const CBMCall *call = &result->calls.items[j];
+            if (call->site_start_byte == start && call->site_end_byte == end &&
+                call->source_origin == CBM_SOURCE_ORIGIN_RAW && call->suppress_name_fallback)
+                guarded++;
+        }
+        ASSERT_EQ(exact_external, fixtures[i].target ? 1 : 0);
+        if (fixtures[i].target)
+            ASSERT_EQ(guarded, 1);
+        cbm_free_result(result);
+    }
+    PASS();
+}
+
 /* ── Suite registration ────────────────────────────────────────────────────── */
 
 SUITE(ts_lsp) {
+    RUN_TEST(tslsp_function_body_const_calls_require_exact_lexical_target);
+    RUN_TEST(tslsp_function_body_const_calls_in_tdz_block_name_fallback);
+    RUN_TEST(tslsp_switch_const_calls_respect_case_scope_and_initialization);
+    RUN_TEST(tslsp_parameter_const_requires_same_value_at_every_entry);
+    RUN_TEST(tslsp_arrow_closures_require_initialized_callables);
+    RUN_TEST(tslsp_hoisted_closures_require_initialized_callables);
+    RUN_TEST(tslsp_hoisted_factory_requires_private_initialization_prefix);
+    RUN_TEST(tslsp_hoisted_factory_resolves_direct_iife);
+    RUN_TEST(tslsp_hoisted_iife_const_handler_requires_initialized_capture);
+    RUN_TEST(tslsp_hoisted_iife_named_capture_checks_early_publication);
+    RUN_TEST(tslsp_hoisted_foreach_requires_initialized_capture);
+    RUN_TEST(tslsp_hoisted_factory_keeps_interleaved_prefix_results);
+    RUN_TEST(tslsp_large_hoisted_closures_require_direct_entry);
+    RUN_TEST(tslsp_large_hoisted_closures_check_timer_and_sibling_bindings);
+    RUN_TEST(tslsp_timer_scans_preserve_earlier_hoisted_proofs);
+    RUN_TEST(tslsp_groups_publication_requires_local_bindings_and_late_entries);
+    RUN_TEST(tslsp_hoisted_inline_map_requires_initialized_lexical_targets);
+    RUN_TEST(tslsp_hoisted_inline_callbacks_require_late_publication);
+    RUN_TEST(tslsp_hoisted_map_reads_late_lexical_receiver_before_callback);
+    RUN_TEST(tslsp_commonjs_builtin_callable_requires_a_proven_capture);
+    RUN_TEST(tslsp_compiler_await_span_joins_signature_and_target);
+    RUN_TEST(tslsp_compiler_partial_authority_preserves_native_fallbacks);
     /* Smoke (Phase 1) */
     RUN_TEST(tslsp_smoke_empty_file);
     RUN_TEST(tslsp_smoke_minimal_function);
     RUN_TEST(tslsp_smoke_jsx_minimal);
     RUN_TEST(tslsp_smoke_js_minimal);
     RUN_TEST(tslsp_smoke_dts_minimal);
+    RUN_TEST(tslsp_library_declarations_callback_factory_exact_sites);
+    RUN_TEST(tslsp_library_callback_object_arguments_reach_fixed_point);
+    RUN_TEST(tslsp_library_parenthesized_await_result_types_route_callback);
+    RUN_TEST(tslsp_library_callback_conflicts_and_writes_remain_unknown);
+    RUN_TEST(tslsp_library_callback_parameters_forward_exact_values);
+    RUN_TEST(tslsp_library_nested_callback_aliases_keep_binding_identity);
+    RUN_TEST(tslsp_library_nested_callback_aliases_reject_writes_and_escapes);
+    RUN_TEST(tslsp_library_callback_parameters_taint_unknown_writes_and_escapes);
+    RUN_TEST(tslsp_library_callback_factory_aliases_reject_unknowns_and_effects);
+    RUN_TEST(tslsp_library_async_factory_results_stay_unknown);
+    RUN_TEST(tslsp_library_known_callback_consumers_conflict);
+    RUN_TEST(tslsp_library_imported_function_fields_keep_exact_identity);
+    RUN_TEST(tslsp_library_callback_limits_keep_exact_calls_and_empty_outputs);
+    RUN_TEST(tslsp_library_page_context_isolates_node_and_captures);
+    RUN_TEST(tslsp_library_page_fetch_then_types_response);
+    RUN_TEST(tslsp_library_page_fetch_requires_unmodified_global);
+    RUN_TEST(tslsp_type_budget_default_saturates_before_overflow);
+    RUN_TEST(tslsp_type_text_budget_exhaustion_stays_unknown);
+    RUN_TEST(tslsp_eval_budget_exhaustion_stays_unknown);
 
     /* Category 1: param type inference */
     RUN_TEST(tslsp_param_simple);
@@ -6281,6 +10544,9 @@ SUITE(ts_lsp) {
 
     /* Category 14: async/await */
     RUN_TEST(tslsp_await_promise_unwrap);
+    RUN_TEST(tslsp_await_parenthesized_receiver_preserves_type);
+    RUN_TEST(tslsp_nested_await_keeps_only_real_invocation_spans);
+    RUN_TEST(tslsp_nonasync_await_identifiers_remain_callable);
 
     /* Category 16: union types */
     RUN_TEST(tslsp_union_member_present_on_both);
@@ -6357,6 +10623,7 @@ SUITE(ts_lsp) {
     RUN_TEST(tslsp_jsx_component_resolutions_join_exact_tag_sites);
     RUN_TEST(tslsp_jsx_top_level_async_arrow_callers_keep_exact_identity);
     RUN_TEST(tslsp_jsx_exported_arrow_component_resolves_in_same_module);
+    RUN_TEST(tslsp_window_function_bodies_keep_exact_callers);
     RUN_TEST(tslsp_jsx_local_tag_shadow_blocks_module_component);
     RUN_TEST(tslsp_jsx_intrinsic_skipped);
     RUN_TEST(tslsp_jsx_nested_component);
@@ -6476,6 +10743,24 @@ SUITE(ts_lsp) {
     /* Cross-file resolution */
     RUN_TEST(tslsp_crossfile_method_dispatch);
     RUN_TEST(tslsp_crossfile_imported_generic_method);
+    RUN_TEST(tslsp_property_declarations_do_not_bind_lexical_values);
+    RUN_TEST(tslsp_const_callable_values_keep_exact_identity);
+    RUN_TEST(tslsp_written_function_values_do_not_keep_stale_aliases);
+    RUN_TEST(tslsp_hoisted_locals_block_function_value_aliases);
+    RUN_TEST(tslsp_dynamic_callbacks_keep_diagnostic_spans);
+    RUN_TEST(tslsp_js_parameter_patterns_shadow_same_name_functions);
+    RUN_TEST(tslsp_catch_parameters_block_function_value_aliases);
+    RUN_TEST(tslsp_node_import_diagnostics_preserve_internal_misses);
+    RUN_TEST(tslsp_node_named_constructors_require_unshadowed_value_imports);
+    RUN_TEST(tslsp_anonymous_default_export_keeps_module_and_nested_callers);
+    RUN_TEST(tslsp_node_path_defaults_use_parameter_scope);
+    RUN_TEST(tslsp_module_initializers_keep_exact_external_call_boundaries);
+    RUN_TEST(tslsp_module_control_statements_preserve_lexical_call_boundaries);
+    RUN_TEST(tslsp_named_assignment_bodies_keep_external_import_calls);
+    RUN_TEST(tslsp_unresolved_members_require_exact_cross_file_evidence);
+    RUN_TEST(tslsp_shared_global_constructor_respects_local_class);
+    RUN_TEST(tslsp_crossfile_using_member_callbacks_without_cached_tree);
+    RUN_TEST(tslsp_crossfile_same_name_function_module_and_symbol_imports);
     RUN_TEST(tslsp_crossfile_new_expression_receiver_issue1354);
     RUN_TEST(tslsp_crossfile_same_name_file_receiver_issue1354);
     RUN_TEST(tslsp_param_property_this_dispatch_issue514);

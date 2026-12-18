@@ -3556,7 +3556,7 @@ TEST(parallel_kotlin_external_protocol_does_not_use_project_class_method_tail) {
         "  val callback = ::projectHandler\n"
         "  return callback()\n"
         "}\n"
-        "class Box { operator fun plus(other: Box): Box = this }\n"
+        "class Box { operator fun plus(other: Box): Box = this; }\n"
         "fun operatorCaller(left: Box, right: Box): Box = left + right\n";
     const char *project = "cbm_kt_target_policy";
 
@@ -3676,9 +3676,9 @@ TEST(parallel_kotlin_external_protocol_does_not_use_project_class_method_tail) {
 TEST(parallel_kotlin_nonbinary_operator_carriers_reach_graph) {
     static const char definitions_source[] =
         "package app\n"
-        "class UnaryBox { operator fun unaryMinus(): UnaryBox = this }\n"
-        "class Bag { operator fun contains(value: Int): Boolean = true }\n"
-        "class Slots { operator fun get(index: Int): Int = index }\n"
+        "class UnaryBox { operator fun unaryMinus(): UnaryBox = this; }\n"
+        "class Bag { operator fun contains(value: Int): Boolean = true; }\n"
+        "class Slots { operator fun get(index: Int): Int = index; }\n"
         "class Counter {\n"
         "  operator fun inc(): Counter = this\n"
         "  operator fun dec(): Counter = this\n"
@@ -3695,9 +3695,9 @@ TEST(parallel_kotlin_nonbinary_operator_carriers_reach_graph) {
                                          "fun isBag(value: Any): Boolean = value is Bag\n"
                                          "fun assign(slots: Slots) { slots[0] = 1 }\n";
     static const char source[] = "package app\n"
-                                 "class UnaryBox { operator fun unaryMinus(): UnaryBox = this }\n"
-                                 "class Bag { operator fun contains(value: Int): Boolean = true }\n"
-                                 "class Slots { operator fun get(index: Int): Int = index }\n"
+                                 "class UnaryBox { operator fun unaryMinus(): UnaryBox = this; }\n"
+                                 "class Bag { operator fun contains(value: Int): Boolean = true; }\n"
+                                 "class Slots { operator fun get(index: Int): Int = index; }\n"
                                  "class Counter {\n"
                                  "  operator fun inc(): Counter = this\n"
                                  "  operator fun dec(): Counter = this\n"
@@ -4590,6 +4590,219 @@ TEST(parallel_python_lsp_override_emits_lsp_strategy_edges) {
     PASS();
 }
 
+TEST(parallel_go_typed_route_names_and_recursion_keep_exact_targets) {
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cbm_par_goroute_XXXXXX");
+    if (!cbm_mkdtemp(tmpdir)) {
+        FAIL("mkdtemp failed");
+    }
+    char path[512];
+    snprintf(path, sizeof(path), "%s/main.go", tmpdir);
+    const char *source =
+        "package main\n"
+        "import \"net/http\"\n"
+        "type routeMux struct{}\n"
+        "func newMux() *routeMux { return &routeMux{} }\n"
+        "func (m *routeMux) HandleFunc(path string, h func(http.ResponseWriter, *http.Request)) {}\n"
+        "type Client struct{}\n"
+        "func newClient() *Client { return &Client{} }\n"
+        "func (c *Client) put(path string) {}\n"
+        "func (c *Client) Get(path string) {}\n"
+        "func (c *Client) call(n int) { if n > 0 { c.call(n - 1) } }\n"
+        "func call(n int) {}\n"
+        "func handler(w http.ResponseWriter, r *http.Request) {}\n"
+        "func typed() {\n"
+        " m := newMux()\n"
+        " m.HandleFunc(\"/typed\", handler)\n"
+        " c := newClient()\n"
+        " c.put(\"/typed-put\")\n"
+        " c.Get(\"/typed-get\")\n"
+        " c.call(1)\n"
+        "}\n"
+        "func external() { http.Handle(\"/external\", http.HandlerFunc(handler)) }\n";
+    if (th_write_file(path, source) != 0) {
+        th_rmtree(tmpdir);
+        FAIL("fixture write failed");
+    }
+    cbm_file_info_t file = {.path = path, .rel_path = "main.go", .language = CBM_LANG_GO};
+    const char *project = "cbm_par_goroute";
+    cbm_gbuf_t *graphs[3] = {
+        run_sequential_with_lsp_cross(project, tmpdir, &file, 1),
+        run_parallel(project, tmpdir, &file, 1, 2),
+        NULL,
+    };
+    const size_t saved_budget = cbm_mem_budget();
+    const size_t budget = (size_t)1024 * 1024 * 1024;
+    cbm_mem_set_budget_for_tests(budget);
+    cbm_mem_set_charged_for_tests(budget - budget / 16);
+    g_harness_spill = true;
+    graphs[2] = run_parallel(project, tmpdir, &file, 1, 2);
+    const int64_t parked = g_harness_parked;
+    g_harness_spill = false;
+    cbm_mem_set_charged_for_tests(0);
+    cbm_mem_set_budget_for_tests(saved_budget);
+
+    bool ok[3] = {false, false, false};
+    const char *targets[] = {"routeMux.HandleFunc", "Client.put", "Client.Get", "Client.call"};
+    for (int i = 0; i < 3; i++) {
+        const cbm_gbuf_t *gbuf = graphs[i];
+        ok[i] = gbuf && find_unique_callable_node_by_tail(gbuf, "Client.call") &&
+                cbm_gbuf_find_by_qn(gbuf, "cbm_par_goroute.call") &&
+                !has_edge_from_callable_to_qn(gbuf, "Client.call", "cbm_par_goroute.call",
+                                             "CALLS") &&
+                !find_calls_edge_by_tails(gbuf, "Client.call", "Client.call") &&
+                has_edge_from_callable_to_qn(gbuf, "cbm_par_goroute.external",
+                                             "__route__ANY__/external", "CALLS");
+        for (size_t j = 0; j < sizeof(targets) / sizeof(targets[0]); j++) {
+            const cbm_gbuf_edge_t *edge =
+                find_calls_edge_by_tails(gbuf, "cbm_par_goroute.typed", targets[j]);
+            ok[i] = ok[i] && edge && edge->properties_json &&
+                    strstr(edge->properties_json, "\"strategy\":\"lsp_");
+        }
+    }
+    graph_fp_t par = graphs[1] ? graph_fingerprint(graphs[1]) : (graph_fp_t){0};
+    graph_fp_t spill = graphs[2] ? graph_fingerprint(graphs[2]) : (graph_fp_t){0};
+    for (int i = 0; i < 3; i++) {
+        cbm_gbuf_free(graphs[i]);
+    }
+    th_rmtree(tmpdir);
+    ASSERT_EQ((int)parked, 1);
+    ASSERT_TRUE(ok[0]);
+    ASSERT_TRUE(ok[1]);
+    ASSERT_TRUE(ok[2]);
+    ASSERT_GT(par.count, 0);
+    ASSERT_EQ(par.count, spill.count);
+    ASSERT_EQ(par.sum, spill.sum);
+    ASSERT_EQ(par.xr, spill.xr);
+    PASS();
+}
+
+typedef struct {
+    const cbm_gbuf_t *graph;
+    int calls, references, writes, configures, emits, listens;
+    bool valid;
+} go_owner_edges_t;
+
+static void go_owner_edge(const cbm_gbuf_edge_t *edge, void *userdata) {
+    go_owner_edges_t *state = userdata;
+    const cbm_gbuf_node_t *target = cbm_gbuf_find_by_id(state->graph, edge->target_id);
+    if (!target || !target->name)
+        return;
+    bool call = strcmp(edge->type, "CALLS") == 0 &&
+                (strcmp(target->name, "LinuxInit") == 0 ||
+                 strcmp(target->name, "WindowsInit") == 0);
+    bool reference = strcmp(edge->type, "CALL_REFERENCE") == 0 &&
+                     (strcmp(target->name, "LinuxHandler") == 0 ||
+                      strcmp(target->name, "WindowsHandler") == 0);
+    bool write = strcmp(edge->type, "WRITES") == 0 &&
+                 (strcmp(target->name, "LinuxCounter") == 0 ||
+                  strcmp(target->name, "WindowsCounter") == 0);
+    bool configure = strcmp(edge->type, "CONFIGURES") == 0 && target->label &&
+                     strcmp(target->label, "EnvVar") == 0 &&
+                     (strcmp(target->name, "NATIVE_LINUX_KEY") == 0 ||
+                      strcmp(target->name, "NATIVE_WINDOWS_KEY") == 0);
+    bool channel = target->label && strcmp(target->label, "Channel") == 0 &&
+                   strcmp(target->name, "Boot") == 0;
+    bool emit = channel && strcmp(edge->type, "EMITS") == 0;
+    bool listen = channel && strcmp(edge->type, "LISTENS_ON") == 0;
+    if (!call && !reference && !write && !configure && !emit && !listen)
+        return;
+    const cbm_gbuf_node_t *source = cbm_gbuf_find_by_id(state->graph, edge->source_id);
+    state->valid = state->valid && source && source->name && source->label &&
+                   source->file_path && target->file_path && source->properties_json &&
+                   strcmp(source->name, "Boot") == 0 &&
+                   strcmp(source->label, "Function") == 0 &&
+                   (!(call || reference || write) ||
+                    strcmp(source->file_path, target->file_path) == 0) &&
+                   strstr(source->properties_json, "\"go_physical_decl\":1");
+    if (configure) {
+        const char *expected = strcmp(target->name, "NATIVE_LINUX_KEY") == 0
+                                   ? "boot_linux.go" : "boot_windows.go";
+        state->valid = state->valid && source && source->file_path &&
+                       strcmp(source->file_path, expected) == 0 && edge->properties_json &&
+                       strstr(edge->properties_json, "\"strategy\":\"env_access\"");
+    }
+    if (emit || listen)
+        state->valid = state->valid && edge->properties_json &&
+                       strstr(edge->properties_json, "\"transport\":\"websocket\"");
+    state->calls += call;
+    state->references += reference;
+    state->writes += write;
+    state->configures += configure;
+    state->emits += emit;
+    state->listens += listen;
+}
+
+TEST(parallel_go_native_owners_work_without_compiler_preparation) {
+    char tmp[] = "/tmp/cbm_go_owners_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    static const char *const names[] = {"boot_linux.go", "boot_windows.go"};
+    static const char *const sources[] = {
+        "package main\nimport \"os\"\n"
+        "func LinuxInit() {}\nfunc LinuxHandler() {}\nvar LinuxCounter int\n"
+        "func Boot() { LinuxInit(); Boot();"
+        " func(func()) {}(LinuxHandler); LinuxCounter = 1;"
+        " _ = os.Getenv(\"NATIVE_LINUX_KEY\");"
+        " var conn interface { WriteJSON(any) error; ReadJSON(any) error };"
+        " conn.WriteJSON(nil); conn.ReadJSON(nil) }\n",
+        "package main\nimport \"os\"\n"
+        "func WindowsInit() {}\nfunc WindowsHandler() {}\nvar WindowsCounter int\n"
+        "func Boot() { WindowsInit(); Boot();"
+        " func(func()) {}(WindowsHandler); WindowsCounter = 1;"
+        " _ = os.Getenv(\"NATIVE_WINDOWS_KEY\");"
+        " var conn interface { WriteJSON(any) error; ReadJSON(any) error };"
+        " conn.WriteJSON(nil); conn.ReadJSON(nil) }\n",
+    };
+    char paths[2][512];
+    cbm_file_info_t files[2] = {0};
+    bool ok = true;
+    for (int i = 0; i < 2; i++) {
+        snprintf(paths[i], sizeof(paths[i]), "%s/%s", tmp, names[i]);
+        ok = ok && th_write_file(paths[i], sources[i]) == 0;
+        files[i] = (cbm_file_info_t){
+            .path = paths[i], .rel_path = (char *)names[i], .language = CBM_LANG_GO};
+    }
+    cbm_gbuf_t *graphs[3] = {0};
+    if (ok) {
+        graphs[0] = run_sequential_with_lsp_cross_and_mutator(
+            "go-owner", tmp, files, 2, NULL, NULL, true);
+        graphs[1] = run_parallel_with_extract_opts_and_mutator(
+            "go-owner", tmp, files, 2, 2, NULL, NULL, NULL, true);
+    }
+    const size_t saved_budget = cbm_mem_budget();
+    const size_t budget = (size_t)1024 * 1024 * 1024;
+    cbm_mem_set_budget_for_tests(budget);
+    cbm_mem_set_charged_for_tests(budget - budget / 16);
+    g_harness_spill = true;
+    if (ok)
+        graphs[2] = run_parallel_with_extract_opts_and_mutator(
+            "go-owner", tmp, files, 2, 2, NULL, NULL, NULL, true);
+    const int64_t parked = g_harness_parked;
+    g_harness_spill = false;
+    cbm_mem_set_charged_for_tests(0);
+    cbm_mem_set_budget_for_tests(saved_budget);
+    graph_fp_t fingerprints[3] = {0};
+    for (int i = 0; i < 3; i++) {
+        go_owner_edges_t edges = {.graph = graphs[i], .valid = true};
+        if (graphs[i]) {
+            cbm_gbuf_foreach_edge(graphs[i], go_owner_edge, &edges);
+            fingerprints[i] = graph_fingerprint(graphs[i]);
+        }
+        ok = ok && graphs[i] && edges.valid && edges.calls == 2 &&
+             edges.references == 2 && edges.writes == 2 && edges.configures == 2 &&
+             edges.emits == 2 && edges.listens == 2;
+        cbm_gbuf_free(graphs[i]);
+    }
+    th_rmtree(tmp);
+    ASSERT_TRUE(ok);
+    ASSERT_EQ((int)parked, 2);
+    ASSERT_GT(fingerprints[1].count, 0);
+    ASSERT_EQ(fingerprints[1].count, fingerprints[2].count);
+    ASSERT_EQ(fingerprints[1].sum, fingerprints[2].sum);
+    ASSERT_EQ(fingerprints[1].xr, fingerprints[2].xr);
+    PASS();
+}
+
 /* ── Go cross-package field-chain fixture (field_defs fold) ─────── */
 
 /* Production's sequential driver seeds Folder nodes via pass_structure; the
@@ -5322,6 +5535,33 @@ TEST(lsp_resolve_project_prefixed_duplicate_is_not_ambiguous) {
         cbm_pipeline_find_lsp_resolution_in_graph(&arr, &call, false, gbuf, project);
     cbm_gbuf_free(gbuf);
     ASSERT(hit == &items[1]);
+    PASS();
+}
+
+TEST(go_compiler_closure_with_url_emits_only_call) {
+    const char *project = "proj";
+    const char *path = "main.go";
+    const char *caller = "proj.run";
+    const char *closure = "proj.@closure:main.go:20";
+    cbm_gbuf_t *gbuf = cbm_gbuf_new(project, "/tmp");
+    ASSERT_NOT_NULL(gbuf);
+    ASSERT_GT(cbm_gbuf_upsert_node(gbuf, "Function", "run", caller, path, 1, 4, "{}"), 0);
+    ASSERT_GT(cbm_gbuf_upsert_node(gbuf, "Function", "func", closure, path, 2, 2, "{}"), 0);
+    CBMCall call = make_call(caller, "form");
+    CBMCallArg arg = {.value = "/v1/images/edits"};
+    call.first_string_arg = arg.value;
+    call.args = &arg;
+    call.arg_count = 1;
+    cbm_resolution_t res = {
+        .qualified_name = closure, .strategy = "lsp_compiler_static", .confidence = 1.0};
+    CBMCallEvidence evidence = {0};
+    ASSERT_TRUE(cbm_pipeline_emit_service_edge(
+        gbuf, cbm_gbuf_find_by_qn(gbuf, caller), cbm_gbuf_find_by_qn(gbuf, closure), &call,
+        &res, project, project, NULL, NULL, gbuf, NULL, NULL, 0, false, NULL, CBM_LANG_GO, path,
+        &evidence));
+    ASSERT_STR_EQ(evidence.emitted_target_qn, closure);
+    ASSERT_EQ(cbm_gbuf_edge_count(gbuf), 1);
+    cbm_gbuf_free(gbuf);
     PASS();
 }
 
@@ -6807,7 +7047,55 @@ TEST(parallel_php_external_row_replaces_only_its_exact_occurrence) {
     PASS();
 }
 
+TEST(parallel_config_helpers_keep_calls_and_configures) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_config_calls_XXXXXX");
+    if (!cbm_mkdtemp(tmp))
+        FAIL("mkdtemp failed");
+    char path[512];
+    snprintf(path, sizeof(path), "%s/env.go", tmp);
+    if (th_write_file(path, "package configcalls\n"
+                            "func Getenv(key string) string { return key }\n"
+                            "func readConfig() string { return Getenv(\"TOKEN\") }\n") != 0) {
+        th_rmtree(tmp);
+        FAIL("failed to write configuration helper fixture");
+    }
+    cbm_file_info_t file = {
+        .path = path, .rel_path = (char *)"env.go", .language = CBM_LANG_GO};
+    for (int parallel = 0; parallel < 2; parallel++) {
+        cbm_gbuf_t *gbuf = parallel ? run_parallel("configcalls", tmp, &file, 1, 2)
+                                    : run_sequential("configcalls", tmp, &file, 1);
+        ASSERT_NOT_NULL(gbuf);
+        const cbm_gbuf_node_t *source = find_unique_node_by_name_label_qn_suffix(
+            gbuf, "readConfig", "Function", "readConfig");
+        const cbm_gbuf_node_t *target =
+            find_unique_node_by_name_label_qn_suffix(gbuf, "Getenv", "Function", "Getenv");
+        ASSERT_NOT_NULL(source);
+        ASSERT_NOT_NULL(target);
+        ASSERT_EQ(count_edges_between_nodes(gbuf, source, target, "CONFIGURES"), 1);
+        ASSERT_EQ(count_edges_between_nodes(gbuf, source, target, "CALLS"), 1);
+
+        int64_t weak_id = cbm_gbuf_upsert_node(
+            gbuf, "Function", "weakConfig", "configcalls.weakConfig", "weak.ts", 1, 1, "{}");
+        const cbm_gbuf_node_t *weak = cbm_gbuf_find_by_id(gbuf, weak_id);
+        CBMCall call = {.callee_name = "Getenv", .first_string_arg = "TOKEN"};
+        cbm_resolution_t resolution = {
+            .qualified_name = target->qualified_name, .strategy = "name_match",
+            .confidence = 0.5f, .candidate_count = 1};
+        CBMCallEvidence evidence = {0};
+        ASSERT_FALSE(cbm_pipeline_emit_service_edge(
+            gbuf, weak, target, &call, &resolution, "configcalls", "configcalls",
+            NULL, NULL, gbuf, NULL, NULL, 0, true, NULL, CBM_LANG_TYPESCRIPT, "weak.ts", &evidence));
+        ASSERT_EQ(count_edges_between_nodes(gbuf, weak, target, "CALLS"), 0);
+        ASSERT_NULL(evidence.emitted_target_qn);
+        cbm_gbuf_free(gbuf);
+    }
+    th_rmtree(tmp);
+    PASS();
+}
+
 SUITE(parallel) {
+    RUN_TEST(parallel_config_helpers_keep_calls_and_configures);
     RUN_TEST(parallel_php_external_row_replaces_only_its_exact_occurrence);
     RUN_TEST(parallel_php_vendor_types_never_bind_by_name_issue1186);
     RUN_TEST(parallel_php_lsp_types_imported_project_receivers_issue1186);
@@ -6824,6 +7112,7 @@ SUITE(parallel) {
     RUN_TEST(lsp_resolve_duplicate_exact_caller_rows_same_target_are_not_ambiguous);
     RUN_TEST(lsp_resolve_distinct_exact_caller_site_targets_are_ambiguous);
     RUN_TEST(lsp_resolve_project_prefixed_duplicate_is_not_ambiguous);
+    RUN_TEST(go_compiler_closure_with_url_emits_only_call);
     RUN_TEST(lsp_resolve_project_prefix_spellings_stay_ambiguous_when_both_nodes_exist);
     RUN_TEST(lsp_resolve_jvm_package_alias_of_materialized_target_is_not_ambiguous);
     RUN_TEST(lsp_resolve_jvm_two_tail_only_packages_stay_ambiguous);
@@ -6888,6 +7177,8 @@ SUITE(parallel) {
     RUN_TEST(parallel_cpp_preprocessed_coordinate_collision_preserves_hidden_target);
     RUN_TEST(parallel_cuda_preprocessed_coordinate_collision_preserves_hidden_target);
     RUN_TEST(parallel_python_lsp_override_cross_file_emits_lsp_strategy_edges);
+    RUN_TEST(parallel_go_typed_route_names_and_recursion_keep_exact_targets);
+    RUN_TEST(parallel_go_native_owners_work_without_compiler_preparation);
     RUN_TEST(parallel_go_cross_package_field_chain_resolves);
     RUN_TEST(parallel_cross_file_reread_preserves_unretained_edges);
     RUN_TEST(cross_file_cpp_lsp_after_crlf_string_splice_issue1546);

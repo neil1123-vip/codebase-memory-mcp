@@ -87,6 +87,11 @@ void cbm_pipeline_get_resource_violation(const cbm_pipeline_t *p,
  * CPU headroom; foreground pipelines retain the initial-index all-core policy. */
 void cbm_pipeline_set_background(cbm_pipeline_t *p, bool background);
 
+/* Independent of CPU headroom. Automatic discovery requires a Git root
+ * and prunes temporary directories, including during manifest rechecks. */
+void cbm_pipeline_set_automatic(cbm_pipeline_t *p);
+bool cbm_pipeline_is_automatic(const cbm_pipeline_t *p);
+
 /* Resolve the worker policy for this pipeline, including environment and
  * crash-recovery overrides. */
 int cbm_pipeline_worker_count(const cbm_pipeline_t *p);

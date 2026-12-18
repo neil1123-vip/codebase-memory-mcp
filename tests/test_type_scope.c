@@ -1120,20 +1120,23 @@ static uint64_t ts_decline_work(int n, const char **reason) {
     for (int i = 0; i < n; i++) {
         char *json = (char *)malloc(256);
         snprintf(json, 256,
-                 "{\"v\":10,\"lang\":%d,\"lsp\":[{\"qn\":\"p.f%d.New\",\"sn\":\"New\",\"lb\":"
-                 "\"Function\",\"lg\":%d,\"ty\":\"store.T%d=p.store.T%d\"}],\"reg\":[],\"py\":null}",
+                 "{\"v\":11,\"lang\":%d,\"lsp\":[{\"qn\":\"p.f%d.New\",\"sn\":\"New\",\"lb\":"
+                 "\"Function\",\"lg\":%d,\"ty\":\"store.T%d=p.store.T%d\","
+                 "\"gu\":null,\"gd\":null,\"gin\":null,\"giq\":null}],\"reg\":[],\"py\":null}",
                  (int)CBM_LANG_GO, i, (int)CBM_LANG_GO, i, i);
         rows[i].defs_json = json;
     }
     char before_row[256];
     snprintf(before_row, sizeof(before_row),
-             "{\"v\":10,\"lang\":%d,\"lsp\":[{\"qn\":\"p.store.T%d\",\"sn\":\"T%d\",\"lb\":\"Struct\","
-             "\"lg\":%d,\"al\":\"Impl\"}],\"reg\":[],\"py\":null}",
+             "{\"v\":11,\"lang\":%d,\"lsp\":[{\"qn\":\"p.store.T%d\",\"sn\":\"T%d\",\"lb\":\"Struct\","
+             "\"lg\":%d,\"al\":\"Impl\",\"gu\":null,\"gd\":null,\"gin\":null,\"giq\":null}],"
+             "\"reg\":[],\"py\":null}",
              (int)CBM_LANG_GO, n - 1, n - 1, (int)CBM_LANG_GO);
     char after_row[256];
     snprintf(after_row, sizeof(after_row),
-             "{\"v\":10,\"lang\":%d,\"lsp\":[{\"qn\":\"p.store.T%d\",\"sn\":\"T%d\",\"lb\":\"Struct\","
-             "\"lg\":%d,\"al\":null}],\"reg\":[],\"py\":null}",
+             "{\"v\":11,\"lang\":%d,\"lsp\":[{\"qn\":\"p.store.T%d\",\"sn\":\"T%d\",\"lb\":\"Struct\","
+             "\"lg\":%d,\"al\":null,\"gu\":null,\"gd\":null,\"gin\":null,\"giq\":null}],"
+             "\"reg\":[],\"py\":null}",
              (int)CBM_LANG_GO, n - 1, n - 1, (int)CBM_LANG_GO);
     const char *old_rows[] = {before_row};
     const char *new_rows[] = {after_row};
@@ -2019,9 +2022,8 @@ TEST(type_scope_go_package_values) {
 /* Finding 4: `package svc` and `package svc_test` in one directory declare
  * a value of one name (svc.go: real, a_test.go: fake); b_test.go uses the
  * fake one, use.go the real one. Their values share a directory QN, so
- * neither is typed, in either file order; and a function value called
- * through `conf.Hook()` keeps main's edge (the value is no call target of
- * the LSP). */
+ * neither is typed, in either file order. The call through the exported
+ * function value `conf.Hook()` keeps its call site with an unknown target. */
 static int go_test_package_case(bool tests_last) {
     const char *a_test = tests_last ? "svc/za_test.go" : "svc/a_test.go";
     const char *b_test = tests_last ? "svc/zb_test.go" : "svc/b_test.go";
@@ -2064,12 +2066,29 @@ static int go_test_package_case(bool tests_last) {
         int use_fake = ts_calls_to(s, project, "Use", "fake.Store.Get", NULL);
         int use_real = ts_calls_to(s, project, "Use", "real.Store.Get", NULL);
         int hook = ts_calls_to(s, project, "Run", "conf.Hook", NULL);
-        int hook_main = ts_calls_to(s, project, "Run", "conf.Hook", "\"strategy\":\"import_map\"");
+        int hook_impl = ts_calls_to(s, project, "Run", "conf.impl", NULL);
+        sqlite3_stmt *site = NULL;
+        int unresolved_hook = -1;
+        if (sqlite3_prepare_v2(cbm_store_get_db(s),
+                "SELECT count(*) FROM call_sites s JOIN nodes c"
+                " ON c.project=s.project AND c.qualified_name=s.caller_qn"
+                " JOIN nodes v ON v.project=s.project"
+                " WHERE s.project=?1 AND s.rel_path='app/app.go' AND c.name='Run'"
+                " AND s.leaf='Hook' AND s.is_reference=0 AND s.end_byte-s.start_byte=11"
+                " AND s.category IN ('dynamic_callable','unresolved') AND s.target_qn=''"
+                " AND v.file_path='conf/conf.go' AND v.label='Variable' AND v.name='Hook'",
+                -1, &site, NULL) == SQLITE_OK &&
+            sqlite3_bind_text(site, 1, project, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+            sqlite3_step(site) == SQLITE_ROW) {
+            unresolved_hook = sqlite3_column_int(site, 0);
+        }
+        sqlite3_finalize(site);
         printf("  go test package (%s, tests %s): helper real=%d fake=%d, Use real=%d fake=%d, "
-               "Run->conf.Hook=%d (import_map %d)\n",
+               "Run->conf.Hook=%d Run->conf.impl=%d unresolved Hook=%d\n",
                run ? "4 workers" : "1 worker", tests_last ? "last" : "first", helper_real,
-               helper_fake, use_real, use_fake, hook, hook_main);
-        bad += helper_real + helper_fake + use_fake + use_real != 0 || hook != 1 || hook_main != 1;
+               helper_fake, use_real, use_fake, hook, hook_impl, unresolved_hook);
+        bad += helper_real != 0 || helper_fake != 0 || use_fake != 0 || use_real != 0 ||
+               hook != 0 || hook_impl != 0 || unresolved_hook != 1;
         cbm_store_close(s);
     }
     th_rmtree(tmp);

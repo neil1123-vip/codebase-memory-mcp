@@ -294,17 +294,16 @@ typedef struct {
     const char *target;
 } EIFileEdgeExpect;
 
-static int ei_file_edges_match(const EILangFile *files, int nfiles, const EIFileEdgeExpect *want,
-                               int nwant, int expected_count, const char *target_label) {
-    EILangProj lp;
-    cbm_store_t *store = ei_index_files(&lp, files, nfiles);
-    int ok = store && cbm_store_count_edges_by_type(store, lp.project, "IMPORTS") == expected_count;
+static int ei_store_file_edges_match(cbm_store_t *store, const char *project,
+                                     const EIFileEdgeExpect *want, int nwant, int expected_count,
+                                     const char *target_label) {
+    int ok = store && cbm_store_count_edges_by_type(store, project, "IMPORTS") == expected_count;
     if (store && !ok) {
-        int got = cbm_store_count_edges_by_type(store, lp.project, "IMPORTS");
+        int got = cbm_store_count_edges_by_type(store, project, "IMPORTS");
         fprintf(stderr, "  [IMPORTS] FAIL count=%d expected==%d\n", got, expected_count);
     }
     for (int i = 0; store && i < nwant; i++) {
-        int64_t source_id = ei_node_id_for_file_label(store, lp.project, want[i].importer, "File");
+        int64_t source_id = ei_node_id_for_file_label(store, project, want[i].importer, "File");
         cbm_edge_t *edges = NULL;
         int edge_count = 0;
         int found = 0;
@@ -336,6 +335,14 @@ static int ei_file_edges_match(const EILangFile *files, int nfiles, const EIFile
             ok = 0;
         }
     }
+    return ok;
+}
+
+static int ei_file_edges_match(const EILangFile *files, int nfiles, const EIFileEdgeExpect *want,
+                               int nwant, int expected_count, const char *target_label) {
+    EILangProj lp;
+    cbm_store_t *store = ei_index_files(&lp, files, nfiles);
+    int ok = ei_store_file_edges_match(store, lp.project, want, nwant, expected_count, target_label);
     ei_cleanup(&lp, store);
     return ok;
 }
@@ -533,6 +540,71 @@ TEST(ei_typescript_named_relative_import) {
         {"main.ts", "import { helper } from './util';\n\n"
                     "export function run(y: number): number { return helper(y); }\n"}};
     ASSERT_TRUE(ei_edge_present(f, 2, "IMPORTS", 1));
+    PASS();
+}
+
+static bool ei_index_node_projection(const char *repo, const char *dbpath) {
+    cbm_pipeline_t *p = cbm_pipeline_new(repo, dbpath, CBM_MODE_FULL);
+    bool ok = p && cbm_pipeline_set_project_name(p, "ei-node-projection") &&
+              cbm_pipeline_run(p) == 0;
+    cbm_pipeline_free(p);
+    return ok;
+}
+
+TEST(ei_node_builtin_import_projection) {
+    static const char initial[] =
+        "{ const path = require('node:path'); path.join('a', 'b'); }\n"
+        "{ const path = require('./node/path.cjs'); path.join('a', 'b'); }\n";
+    static const char edited[] =
+        "{ const path = require('./node/path.cjs'); path.join('a', 'b'); }\n"
+        "{ const path = require('node:path'); path.join('edited', 'b'); }\n";
+    static const EILangFile files[] = {
+        {"node/path.cjs", "exports.join = (a, b) => a + b;\n"},
+        {"builtin.cjs", "const path = require('node:path'); path.join('a', 'b');\n"},
+        {"decoy.js", "export function os() {}\n"},
+        {"builtin.mjs", "import os from 'node:os'; os.platform();\n"},
+        {"collision.cjs", initial},
+    };
+    static const EIFileEdgeExpect want[] = {{"collision.cjs", "node/path.cjs"}};
+    const char *tmp = th_mktempdir("cbm-ei-node");
+    ASSERT_NOT_NULL(tmp);
+    char repo[512], incremental_db[512], full_db[512];
+    snprintf(repo, sizeof(repo), "%s/repo", tmp);
+    snprintf(incremental_db, sizeof(incremental_db), "%s/incremental.db", tmp);
+    snprintf(full_db, sizeof(full_db), "%s/full.db", tmp);
+    bool wrote = true;
+    for (size_t i = 0; wrote && i < sizeof(files) / sizeof(files[0]); i++) {
+        wrote = th_write_file(TH_PATH(repo, files[i].name), files[i].content) == 0;
+    }
+    const char *project = "ei-node-projection";
+    cbm_store_t *store = wrote && ei_index_node_projection(repo, incremental_db)
+                             ? cbm_store_open_path_query(incremental_db)
+                             : NULL;
+    bool initial_ok = ei_store_file_edges_match(store, project, want, 1, 1, NULL);
+    cbm_store_close(store);
+
+    bool edit_ok = wrote && th_write_file(TH_PATH(repo, "collision.cjs"), edited) == 0;
+    bool update_ok = edit_ok && ei_index_node_projection(repo, incremental_db);
+#if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
+    cbm_incremental_route_t route = cbm_pipeline_incremental_test_last_route();
+#endif
+    store = update_ok ? cbm_store_open_path_query(incremental_db) : NULL;
+    bool updated_ok = ei_store_file_edges_match(store, project, want, 1, 1, NULL);
+    cbm_store_close(store);
+
+    store = edit_ok && ei_index_node_projection(repo, full_db) ? cbm_store_open_path_query(full_db)
+                                                              : NULL;
+    bool full_ok = ei_store_file_edges_match(store, project, want, 1, 1, NULL);
+    cbm_store_close(store);
+    th_rmtree(tmp);
+    ASSERT_TRUE(initial_ok);
+    ASSERT_TRUE(edit_ok);
+    ASSERT_TRUE(update_ok);
+#if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
+    ASSERT_EQ(route, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+#endif
+    ASSERT_TRUE(updated_ok);
+    ASSERT_TRUE(full_ok);
     PASS();
 }
 
@@ -3683,6 +3755,7 @@ SUITE(edge_imports) {
 
     /* ── GREEN GUARDS — TypeScript (must stay passing) ── */
     RUN_TEST(ei_typescript_named_relative_import);
+    RUN_TEST(ei_node_builtin_import_projection);
     RUN_TEST(ei_typescript_dotted_relative_import_targets_source_module_issue1682);
     RUN_TEST(ei_typescript_dotted_alias_import_targets_source_module);
     RUN_TEST(ei_typescript_alias_import_non_js_file_targets_its_module);

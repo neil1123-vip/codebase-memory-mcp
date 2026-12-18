@@ -190,6 +190,48 @@ TEST(include_path_inventory_digest_follows_indexed_names) {
     PASS();
 }
 
+typedef struct {
+    int polls;
+    int stop_at;
+} ip_inventory_stop_t;
+
+static bool ip_inventory_stop(void *context) {
+    ip_inventory_stop_t *stop = context;
+    return ++stop->polls == stop->stop_at;
+}
+
+TEST(include_path_inventory_digest_cancels_without_output) {
+    cbm_file_info_t files[] = {
+        {.rel_path = "z/schema.proto"}, {.rel_path = "api/consumer.proto"},
+        {.rel_path = "go/main.go"},     {.rel_path = "a/Rules.mk"},
+        {.rel_path = "b/schema.proto"}, {.rel_path = "c/Makefile"},
+        {.rel_path = "b/schema.proto"},
+    };
+    enum { INPUTS = sizeof(files) / sizeof(files[0]), HASHED = INPUTS - 1 };
+    char live[CBM_SHA256_HEX_LEN + 1], frozen[CBM_SHA256_HEX_LEN + 1];
+    ip_inventory_stop_t complete = {0};
+    ASSERT_EQ(cbm_include_path_inventory_digest(files, INPUTS, live), 0);
+    ASSERT_STR_EQ(live, "826b672d62aef6c1c8249c284648a019329e81e829cd9de5d52607213a269457");
+    ASSERT_EQ(cbm_include_path_inventory_digest_checked(files, INPUTS, frozen, ip_inventory_stop,
+                                                        &complete),
+              0);
+    ASSERT_STR_EQ(frozen, live);
+
+    /* Selection, sorting, hashing and the final checkpoint before publication. */
+    const int stops[] = {1, INPUTS + 1, complete.polls - HASHED, complete.polls};
+    ASSERT_GT(stops[2], stops[1]);
+    for (size_t i = 0; i < sizeof(stops) / sizeof(stops[0]); i++) {
+        ip_inventory_stop_t stop = {.stop_at = stops[i]};
+        strcpy(frozen, "untouched");
+        ASSERT_NEQ(cbm_include_path_inventory_digest_checked(files, INPUTS, frozen,
+                                                             ip_inventory_stop, &stop),
+                   0);
+        ASSERT_EQ(stop.polls, stop.stop_at);
+        ASSERT_STR_EQ(frozen, "untouched");
+    }
+    PASS();
+}
+
 /* Counted work of building the tail index: n files at 1x, 4x, 16x (a
  * question makes no work the universe keeps). */
 static bool ip_work(int n, uint64_t *steps) {
@@ -3856,6 +3898,7 @@ SUITE(include_path) {
     RUN_TEST(include_path_make_root_decides_below_is_guess);
     RUN_TEST(include_path_universe_is_the_indexed_files);
     RUN_TEST(include_path_inventory_digest_follows_indexed_names);
+    RUN_TEST(include_path_inventory_digest_cancels_without_output);
     RUN_TEST(include_path_universe_grows_linearly);
     RUN_TEST(include_path_edges_name_only_indexed_files);
     RUN_TEST(include_path_cfml_long_paths_preserve_tail_counts);

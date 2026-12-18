@@ -158,6 +158,11 @@ static inline bool cbm_pipeline_reference_candidate_fallback_allowed(
     if (!usage) {
         return false;
     }
+    if (lang == CBM_LANG_JAVASCRIPT || lang == CBM_LANG_TYPESCRIPT || lang == CBM_LANG_TSX) {
+        const char *fence = usage->enclosing_func_qn ? strrchr(usage->enclosing_func_qn, '#') : NULL;
+        if (fence && strncmp(fence, "#local:", sizeof("#local:") - 1) == 0)
+            return false;
+    }
     bool reference_candidate =
         usage->kind == CBM_USAGE_CALL_REFERENCE ||
         (lang == CBM_LANG_KOTLIN && usage->kind == CBM_USAGE_VALUE && usage->may_be_call_reference);
@@ -389,10 +394,18 @@ static inline const char *cbm_pipeline_service_name(const CBMCall *call,
 static inline bool cbm_pipeline_invocation_reason_join_strategy(const char *strategy) {
     return strategy &&
            (strcmp(strategy, "lsp_func_ptr") == 0 || strcmp(strategy, "lsp_callable_alias") == 0 ||
+            strcmp(strategy, "lsp_rust_self") == 0 ||
+            strcmp(strategy, "lsp_compiler_static") == 0 ||
+            strcmp(strategy, "lsp_compiler_external") == 0 ||
             strcmp(strategy, "lsp_dll_resolve") == 0 ||
             strcmp(strategy, "lsp_method_ref_ctor") == 0 ||
             strcmp(strategy, "lsp_method_ref_ctor_synth") == 0 ||
             strcmp(strategy, "lsp_dict_dispatch") == 0 ||
+            strcmp(strategy, "lsp_ts_local") == 0 ||
+            strcmp(strategy, "lsp_ts_local_const") == 0 ||
+            strcmp(strategy, "lsp_go_same_file") == 0 ||
+            strcmp(strategy, "lsp_go_test_variant") == 0 ||
+            strcmp(strategy, "lsp_go_build_variant") == 0 ||
             strcmp(strategy, "lsp_import_alias") == 0 ||
             strcmp(strategy, "lsp_constructor_init") == 0 ||
             strcmp(strategy, "php_method_dynamic") == 0);
@@ -402,6 +415,12 @@ static inline bool cbm_pipeline_invocation_leaf_matches(const CBMResolvedCall *r
                                                         const CBMCall *call, int site_rank) {
     if (!resolved || !resolved->callee_qn || !call || !call->callee_name) {
         return false;
+    }
+    if (resolved->strategy && (strcmp(resolved->strategy, "lsp_go_same_file") == 0 ||
+                               strcmp(resolved->strategy, "lsp_go_test_variant") == 0 ||
+                               strcmp(resolved->strategy, "lsp_go_build_variant") == 0)) {
+        return site_rank == 2 && resolved->reason &&
+               strcmp(resolved->reason, call->callee_name) == 0;
     }
     const char *resolved_leaf = cbm_lsp_bare_segment(resolved->callee_qn);
     const char *call_leaf = cbm_lsp_bare_segment(call->callee_name);
@@ -491,6 +510,18 @@ static inline bool cbm_pipeline_php_receiver_type_unindexed(const CBMResolvedCal
 static inline bool cbm_pipeline_invocation_row(const CBMResolvedCall *rc) {
     return rc->kind == CBM_RESOLVED_INVOCATION && rc->caller_qn && rc->callee_qn &&
            !(rc->confidence < CBM_LSP_CONFIDENCE_FLOOR);
+}
+
+/* An exact physical self target can be persisted without making a CALLS edge. */
+static inline bool cbm_pipeline_lsp_is_js_self(const CBMResolvedCall *row, const CBMCall *call) {
+    return row && call->requires_lsp_resolution && !call->is_method &&
+           call->enclosing_func_qn && call->callee_name && cbm_pipeline_invocation_row(row) &&
+           row->strategy && strcmp(row->strategy, "lsp_ts_local_const") == 0 &&
+           call->source_origin == CBM_SOURCE_ORIGIN_RAW && row->source_origin == CBM_SOURCE_ORIGIN_RAW &&
+           cbm_pipeline_invocation_site_rank(row, call) == 2 &&
+           row->reason && strcmp(row->reason, call->callee_name) == 0 &&
+           strcmp(row->caller_qn, call->enclosing_func_qn) == 0 &&
+           strcmp(row->caller_qn, row->callee_qn) == 0 && strstr(row->callee_qn, ".@js:");
 }
 
 /* The tail phase's caller test (JVM callers only): the row's caller and the
@@ -713,10 +744,9 @@ static inline bool cbm_pipeline_java_external_target(CBMLanguage lang, const CBM
  * then fell back to the textual registry, which bound the call to whatever
  * project method shares the leaf name (EvidenceTier::join, unique_name).
  *
- * The evidence is the strategy plus the QN's namespace. The listed strategies
- * emit the QN of a function the LSP registry actually holds; project defs are
- * registered under their project-prefixed QNs, so a registered QN outside the
- * project prefix is an embedded seed by construction. A project-prefixed QN
+ * The evidence is the strategy plus the QN's namespace. The LSP can identify
+ * an external Cargo dependency by receiver type even without a seeded method.
+ * Other listed strategies identify a registered function. A project-prefixed QN
  * that merely failed the gbuf lookup is NOT external and keeps the #1085
  * registry fallback, as does every unresolved/unknown-receiver row (those
  * never reach the callers: they sit below CBM_LSP_CONFIDENCE_FLOOR).
@@ -728,23 +758,17 @@ static inline bool cbm_pipeline_rust_external_target(CBMLanguage lang, const cha
         !project_name[0]) {
         return false;
     }
-    static const char *const registered_target_strategies[] = {
+    static const char *const target_strategies[] = {
         "lsp_method_dispatch", "lsp_trait_dispatch", "lsp_deref_dispatch", "lsp_bound_dispatch",
-        "lsp_direct",          "lsp_ufcs",           "lsp_constructor",
+        "lsp_direct",          "lsp_ufcs",           "lsp_constructor",    "rust_external_receiver",
     };
-    bool registered_target = false;
-    for (size_t i = 0;
-         i < sizeof(registered_target_strategies) / sizeof(registered_target_strategies[0]); i++) {
-        if (strcmp(strategy, registered_target_strategies[i]) == 0) {
-            registered_target = true;
-            break;
+    for (size_t i = 0; i < sizeof(target_strategies) / sizeof(target_strategies[0]); i++) {
+        if (strcmp(strategy, target_strategies[i]) == 0) {
+            size_t proj_len = strlen(project_name);
+            return !(strncmp(callee_qn, project_name, proj_len) == 0 && callee_qn[proj_len] == '.');
         }
     }
-    if (!registered_target) {
-        return false;
-    }
-    size_t proj_len = strlen(project_name);
-    return !(strncmp(callee_qn, project_name, proj_len) == 0 && callee_qn[proj_len] == '.');
+    return false;
 }
 
 /* Resolvers may report one graph target both project-relative and already

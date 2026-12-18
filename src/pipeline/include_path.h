@@ -252,4 +252,11 @@ bool cbm_include_path_accepts(const cbm_pipeline_ctx_t *ctx, const char *rel, CB
 int cbm_include_path_inventory_digest(const cbm_file_info_t *files, int count,
                                       char out[CBM_SHA256_HEX_LEN + 1]);
 
+/* A checkpoint can stop inventory selection, sorting, or hashing. */
+typedef bool (*cbm_include_inventory_cancel_fn)(void *context);
+int cbm_include_path_inventory_digest_checked(const cbm_file_info_t *files, int count,
+                                              char out[CBM_SHA256_HEX_LEN + 1],
+                                              cbm_include_inventory_cancel_fn cancelled,
+                                              void *context);
+
 #endif /* CBM_INCLUDE_PATH_H */

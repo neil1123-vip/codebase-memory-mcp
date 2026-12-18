@@ -3,6 +3,7 @@
 #include "test_framework.h"
 #include "repro_harness.h"
 
+#include "sqlite3.h"
 #include <store/store.h>
 
 #include <string.h>
@@ -457,6 +458,331 @@ TEST(call_reference_go_ambiguous_promoted_method_stays_usage) {
     PASS();
 }
 
+TEST(go_qualified_type_package_is_not_a_value_usage) {
+    RFile files[52] = {
+        {"main.go", "package refs\nimport clock \"time\"\n"
+                    "type Local struct{}\n"
+                    "func read(value clock.Time, local Local) {}\n"},
+        {"decoy/decoy.go", "package decoy\ntype Decoy struct{}\nfunc (Decoy) clock() {}\n"},
+    };
+    char names[50][32];
+    for (int i = 2; i < 52; i++) {
+        snprintf(names[i - 2], sizeof(names[i - 2]), "pad%d.py", i);
+        files[i] = (RFile){names[i - 2], "pass\n"};
+    }
+    for (int count = 2; count <= 52; count += 50) {
+        RProj project;
+        cbm_store_t *store = rh_index_files(&project, files, count);
+        ASSERT_NOT_NULL(store);
+        int decoy = crc_edge_count(store, project.project, "USAGE", "read", "Method", "clock");
+        int local = crc_edge_count(store, project.project, "USAGE", "read", "Struct", "Local");
+        rh_cleanup(&project, store);
+        ASSERT_EQ(decoy, 0);
+        ASSERT_EQ(local, 1);
+    }
+    PASS();
+}
+
+TEST(go_external_import_qualifier_does_not_bind_same_named_value) {
+    RFile files[52] = {
+        {"main.go", "package refs\nimport \"example.com/ext/registry\"\n"
+                    "type Local struct{}\nfunc (Local) Lookup() {}\n"
+                    "func read() { registry.OpenKey() }\n"
+                    "func shadow(registry Local) { registry.Lookup() }\n"},
+        {"decoy/decoy.go", "package decoy\ntype registry struct{}\n"},
+    };
+    char names[50][32];
+    for (int i = 2; i < 52; i++) {
+        snprintf(names[i - 2], sizeof(names[i - 2]), "pad%d.py", i);
+        files[i] = (RFile){names[i - 2], "pass\n"};
+    }
+    for (int count = 2; count <= 52; count += 50) {
+        RProj project;
+        cbm_store_t *store = rh_index_files(&project, files, count);
+        ASSERT_NOT_NULL(store);
+        int decoy = crc_edge_count(store, project.project, "USAGE", "read", "Struct", "registry");
+        int local = crc_edge_count(store, project.project, "CALLS", "shadow", "Method", "Lookup");
+        rh_cleanup(&project, store);
+        ASSERT_EQ(decoy, 0);
+        ASSERT_EQ(local, 1);
+    }
+    PASS();
+}
+
+TEST(call_reference_go_platform_owner_stays_in_source_file) {
+    RFile files[52] = {
+        {"boot_linux.go", "package refs\nfunc linuxHandler() {}\n"
+                          "func boot() { func(func()) {}(linuxHandler) }\n"},
+        {"boot_windows.go", "package refs\nfunc windowsHandler() {}\n"
+                            "func boot() { func(func()) {}(windowsHandler) }\n"},
+    };
+    char names[50][32];
+    for (int i = 2; i < 52; i++) {
+        snprintf(names[i - 2], sizeof(names[i - 2]), "pad%d.py", i);
+        files[i] = (RFile){names[i - 2], "pass\n"};
+    }
+    for (int count = 2; count <= 52; count += 50) {
+        RProj project;
+        cbm_store_t *store = rh_index_files(&project, files, count);
+        ASSERT_NOT_NULL(store);
+        sqlite3_stmt *stmt = NULL;
+        int rc = sqlite3_prepare_v2(cbm_store_get_db(store),
+            "SELECT count(*),sum(s.file_path=t.file_path),"
+            "sum(s.label='Function' AND s.name='boot'"
+            " AND json_extract(s.properties,'$.go_physical_decl')=1),"
+            "count(DISTINCT t.name) FROM edges e"
+            " JOIN nodes s ON s.id=e.source_id JOIN nodes t ON t.id=e.target_id"
+            " WHERE e.type='CALL_REFERENCE' AND t.name IN ('linuxHandler','windowsHandler')",
+            -1, &stmt, NULL);
+        bool ok = rc == SQLITE_OK && sqlite3_step(stmt) == SQLITE_ROW &&
+                  sqlite3_column_int(stmt, 0) == 2 && sqlite3_column_int(stmt, 1) == 2 &&
+                  sqlite3_column_int(stmt, 2) == 2 && sqlite3_column_int(stmt, 3) == 2;
+        sqlite3_finalize(stmt);
+        rh_cleanup(&project, store);
+        ASSERT_TRUE(ok);
+    }
+    PASS();
+}
+
+TEST(go_platform_call_owner_stays_in_source_file) {
+    RFile files[53] = {
+        {"boot_linux.go", "package refs\nfunc linuxInit() {}\n"
+                          "func boot() { linuxInit(); boot() }\n"},
+        {"boot_windows.go", "package refs\nfunc windowsInit() {}\n"
+                            "func boot() { windowsInit(); boot() }\n"},
+        {"empty.go", ""},
+    };
+    char names[50][32];
+    for (int i = 3; i < 53; i++) {
+        snprintf(names[i - 3], sizeof(names[i - 3]), "pad%d.py", i);
+        files[i] = (RFile){names[i - 3], "pass\n"};
+    }
+    for (int count = 3; count <= 53; count += 50) {
+        RProj project;
+        cbm_store_t *store = rh_index_files(&project, files, count);
+        ASSERT_NOT_NULL(store);
+        sqlite3_stmt *stmt = NULL;
+        int rc = sqlite3_prepare_v2(cbm_store_get_db(store),
+            "SELECT count(*),sum(s.file_path=c.rel_path AND s.file_path=t.file_path),"
+            " sum(s.label='Function' AND s.name='boot'"
+            " AND json_extract(s.properties,'$.go_physical_decl')=1),"
+            "count(DISTINCT t.name) FROM call_sites c"
+            " JOIN nodes s ON s.project=c.project AND s.qualified_name=c.caller_qn"
+            " JOIN nodes t ON t.project=c.project AND t.qualified_name=c.target_qn"
+            " JOIN edges e ON s.id=e.source_id AND t.id=e.target_id AND e.type='CALLS'"
+            " WHERE c.category='internal_resolved' AND t.name IN ('linuxInit','windowsInit')",
+            -1, &stmt, NULL);
+        bool ok = rc == SQLITE_OK && sqlite3_step(stmt) == SQLITE_ROW &&
+                  sqlite3_column_int(stmt, 0) == 2 && sqlite3_column_int(stmt, 1) == 2 &&
+                  sqlite3_column_int(stmt, 2) == 2 && sqlite3_column_int(stmt, 3) == 2;
+        sqlite3_finalize(stmt);
+        stmt = NULL;
+        rc = sqlite3_prepare_v2(cbm_store_get_db(store),
+            "SELECT count(*) FROM edges e JOIN nodes t ON t.id=e.target_id"
+            " WHERE e.type='CALLS' AND t.name='boot'", -1, &stmt, NULL);
+        ok = ok && rc == SQLITE_OK && sqlite3_step(stmt) == SQLITE_ROW &&
+             sqlite3_column_int(stmt, 0) == 0;
+        sqlite3_finalize(stmt);
+        rh_cleanup(&project, store);
+        ASSERT_TRUE(ok);
+    }
+    PASS();
+}
+
+TEST(go_ambiguous_platform_call_target_is_unresolved) {
+    RFile files[56] = {
+        {"platform_linux.go", "package refs\nfunc platform() {}\n"
+                              "func linuxBoot() { platform() }\n"
+                              "func shadow(platform func()) { platform() }\n"},
+        {"platform_windows.go", "package refs\nfunc platform() {}\n"
+                                "func windowsBoot() { platform() }\n"},
+        {"main.go", "package refs\nfunc stable() {}\nfunc boot() { platform(); stable() }\n"},
+        {"platform_linux_test.go", "package refs\nfunc linuxTest() { platform() }\n"},
+        {"platform_windows_test.go", "//go:build extra\n\n"
+                                     "package refs\nfunc windowsTest() { platform() }\n"},
+        {"unpaired_linux_test.go", "package refs\nfunc unpaired() { platform() }\n"},
+    };
+    char names[50][32];
+    for (int i = 6; i < 56; i++) {
+        snprintf(names[i - 6], sizeof(names[i - 6]), "pad%d.py", i);
+        files[i] = (RFile){names[i - 6], "pass\n"};
+    }
+    for (int count = 6; count <= 56; count += 50) {
+        RProj project;
+        cbm_store_t *store = rh_index_files(&project, files, count);
+        ASSERT_NOT_NULL(store);
+        int wrong = crc_edge_count(store, project.project, "CALLS", "boot", "Function", "platform");
+        int stable = crc_edge_count(store, project.project, "CALLS", "boot", "Function", "stable");
+        sqlite3_stmt *stmt = NULL;
+        int rc = sqlite3_prepare_v2(cbm_store_get_db(store),
+            "SELECT count(*),sum(category='unresolved' AND target_qn=''"
+            " AND reason='ambiguous_declaration') FROM call_sites"
+            " WHERE rel_path='main.go' AND leaf='platform' AND is_reference=0",
+            -1, &stmt, NULL);
+        bool ok = rc == SQLITE_OK && sqlite3_step(stmt) == SQLITE_ROW &&
+                  sqlite3_column_int(stmt, 0) == 1 && sqlite3_column_int(stmt, 1) == 1;
+        sqlite3_finalize(stmt);
+        rc = sqlite3_prepare_v2(cbm_store_get_db(store),
+            "SELECT count(*),sum(s.file_path=t.file_path) FROM edges e"
+            " JOIN nodes s ON s.id=e.source_id JOIN nodes t ON t.id=e.target_id"
+            " WHERE e.type='CALLS' AND t.name='platform'"
+            " AND s.name IN ('linuxBoot','windowsBoot','shadow')"
+            " AND json_extract(t.properties,'$.go_physical_decl')=1", -1, &stmt, NULL);
+        ok = ok && rc == SQLITE_OK && sqlite3_step(stmt) == SQLITE_ROW &&
+             sqlite3_column_int(stmt, 0) == 2 && sqlite3_column_int(stmt, 1) == 2;
+        sqlite3_finalize(stmt);
+        rc = sqlite3_prepare_v2(cbm_store_get_db(store),
+            "SELECT count(*),sum(s.name='linuxTest' AND t.file_path='platform_linux.go')"
+            " FROM edges e JOIN nodes s ON s.id=e.source_id JOIN nodes t ON t.id=e.target_id"
+            " WHERE e.type='CALLS' AND t.name='platform'"
+            " AND s.name IN ('linuxTest','windowsTest','unpaired')"
+            " AND json_extract(t.properties,'$.go_physical_decl')=1", -1, &stmt, NULL);
+        ok = ok && rc == SQLITE_OK && sqlite3_step(stmt) == SQLITE_ROW &&
+             sqlite3_column_int(stmt, 0) == 1 && sqlite3_column_int(stmt, 1) == 1;
+        sqlite3_finalize(stmt);
+        rc = sqlite3_prepare_v2(cbm_store_get_db(store),
+            "SELECT count(*),sum(json_extract(j.value,'$.reason')='ambiguous_declaration'"
+            " AND json_extract(j.value,'$.candidate') LIKE '%.platform')"
+            " FROM index_coverage c,json_each(c.detail) j"
+            " WHERE c.rel_path='main.go' AND c.kind='unresolved_calls'",
+            -1, &stmt, NULL);
+        ok = ok && rc == SQLITE_OK && sqlite3_step(stmt) == SQLITE_ROW &&
+             sqlite3_column_int(stmt, 0) == 1 && sqlite3_column_int(stmt, 1) == 1;
+        sqlite3_finalize(stmt);
+        rc = sqlite3_prepare_v2(cbm_store_get_db(store),
+            "SELECT count(*) FROM index_unresolved_candidates WHERE rel_path='main.go'"
+            " AND candidate LIKE '%.platform'", -1, &stmt, NULL);
+        ok = ok && rc == SQLITE_OK && sqlite3_step(stmt) == SQLITE_ROW &&
+             sqlite3_column_int(stmt, 0) == 1;
+        sqlite3_finalize(stmt);
+        rh_cleanup(&project, store);
+        ASSERT_EQ(wrong, 0);
+        ASSERT_EQ(stable, 1);
+        ASSERT_TRUE(ok);
+    }
+    PASS();
+}
+
+TEST(go_direct_call_binds_shared_build_variant) {
+    RFile files[57] = {
+        {"transport_unix.go", "//go:build linux || darwin\n\npackage refs\n"
+                              "func connect(path string) {}\n"},
+        {"transport_other.go", "//go:build !linux && !darwin\n\npackage refs\n"
+                               "func connect(path string) {}\n"},
+        {"runner_test.go", "//go:build linux || darwin\n\npackage refs\n"
+                          "func fromTest() { connect(\"/apps/fixture\") }\n"},
+        {"runner.go", "//go:build linux || darwin\n\npackage refs\n"
+                     "func fromProd() { connect(\"/apps/fixture\") }\n"},
+        {"runner_other.go", "package refs\nfunc fromAny() { connect(\"\"); check() }\n"},
+        {"probe_linux.gen.go", "package refs\nfunc check() {}\n"},
+        {"probe_windows.go", "package refs\nfunc check() {}\n"},
+    };
+    char names[50][32];
+    for (int i = 7; i < 57; i++) {
+        snprintf(names[i - 7], sizeof(names[i - 7]), "pad%d.py", i);
+        files[i] = (RFile){names[i - 7], "pass\n"};
+    }
+    for (int count = 7; count <= 57; count += 50) {
+        RProj project;
+        cbm_store_t *store = rh_index_files(&project, files, count);
+        ASSERT_NOT_NULL(store);
+        sqlite3_stmt *stmt = NULL;
+        int rc = sqlite3_prepare_v2(cbm_store_get_db(store),
+            "SELECT count(*),sum((s.name='fromProd' OR s.name='fromTest')"
+            " AND t.file_path='transport_unix.go'"
+            " AND json_extract(t.properties,'$.go_physical_decl')=1),"
+            " (SELECT count(*) FROM edges WHERE type='HTTP_CALLS')"
+            " FROM edges e JOIN nodes s ON s.id=e.source_id JOIN nodes t ON t.id=e.target_id"
+            " WHERE e.type='CALLS' AND t.name='connect'", -1, &stmt, NULL);
+        bool ok = rc == SQLITE_OK && sqlite3_step(stmt) == SQLITE_ROW &&
+                  sqlite3_column_int(stmt, 0) == 2 && sqlite3_column_int(stmt, 1) == 2 &&
+                  sqlite3_column_int(stmt, 2) == 0;
+        sqlite3_finalize(stmt);
+        rc = sqlite3_prepare_v2(cbm_store_get_db(store),
+            "SELECT count(*) FROM call_sites WHERE rel_path='runner_other.go' AND leaf IN ('connect','check')"
+            " AND NOT is_reference AND category='unresolved' AND reason='ambiguous_declaration'",
+            -1, &stmt, NULL);
+        ok = ok && rc == SQLITE_OK && sqlite3_step(stmt) == SQLITE_ROW &&
+             sqlite3_column_int(stmt, 0) == 2;
+        sqlite3_finalize(stmt);
+        rh_cleanup(&project, store);
+        ASSERT_TRUE(ok);
+    }
+    PASS();
+}
+
+TEST(go_platform_write_owner_stays_in_source_file) {
+    RFile files[52] = {
+        {"boot_linux.go", "package refs\nvar linuxCounter int\n"
+                          "func boot() { linuxCounter = 1 }\n"},
+        {"boot_windows.go", "package refs\nvar windowsCounter int\n"
+                            "func boot() { windowsCounter = 1 }\n"},
+    };
+    char names[50][32];
+    for (int i = 2; i < 52; i++) {
+        snprintf(names[i - 2], sizeof(names[i - 2]), "pad%d.py", i);
+        files[i] = (RFile){names[i - 2], "pass\n"};
+    }
+    bool correct = true;
+    for (int count = 2; count <= 52; count += 50) {
+        RProj project;
+        cbm_store_t *store = rh_index_files(&project, files, count);
+        ASSERT_NOT_NULL(store);
+        sqlite3_stmt *stmt = NULL;
+        int rc = sqlite3_prepare_v2(cbm_store_get_db(store),
+            "SELECT count(*), count(DISTINCT t.name), sum(s.file_path=t.file_path),"
+            " sum(s.label='Function' AND s.name='boot'"
+            " AND json_extract(s.properties,'$.go_physical_decl')=1) FROM edges e"
+            " JOIN nodes s ON s.id=e.source_id JOIN nodes t ON t.id=e.target_id"
+            " WHERE e.type='WRITES' AND t.name IN ('linuxCounter','windowsCounter')",
+            -1, &stmt, NULL);
+        bool ok = rc == SQLITE_OK && sqlite3_step(stmt) == SQLITE_ROW &&
+                  sqlite3_column_int(stmt, 0) == 2 && sqlite3_column_int(stmt, 1) == 2 &&
+                  sqlite3_column_int(stmt, 2) == 2 && sqlite3_column_int(stmt, 3) == 2;
+        sqlite3_finalize(stmt);
+        rh_cleanup(&project, store);
+        correct = correct && ok;
+    }
+    ASSERT_TRUE(correct);
+    PASS();
+}
+
+TEST(call_go_config_platform_owner_stays_in_source_file) {
+    RFile files[53] = {
+        {"boot_linux.go", "package refs\nfunc boot() { Getenv(\"LINUX_KEY\") }\n"},
+        {"boot_windows.go", "package refs\nfunc boot() { Getenv(\"WINDOWS_KEY\") }\n"},
+        {"env.go", "package refs\nfunc Getenv(key string) string { return key }\n"},
+    };
+    char names[50][32];
+    for (int i = 3; i < 53; i++) {
+        snprintf(names[i - 3], sizeof(names[i - 3]), "pad%d.py", i);
+        files[i] = (RFile){names[i - 3], "pass\n"};
+    }
+    for (int count = 3; count <= 53; count += 50) {
+        RProj project;
+        cbm_store_t *store = rh_index_files(&project, files, count);
+        ASSERT_NOT_NULL(store);
+        sqlite3_stmt *stmt = NULL;
+        int rc = sqlite3_prepare_v2(cbm_store_get_db(store),
+            "SELECT count(*),count(DISTINCT s.file_path),"
+            "sum(s.label='Function' AND s.name='boot'"
+            " AND json_extract(s.properties,'$.go_physical_decl')=1),"
+            "sum(e.type='CONFIGURES' AND"
+            " ((s.file_path='boot_linux.go' AND json_extract(e.properties,'$.key')='LINUX_KEY')"
+            " OR (s.file_path='boot_windows.go' AND json_extract(e.properties,'$.key')='WINDOWS_KEY')))"
+            " FROM edges e JOIN nodes s ON s.id=e.source_id JOIN nodes t ON t.id=e.target_id"
+            " WHERE e.type IN ('CONFIGURES','CALLS') AND t.name='Getenv' AND t.file_path='env.go'",
+            -1, &stmt, NULL);
+        bool ok = rc == SQLITE_OK && sqlite3_step(stmt) == SQLITE_ROW &&
+                  sqlite3_column_int(stmt, 0) == 4 && sqlite3_column_int(stmt, 1) == 2 &&
+                  sqlite3_column_int(stmt, 2) == 4 && sqlite3_column_int(stmt, 3) == 2;
+        sqlite3_finalize(stmt);
+        rh_cleanup(&project, store);
+        ASSERT_TRUE(ok);
+    }
+    PASS();
+}
+
 TEST(call_java_record_accessor_binds_the_record) {
     /* A record's accessors are implicit, so `record Point(double x, ...)`
      * declares no `x()` in its source. Extraction emits them, and `other.x()`
@@ -662,6 +988,14 @@ SUITE(call_reference_contract) {
     RUN_TEST(call_reference_python_later_decorated_method_rebinding_stays_usage);
     RUN_TEST(call_reference_go_bound_method_argument_is_exact);
     RUN_TEST(call_reference_go_ambiguous_promoted_method_stays_usage);
+    RUN_TEST(go_qualified_type_package_is_not_a_value_usage);
+    RUN_TEST(go_external_import_qualifier_does_not_bind_same_named_value);
+    RUN_TEST(call_reference_go_platform_owner_stays_in_source_file);
+    RUN_TEST(go_platform_call_owner_stays_in_source_file);
+    RUN_TEST(go_ambiguous_platform_call_target_is_unresolved);
+    RUN_TEST(go_direct_call_binds_shared_build_variant);
+    RUN_TEST(go_platform_write_owner_stays_in_source_file);
+    RUN_TEST(call_go_config_platform_owner_stays_in_source_file);
     RUN_TEST(call_java_record_accessor_binds_the_record);
     RUN_TEST(call_java_record_varargs_accessor_has_array_return);
     RUN_TEST(call_java_record_commented_accessor_has_only_explicit_span);

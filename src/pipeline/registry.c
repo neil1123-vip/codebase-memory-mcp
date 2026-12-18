@@ -1668,7 +1668,7 @@ cbm_field_call_policy_t cbm_call_onto_field_policy(CBMLanguage caller_lang, cons
                                                    const char *target_file_path,
                                                    const char *caller_qn, const char *target_qn) {
     /* The short-name registry holds Field nodes, so a call spelled like some
-     * struct member can resolve onto that Field. Three shapes are decided here:
+     * struct member can resolve onto that Field. The cases include:
      *   - a caller in another language: nothing but the spelling connects a
      *     Bash `command` or a Python `sorted()` to a C struct member. The
      *     unique_name exemption of the CALLS guard (#1572) is about functions;
@@ -1689,6 +1689,13 @@ cbm_field_call_policy_t cbm_call_onto_field_policy(CBMLanguage caller_lang, cons
     }
     if (cbm_suppress_cross_language_ref(caller_lang, target_file_path)) {
         return CBM_FIELD_CALL_DROP;
+    }
+    /* Rust's x.f(...) is always method syntax. Calling a function-valued
+     * field requires (x.f)(...), with the parentheses in the callee. */
+    if (caller_lang == CBM_LANG_RUST && callee_text) {
+        size_t len = strlen(callee_text);
+        if (len && callee_text[len - 1] != ')')
+            return CBM_FIELD_CALL_DROP;
     }
     /* VB.NET writes indexing like a call (`items(0)`, `Me.Cache(key)`), so a
      * parenthesised name that lands on a Field indexes it or reads a property:
@@ -2159,6 +2166,11 @@ void cbm_registry_add_lang_in_module(cbm_registry_t *r, const char *name,
     if (!r || !qualified_name || !label) {
         return;
     }
+    /* SQL columns bind through a verified table and column declaration. */
+    if (lang == CBM_LANG_SQL && strcmp(label, "Field") == 0) {
+        (void)registry_add_exact(r, qualified_name, label);
+        return;
+    }
     if (lang == CBM_LANG_PYTHON &&
         cbm_registry_qn_is_function_local(r, qualified_name, module_prefix_len)) {
         (void)registry_add_exact(r, qualified_name, label);
@@ -2166,6 +2178,14 @@ void cbm_registry_add_lang_in_module(cbm_registry_t *r, const char *name,
     }
     const char *owned_qn = registry_add_exact(r, qualified_name, label);
     if (!owned_qn) {
+        return;
+    }
+
+    const char *derived = simple_name(qualified_name);
+    const char *fence = strchr(derived, '#');
+    /* A split JS hoisted local binds through its lexical scope. */
+    if (lang == CBM_LANG_JAVASCRIPT && fence &&
+        strncmp(fence, "#local:hoisted:", sizeof("#local:hoisted:") - 1) == 0) {
         return;
     }
 
@@ -2196,7 +2216,6 @@ void cbm_registry_add_lang_in_module(cbm_registry_t *r, const char *name,
      * A signature-qualified callable (#2061) is indexed by its bare `name` in
      * place of the derived key, so every overload shares one bucket; any other
      * QN keeps its historical last-segment key. */
-    const char *derived = simple_name(qualified_name);
     const char *primary =
         name && cbm_qn_callable_base_len_named(owned_qn, name) < strlen(owned_qn) ? name : derived;
     index_under_name(r, primary, owned_qn, is_test, lang);
@@ -2213,7 +2232,7 @@ void cbm_registry_add_lang_in_module(cbm_registry_t *r, const char *name,
      * The passed name is compared with the key already written: a
      * signature-qualified callable is filed under `name` already, and its
      * capped suffix may carry a '#' of its own. */
-    if (name && name[0] && strchr(derived, '#') && strcmp(name, primary) != 0) {
+    if (name && name[0] && fence && strcmp(name, primary) != 0) {
         index_under_name(r, name, owned_qn, is_test, lang);
     }
     if (lang == CBM_LANG_SCALA && !r->scala_object_fences) {
@@ -3858,9 +3877,13 @@ static cbm_resolution_t registry_resolve_scoped(const cbm_registry_t *r, const c
      * Every consumer (CALLS/USAGE/READS/WRITES/THROWS/handlers/decorators,
      * present and future) is thereby relation-safe by construction. The SQL
      * lineage path opts in via cbm_registry_resolve_lineage. */
-    if (res.qualified_name && res.qualified_name[0] &&
-        cbm_label_is_relation(cbm_registry_label_of(r, res.qualified_name))) {
-        res = empty_result();
+    if (res.qualified_name && res.qualified_name[0]) {
+        const char *fence = strchr(simple_name(res.qualified_name), '#');
+        /* Keep a callback local from causing a different short-name guess. */
+        if ((fence && strncmp(fence, "#local:", sizeof("#local:") - 1) == 0) ||
+            cbm_label_is_relation(cbm_registry_label_of(r, res.qualified_name))) {
+            res = empty_result();
+        }
     }
 
     /* Cache the result (including empty — caching the negative answer
