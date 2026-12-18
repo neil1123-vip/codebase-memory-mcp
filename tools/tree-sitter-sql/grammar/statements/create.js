@@ -44,10 +44,10 @@ export default {
       ),
       $.keyword_table,
       optional($._if_not_exists),
-      $.object_reference,
+      alias($._sqlite_create_table_reference, $.object_reference),
       choice(
         seq(
-          $.column_definitions,
+          alias($._create_column_definitions, $.column_definitions),
           repeat($._table_settings),
           optional(
             seq(
@@ -65,6 +65,14 @@ export default {
         ),
       ),
     ),
+  ),
+
+  _sqlite_create_table_reference: $ => choice(
+    $._sqlite_ddl_object_reference,
+    seq(field('schema', $._schema_identifier), '.',
+      field('name', alias($._single_quoted_ddl_name, $.identifier))),
+    seq(field('schema', alias($._single_quoted_ddl_name, $.identifier)), '.',
+      field('name', choice($._schema_identifier, alias($._single_quoted_ddl_name, $.identifier)))),
   ),
 
   _table_settings: $ => choice(
@@ -234,7 +242,7 @@ export default {
       optional($.keyword_recursive),
       $.keyword_view,
       optional($._if_not_exists),
-      $.object_reference,
+      choice($.object_reference, alias($._sqlite_single_quoted_relation, $.object_reference)),
       optional(paren_list($.identifier)),
       $.keyword_as,
       $.create_query,
@@ -302,7 +310,7 @@ export default {
       field("function", $.invocation),
       field("column", $._column),
     ),
-    optional(seq($.keyword_collate, $.identifier)),
+    optional(seq($.keyword_collate, $._sqlite_collation_name)),
     optional($._operator_class),
     optional(choice($.keyword_hash, $.direction)),
     optional(
@@ -347,7 +355,7 @@ export default {
     $.keyword_on,
     optional($.keyword_only),
     seq(
-      $.object_reference,
+      choice($.object_reference, alias($._sqlite_index_target, $.object_reference)),
       optional(
         seq(
           $.keyword_using,
@@ -370,6 +378,8 @@ export default {
       $.where,
     ),
   ),
+
+  _sqlite_index_target: $ => field('name', alias($._bracket_name, $.identifier)),
 
   ...create_function_rules,
   ...create_procedure_rules,

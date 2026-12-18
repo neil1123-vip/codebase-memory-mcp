@@ -2,8 +2,16 @@
 # they check out as CRLF and bash inside the build containers rejects them.
 *.sh text eol=lf
 
+# Declaration generators verify the snapshot's exact LF bytes.
+internal/cbm/lsp/generated/go_stdlib_data.c text eol=lf
+internal/cbm/lsp/generated/ts_library_data.h text eol=lf
+
+# SQL corpus tests assert the source's exact byte spans and LF contexts.
+tests/fixtures/sqlite/*.sql text eol=lf
+
 # Vendored tree-sitter grammars — machine-generated, hide from stats and diffs
 internal/cbm/vendored/grammars/**/parser.c  linguist-generated=true diff=false
+internal/cbm/vendored/grammars/sql/parser.c text eol=lf
 internal/cbm/vendored/grammars/**/scanner.c linguist-generated=true diff=false
 
 # Shell entrypoints must check out LF everywhere: a CRLF shebang line breaks
