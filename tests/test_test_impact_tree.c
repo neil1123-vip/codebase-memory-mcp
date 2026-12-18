@@ -7,7 +7,8 @@
 #include <foundation/arena.h>
 #include <foundation/sha256.h>
 #include <foundation/subprocess.h>
-#include <mcp/test_impact_tree.h>
+#include <mcp/test_impact_engine_internal.h>
+#include <mcp/test_impact_tree_internal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -2594,6 +2595,61 @@ done:
     return pt_finish(&fx, result);
 }
 
+TEST(tree_h_snapshot_cleanup_releases_handles_with_unexpected_child) {
+    pt_fixture fx = {0};
+    int result = 1;
+    char root[PT_PATH] = {0}, unknown[PT_PATH] = {0};
+    PT_CHECK(pt_setup_step("setup:init", pt_init(&fx, 40)) &&
+             pt_setup_step("setup:populate", pt_populate(&fx)) &&
+             pt_setup_step("setup:facts", pt_open_facts(&fx)) &&
+             pt_setup_step("setup:control", pt_fact_control(&fx)));
+    cbm_pinned_tree_options_t options = pt_options(&fx, CBM_GIT_REV_HEAD);
+    PT_CHECK(pt_create_ok(&fx, &options));
+    strcpy(root, cbm_pinned_tree_view(fx.tree)->root);
+    PT_CHECK(pt_join(unknown, root, "unrelated.bin") && pt_write(unknown, "unrelated", 9));
+    tpt_handle parent = fx.tree->parent.handle;
+    PT_CHECK(parent != TPT_INVALID_HANDLE);
+
+    te_ctx_t request = {.tree = fx.tree};
+    te_snapshot_free(&request);
+    fx.tree = request.tree;
+    PT_CHECK(!fx.tree);
+#ifdef _WIN32
+    DWORD flags = 0;
+    PT_CHECK(!GetHandleInformation(parent, &flags) && GetLastError() == ERROR_INVALID_HANDLE);
+#else
+    PT_CHECK(fcntl(parent, F_GETFD) == -1 && errno == EBADF);
+#endif
+    PT_CHECK(pt_equal_file(unknown, "unrelated", 9));
+    PT_CHECK(cbm_unlink(unknown) == 0 && cbm_rmdir(root) == 0);
+    PT_CHECK(pt_parent_only_sentinel(fx.parent));
+    result = 0;
+done:
+    if (unknown[0] && cbm_file_exists(unknown) && cbm_unlink(unknown) != 0)
+        result = 1;
+    return pt_finish(&fx, result);
+}
+
+#ifndef _WIN32
+TEST(tree_h_snapshot_cleanup_releases_owner_after_indeterminate_close) {
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    cbm_pinned_tree_t *tree = cbm_arena_calloc(&arena, sizeof(*tree));
+    if (!tree) {
+        cbm_arena_destroy(&arena);
+        FAIL("pinned-tree arena allocation failed");
+    }
+    tree->arena = arena;
+    tree->parent.handle = TPT_INVALID_HANDLE;
+    tree->enumeration_fd = TPT_INVALID_HANDLE;
+    tree->close_uncertain = true; /* The original POSIX descriptor is no longer retryable. */
+    te_ctx_t request = {.tree = tree};
+    te_snapshot_free(&request);
+    ASSERT_NULL(request.tree);
+    PASS();
+}
+#endif
+
 SUITE(test_impact_tree) {
     RUN_TEST(tree_a_pinned_head_merge_base_and_owned_lifetime);
     RUN_TEST(tree_b_manifest_golden_and_empty_inventory);
@@ -2604,6 +2660,10 @@ SUITE(test_impact_tree) {
     RUN_TEST(tree_f_resource_limits_and_local_control);
     RUN_TEST(tree_g_verify_state_and_complete_inventory);
     RUN_TEST(tree_h_cleanup_owner_and_unrelated_resources);
+    RUN_TEST(tree_h_snapshot_cleanup_releases_handles_with_unexpected_child);
+#ifndef _WIN32
+    RUN_TEST(tree_h_snapshot_cleanup_releases_owner_after_indeterminate_close);
+#endif
 }
 
 /* Independent prefix-read acceptance: no publisher/admission claims. All
