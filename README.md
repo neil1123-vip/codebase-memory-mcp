@@ -255,17 +255,23 @@ Enable automatic indexing on MCP session start:
 codebase-memory-mcp config set auto_index true
 ```
 
-`auto_index` is off by default. When enabled, new projects are indexed automatically on first connection. The configurable file limit is `config set auto_index_limit 50000`. Previously indexed projects can be watched through `auto_watch` (on by default), subject to its global setting and session ownership.
+`auto_index` is off by default. When enabled, an MCP connection automatically indexes only Git working tree roots. A session directory without its own Git root is searched for independent repositories. Each one gets its own graph and file limit (`config set auto_index_limit 50000`). Automatic discovery skips `.tmp` and `.tmp-*` directories, including tracked files inside them. Use `index_repository` explicitly to index a non-Git directory.
 
-Each initialized, long-lived MCP session can register its root project when it connects and any target from a successful `index_repository` call, including custom project names and roots in another worktree. While `auto_watch` is enabled, these watches belong to the registering sessions and remain while at least one owning session is connected; closing the last owner removes the watch. Under a daemon started with `daemon start` a watch outlives its last owning session: the project stays watched and is re-indexed in the background when it changes, until that daemon stops, the project is deleted, its directory disappears, or `auto_watch` is set to `false`. An async index registers its target only after success and while its requesting session remains connected. CLI indexing and failed MCP indexes do not register watches. Global `auto_watch` controls registration and removes all watches on the next refresh or registration request when set to `false`. `index_status` reports this in its `watch` object: `watched`, and either the poll cadence and last scan time or the `reason` it is not watched.
+Each initialized, long-lived MCP session can register its root project when it connects and any target from a successful `index_repository` call, including custom project names and roots in another worktree. Successfully indexed projects are promoted to daemon-owned watches and survive session closure. Under a daemon started with `daemon start`, session watches also survive their last owner's disconnect. Other session watches end when their last owner disconnects. Cached projects are restored when the daemon starts if `auto_watch` is enabled. An async index registers its target only after success. Failed indexes do not create watches. Project deletion, a missing directory, a workspace-policy rejection, daemon shutdown, or disabling `auto_watch` ends the corresponding watch. `index_status` reports the current watcher in its `watch` object: `watched`, and either the poll cadence and last scan time or the `reason` it is not watched.
 
-Watcher registration is controlled globally by `auto_watch` (default `true`). On the next refresh or registration request, `true` allows MCP sessions to register their root on connect and their successful `index_repository` targets; `false` removes all watches. CLI indexing and failed MCP indexes do not add watches.
+On Windows fixed drives, the daemon uses directory notifications for the checkout and its Git metadata to skip idle Git probes. Changes are checked at the usual polling cadence. A periodic Git check reconciles missed events, and regular polling continues when notifications are unavailable. The last scan time can therefore stay unchanged across idle polls.
 
-To turn the watcher off entirely, set `config set watcher_enabled false` (default `true`): the background poll thread never starts and no project is registered, while `auto_index` and manual `index_repository` keep working. Unlike `auto_watch`, which takes effect on the next refresh or registration request, `watcher_enabled` is read once when the background daemon starts, so run `codebase-memory-mcp daemon stop` after changing it; reconnecting your MCP client alone will not restart the daemon. See [docs/CONFIGURATION.md](docs/CONFIGURATION.md#2-cli-managed-runtime-settings).
+When a session starts, its automatic index request can share a pending startup refresh for the same cached project, root and options. Later edits still trigger a separate refresh.
 
-The watcher follows **git** projects only by default: a project indexed from a directory that is not a git repository is not watched and stays at its last index until you run `index_repository` again. To have such roots polled too, set `config set watch_non_git true` (default `false`, read when the daemon starts): they are then checked on the same cadence with a file-tree scan that uses the indexer's own ignore rules.
+Watcher registration is controlled globally by `auto_watch` (default `true`). Set `config set auto_watch false` to disable session registration and startup restoration of cached project watchers. Existing watches are removed on the next refresh or registration request.
 
-Linked git worktrees are indexed as their own projects by default. Set `config set ignore_worktrees true` to skip them on the automatic paths — useful when short-lived `git worktree add` checkouts would otherwise each leave behind a permanent index of the same repository. An explicit `index_repository` call on a worktree is then refused unless you pass `index_worktree=true`. See [docs/CONFIGURATION.md](docs/CONFIGURATION.md#ignore_worktrees).
+To turn the watcher off entirely, set `config set watcher_enabled false` (default `true`): the background poll thread never starts and no project is registered or restored, while `auto_index` and manual `index_repository` keep working. `watcher_enabled` is read once when the background daemon starts, so run `codebase-memory-mcp daemon stop` after changing it; reconnecting your MCP client alone will not restart the daemon. See [docs/CONFIGURATION.md](docs/CONFIGURATION.md#2-cli-managed-runtime-settings).
+
+The daemon refreshes Git roots only. When automatic indexing and watching are both enabled, it periodically checks non-Git directories for new child repositories. With watching disabled, automatic discovery runs once per session. Existing non-Git graphs remain available for queries and manual refresh. The legacy `watch_non_git` setting no longer enables tree polling in the daemon.
+
+Each linked Git worktree gets its own index. The main checkout excludes nested worktrees from its graph. With automatic indexing and watching enabled, its watcher checks Git's registrations for nested worktrees, including those under `.worktrees/` or a custom directory. Open an external worktree directly to index it. Path lookups inside a linked worktree stay within that checkout even before its index is ready. Set `config set ignore_worktrees true` to skip automatic worktree indexing. An explicit `index_repository` call then requires `index_worktree=true`.
+
+After `git worktree remove`, the running daemon waits for at least three missing checks and a grace period (10 minutes by default, controlled by `CBM_WATCHER_PRUNE_GRACE_S`). It reclaims the graph only when the stored worktree identity and the main checkout's Git registry confirm removal. If the directory alone disappears, a remaining Git registration protects the index. The daemon retries busy projects and checks missing cached roots again after restart, with a fresh grace period. ADR files and runtime archives are retained.
 
 ### Keeping Up to Date
 
@@ -428,7 +434,7 @@ In this repository, test narrowing is on for every PR unless `TEST_IMPACT_MODE` 
 
 ### Distribution & operation
 - **Native runtime set, zero infrastructure services**: SQLite-backed, persists to `~/.cache/codebase-memory-mcp/`
-- **Auto-sync**: Background watcher detects file changes in projects registered by active MCP sessions, including successful explicit `index_repository` targets, and re-indexes them automatically.
+- **Auto-sync**: Background watcher detects changes in session projects and retained indexed projects and re-indexes them automatically (`index_status` shows `watch`)
 - **Route nodes**: REST endpoints are first-class graph entities
 - **CLI mode**: `codebase-memory-mcp cli search_graph --project my-project --name-pattern ".*Handler.*"`
 - **Available on**: npm, PyPI, Homebrew, Scoop, AUR, `go install`
@@ -935,6 +941,24 @@ Lean responses truncate semantically, never by cutting arbitrary bytes from code
 
 Every response is standard UTF-8. Identifiers, paths, and raw search previews preserve POSIX byte-string identities: a preserved value containing malformed UTF-8 is emitted reversibly as `@bytes:<lowercase hex of every original byte>`. A valid preserved value that literally begins with the reserved `@bytes:` or `@utf8:` prefix is emitted as `@utf8:<original value>`, so decoding is unambiguous: strip one `@utf8:` prefix for literal UTF-8, or hex-decode one `@bytes:` prefix for original bytes. Ordinary valid UTF-8 is unchanged and pays no output-token overhead. To keep code readable, source bodies replace malformed UTF-8 with U+FFFD; use the pageable raw search preview when byte-exact source inspection is required.
 
+`search_graph`, `trace_path`, `get_code_snippet`, and ordinary path or scope
+`check_index_coverage` requests accept `if_none_match`. Send `"new"` to request
+an `etag` with the result. If you still have that result, repeat the same tool
+call with the same arguments and pass its `etag` as `if_none_match`. A match
+returns `not_modified: true` so you can reuse the result. The server still
+checks the current response and index generation. It may omit the tag if it
+would exceed the output budget. Requests that omit `if_none_match` receive
+the normal response shape, including in JSON.
+
+In a dedicated, persistent MCP client session, use `if_none_match: "auto"`
+to let the server remember up to 16 pairs of request digests and response tags
+for the session. It checks the current response on every request. On
+`not_modified: true`, reuse the matching body you already have. Repeat a query
+with `"auto"` only while that body is available. After compaction or eviction
+of the body on the client, send `"new"` to fetch it again and refresh the
+remembered tag. With one-shot CLI or shared HTTP instances, `"auto"` behaves
+like `"new"` wherever an ETag can be issued.
+
 Use `cli <tool> --help` to see the flags generated from that tool's input schema:
 
 ```bash
@@ -962,11 +986,127 @@ Tools requiring arguments accept JSON piped on stdin. Tools with only optional a
 
 | Tool | Description |
 |------|-------------|
-| `index_repository` | Index a repository into the graph. A successful call from an active MCP session registers the target for auto-sync while that session remains connected (under `daemon start`, also after it disconnects), subject to the global `auto_watch` setting; CLI calls do not register watches. Waits for the whole index by default; pass `async: true` to start it in the daemon and return at once, then poll with `status: true` (see below). |
+| `index_repository` | Index a repository into the graph. Successfully indexed projects retain a daemon watcher when auto-watch is enabled (`index_status` shows `watch`). Waits for the whole index by default; pass `async: true` to start it in the daemon and return at once, then poll with `status: true` (see below). |
 | `list_projects` | List indexed projects with paging; use `detail: "stats"` for node/edge counts and database sizes. |
-| `delete_project` | Remove a project and all its graph data, including its ADR sidecar (`<db>.adr.db`). |
-| `index_status` | Check indexing status of a project. |
-| `check_index_coverage` | Check whether exact paths or a scope are indexed and fresh. A clean result means no recorded gap, not proof of completeness. |
+| `delete_project` | Remove a project and all its graph data, including ADR and runtime archive sidecars. |
+| `index_status` | Check indexing status. Set `compact: true` for project lookup and a readiness summary. |
+| `check_index_coverage` | Check whether exact paths or a scope are indexed and fresh. With `root_path` and `runtime_sha256`, recheck an archived run. With `root_path` and `call_sites`, verify exact source locators and optional runtime target evidence. |
+
+To locate an index, call `index_status` with `{"project":"/absolute/path/to/checkout/src","compact":true}`.
+The deepest indexed root containing that directory wins. If several projects
+share that root, pass a unique project name from `list_projects`. If multiple
+databases share an internal project name, resolve that conflict first.
+Reuse the returned project name and generation for subsequent lookups.
+An exact internal name takes precedence over a folder-name suffix, even
+after a database file is renamed. Compact status reports
+`watch` as a boolean and skips detailed counts and samples. A freshness value
+of `unchecked` leaves source verification to the evidence check. Coverage
+can report `call_summaries_unchecked` when only the detailed report can
+determine whether per-file call counts are complete. Use
+`verbose: true` for Git details or `diagnostics: "summary"` or `"full"` for
+the expanded report.
+
+For a lookup followed by a source read, add `include_coverage: "compact"`
+to the final `get_code_snippet` call. The same option works on `search_graph`
+and `trace_path`. The optional `index_coverage` section covers up to 20 distinct
+paths on that page. Reuse it only for paths it explicitly lists at the current
+project and store generation with `generation_matches: true`. Inspect freshness,
+warnings and gaps just as for a separate coverage check. The original page
+takes priority when space is tight. If `paths_truncated` or `coverage_omitted`
+appears, or evidence is absent, check any missing paths separately. Negative
+and exhaustive claims still require the relevant `scopes`.
+
+Request inline coverage once per path, on the last relevant lookup. In Tree
+output, a snippet and its evidence share the top-level `store_generation`
+and any matching verification fields. Complete inline parse ranges can replace
+the repeated `coverage_note`. Single-line ranges may appear as `7` instead of
+`7-7`. Truncated ranges and budget fallbacks retain the warning.
+Multi-file results can share diagnostic columns. A `null` cell means the
+field was absent for that path. Columns such as `reasons.method_not_found`
+count unresolved samples for that file. Check `unresolved_calls.count_relation`
+for an exact count (`eq`) or a lower bound (`gte`). Other warnings remain
+under their file. Use `format: "json"` for self-contained coverage rows.
+
+Batch remaining evidence paths in one `check_index_coverage` call. For a path-only Tree
+request, the default `diagnostics="none"` keeps freshness, status, parse gaps,
+and warnings about incomplete analysis or samples. Exact coverage rows omit
+the repeated path. Use `diagnostics="summary"` for aggregate call counts and
+`diagnostics="full"` for raw diagnostics. JSON defaults and requests with
+`scopes` retain the existing detail.
+
+To reuse compact path evidence across calls, request `coverage_etags: []` on
+`search_graph`, `trace_path` (also `trace_call_path`), `get_code_snippet`, or
+path-only `check_index_coverage`. Save each `coverage_etag` with its diagnostics,
+then pass up to 20 saved tags in `coverage_etags`. A matching row returns
+`coverage_not_modified: true` with the current verdict and freshness. Use the
+saved diagnostics for that row and inspect fresh diagnostics for other rows.
+The option requests compact path rows in JSON too. Within a snippet batch,
+`coverage_from_index` refers to an earlier item's evidence on the same page.
+Tree can also use `coverage_note_from_index` for an identical warning on the
+same verified file. Check that item's warning or its inline parse ranges.
+
+For a captured call, pass `project`, the indexed `root_path`, and `call_sites`
+with 1 to 32 locators. Each locator has a repository-relative `path`, a lowercase
+raw-source `sha256`, a half-open UTF-8 byte range (`start_byte`, `end_byte`), and
+the call's `leaf` name. This mode returns JSON in request order and uses one
+store generation for all indexed lookups.
+
+`matched` means the index contains a unique raw call at that location and the
+source read from the project matches the captured digest. A match includes the
+indexed caller and the static classification, target, reason, and strategy.
+Other results are `invalid_locator`, `index_mismatch`, `index_unavailable`, and
+`source_mismatch`.
+
+Include `observed_target` on a locator to verify an indexed declaration from
+the capture. Give its `path`, `sha256`, half-open name range
+(`name_start_byte`, `name_end_byte`), and node `label`. The result reports a
+separate `observed_target_status` using the same status values or
+`caller_unverified` when the caller could not be bound. A matched declaration
+includes `observed_target_qn`. The `target_qn` field gives the static
+classification's target. This read-only query relies on the runtime capture
+for the observation.
+
+For a captured dependency call, use `observed_package_target` in place of
+`observed_target`. Include `package`, `version`, `integrity`, the package-relative
+`path`, bundle `sha256`, `member`, and its half-open name byte range. The current
+catalog covers `Page.route` and `Route.fulfill` from `playwright-core@1.62.1`.
+`observed_package_target_status: "verified"` confirms an exact catalog match.
+Check the caller's `status: "matched"` separately. This lookup is read-only.
+
+For a captured host API call, use `observed_host_target` in place of either
+target above. Include `runtime`, `version`, `platform`,
+`executable_sha256`, `module`, `module_sha256`, and `member`.
+The catalog covers `Response.prototype.json` from the bundled Undici module
+in [Node.js v26.13.1 for Windows x64](https://nodejs.org/en/blog/release/v26.13.1)
+and `msedge.dll` in Microsoft Edge 157.0.4341.60 for Windows x64. The same Edge
+image also covers `Element.prototype.append` and `DocumentFragment.prototype.append`.
+It also covers `module.exports` for the locked Playwright v1.62.1 CommonJS
+entry points observed under Node.js v26.13.1 on Windows x64. Their `module`
+field gives the package version and the path within the package.
+`observed_host_target_status: "catalog_match"` means the caller's source
+locator matched and the supplied identity equals the catalog entry. The
+lookup compares the claim and relies on the runtime capture for execution evidence.
+
+To archive a captured host call, send one site with `observed_host_target` in
+`ingest_traces.runtime_run`. Set `provenance_json` to the original normalized
+report text and `report_sha256` to its SHA-256. The report uses
+`cbm-node-host-capture-v1` or `cbm-edge-host-capture-v1` in `schema`, a `source`
+object with `relative`, `sha256`, `start`, and `end`, the catalog identity in
+`target`, and a `checks` array containing a direct observation (`"direct": true`).
+CommonJS module reports use `cbm-node-commonjs-capture-v1` and supply the
+literal `require` specifier in `request`. The catalog includes `node:fs`,
+`node:path`, `node:test`, and three locked Playwright package entries for
+Windows x64 Node.js v26.13.1 and Linux x64 Node.js v22.23.3. Repository module
+reports use `cbm-node-repository-commonjs-capture-v1` with the same Node identities.
+`cbm-edge-dom-append-capture-v1` reports accept up to 32 sites for the same
+Edge host target. Include `capture_sha256` and a `sites` array whose entries
+contain the exact `source` locator, `frame_byte` at the start of the called
+`append` member, and `direct: true`.
+List up to 63 reviewed report SHA-256 values in the daemon process environment as
+`CBM_APPROVED_HOST_REPORTS`, using commas between lowercase digests. Restart the
+daemon after changing the list. The archive verifies the report bytes, the
+caller locator, and the host catalog identity. Atlas displays the host member
+and reports `report_unapproved` if the report's digest is removed from the list.
 
 **Long indexes and client call deadlines.** A synchronous `index_repository` on a large
 repository can take longer than an MCP client allows one tool call (some IDE clients give up
@@ -999,18 +1139,24 @@ mode. `index_status` keeps describing the published graph and its freshness.
 
 | Tool | Description |
 |------|-------------|
-| `search_graph` | Structural, BM25, and semantic search. Page structural rows with `offset`/`limit` and ranked semantic rows independently with `semantic_offset`/`semantic_limit`. |
+| `search_graph` | Structural, BM25, and semantic search. Page structural rows with `offset`/`limit` and ranked semantic rows independently with `semantic_offset`/`semantic_limit`. Use `expand: {}` for a unique hit's call trace and source. |
 | `trace_path` | Trace callers, callees, data flow, or cross-service paths (alias: `trace_call_path`). Depth 1 to 15; tests are excluded by default. `mode`: `calls` (default), `data_flow`, `cross_service`, `topology` (Kubernetes objects, routes, controllers and what they deploy; start at a Resource or Route), `deploy` (what a CI job, script or Make rule runs and deploys; outbound from the job, inbound from a chart), `run` (what a Service or workload runs: workload → `Image` → Dockerfile → the program its container starts, with the environment each container is given; outbound from a Service, workload or compose service). |
 | `detect_changes` | Map git diff to affected symbols + blast radius with risk classification. |
 | `query_graph` | Execute Cypher-like graph queries (read-only). |
 | `get_graph_schema` | Node/edge counts, relationship patterns, property definitions per label. Run this first. |
 | `compare_graphs` | Compare two indexed snapshots: node/edge additions and removals between a base and a target. |
-| `get_code_snippet` | Read source code for a function by qualified name. |
+| `get_code_snippet` | Read source for one or more symbols by qualified name. |
 | `get_file_outline` | Declaration outline of one repository-relative file in source order, with optional label filter and paging. |
 | `get_architecture` | Codebase overview: languages, packages, routes, hotspots, clusters, ADR. |
 | `search_code` | Grep-like text search within indexed project files. |
 | `manage_adr` | CRUD for Architecture Decision Records (`outline`, the default, pages the headings with their line ranges; `get` reads, `update` replaces the whole document, `set_sections` rewrites only the named sections and leaves every other byte untouched, `sections` lists headings). Query modes do not wait behind a same-project reindex; writes remain serialized. |
-| `ingest_traces` | Store observed call paths or caller/callee pairs under a run label. Both endpoints must resolve to indexed symbols; unresolved names are reported. |
+| `ingest_traces` | Store observed call paths or caller/callee pairs under a run label. Both endpoints must resolve to indexed symbols. Alternatively, archive a `runtime_run` with the indexed `root_path`, the original report's `report_sha256`, a `provenance_json` object string, and up to 32 `call_sites`. Each site needs a caller locator and one `observed_target`, `observed_package_target`, or `observed_host_target`. Edge DOM append and repository module reports support batching. Reserved browser labels and legacy `evidence` fields are rejected. |
+
+Archived package targets must match the pinned catalog and the caller's leaf.
+Archive lookups revalidate the caller's indexed identity and source, then check
+the recorded package locator against the current catalog. The capture report
+provides the runtime observation. Package observations live in the archive and
+have package identities outside the project's graph.
 
 `search_graph` uses different pattern syntax for its filters:
 
@@ -1021,6 +1167,28 @@ mode. `index_status` keeps describing the published graph and its freshness.
   under `src/`. Without `*` or `?`, it matches a path substring, so `handler`
   matches `src/handler.c`. Bracket character classes such as `[a-z]` are not
   supported. Path matching is case-insensitive for ASCII characters.
+
+Use an anchored symbol name with `expand` to find a symbol and read its
+immediate call chain and source in one MCP request.
+
+```json
+{"project":"my-project","name_pattern":"^OrderHandler$","expand":{}}
+```
+
+The default expansion uses `direction: "both"`, `depth: 1`, `limit: 10` for
+the trace, and `max_lines: 12` for the source. Pass any of these inside `expand`
+to override it. Directions are `inbound`, `outbound`, or `both`. Depth ranges
+from 1 to 3, and the trace limit and source line limit each range from 1 to 100.
+
+A confirmed unique function or method can add top-level `trace` and `snippet` sections.
+An outer `limit: 1` only caps the search page. Mixed search modes, ambiguous
+results, or a tight output budget can yield `expand_skipped`. The search page
+has priority. For more trace rows, pass `trace.next_cursor` to `trace_path` as
+`cursor`. Use the same project, the qualified name as `function_name`, and
+the expansion's `direction`, `depth`, and `limit`. For more source, pass
+`snippet.next_start_line` as `start_line` to `get_code_snippet` with that
+qualified name. Reuse inline coverage only for paths explicitly listed at the
+current store generation.
 
 `manage_adr(mode='set_sections')` writes one or more sections by name and splices them into the stored document, so text outside the named sections (including a preamble, code fences and section ordering) is preserved byte-for-byte. Any `## Heading` works, not just the conventional PURPOSE / STACK / ARCHITECTURE / PATTERNS / TRADEOFFS / PHILOSOPHY set; names match exactly, including case. Writing the same section twice is a no-op, so a retry after a lost response cannot duplicate content.
 
@@ -1050,7 +1218,60 @@ visible on continuation pages and when an output budget prevents rows from fitti
 
 ### Qualified Names
 
-`get_code_snippet` uses qualified names: `<project>.<path_parts>.<name>`. Use `search_graph` to discover them first.
+Use `search_graph` to find the qualified name
+`<project>.<path_parts>.<name>` for `get_code_snippet`. In Tree format,
+`source_mode="auto"` previews up to 32 lines from the start of a function or
+method by default. Pass `next_start_line` as `start_line` to continue and set `max_lines`
+to choose a page size. Use `source_mode="full"` to read source up to the
+500-line cap. Large containers still return an outline in auto mode.
+
+Pass `qualified_names` in place of `qualified_name` to read 1–8 symbols with
+shared options. Each item has its zero-based input `index` and its source,
+alternatives, or error. `max_output_tokens` bounds the whole page and defaults
+to 2,500 estimated tokens. Pass `next_batch_offset` as `batch_offset` with the
+same names and read options to continue the batch. If the first item on a page
+exceeds the budget, use the reported `required_output_tokens` to raise the budget
+or reduce `max_lines` and retry the current offset. `next_batch_offset` appears
+only when the page can advance. Use a separate snippet request with
+`next_start_line` as `start_line` to continue inside a symbol.
+
+In Tree output, `get_file_outline` can share a `qn_prefix` across one page.
+After decoding the cells, append the row's `qn_suffix` to that prefix, or
+append `name` when the suffix is absent. The prefix includes its final dot.
+Other pages may show full `qn` values. JSON always includes the full names.
+
+Set `include_doc_candidates=true` to show likely documentation matches when
+reading a code snippet in Tree format. JSON snippets and document sections
+include candidates by default. Set `include_doc_candidates=false` to omit them.
+
+Set `focus_line` to start at a known line within the indexed symbol. It
+returns up to 32 lines by default and accepts `max_lines`. Use it with text
+source and omit `start_line` and `source_mode="outline"`. If the budget cannot
+fit the requested line, raise `max_output_tokens`. JSON retains its existing
+default snippet size and accepts the same explicit line controls.
+
+For a question about a particular branch, add `context_mode="block"` to
+`focus_line`. The server parses the verified function or method at read time.
+It selects the innermost supported control statement containing the focus,
+or a single statement when there is no enclosing branch. Inside a nested
+callback, the signature belongs to that callback. The signature and up to
+two nearby declarations used in the condition share the `max_lines` budget
+with the selected code. Declaration hints use local syntax and can be
+incomplete. Omit both options and use `source_mode="full"` to expand.
+
+In Tree output, each `L42` or `L42-48` heading gives the exact physical lines.
+The final range is the selected code. With matching inline coverage the file
+path appears once in the coverage row. JSON keeps the selected code in
+`source` with `start_line` and `end_line`, and earlier ranges in `context`.
+Use `next_start_line` with `start_line` alone to continue.
+
+Block selection is best effort for C, C++, Go, Python, JavaScript, TypeScript,
+TSX, Rust, Java and C#. It limits parsing to a 128 KiB symbol and uses a
+50 ms parser deadline. To meet the output budget the server can drop optional
+declarations. If the signature and block still do not fit, or the source
+cannot be verified or parsed, the server falls back to the normal focus page
+with `context_fallback` when space permits. Source drift still withholds the
+code until reindexing.
 
 ### Supported Cypher (openCypher read subset)
 
@@ -1066,6 +1287,8 @@ Anything outside this subset (write/`MERGE`/`CALL` clauses, unsupported function
 
 ## Ignoring Files
 
+In Git repositories, indexing is limited to tracked files, including staged additions. Untracked files and directories stay outside the graph. Git ignore rules apply as Git does: an already tracked file remains eligible even if an ignore pattern matches it. Removing a file from the Git index removes its graph content on the next index, even if the file remains on disk.
+
 Layered: hardcoded patterns (`.git`, `node_modules`, etc.) → `.gitignore` hierarchy → `.cbmignore` (project-specific, gitignore syntax). Symlinks are always skipped.
 
 See [docs/cbmignore.md](docs/cbmignore.md) for the full `.cbmignore` how-to: syntax, precedence across the ignore layers, and negation semantics.
@@ -1080,7 +1303,6 @@ codebase-memory-mcp config set auto_watch false          # remove/disable all ba
 codebase-memory-mcp config set ignore_worktrees true     # skip linked git worktrees when auto-indexing (default: false)
 codebase-memory-mcp config set doc_candidates false      # skip doc<->code candidate scoring on huge repos (default: auto = on for full, off for moderate/fast)
 codebase-memory-mcp config set watcher_enabled false     # stop the watcher thread entirely (default: true)
-codebase-memory-mcp config set watch_non_git true        # also poll non-git project roots (default: false)
 codebase-memory-mcp config set index_max_files 250000    # optional per-index source-file limit
 codebase-memory-mcp config set index_max_source_mb 16384 # optional per-index source-size limit
 codebase-memory-mcp config set index_max_rss_mb 8192     # optional worker-tree charged-memory limit
@@ -1114,7 +1336,7 @@ export CBM_CACHE_DIR=~/my-projects/cbm-data
 
 ## Custom File Extensions
 
-The JSON config files support a single key, `extra_extensions`, which maps additional file extensions to supported languages. Useful for framework-specific extensions like `.blade.php` (Laravel) or `.mjs` (ES modules). (For other tunables, see [Environment Variables](#environment-variables) and the `config` subcommand above.)
+The JSON config files support `extra_extensions` for mapping additional file extensions to supported languages. Useful for framework-specific extensions like `.blade.php` (Laravel) or `.mjs` (ES modules). (For other tunables, see [Environment Variables](#environment-variables) and the `config` subcommand above.)
 
 Need the full config-file reference? See [docs/CONFIGURATION.md](docs/CONFIGURATION.md).
 
@@ -1135,6 +1357,21 @@ Each entry maps an extension (which **must** start with `.`) to a language name.
 `arkts`, `asciidoc`, `bash` (`sh`), `c`, `c++` (`cpp`), `c#` (`csharp`), `chialisp`, `clojure`, `cmake`, `cobol`, `common lisp` (`commonlisp`, `lisp`), `css`, `cuda`, `dart`, `diagram`, `dockerfile`, `elixir`, `elm`, `emacs lisp` (`emacslisp`), `erlang`, `f#` (`fsharp`), `form`, `fortran`, `glsl`, `go`, `graphql`, `groovy`, `haskell`, `hcl` (`terraform`), `html`, `ini`, `java`, `javascript`, `jinja2` (`jinja`), `json`, `julia`, `kotlin`, `lean`, `lua`, `magma`, `makefile`, `markdown`, `matlab`, `meson`, `mojo`, `nix`, `objective-c` (`objc`), `ocaml`, `openapi`, `pdf`, `perl`, `php`, `plsql`, `protobuf`, `python`, `r`, `ruby`, `rust`, `scala`, `scss`, `sql`, `svelte`, `swift`, `toml`, `tsx`, `typescript`, `verilog`, `vimscript`, `vue`, `wolfram`, `xml`, `yaml`, `zig`.
 
 Project config overrides global for conflicting extensions. An entry whose language name is unknown, or whose extension does not start with `.`, is skipped and logged as a warning. Missing config files are ignored.
+
+## SQLite Migration Files
+
+Set `sqlite_migrations` in the project's `.codebase-memory.json` to index supported foreign keys between migration files. Group the files by logical database and list them in execution order.
+
+```json
+{
+  "sqlite_migrations": {
+    "state": ["migrations/001-parent.sql", "migrations/002-child.sql"],
+    "catalog": ["catalog/001-create.sql"]
+  }
+}
+```
+
+Each file must be indexed as SQL and appear once in the manifest. The replay starts in an empty, private in-memory database for each group. It supports bounded SQLite schema creation, literal inserts, and single-column references to a previously declared inline primary key. It accepts up to eight files per database and 64 KiB per file. A missing migration or rejected replay withdraws that database's cross-file evidence on reindex.
 
 ## Persistence
 
