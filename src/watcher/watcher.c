@@ -1,12 +1,8 @@
 /*
  * watcher.c — Git-based file change watcher.
  *
- * Strategy: git status + HEAD tracking (the most reliable approach).
- * Non-git projects are NOT polled by default. With the opt-in
- * cbm_watcher_set_poll_non_git(w, true) (config key `watch_non_git`, #1948)
- * they are polled with a tree signature instead: the indexer's own discovery
- * walk (same ignore rules), folded over (relative path, size, mtime).
- *
+ * The daemon checks Git project roots for HEAD and worktree changes.
+ * Its non-Git watches discover independent Git projects for registration.
  *
  * Per-project state tracks:
  *   - Last git HEAD hash (detects commits, checkout, pull)
@@ -34,10 +30,14 @@
 #include "foundation/platform.h"
 #include "foundation/str_util.h"
 #include "foundation/subprocess.h"
+#include "discover/discover.h"
+#include "discover/control_files.h"
+#include "discover/gitignore_checked.h"
+#include "git/git_context.h"
 #include "pipeline/artifact.h" /* CBM_ARTIFACT_DIR: the indexer's own output directory */
-#include "discover/discover.h" /* cbm_discover: the non-git tree signature (#1948) */
 #ifdef _WIN32
 #include "foundation/win_utf8.h"
+#include <io.h>
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #endif
@@ -53,7 +53,24 @@
 
 /* ── Per-project state ──────────────────────────────────────────── */
 
+#ifdef _WIN32
 typedef struct {
+    HANDLE directory;
+    PTP_WAIT completion;
+    OVERLAPPED request;
+    DWORD buffer[CBM_SZ_4K / sizeof(DWORD)];
+#if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS
+    bool delay_cancel;
+#endif
+} watcher_directory_t;
+
+typedef struct {
+    watcher_directory_t *directories[3]; /* worktree, external gitdir, external commondir */
+    int count;
+} watcher_windows_t;
+#endif
+
+typedef struct project_state {
     char *project_name;
     char *root_path;
     /* Unique nonzero registration generation assigned under projects_lock.
@@ -64,6 +81,7 @@ typedef struct {
      * snapshot entry cannot admit new indexing work and an in-flight callback
      * has its completion rejected. */
     atomic_bool registered;
+    struct project_state *next_pending_free; /* protected by projects_lock */
     /* Lifecycle flags serialized by watcher->projects_lock:
      *   in_poll: currently held by a poll_once snapshot (prevents concurrent
      *     polling of the same state and blocks premature pending_free drain).
@@ -80,15 +98,29 @@ typedef struct {
      * serialized by watcher->projects_lock; cancellation itself is atomic. */
     cbm_subprocess_t *active_git;
     /* Room for Git's 64-hex SHA-256 object ID plus newline/NUL while reading. */
-    char last_head[CBM_SZ_128];   /* git HEAD hash (committed baseline) */
-    bool is_git;                  /* false → tree-polled if tree_poll, else skipped */
-    bool tree_poll;               /* non-git root polled by tree signature (#1948) */
-    bool baseline_done;           /* true after first poll */
+    char last_head[CBM_SZ_128]; /* git HEAD hash (committed baseline) */
+    bool is_git;                /* false → discover child Git repositories */
+    bool use_legacy_git_status; /* combined status unsupported or too large */
+    bool tree_poll;             /* non-git root polled by tree signature (#1948) */
+    bool baseline_done;         /* true after first poll */
+    atomic_bool refresh_pending; /* 启动恢复要求的一次强制刷新 */
+    bool index_pending;          /* async callback owns the staged observations */
+    bool index_refresh;          /* refresh request claimed by that invocation */
+    uint64_t index_sync_target;   /* requests covered by the staged sample */
     int missing_root_count;       /* consecutive polls where root was missing (ENOENT/ENOTDIR) */
     uint64_t first_missing_ms;    /* cbm_now_ms() of the streak's first miss (0 = no streak) */
-    int file_count;               /* approximate, for interval calc */
-    int interval_ms;              /* adaptive poll interval */
-    _Atomic int64_t next_poll_ns; /* next poll time (monotonic ns) */
+    int last_root_stat_errno;
+    int file_count;             /* approximate, for interval calc */
+    int interval_ms;            /* adaptive poll interval */
+    atomic_int_fast64_t next_poll_ns; /* 单调时钟的下次轮询时间（纳秒） */
+#ifdef _WIN32
+    watcher_windows_t *notifications; /* owned by the poll thread */
+    int64_t next_git_reconcile_ns;
+    bool have_git_sample; /* the last completed and stable probe used these handles */
+#if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS
+    unsigned git_samples;
+#endif
+#endif
     /* Dirty-state signature (#937): a persistently dirty worktree must
      * reindex once per DISTINCT dirty state, not on every poll. Baselines
      * are committed only after a SUCCESSFUL reindex (busy-skips and failed
@@ -111,10 +143,26 @@ typedef struct {
      * decays the retry cadence so "never lost" does not also mean "retried
      * forever". Reset to 0 by any successful reindex. */
     int index_failures;
-    /* Hop from root_path up to the repository root ("" when they are the same),
-     * from `rev-parse --show-cdup`. Porcelain paths are repository-relative, so
-     * the signature needs this to stat them. Resolved once at baseline. */
+    bool index_retry_logged; /* 同一轮忙碌重试只记录一次，成功后复位。 */
+    /* Repository-relative prefix for porcelain paths. The legacy POSIX
+     * submodule probe also needs the relative hop back to the repo root. */
+    char repo_prefix[CBM_SZ_4K];
     char repo_cdup[CBM_SZ_4K];
+    /* 子仓库探测复用外层项目的取消/进程槽；独立 watcher 由发现回调登记。 */
+    struct project_state *owner;
+    struct project_state **repositories;
+    int repository_count;
+    int next_registration;
+    size_t worktree_relative_offset; /* child root prefix length, including the slash */
+    int verified_worktree_count;     /* entries verified by the most recent discovery */
+    bool worktree_discovery_incomplete;
+    bool repositories_discovered;
+    bool repositories_changed;
+    bool independent_watch_pending;
+    bool independent_watch_retry_logged;
+    bool pending_valid;
+    int64_t next_discovery_ns;
+    atomic_bool rediscover;
     /* Published status for cbm_watcher_project_info (#2167). The poll path
      * writes these while index_status reads them from a session thread, so
      * they are atomics: the diagnostic read is never a data race. */
@@ -138,15 +186,15 @@ struct cbm_watcher {
     cbm_watcher_project_mutation_end_fn mutation_end;
     cbm_watcher_project_pruned_fn project_pruned;
     void *mutation_context;
+    cbm_watcher_repository_discovered_fn repository_discovered;
+    void *repository_context;
     atomic_int stopped;
     atomic_bool running;
-    /* Opt-in (#1948): poll non-git roots by tree signature. Default false —
-     * non-git roots are not watched. Read at each project's baseline. */
+    bool require_git_roots;
+    /* Opt-in for embedders (#1948): poll non-Git files by tree signature. */
     atomic_bool poll_non_git;
-    /* Deferred-free list: freed after the next poll_once once in_poll is false. */
-    project_state_t **pending_free;
-    int pending_free_count;
-    int pending_free_cap;
+    /* Removed states stay alive until the current poll snapshot is finished. */
+    project_state_t *pending_free;
     /* Monotonic registration generation counter (protected by projects_lock). */
     uint64_t next_generation;
 };
@@ -171,6 +219,10 @@ static CBM_TLS active_callback_t g_active_callback = {0};
 #define POLL_BASE_MS 5000
 #define POLL_FILE_STEP 500 /* add 1s per this many files */
 #define POLL_MAX_MS 60000
+#define GIT_NOTIFICATION_CHECK_MS 60000
+#define REPOSITORY_DISCOVERY_MS 60000
+#define REPOSITORY_DISCOVERY_BUDGET_MS 5000
+#define REPOSITORY_DISCOVERY_LIMIT 1024
 
 /* Hard index-failure backoff. Doubling per consecutive failure, capped, so a
  * persistently failing project costs ~12 attempts/hour instead of ~480 while
@@ -191,12 +243,8 @@ static CBM_TLS active_callback_t g_active_callback = {0};
  * minutes behind. */
 #define INDEX_COOLDOWN_FACTOR 3
 
-/* Stale-root pruning (#286): a watched project whose root directory stays
- * missing is pruned — its cached DB is deleted and the watch entry removed.
- * Deletion is destructive (the DB can hold user-authored data such as the
- * ADR), so it requires BOTH a streak of consecutive missing polls AND a
- * sustained-absence grace window measured from the streak's first miss. */
-#define MISSING_ROOT_DELETE_AFTER 3
+/* The watcher only unregisters. The daemon verifies worktree ownership separately. */
+#define MISSING_ROOT_UNWATCH_AFTER 3
 #define PRUNE_GRACE_DEFAULT_S 600 /* 10 min; override: CBM_WATCHER_PRUNE_GRACE_S */
 
 /* Sleep chunk for responsive shutdown (ms) */
@@ -208,6 +256,7 @@ static CBM_TLS active_callback_t g_active_callback = {0};
 #define WATCHER_GIT_DEADLINE_MS 30000
 #define WATCHER_GIT_OUTPUT_MAX (64U * 1024U * 1024U)
 #define WATCHER_GIT_HEAD_MAX 4096U
+#define WATCHER_GIT_USAGE_EXIT 129
 #define WATCHER_GIT_POLL_US 10000U
 
 /* ── Time helper ────────────────────────────────────────────────── */
@@ -266,18 +315,22 @@ int cbm_watcher_success_delay_ms(int interval_ms, int64_t index_elapsed_ms) {
 }
 
 int cbm_watcher_poll_interval_ms(int file_count) {
-    int ms = POLL_BASE_MS + ((file_count / POLL_FILE_STEP) * CBM_MSEC_PER_SEC);
+    int64_t ms = POLL_BASE_MS + (((int64_t)file_count / POLL_FILE_STEP) * CBM_MSEC_PER_SEC);
     if (ms > POLL_MAX_MS) {
         ms = POLL_MAX_MS;
     }
-    return ms;
+    return (int)ms;
 }
 
 /* ── Git helpers ────────────────────────────────────────────────── */
 
 typedef struct {
     char path[CBM_SZ_4K];
+#ifdef _WIN32
+    int descriptor;
+#endif
     size_t size;
+    int exit_code;
 } watcher_git_output_t;
 
 typedef enum {
@@ -291,10 +344,48 @@ typedef enum {
 
 static void watcher_git_output_cleanup(watcher_git_output_t *output) {
     if (output && output->path[0]) {
+#ifdef _WIN32
+        if (output->descriptor >= 0) {
+            (void)_close(output->descriptor);
+        }
+#else
         (void)cbm_unlink(output->path);
+#endif
         output->path[0] = '\0';
         output->size = 0;
     }
+}
+
+static int64_t watcher_git_output_size(const watcher_git_output_t *output) {
+#ifdef _WIN32
+    LARGE_INTEGER size;
+    HANDLE file = (HANDLE)_get_osfhandle(output->descriptor);
+    return GetFileSizeEx(file, &size) ? size.QuadPart : -1;
+#else
+    return cbm_file_size(output->path);
+#endif
+}
+
+static FILE *watcher_git_output_reader(watcher_git_output_t *output) {
+#ifdef _WIN32
+    /* The supervised writer shared this offset. The whole tree has exited. */
+    if (_lseeki64(output->descriptor, 0, SEEK_SET) < 0) {
+        return NULL;
+    }
+    FILE *file = _fdopen(output->descriptor, "rb");
+    if (file) {
+        output->descriptor = -1; /* fclose now owns the last handle */
+    }
+    return file;
+#else
+    return cbm_fopen(output->path, "rb");
+#endif
+}
+
+static bool watcher_git_output_close(FILE *file) {
+    bool read_ok = !ferror(file);
+    int close_result = fclose(file);
+    return read_ok && close_result == 0;
 }
 
 static bool watcher_git_output_create(watcher_git_output_t *output) {
@@ -308,20 +399,27 @@ static bool watcher_git_output_create(watcher_git_output_t *output) {
         output->path[0] = '\0';
         return false;
     }
+#ifdef _WIN32
+    /* Keep one delete-on-close file object across creation, Git and parsing.
+     * This also reclaims the capture if the daemon exits without cleanup. */
+    output->descriptor = cbm_mkstemp_delete_on_close(output->path);
+    if (output->descriptor < 0) {
+        output->path[0] = '\0';
+        return false;
+    }
+    return true;
+#else
     int descriptor = cbm_mkstemp(output->path);
     if (descriptor < 0) {
         output->path[0] = '\0';
         return false;
     }
-#ifdef _WIN32
-    bool closed = _close(descriptor) == 0;
-#else
     bool closed = close(descriptor) == 0;
-#endif
     if (!closed) {
         watcher_git_output_cleanup(output);
     }
     return closed;
+#endif
 }
 
 #ifdef _WIN32
@@ -447,8 +545,15 @@ static watcher_git_status_t watcher_git_run(cbm_watcher_t *w, project_state_t *s
     if (!w || !state || !argv || !argv[0]) {
         return WATCHER_GIT_SUPERVISION_FAILED;
     }
+    if (state->owner) {
+        state = state->owner;
+    }
     if (output) {
         memset(output, 0, sizeof(*output));
+    }
+    if (atomic_load_explicit(&w->stopped, memory_order_acquire) ||
+        !atomic_load_explicit(&state->registered, memory_order_acquire)) {
+        return WATCHER_GIT_CANCELLED;
     }
     if (output_limit > 0 && (!output || !watcher_git_output_create(output))) {
         return WATCHER_GIT_SUPERVISION_FAILED;
@@ -469,7 +574,12 @@ static watcher_git_status_t watcher_git_run(cbm_watcher_t *w, project_state_t *s
         .bin = argv[0],
 #endif
         .argv = argv,
-        .log_file = output_limit > 0 ? output->path : NULL,
+        /* Git warnings must not be parsed as porcelain records or HEAD data. */
+#ifdef _WIN32
+        .windows_stdout_handle = output_limit ? (HANDLE)_get_osfhandle(output->descriptor) : NULL,
+#else
+        .stdout_file = output_limit > 0 ? output->path : NULL,
+#endif
         /* A wall deadline below is authoritative. Binary `status -z` output
          * deliberately has no line-based quiet-timeout semantics. */
         .quiet_timeout_ms = 0,
@@ -513,7 +623,7 @@ static watcher_git_status_t watcher_git_run(cbm_watcher_t *w, project_state_t *s
             cancelled = cbm_subprocess_request_cancel(process);
         }
         if (!cancelled && output_limit > 0) {
-            int64_t observed_size = cbm_file_size(output->path);
+            int64_t observed_size = watcher_git_output_size(output);
             if (observed_size > 0 && (uint64_t)observed_size > output_limit) {
                 output_exceeded = true;
                 cancelled = cbm_subprocess_request_cancel(process);
@@ -548,11 +658,14 @@ static watcher_git_status_t watcher_git_run(cbm_watcher_t *w, project_state_t *s
     } else if (result.cancellation_requested || cancelled) {
         status = WATCHER_GIT_CANCELLED;
     } else if (result.outcome != CBM_PROC_CLEAN) {
+        if (output && result.outcome == CBM_PROC_EXIT_NONZERO) {
+            output->exit_code = result.exit_code;
+        }
         status = WATCHER_GIT_COMMAND_FAILED;
     }
 
     if (status == WATCHER_GIT_OK && output_limit > 0) {
-        int64_t final_size = cbm_file_size(output->path);
+        int64_t final_size = watcher_git_output_size(output);
         if (final_size < 0) {
             status = WATCHER_GIT_SUPERVISION_FAILED;
         } else if ((uint64_t)final_size > output_limit) {
@@ -607,14 +720,12 @@ static bool git_has_own_dot_git(const char *root_path) {
            (info.is_directory || info.is_regular);
 }
 
-/* Does the ancestor repository actually track anything inside this directory?
- * Emptiness distinguishes "a scratch folder that merely sits under a repo" from
- * "a genuine subdirectory of one". Output is capped: we only care whether the
- * first byte exists, never what it is. */
-static watcher_git_status_t git_tracks_anything_here(cbm_watcher_t *w, project_state_t *state,
-                                                     bool *tracked_out) {
+/* Does the repository track anything under this literal directory? */
+static watcher_git_status_t git_tracks_path(cbm_watcher_t *w, project_state_t *state,
+                                            const char *path, bool *tracked_out) {
     *tracked_out = false;
-    const char *argv[] = {"git", "-C", state->root_path, "ls-files", "-z", "--", ".", NULL};
+    const char *argv[] = {"git", "-C", state->root_path, "--literal-pathspecs",
+                          "ls-files", "-z", "--", path, NULL};
     watcher_git_output_t output;
     watcher_git_status_t status = watcher_git_run(w, state, argv, WATCHER_GIT_HEAD_MAX, &output);
     if (status == WATCHER_GIT_OUTPUT_LIMIT) {
@@ -625,56 +736,52 @@ static watcher_git_status_t git_tracks_anything_here(cbm_watcher_t *w, project_s
     if (status != WATCHER_GIT_OK) {
         return status;
     }
-    FILE *fp = cbm_fopen(output.path, "rb");
-    if (fp) {
-        *tracked_out = fgetc(fp) != EOF;
-        (void)fclose(fp);
-    }
+    *tracked_out = output.size != 0;
     watcher_git_output_cleanup(&output);
-    return fp ? WATCHER_GIT_OK : WATCHER_GIT_SUPERVISION_FAILED;
+    return WATCHER_GIT_OK;
 }
 
-/* Relative hop from root_path up to the repository root, as `git rev-parse
- * --show-cdup` reports it ("" at the root, "../" one level down, and so on).
- *
- * This matters because `git status --porcelain` prints paths relative to the
- * REPOSITORY root, while the signature stats them relative to root_path. For a
- * project watched at the repository root the two coincide and the bug is
- * invisible; for a subdirectory project every stat silently misses, and the
- * signature quietly degrades to text-only — losing the size/mtime component
- * that makes an edit to an already-dirty file detectable.
- *
- * --show-cdup rather than --show-toplevel: under MSYS/Cygwin git, --show-toplevel
- * returns a translated absolute path (/c/... or a drive-letter form) that does
- * not join cleanly onto the native root_path we hold. A relative hop composes
- * correctly on every platform because it never leaves our own path space. */
-static watcher_git_status_t git_repo_cdup(cbm_watcher_t *w, project_state_t *state, char *out,
-                                          size_t out_size) {
-    if (!out || out_size < 2) {
-        return WATCHER_GIT_SUPERVISION_FAILED;
-    }
-    out[0] = '\0';
-    const char *argv[] = {"git", "-C", state->root_path, "rev-parse", "--show-cdup", NULL};
+/* Git porcelain paths stay repository-relative even with -C and a pathspec. */
+static watcher_git_status_t git_repo_paths(cbm_watcher_t *w, project_state_t *state) {
+    char paths[2 * CBM_SZ_4K];
+    const char *argv[] = {"git",           "-C", state->root_path, "rev-parse", "--show-cdup",
+                          "--show-prefix", NULL};
     watcher_git_output_t output;
-    watcher_git_status_t status = watcher_git_run(w, state, argv, WATCHER_GIT_HEAD_MAX, &output);
+    watcher_git_status_t status = watcher_git_run(w, state, argv, sizeof(paths), &output);
     if (status != WATCHER_GIT_OK) {
         return status;
     }
-    FILE *file = cbm_fopen(output.path, "rb");
-    bool read = file && fgets(out, (int)out_size, file) != NULL;
-    if (file) {
-        (void)fclose(file);
-    }
+    FILE *file = watcher_git_output_reader(&output);
+    size_t len = file ? fread(paths, 1, sizeof(paths), file) : 0;
+    bool read = file && watcher_git_output_close(file);
     watcher_git_output_cleanup(&output);
-    if (!read) {
-        /* At the repository root git prints an empty line; that is success. */
-        out[0] = '\0';
-        return WATCHER_GIT_OK;
+    if (!read || len < 2 || paths[len - 1] != '\n' || memchr(paths, '\0', len)) {
+        return WATCHER_GIT_SUPERVISION_FAILED;
     }
-    size_t len = strlen(out);
-    while (len > 0 && (out[len - 1] == '\n' || out[len - 1] == '\r')) {
-        out[--len] = '\0';
+    char *end = paths + len - 1;
+    char *separator = memchr(paths, '\n', len - 1);
+    if (!separator) {
+        return WATCHER_GIT_SUPERVISION_FAILED;
     }
+    const char *prefix = separator + 1;
+#ifdef _WIN32
+    if (separator > paths && separator[-1] == '\r') {
+        separator--;
+    }
+    if (end > prefix && end[-1] == '\r') {
+        end--;
+    }
+#endif
+    size_t cdup_len = (size_t)(separator - paths);
+    size_t prefix_len = (size_t)(end - prefix);
+    if (cdup_len >= sizeof(state->repo_cdup) || prefix_len >= sizeof(state->repo_prefix) ||
+        (prefix_len > 0 && end[-1] != '/')) {
+        return WATCHER_GIT_SUPERVISION_FAILED;
+    }
+    memcpy(state->repo_cdup, paths, cdup_len);
+    state->repo_cdup[cdup_len] = '\0';
+    memcpy(state->repo_prefix, prefix, prefix_len);
+    state->repo_prefix[prefix_len] = '\0';
     return WATCHER_GIT_OK;
 }
 
@@ -690,11 +797,11 @@ static watcher_git_status_t git_head(cbm_watcher_t *w, project_state_t *state, c
     if (status != WATCHER_GIT_OK) {
         return status;
     }
-    FILE *file = cbm_fopen(output.path, "rb");
+    FILE *file = watcher_git_output_reader(&output);
     bool read = file && fgets(out, (int)out_size, file) != NULL;
     int extra = file ? fgetc(file) : EOF;
     if (file) {
-        read = fclose(file) == 0 && read;
+        read = watcher_git_output_close(file) && read;
     }
     watcher_git_output_cleanup(&output);
     if (!read || extra != EOF) {
@@ -734,14 +841,13 @@ static uint64_t sig_fold(uint64_t h, const void *data, size_t len) {
  * ticks) and handles non-ASCII paths. A transiently unreadable file (AV
  * real-time scan holding a just-written file) gets ONE short retry so the
  * degradation stays for genuinely-gone files only. */
-/* `rel` is repository-relative (that is what porcelain prints), so it is joined
- * through `cdup` — the hop from root_path up to the repository root — rather than
- * onto root_path directly. cdup is "" when the project IS the repository root,
- * which reduces this to the original join. */
 static uint64_t sig_fold_path_stat(uint64_t h, const char *root_path, const char *cdup,
                                    const char *rel) {
     char abs[CBM_SZ_4K];
-    snprintf(abs, sizeof(abs), "%s/%s%s", root_path, cdup ? cdup : "", rel);
+    int written = snprintf(abs, sizeof(abs), "%s/%s%s", root_path, cdup ? cdup : "", rel);
+    if (written < 0 || (size_t)written >= sizeof(abs)) {
+        return h;
+    }
     cbm_path_info_t info;
     int rc = cbm_path_info_utf8(abs, &info);
     if (rc != 0) {
@@ -755,16 +861,405 @@ static uint64_t sig_fold_path_stat(uint64_t h, const char *root_path, const char
     return h;
 }
 
+#define WATCHER_IGNORE_FILE ".cbmignore"
+#define WATCHER_IGNORE_FILE_MAX (1024U * 1024U)
+
+typedef struct {
+    cbm_ignore_checked_control_t control;
+    cbm_ignore_checked_t *owner;
+    const cbm_ignore_program_t *program;
+    cbm_watcher_t *watcher;
+    project_state_t *project;
+#ifdef _WIN32
+    const char *root;
+    char verified_dir[CBM_SZ_4K];
+    size_t verified_dir_len;
+#endif
+} watcher_ignore_t;
+
+static bool watcher_ignore_cancelled(void *context) {
+    watcher_ignore_t *ignore = context;
+    return atomic_load_explicit(&ignore->watcher->stopped, memory_order_acquire) ||
+           !atomic_load_explicit(&ignore->project->registered, memory_order_acquire);
+}
+
+static FILE *watcher_open_ignore(const char *root, const char *path) {
+    FILE *file = cbm_fopen_indexed_source(root, WATCHER_IGNORE_FILE);
+#ifdef _WIN32
+    char actual[CBM_SZ_4K];
+    if (!file && cbm_canonical_path(path, actual, sizeof(actual))) {
+        const char *leaf = strrchr(cbm_normalize_path_sep(actual), '/');
+        if (leaf && _stricmp(leaf + 1, WATCHER_IGNORE_FILE) == 0) {
+            file = cbm_fopen_indexed_source(root, leaf + 1);
+        }
+    }
+#else
+    (void)path;
+#endif
+    return file;
+}
+
+/* Rules can be invisible to Git. Fold their presence and bytes independently
+ * so a rule change still triggers discovery when porcelain output is unchanged. */
+static bool watcher_load_ignore(const char *root, watcher_ignore_t *ignore, uint64_t *hash,
+                                bool *any) {
+#ifdef _WIN32
+    ignore->root = root;
+#endif
+    char path[CBM_SZ_4K];
+    int written = snprintf(path, sizeof(path), "%s/" WATCHER_IGNORE_FILE, root);
+    if (written < 0 || (size_t)written >= sizeof(path)) {
+        return true;
+    }
+    cbm_path_info_t info;
+    int rc = cbm_path_info_utf8(path, &info);
+    if (rc == CBM_PATH_INFO_ABSENT ||
+        (rc == CBM_PATH_INFO_OK && (!info.is_regular || info.is_symlink))) {
+        return true;
+    }
+    bool bounded = rc == CBM_PATH_INFO_OK && info.size >= 0 && info.size <= WATCHER_IGNORE_FILE_MAX;
+    size_t size = bounded ? (size_t)info.size : 0;
+    char *bytes = bounded ? malloc(size + 1) : NULL;
+    FILE *file = bytes ? watcher_open_ignore(root, path) : NULL;
+    bool read = file && fread(bytes, 1, size + 1, file) == size && !ferror(file);
+    if (file) {
+        read = fclose(file) == 0 && read;
+    }
+    *hash = sig_fold(*hash, WATCHER_IGNORE_FILE, sizeof(WATCHER_IGNORE_FILE));
+    *any = true;
+    if (!read) {
+        /* A hidden rule file can still change while filtering is unavailable. */
+        *hash = sig_fold(*hash, "metadata", sizeof("metadata"));
+        if (rc == CBM_PATH_INFO_OK) {
+            *hash = sig_fold(*hash, &info.mtime_ns, sizeof(info.mtime_ns));
+            *hash = sig_fold(*hash, &info.size, sizeof(info.size));
+        }
+        free(bytes);
+        return true;
+    }
+    *hash = sig_fold(*hash, bytes, size);
+    *hash = sig_fold(*hash, "", 1);
+    /* Each path component may submit the whole prefix to the matcher. */
+    const cbm_ignore_checked_limits_t limits = {
+        .max_bytes = 8ULL * 1024 * 1024 * 1024,
+        .max_work = 8ULL * 1024 * 1024 * 1024,
+        .max_patterns = 100000,
+        .max_arena_bytes = 64U * 1024U * 1024U,
+        .max_depth = CBM_IGNORE_CHECKED_DEPTH_MAX,
+    };
+    cbm_ignore_checked_parse_result_t parsed;
+    bool ok = cbm_ignore_checked_open(&limits, &ignore->owner, NULL) == CBM_IGNORE_CHECKED_OK &&
+              cbm_ignore_checked_parse(ignore->owner, bytes, size, &ignore->control, &parsed,
+                                       NULL) == CBM_IGNORE_CHECKED_OK;
+    if (ok) {
+        ignore->program = parsed.pattern_count ? parsed.program : NULL;
+    }
+    free(bytes);
+    return !watcher_ignore_cancelled(ignore);
+}
+
+static char *project_relative_path(const char *prefix, char *path) {
+    size_t len = strlen(prefix);
+    return strncmp(prefix, path, len) == 0 && path[len] ? path + len : NULL;
+}
+
+#ifdef _WIN32
+/* Git uses the index spelling for tracked paths. Confirm an exclusion using
+ * the worktree spelling and reuse the last verified ancestor in this sample. */
+static bool watcher_verify_ignored_case(watcher_ignore_t *ignore, const char *path, size_t len,
+                                        bool is_dir) {
+    if (is_dir && len == ignore->verified_dir_len &&
+        memcmp(path, ignore->verified_dir, len) == 0) {
+        return true;
+    }
+    char abs[CBM_SZ_4K];
+    int written = snprintf(abs, sizeof(abs), "%s/%s", ignore->root, path);
+    char canonical[CBM_SZ_4K];
+    if (written < 0 || (size_t)written >= sizeof(abs) ||
+        !cbm_canonical_path(abs, canonical, sizeof(canonical))) {
+        return false;
+    }
+    size_t canonical_len = strlen(cbm_normalize_path_sep(canonical));
+    if (canonical_len <= len || canonical[canonical_len - len - 1] != '/' ||
+        memcmp(canonical + canonical_len - len, path, len) != 0) {
+        return false;
+    }
+    if (is_dir) {
+        memcpy(ignore->verified_dir, path, len);
+        ignore->verified_dir_len = len;
+    }
+    return true;
+}
+#endif
+
+typedef enum {
+    WATCHER_STATUS_UNTRACKED,
+    WATCHER_STATUS_TRACKED,
+    WATCHER_STATUS_REMOVED,
+} watcher_path_status_t;
+
+static bool watcher_temporary_parent(char *path) {
+    char *leaf = path ? strrchr(path, '/') : NULL;
+    if (!leaf) {
+        return false;
+    }
+    *leaf = '\0';
+    bool temporary = cbm_discover_is_temporary_path(path);
+    *leaf = '/';
+    return temporary;
+}
+
+static bool path_has_prefix(const char *path, const char *prefix, size_t length) {
+#ifdef _WIN32
+    return _strnicmp(path, prefix, length) == 0;
+#else
+    return strncmp(path, prefix, length) == 0;
+#endif
+}
+
+static bool watcher_child_worktree_path(const project_state_t *project, const char *path) {
+    for (int i = 0; i < project->verified_worktree_count; i++) {
+        const char *child = project->repositories[i]->root_path + project->worktree_relative_offset;
+        size_t length = strlen(child);
+        if (strncmp(path, child, length) == 0 && (path[length] == '\0' || path[length] == '/')) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool watcher_path_relevance(watcher_ignore_t *ignore, char *path,
+                                   watcher_path_status_t path_status, bool *relevant) {
+    *relevant = path != NULL;
+    if (path && strncmp(path, CBM_ARTIFACT_DIR, sizeof(CBM_ARTIFACT_DIR) - 1) == 0 &&
+        (path[sizeof(CBM_ARTIFACT_DIR) - 1] == '/' || path[sizeof(CBM_ARTIFACT_DIR) - 1] == '\0')) {
+        *relevant = false;
+        return true;
+    }
+    if (path && ignore->watcher->require_git_roots &&
+        (watcher_temporary_parent(path) || watcher_child_worktree_path(ignore->project, path))) {
+        *relevant = false;
+        return true;
+    }
+    if (!path || !ignore->program) {
+        return true;
+    }
+#ifdef _WIN32
+    /* A removed path's previous worktree spelling cannot be checked. */
+    if (path_status == WATCHER_STATUS_REMOVED) {
+        return true;
+    }
+#else
+    (void)path_status;
+#endif
+    const char *name = strrchr(path, '/');
+    name = name ? name + 1 : path;
+    bool control =
+        cbm_is_semantic_control_file(name == path, name) || strcmp(name, ".gitmodules") == 0;
+    /* A directory exclusion prunes discovery before it can visit the leaf.
+     * Check each ancestor, including for deleted paths with no metadata. */
+    char *slash = strchr(path, '/');
+    for (;;) {
+        if (!slash && control) {
+            return true;
+        }
+        if (slash) {
+            *slash = '\0';
+        }
+        size_t len = slash ? (size_t)(slash - path) : strlen(path);
+        cbm_ignore_decision_t decision;
+        cbm_ignore_checked_status_t status = cbm_ignore_checked_match(
+            ignore->owner, ignore->program, path, len, slash != NULL, &ignore->control, &decision,
+            NULL);
+        bool ignored = status == CBM_IGNORE_CHECKED_OK && decision == CBM_IGNORE_IGNORED;
+#ifdef _WIN32
+        /* Untracked paths in porcelain already have the worktree spelling. */
+        if (ignored && path_status == WATCHER_STATUS_TRACKED &&
+            !watcher_verify_ignored_case(ignore, path, len, slash != NULL)) {
+            ignored = false;
+        }
+#endif
+        if (slash) {
+            *slash = '/';
+        }
+        if (status != CBM_IGNORE_CHECKED_OK) {
+            return false;
+        }
+        *relevant = !ignored;
+        if (!*relevant || !slash || slash[1] == '\0') {
+            return true;
+        }
+        slash = strchr(slash + 1, '/');
+    }
+}
+
+#define WATCHER_GIT_OID_HEADER "# branch.oid "
+
+/* 1: complete token, 0: end of stream, -1: failed or malformed capture. */
+static int read_status_token(FILE *file, char *token, size_t capacity, bool allow_header) {
+    size_t len = 0;
+    int c;
+    while ((c = fgetc(file)) != EOF && c != '\0') {
+        if (len + 1 == capacity) {
+            /* A ref in an unused v2 header can be longer than a path.
+             * Still require its NUL terminator. Never truncate OIDs or paths. */
+            if (allow_header && len >= sizeof(WATCHER_GIT_OID_HEADER) - 1 &&
+                token[0] == '#' && token[1] == ' ' &&
+                memcmp(token, WATCHER_GIT_OID_HEADER, sizeof(WATCHER_GIT_OID_HEADER) - 1) != 0) {
+                do {
+                    c = fgetc(file);
+                } while (c != EOF && c != '\0');
+                token[2] = '\0';
+                return c == '\0' ? 1 : -1;
+            }
+            return -1;
+        }
+        token[len++] = (char)c;
+    }
+    token[len] = '\0';
+    if (c == EOF) {
+        return len == 0 && !ferror(file) ? 0 : -1;
+    }
+    return len > 0 ? 1 : -1;
+}
+
+/* Normalize the v2 record to the v1 status bytes and destination pathname.
+ * Skip only delimited metadata, leaving spaces and newlines in paths intact. */
+static bool watcher_status_v2_entry(char *entry) {
+    int fields;
+    switch (entry[0]) {
+    case '1':
+        fields = 6;
+        break;
+    case '2':
+        fields = 7;
+        break;
+    case 'u':
+        fields = 8;
+        break;
+    case '?':
+        if (entry[1] != ' ' || !entry[2] || strlen(entry + 2) >= CBM_SZ_4K) {
+            return false;
+        }
+        memmove(entry + 3, entry + 2, strlen(entry + 2) + 1);
+        entry[1] = '?';
+        entry[2] = ' ';
+        return true;
+    default:
+        return false;
+    }
+
+    if (strlen(entry) < 5 || entry[1] != ' ' || entry[4] != ' ' || !strchr(".MADRCUT", entry[2]) ||
+        !strchr(".MADRCUT", entry[3])) {
+        return false;
+    }
+    bool paired = entry[2] == 'R' || entry[2] == 'C' || entry[3] == 'R' || entry[3] == 'C';
+    if (paired != (entry[0] == '2')) {
+        return false;
+    }
+    const char *path = entry + 5;
+    for (int i = 0; i < fields; i++) {
+        const char *end = strchr(path, ' ');
+        if (!end || end == path) {
+            return false;
+        }
+        path = end + 1;
+    }
+    size_t len = strlen(path);
+    if (len == 0 || len >= CBM_SZ_4K) {
+        return false;
+    }
+    entry[0] = entry[2] == '.' ? ' ' : entry[2];
+    entry[1] = entry[3] == '.' ? ' ' : entry[3];
+    entry[2] = ' ';
+    memmove(entry + 3, path, len + 1);
+    return true;
+}
+
+static bool watcher_fold_status(FILE *file, project_state_t *state, watcher_ignore_t *ignore,
+                                uint64_t *hash, bool *any, char *head) {
+    /* An unmerged v2 record can include three 64-hex object IDs, plus modes. */
+    char entry[CBM_SZ_4K + CBM_SZ_256];
+    char origin[CBM_SZ_4K];
+    bool have_head = false;
+    bool read_entries = false;
+    int rc;
+    size_t capacity = head ? sizeof(entry) : CBM_SZ_4K + 3;
+    while ((rc = read_status_token(file, entry, capacity, head && !read_entries)) > 0) {
+        if (watcher_ignore_cancelled(ignore)) {
+            return false;
+        }
+        if (head && entry[0] == '#') {
+            if (read_entries || entry[1] != ' ') {
+                return false;
+            }
+            if (strncmp(entry, WATCHER_GIT_OID_HEADER, sizeof(WATCHER_GIT_OID_HEADER) - 1) == 0) {
+                const char *oid = entry + sizeof(WATCHER_GIT_OID_HEADER) - 1;
+                size_t len = strlen(oid);
+                if (have_head) {
+                    return false;
+                }
+                if (strcmp(oid, "(initial)") == 0) {
+                    head[0] = '\0';
+                } else if ((len == 40 || len == 64) && strspn(oid, "0123456789abcdef") == len) {
+                    memcpy(head, oid, len + 1);
+                } else {
+                    return false;
+                }
+                have_head = true;
+            }
+            continue;
+        }
+        read_entries = true;
+        if ((head && (!have_head || !watcher_status_v2_entry(entry))) || strlen(entry) <= 3 ||
+            entry[2] != ' ') {
+            return false;
+        }
+        bool paired = entry[0] == 'R' || entry[0] == 'C' || entry[1] == 'R' || entry[1] == 'C';
+        if (paired && read_status_token(file, origin, sizeof(origin), false) != 1) {
+            return false;
+        }
+        char *destination = project_relative_path(state->repo_prefix, entry + 3);
+        char *source = paired ? project_relative_path(state->repo_prefix, origin) : NULL;
+        bool destination_relevant;
+        bool source_relevant;
+        watcher_path_status_t path_status = WATCHER_STATUS_TRACKED;
+        if (entry[0] == '?' && entry[1] == '?') {
+            path_status = WATCHER_STATUS_UNTRACKED;
+        } else if (entry[0] == 'D' || entry[1] == 'D') {
+            path_status = WATCHER_STATUS_REMOVED;
+        }
+        if (!watcher_path_relevance(ignore, destination, path_status, &destination_relevant) ||
+            !watcher_path_relevance(ignore, source, WATCHER_STATUS_REMOVED, &source_relevant)) {
+            return false;
+        }
+        if (!destination_relevant && !source_relevant) {
+            continue;
+        }
+        *any = true;
+        *hash = sig_fold(*hash, entry, strlen(entry) + 1);
+        if (destination_relevant) {
+            *hash = sig_fold_path_stat(*hash, state->root_path, NULL, destination);
+        }
+        if (paired) {
+            *hash = sig_fold(*hash, origin, strlen(origin) + 1);
+        }
+    }
+    return rc == 0 && (!head || have_head);
+}
+
 /* Signature of the current dirty state: FNV-1a over the entries of
  * `git status --porcelain -uall -z` plus each listed path's (size, mtime).
- * Returns 0 for a clean tree. Two polls over an untouched dirty tree yield
+ * Includes .cbmignore bytes even when Git hides that file. Returns 0 for a
+ * clean tree without .cbmignore. Two polls over an untouched tree yield
  * the same value; editing a dirty file, adding/removing one, or reverting
  * the tree to clean each yield a new one. -uall lists files inside
  * untracked directories individually (a nested addition under `?? dir/`
  * would otherwise be invisible); -z gives unquoted NUL-separated paths that
  * hash identically across polls and stat cleanly. */
-static watcher_git_status_t git_dirty_signature(cbm_watcher_t *w, project_state_t *state,
-                                                uint64_t *signature_out) {
+static watcher_git_status_t git_worktree_signature(cbm_watcher_t *w, project_state_t *state,
+                                                   uint64_t *signature_out, char *head,
+                                                   bool *retry_legacy) {
     if (!signature_out) {
         return WATCHER_GIT_SUPERVISION_FAILED;
     }
@@ -773,7 +1268,7 @@ static watcher_git_status_t git_dirty_signature(cbm_watcher_t *w, project_state_
      * watched at a sub-package of a monorepo reindexes whenever any SIBLING
      * package changes, because git reports the whole repository's dirty state
      * regardless of -C. Paths stay repository-relative either way, which is
-     * what repo_cdup is for.
+     * why the parsed paths are mapped through repo_prefix.
      *
      * `:(exclude).codebase-memory` drops the indexer's OWN output. After every
      * publish the pipeline re-exports <root>/.codebase-memory/ whenever an
@@ -787,7 +1282,24 @@ static watcher_git_status_t git_dirty_signature(cbm_watcher_t *w, project_state_
      * is CWD-relative, so a project watched at a monorepo sub-package excludes
      * its own artifact directory; it is the same pathspec the exporter's
      * clean-tree probe uses, for the same reason. */
-    const char *status_argv[] = {"git",
+    /* Request the OID without walking the upstream's commit history. */
+    const char *combined_argv[] = {"git",
+                                   "--no-optional-locks",
+                                   "-c",
+                                   "status.showStash=false",
+                                   "-C",
+                                   state->root_path,
+                                   "status",
+                                   "--porcelain=v2",
+                                   "--branch",
+                                   "--no-ahead-behind",
+                                   "-uall",
+                                   "-z",
+                                   "--",
+                                   ".",
+                                   ":(exclude)" CBM_ARTIFACT_DIR,
+                                   NULL};
+    const char *legacy_argv[] = {"git",
                                  "--no-optional-locks",
                                  "-C",
                                  state->root_path,
@@ -800,12 +1312,19 @@ static watcher_git_status_t git_dirty_signature(cbm_watcher_t *w, project_state_
                                  ":(exclude)" CBM_ARTIFACT_DIR,
                                  NULL};
     watcher_git_output_t output;
-    watcher_git_status_t status =
-        watcher_git_run(w, state, status_argv, WATCHER_GIT_OUTPUT_MAX, &output);
+    watcher_git_status_t status = watcher_git_run(w, state, head ? combined_argv : legacy_argv,
+                                                  WATCHER_GIT_OUTPUT_MAX, &output);
+    if (retry_legacy) {
+        /* Older Git rejects the combined flags with a usage error. The more
+         * verbose v2 output may also reach the cap before v1 would. */
+        *retry_legacy =
+            status == WATCHER_GIT_OUTPUT_LIMIT ||
+            (status == WATCHER_GIT_COMMAND_FAILED && output.exit_code == WATCHER_GIT_USAGE_EXIT);
+    }
     if (status != WATCHER_GIT_OK) {
         return status;
     }
-    FILE *fp = cbm_fopen(output.path, "rb");
+    FILE *fp = watcher_git_output_reader(&output);
     if (!fp) {
         watcher_git_output_cleanup(&output);
         return WATCHER_GIT_SUPERVISION_FAILED;
@@ -813,46 +1332,30 @@ static watcher_git_status_t git_dirty_signature(cbm_watcher_t *w, project_state_
 
     uint64_t h = SIG_FNV_OFFSET;
     bool any = false;
-    char entry[CBM_SZ_4K];
-    size_t elen = 0;
-    bool overflow = false;
-    /* Rename/copy entries are followed by a second NUL token (the origin
-     * path) that carries no XY prefix — fold it as text, don't stat it. */
-    bool origin_token = false;
-    int c;
-    for (;;) {
-        c = fgetc(fp);
-        if (c != EOF && c != '\0') {
-            if (elen + 1 < sizeof(entry)) {
-                entry[elen] = (char)c;
-            } else {
-                overflow = true; /* keep hashing prefix; skip stat for entry */
-            }
-            elen++;
-            continue;
-        }
-        size_t stored = elen < sizeof(entry) ? elen : sizeof(entry) - 1;
-        entry[stored] = '\0';
-        if (stored > 0) {
-            any = true;
-            h = sig_fold(h, entry, stored);
-            h = sig_fold(h, "", 1); /* token separator */
-            if (origin_token) {
-                origin_token = false;
-            } else if (!overflow && stored > 3 && entry[2] == ' ') {
-                if (entry[0] == 'R' || entry[0] == 'C') {
-                    origin_token = true;
-                }
-                h = sig_fold_path_stat(h, state->root_path, state->repo_cdup, entry + 3);
-            }
-        }
-        elen = 0;
-        overflow = false;
-        if (c == EOF) {
-            break;
+    watcher_ignore_t ignore = {
+        .control = {.deadline_ms = cbm_now_ms() + WATCHER_GIT_DEADLINE_MS,
+                    .cancelled = watcher_ignore_cancelled,
+                    .context = &ignore},
+        .watcher = w,
+        .project = state->owner ? state->owner : state,
+    };
+    bool parsed = watcher_load_ignore(state->root_path, &ignore, &h, &any);
+    if (parsed) {
+        uint64_t rules_hash = h;
+        bool have_rules = any;
+        parsed = watcher_fold_status(fp, state, &ignore, &h, &any, head);
+        if (!parsed && ignore.program && !watcher_ignore_cancelled(&ignore) && !ferror(fp) &&
+            fseek(fp, 0, SEEK_SET) == 0) {
+            /* An incomplete ignore evaluation cannot hide Git changes. */
+            ignore.program = NULL;
+            h = rules_hash;
+            any = have_rules;
+            parsed = watcher_fold_status(fp, state, &ignore, &h, &any, head);
         }
     }
-    bool parsed = !ferror(fp) && fclose(fp) == 0;
+    parsed = !watcher_ignore_cancelled(&ignore) && parsed;
+    parsed = watcher_git_output_close(fp) && parsed;
+    cbm_ignore_checked_free(ignore.owner);
     watcher_git_output_cleanup(&output);
     if (!parsed) {
         return WATCHER_GIT_SUPERVISION_FAILED;
@@ -878,7 +1381,7 @@ static watcher_git_status_t git_dirty_signature(cbm_watcher_t *w, project_state_
     watcher_git_status_t submodule_status =
         watcher_git_run(w, state, submodule_argv, WATCHER_GIT_OUTPUT_MAX, &output);
     if (submodule_status == WATCHER_GIT_OK) {
-        fp = cbm_fopen(output.path, "rb");
+        fp = watcher_git_output_reader(&output);
         if (!fp) {
             watcher_git_output_cleanup(&output);
             return WATCHER_GIT_SUPERVISION_FAILED;
@@ -889,7 +1392,9 @@ static watcher_git_status_t git_dirty_signature(cbm_watcher_t *w, project_state_
             while (len > 0 && (line[len - SKIP_ONE] == '\n' || line[len - SKIP_ONE] == '\r')) {
                 line[--len] = '\0';
             }
-            if (len == 0) {
+            if (len == 0 || (w->require_git_roots && len > 3 && line[2] == ' ' &&
+                             (watcher_temporary_parent(line + 3) ||
+                              watcher_child_worktree_path(state, line + 3)))) {
                 continue;
             }
             any = true;
@@ -899,7 +1404,7 @@ static watcher_git_status_t git_dirty_signature(cbm_watcher_t *w, project_state_
                 h = sig_fold_path_stat(h, state->root_path, state->repo_cdup, line + 3);
             }
         }
-        parsed = !ferror(fp) && fclose(fp) == 0;
+        parsed = watcher_git_output_close(fp);
         watcher_git_output_cleanup(&output);
         if (!parsed) {
             return WATCHER_GIT_SUPERVISION_FAILED;
@@ -926,7 +1431,7 @@ static watcher_git_status_t git_file_count(cbm_watcher_t *w, project_state_t *st
     if (status != WATCHER_GIT_OK) {
         return status;
     }
-    FILE *fp = cbm_fopen(output.path, "rb");
+    FILE *fp = watcher_git_output_reader(&output);
     if (!fp) {
         watcher_git_output_cleanup(&output);
         return WATCHER_GIT_SUPERVISION_FAILED;
@@ -943,11 +1448,11 @@ static watcher_git_status_t git_file_count(cbm_watcher_t *w, project_state_t *st
             }
         }
     }
-    if (ferror(fp) || fclose(fp) != 0) {
-        watcher_git_output_cleanup(&output);
+    bool read_ok = watcher_git_output_close(fp);
+    watcher_git_output_cleanup(&output);
+    if (!read_ok) {
         return WATCHER_GIT_SUPERVISION_FAILED;
     }
-    watcher_git_output_cleanup(&output);
     *count_out = count;
     return WATCHER_GIT_OK;
 }
@@ -1008,6 +1513,8 @@ static project_state_t *state_new(const char *name, const char *root_path) {
         return NULL;
     }
     atomic_init(&s->registered, true);
+    atomic_init(&s->rediscover, true);
+    atomic_init(&s->refresh_pending, false);
     s->interval_ms = POLL_BASE_MS;
     atomic_init(&s->next_poll_ns, 0);
     atomic_init(&s->status_strategy, CBM_WATCHER_STRATEGY_PENDING);
@@ -1015,6 +1522,164 @@ static project_state_t *state_new(const char *name, const char *root_path) {
     atomic_init(&s->status_last_scan_s, 0);
     return s;
 }
+
+#ifdef _WIN32
+/* Reserve space before issuing I/O. A stuck filesystem can consume at most
+ * this many requests across all watchers, including those already destroyed.
+ * Beyond the limit the ordinary Git polling path remains available. */
+enum { WATCHER_DIRECTORY_LIMIT = 1024 };
+static atomic_uint watcher_directory_count;
+
+static void watcher_directory_release(watcher_directory_t *directory) {
+    if (directory->completion)
+        CloseThreadpoolWait(directory->completion);
+    CloseHandle(directory->directory);
+    free(directory);
+    atomic_fetch_sub(&watcher_directory_count, 1);
+}
+
+static void CALLBACK watcher_directory_completed(PTP_CALLBACK_INSTANCE instance, void *context,
+                                                 PTP_WAIT wait, TP_WAIT_RESULT result) {
+    (void)instance;
+    (void)wait;
+    (void)result;
+    watcher_directory_release(context);
+}
+
+static void watcher_directory_retire(watcher_directory_t *directory) {
+    /* Each handle has exactly one outstanding request, so it signals that
+     * request's completion. The wait owns no project or watcher pointers. */
+#if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS
+    if (!directory->delay_cancel)
+#endif
+        (void)CancelIoEx(directory->directory, &directory->request);
+    if (WaitForSingleObject(directory->directory, 0) == WAIT_OBJECT_0) {
+        watcher_directory_release(directory);
+        return;
+    }
+    /* Never reuse or free the OVERLAPPED until the kernel is done with it.
+     * The callback may run before SetThreadpoolWait returns. */
+    SetThreadpoolWait(directory->completion, directory->directory, NULL);
+}
+
+static void watcher_close_notifications(project_state_t *s) {
+    watcher_windows_t *notifications = s->notifications;
+    if (notifications) {
+        for (int i = 0; i < notifications->count; i++) {
+            watcher_directory_retire(notifications->directories[i]);
+        }
+        free(notifications);
+        s->notifications = NULL;
+    }
+    s->have_git_sample = false;
+}
+
+static bool watcher_listen_directory(watcher_windows_t *notifications, const char *path) {
+    wchar_t *wide = cbm_path_to_wide(path);
+    if (!wide) {
+        return false;
+    }
+    /* Remote or unsupported filesystems keep the regular Git polling path. */
+    cbm_win_path_normalize_wide_separators(wide);
+    const wchar_t *drive = wcsncmp(wide, L"\\\\?\\", 4) == 0 ? wide + 4 : wide;
+    HANDLE handle = INVALID_HANDLE_VALUE;
+    if (wcslen(drive) >= 3 && drive[1] == L':' && drive[2] == L'\\') {
+        wchar_t volume[] = {drive[0], L':', L'\\', L'\0'};
+        if (GetDriveTypeW(volume) == DRIVE_FIXED) {
+            handle = CreateFileW(wide, FILE_LIST_DIRECTORY,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                                 OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED |
+                                                    FILE_FLAG_OPEN_REPARSE_POINT,
+                                 NULL);
+        }
+    }
+    free(wide);
+    if (handle == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    /* An open reparse point may describe the link rather than the checkout.
+     * Keep polling when we cannot confirm the directory being monitored. */
+    BY_HANDLE_FILE_INFORMATION info;
+    if (!GetFileInformationByHandle(handle, &info) ||
+        !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+        (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        CloseHandle(handle);
+        return false;
+    }
+    if (atomic_fetch_add(&watcher_directory_count, 1) >= WATCHER_DIRECTORY_LIMIT) {
+        atomic_fetch_sub(&watcher_directory_count, 1);
+        CloseHandle(handle);
+        return false;
+    }
+    watcher_directory_t *directory = calloc(1, sizeof(*directory));
+    if (!directory) {
+        atomic_fetch_sub(&watcher_directory_count, 1);
+        CloseHandle(handle);
+        return false;
+    }
+    directory->directory = handle;
+    directory->completion = CreateThreadpoolWait(watcher_directory_completed, directory, NULL);
+    if (!directory->completion) {
+        watcher_directory_release(directory);
+        return false;
+    }
+    DWORD filters = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME |
+                    FILE_NOTIFY_CHANGE_ATTRIBUTES | FILE_NOTIFY_CHANGE_SIZE |
+                    FILE_NOTIFY_CHANGE_LAST_WRITE;
+    if (!ReadDirectoryChangesW(handle, directory->buffer, sizeof(directory->buffer), TRUE, filters,
+                               NULL, &directory->request, NULL) &&
+        GetLastError() != ERROR_IO_PENDING) {
+        watcher_directory_release(directory);
+        return false;
+    }
+    notifications->directories[notifications->count++] = directory;
+    return true;
+}
+
+static void watcher_open_notifications(project_state_t *s) {
+    s->notifications = calloc(1, sizeof(*s->notifications));
+    if (!s->notifications) {
+        return;
+    }
+    /* Monitor the .git marker before reading its target. */
+    if (!watcher_listen_directory(s->notifications, s->root_path)) {
+        watcher_close_notifications(s);
+        return;
+    }
+    char normal_git[CBM_SZ_4K], git_dir[CBM_SZ_4K], common_dir[CBM_SZ_4K];
+    int n = snprintf(normal_git, sizeof(normal_git), "%s/.git", s->root_path);
+    if (n <= 0 || (size_t)n >= sizeof(normal_git) ||
+        !cbm_git_project_dirs(s->root_path, git_dir, common_dir, sizeof(git_dir))) {
+        watcher_close_notifications(s);
+        return;
+    }
+    /* Arm all directories before Git samples the checkout. The next poll
+     * will observe writes made during that sample or the index it triggers. */
+    if ((strcmp(git_dir, normal_git) != 0 &&
+         !watcher_listen_directory(s->notifications, git_dir)) ||
+        (strcmp(common_dir, git_dir) != 0 &&
+         !watcher_listen_directory(s->notifications, common_dir))) {
+        watcher_close_notifications(s);
+    }
+}
+
+static bool watcher_notifications_idle(project_state_t *s) {
+    if (!s->notifications) {
+        return false;
+    }
+    for (int i = 0; i < s->notifications->count; i++) {
+        watcher_directory_t *directory = s->notifications->directories[i];
+        DWORD transferred;
+        /* Any completed request requires a fresh Git sample, including
+         * zero-byte overflow. Errors also make the observation uncertain. */
+        if (GetOverlappedResult(directory->directory, &directory->request, &transferred, FALSE) ||
+            GetLastError() != ERROR_IO_INCOMPLETE) {
+            return false;
+        }
+    }
+    return true;
+}
+#endif
 
 static uint64_t next_generation_locked(cbm_watcher_t *w) {
     w->next_generation++;
@@ -1027,9 +1692,8 @@ static uint64_t next_generation_locked(cbm_watcher_t *w) {
 /* Caller holds w->projects_lock. True when any retired state for project_name
  * still has an index_fn callback in flight. */
 static bool has_in_flight_callback_locked(const cbm_watcher_t *w, const char *project_name) {
-    for (int i = 0; i < w->pending_free_count; i++) {
-        const project_state_t *entry = w->pending_free[i];
-        if (entry && entry->in_callback && strcmp(entry->project_name, project_name) == 0) {
+    for (const project_state_t *entry = w->pending_free; entry; entry = entry->next_pending_free) {
+        if (entry->in_callback && strcmp(entry->project_name, project_name) == 0) {
             return true;
         }
     }
@@ -1047,31 +1711,52 @@ static void state_free(project_state_t *s) {
     if (!s) {
         return;
     }
+#ifdef _WIN32
+    watcher_close_notifications(s);
+#endif
     free(s->project_name);
     free(s->root_path);
+    for (int i = 0; i < s->repository_count; i++) {
+        state_free(s->repositories[i]);
+    }
+    free(s->repositories);
     free(s);
 }
 
-/* Move a state onto the deferred-free list (caller holds projects_lock).
- * The state may still be referenced by a poll_once snapshot; poll_once
- * drains the list at the start of its next cycle. Returns false when
- * growing the list fails (OOM): the state is left untouched and the
- * caller must keep it registered — freeing it immediately here could be
- * a use-after-free against an in-flight poll snapshot. */
-static bool defer_state_free(cbm_watcher_t *w, project_state_t *s) {
-    if (w->pending_free_count >= w->pending_free_cap) {
-        int new_cap = w->pending_free_cap ? w->pending_free_cap * 2 : 8;
-        project_state_t **tmp =
-            realloc(w->pending_free, (size_t)new_cap * sizeof(project_state_t *));
-        if (!tmp) {
-            cbm_log_warn("watcher.unwatch.oom", "project", s->project_name);
-            return false;
-        }
-        w->pending_free = tmp;
-        w->pending_free_cap = new_cap;
+/* Called under projects_lock as part of removing or replacing a registration.
+ * The snapshot may still hold the state. Linking it in place lets removal
+ * invalidate the snapshot entry even under memory pressure. */
+static void defer_state_free(cbm_watcher_t *w, project_state_t *s) {
+    atomic_store_explicit(&s->registered, false, memory_order_release);
+    if (s->active_git) {
+        (void)cbm_subprocess_request_cancel(s->active_git);
     }
-    w->pending_free[w->pending_free_count++] = s;
-    return true;
+    s->next_pending_free = w->pending_free;
+    w->pending_free = s;
+}
+
+/* Detach between poll snapshots or after joining the poller. Directory
+ * cancellation and disposal must never run under projects_lock. */
+static void drain_pending_free(cbm_watcher_t *w) {
+    cbm_mutex_lock(&w->projects_lock);
+    project_state_t *pending = NULL;
+    project_state_t **link = &w->pending_free;
+    while (*link) {
+        project_state_t *s = *link;
+        if (s->in_poll) {
+            link = &s->next_pending_free;
+        } else {
+            *link = s->next_pending_free;
+            s->next_pending_free = pending;
+            pending = s;
+        }
+    }
+    cbm_mutex_unlock(&w->projects_lock);
+    while (pending) {
+        project_state_t *s = pending;
+        pending = s->next_pending_free;
+        state_free(s);
+    }
 }
 
 /* ── Stale-root pruning (#286) ──────────────────────────────────── */
@@ -1130,6 +1815,11 @@ static long prune_grace_s(void) {
     return PRUNE_GRACE_DEFAULT_S;
 }
 
+bool cbm_watcher_root_prune_due(int misses, uint64_t first_ms, uint64_t now_ms) {
+    return misses >= MISSING_ROOT_UNWATCH_AFTER && first_ms > 0 && now_ms >= first_ms &&
+           (now_ms - first_ms) / CBM_MSEC_PER_SEC >= (uint64_t)prune_grace_s();
+}
+
 /* Format int to string for logging (poll thread only, one use per call). */
 static const char *itoa_buf(int v) {
     static CBM_TLS char buf[CBM_SZ_32];
@@ -1137,67 +1827,10 @@ static const char *itoa_buf(int v) {
     return buf;
 }
 
-static bool watcher_unlink_cached_file(const char *project_name, const char *path,
-                                       const char *artifact) {
-    if (cbm_unlink(path) == 0 || errno == ENOENT) {
-        return true;
-    }
-    int unlink_errno = errno;
-    char errno_text[CBM_SZ_32];
-    snprintf(errno_text, sizeof(errno_text), "%d", unlink_errno);
-    cbm_log_warn("watcher.root_prune_delete_failed", "project", project_name, "artifact", artifact,
-                 "path", path, "errno", errno_text);
-    return false;
-}
-
-static bool delete_cached_project_db(const char *project_name) {
-    if (!cbm_validate_project_name(project_name)) {
-        return false;
-    }
-
-    const char *cache_dir = cbm_resolve_cache_dir();
-    if (!cache_dir) {
-        return false;
-    }
-
-    size_t cache_length = strlen(cache_dir);
-    size_t project_length = strlen(project_name);
-    if (cache_length > SIZE_MAX - project_length - sizeof("/.db")) {
-        return false;
-    }
-    size_t path_capacity = cache_length + project_length + sizeof("/.db");
-    char *path = malloc(path_capacity);
-    char *sidecar = malloc(path_capacity + sizeof("-wal"));
-    if (!path || !sidecar) {
-        free(path);
-        free(sidecar);
-        return false;
-    }
-    int written = snprintf(path, path_capacity, "%s/%s.db", cache_dir, project_name);
-    bool formatted = written > 0 && (size_t)written < path_capacity;
-    bool removed = formatted && watcher_unlink_cached_file(project_name, path, "database");
-    /* If the main DB could not be removed, preserve WAL/SHM: together they
-     * may be the only recoverable committed generation. */
-    if (removed) {
-        written = snprintf(sidecar, path_capacity + sizeof("-wal"), "%s-wal", path);
-        removed = written > 0 && (size_t)written < path_capacity + sizeof("-wal") &&
-                  watcher_unlink_cached_file(project_name, sidecar, "wal");
-    }
-    if (removed) {
-        written = snprintf(sidecar, path_capacity + sizeof("-wal"), "%s-shm", path);
-        removed = written > 0 && (size_t)written < path_capacity + sizeof("-wal") &&
-                  watcher_unlink_cached_file(project_name, sidecar, "shm");
-    }
-    free(path);
-    free(sidecar);
-    return removed;
-}
-
 /* Hash table foreach callback to free state entries */
-static void free_state_entry(const char *key, void *val, void *ud) {
+static void defer_state_entry(const char *key, void *val, void *ud) {
     (void)key;
-    (void)ud;
-    state_free(val);
+    defer_state_free(ud, val);
 }
 
 /* ── Watcher lifecycle ──────────────────────────────────────────── */
@@ -1229,6 +1862,12 @@ void cbm_watcher_set_poll_non_git(cbm_watcher_t *w, bool enabled) {
     }
 }
 
+void cbm_watcher_require_git_roots(cbm_watcher_t *w) {
+    if (w) {
+        w->require_git_roots = true;
+    }
+}
+
 void cbm_watcher_free(cbm_watcher_t *w) {
     if (!w) {
         return;
@@ -1238,14 +1877,11 @@ void cbm_watcher_free(cbm_watcher_t *w) {
     atomic_store(&w->stopped, 1);
     cbm_mutex_lock(&w->coordination_lock);
     cbm_mutex_lock(&w->projects_lock);
-    cbm_ht_foreach(w->projects, free_state_entry, NULL);
+    cbm_ht_foreach(w->projects, defer_state_entry, w);
     cbm_ht_free(w->projects);
-    for (int i = 0; i < w->pending_free_count; i++) {
-        state_free(w->pending_free[i]);
-    }
-    free(w->pending_free);
     cbm_mutex_unlock(&w->projects_lock);
     cbm_mutex_unlock(&w->coordination_lock);
+    drain_pending_free(w);
     cbm_mutex_destroy(&w->projects_lock);
     cbm_mutex_destroy(&w->coordination_lock);
     free(w);
@@ -1267,10 +1903,23 @@ void cbm_watcher_set_project_mutation_guard(cbm_watcher_t *w,
     cbm_mutex_unlock(&w->coordination_lock);
 }
 
+void cbm_watcher_set_repository_discovered_fn(cbm_watcher_t *w,
+                                              cbm_watcher_repository_discovered_fn discovered,
+                                              void *context) {
+    if (!w) {
+        return;
+    }
+    cbm_mutex_lock(&w->coordination_lock);
+    w->repository_discovered = discovered;
+    w->repository_context = discovered ? context : NULL;
+    cbm_mutex_unlock(&w->coordination_lock);
+}
+
 /* ── Watch list management ──────────────────────────────────────── */
 
 bool cbm_watcher_watch(cbm_watcher_t *w, const char *project_name, const char *root_path) {
     if (!w || !project_name || !project_name[0] || !root_path || !root_path[0] ||
+        (w->require_git_roots && cbm_discover_is_temporary_path(root_path)) ||
         atomic_load_explicit(&w->stopped, memory_order_acquire)) {
         return false;
     }
@@ -1296,17 +1945,8 @@ bool cbm_watcher_watch(cbm_watcher_t *w, const char *project_name, const char *r
         state_free(s);
         return true;
     }
-    if (old) {
-        /* A poll snapshot may still be using the old state, including while
-         * its index callback calls back into this function. Queue it before
-         * removing the table entry; on OOM, preserve the existing watch. */
-        if (!defer_state_free(w, old)) {
-            cbm_mutex_unlock(&w->projects_lock);
-            state_free(s);
-            return false;
-        }
-        cbm_ht_delete(w->projects, project_name);
-    }
+    /* Update the existing key in place. A poll snapshot may still use the
+     * old state, so defer its destruction after replacing the table entry. */
     s->generation = next_generation_locked(w);
     if ((old && old->in_callback) || has_in_flight_callback_locked(w, project_name)) {
         /* Replacing or re-registering while an older callback is still in
@@ -1315,24 +1955,8 @@ bool cbm_watcher_watch(cbm_watcher_t *w, const char *project_name, const char *r
     }
     cbm_ht_set(w->projects, s->project_name, s);
     bool registered = cbm_ht_get(w->projects, project_name) == s;
-    if (!registered && old) {
-        /* Restore the original table entry and remove the deferred-free slot.
-         * The lock keeps this rollback invisible to poll/watch callers. */
-        cbm_ht_set(w->projects, old->project_name, old);
-        if (cbm_ht_get(w->projects, project_name) == old) {
-            w->pending_free[--w->pending_free_count] = NULL;
-        } else {
-            atomic_store_explicit(&old->registered, false, memory_order_release);
-            if (old->active_git) {
-                (void)cbm_subprocess_request_cancel(old->active_git);
-            }
-        }
-    }
     if (registered && old) {
-        atomic_store_explicit(&old->registered, false, memory_order_release);
-        if (old->active_git) {
-            (void)cbm_subprocess_request_cancel(old->active_git);
-        }
+        defer_state_free(w, old);
     }
     cbm_mutex_unlock(&w->projects_lock);
     if (!registered) {
@@ -1348,23 +1972,22 @@ void cbm_watcher_unwatch(cbm_watcher_t *w, const char *project_name) {
     if (!w || !project_name) {
         return;
     }
-    bool removed = false;
     cbm_mutex_lock(&w->projects_lock);
     project_state_t *s = cbm_ht_get(w->projects, project_name);
-    if (s && defer_state_free(w, s)) {
-        /* The entry leaves the table only once its state is safely on
-         * the deferred-free list; on OOM the watch stays registered. */
-        atomic_store_explicit(&s->registered, false, memory_order_release);
-        if (s->active_git) {
-            (void)cbm_subprocess_request_cancel(s->active_git);
-        }
+    bool removed = s != NULL;
+    if (removed) {
+        defer_state_free(w, s);
         cbm_ht_delete(w->projects, project_name);
-        removed = true;
     }
     cbm_mutex_unlock(&w->projects_lock);
     if (removed) {
         cbm_log_info("watcher.unwatch", "project", project_name);
     }
+}
+
+bool cbm_watcher_index_callback_is_current(const cbm_watcher_t *w) {
+    return !g_active_callback.state || g_active_callback.watcher != w ||
+           atomic_load_explicit(&g_active_callback.state->registered, memory_order_acquire);
 }
 
 void cbm_watcher_touch(cbm_watcher_t *w, const char *project_name) {
@@ -1375,6 +1998,24 @@ void cbm_watcher_touch(cbm_watcher_t *w, const char *project_name) {
     project_state_t *s = cbm_ht_get(w->projects, project_name);
     if (s) {
         /* Reset backoff — poll immediately on next cycle */
+        atomic_store_explicit(&s->next_poll_ns, 0, memory_order_release);
+        atomic_store_explicit(&s->rediscover, true, memory_order_release);
+    }
+    cbm_mutex_unlock(&w->projects_lock);
+}
+
+void cbm_watcher_schedule_refresh(cbm_watcher_t *w, const char *project_name) {
+    if (!w || !project_name) {
+        return;
+    }
+    cbm_mutex_lock(&w->projects_lock);
+    project_state_t *s = cbm_ht_get(w->projects, project_name);
+    if (s) {
+        /* 首次 poll 先建立基线，再执行一次强制刷新，避免 clean commit 被基线吞掉。 */
+        atomic_store_explicit(&s->refresh_pending, true, memory_order_release);
+        if (w->require_git_roots) {
+            atomic_store_explicit(&s->rediscover, true, memory_order_release);
+        }
         atomic_store_explicit(&s->next_poll_ns, 0, memory_order_release);
     }
     cbm_mutex_unlock(&w->projects_lock);
@@ -1496,43 +2137,33 @@ static bool init_baseline(cbm_watcher_t *w, project_state_t *s) {
         return true;
     }
 
-    watcher_git_status_t repository_status = git_repo_status(w, s);
-    if (repository_status != WATCHER_GIT_OK && repository_status != WATCHER_GIT_COMMAND_FAILED) {
-        return false;
-    }
-    s->is_git = repository_status == WATCHER_GIT_OK;
-
-    /* `rev-parse --git-dir` walks UP, so an ordinary folder that merely happens
-     * to live under some unrelated repository answers yes. Treating it as a git
-     * project is what produced the runaway churn: it inherits the ancestor's
-     * dirty state, which is permanently non-empty and has nothing to do with
-     * this directory, so every poll looked like a change.
-     *
-     * A directory is only really git-managed here if it carries its own .git,
-     * or the ancestor repository actually tracks something inside it. A
-     * genuine sub-package of a monorepo passes the second test; a scratch or
-     * gitignored folder sitting under a repo fails both and is treated as a
-     * non-git root: NOT polled by default, or polled by its own tree signature
-     * when the watch_non_git opt-in is on (#1948). Either way the ancestor's
-     * dirty state never reaches it. */
-    if (s->is_git && !git_has_own_dot_git(s->root_path)) {
-        bool tracked = false;
-        watcher_git_status_t tracked_status = git_tracks_anything_here(w, s, &tracked);
-        if (tracked_status != WATCHER_GIT_OK && tracked_status != WATCHER_GIT_COMMAND_FAILED) {
+    if (!w->require_git_roots) {
+        watcher_git_status_t repository_status = git_repo_status(w, s);
+        if (repository_status != WATCHER_GIT_OK &&
+            repository_status != WATCHER_GIT_COMMAND_FAILED) {
             return false;
         }
-        if (!tracked) {
-            s->is_git = false;
-            cbm_log_info("watcher.nested_non_git", "project", s->project_name, "path",
-                         s->root_path);
+        s->is_git = repository_status == WATCHER_GIT_OK;
+        /* `rev-parse` walks up. Embedders can watch a monorepo subpackage
+         * only when the enclosing Git repository tracks files within it. */
+        if (s->is_git && !git_has_own_dot_git(s->root_path)) {
+            bool tracked = false;
+            watcher_git_status_t status = git_tracks_path(w, s, ".", &tracked);
+            if (status != WATCHER_GIT_OK && status != WATCHER_GIT_COMMAND_FAILED) {
+                return false;
+            }
+            if (!tracked) {
+                s->is_git = false;
+                cbm_log_info("watcher.nested_non_git", "project", s->project_name, "path",
+                             s->root_path);
+            }
         }
     }
 
     s->baseline_done = true;
 
     if (s->is_git) {
-        watcher_git_status_t cdup_status = git_repo_cdup(w, s, s->repo_cdup, sizeof(s->repo_cdup));
-        if (cdup_status != WATCHER_GIT_OK && cdup_status != WATCHER_GIT_COMMAND_FAILED) {
+        if (git_repo_paths(w, s) != WATCHER_GIT_OK || (w->require_git_roots && s->repo_prefix[0])) {
             s->baseline_done = false;
             return false;
         }
@@ -1566,7 +2197,8 @@ static bool init_baseline(cbm_watcher_t *w, project_state_t *s) {
         s->tree_poll = true;
         cbm_log_info("watcher.baseline", "project", s->project_name, "strategy", "tree");
     } else {
-        cbm_log_info("watcher.baseline", "project", s->project_name, "strategy", "none");
+        cbm_log_info("watcher.baseline", "project", s->project_name, "strategy", "git_children",
+                     "status", "discovering");
     }
 
     atomic_store_explicit(&s->next_poll_ns, now_ns() + ((int64_t)s->interval_ms * US_PER_MS),
@@ -1599,53 +2231,518 @@ static bool check_tree_changes(project_state_t *s, bool *changed_out) {
     return true;
 }
 
-static bool check_changes(cbm_watcher_t *w, project_state_t *s, bool *changed_out) {
+static bool check_changes(cbm_watcher_t *w, project_state_t *s, bool *changed_out,
+                          bool *observed) {
     if (!changed_out) {
         return false;
+    }
+    if (observed) {
+        *observed = false;
     }
     *changed_out = false;
     if (!s->is_git) {
         return s->tree_poll ? check_tree_changes(s, changed_out) : true;
     }
+#if defined(_WIN32) && defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS
+    s->git_samples++;
+#endif
 
     bool changed = false;
 
-    /* Check HEAD movement (commit, checkout, pull) */
     s->pending_head[0] = '\0';
     char head[CBM_SZ_128] = {0};
-    watcher_git_status_t head_status = git_head(w, s, head, sizeof(head));
-    if (head_status == WATCHER_GIT_OK) {
+    uint64_t sig = 0;
+    bool use_legacy = s->use_legacy_git_status;
+    watcher_git_status_t signature_status = WATCHER_GIT_COMMAND_FAILED;
+    if (!use_legacy) {
+        signature_status = git_worktree_signature(w, s, &sig, head, &use_legacy);
+    }
+    if (use_legacy) {
+        watcher_git_status_t head_status = git_head(w, s, head, sizeof(head));
+        if (head_status != WATCHER_GIT_OK && head_status != WATCHER_GIT_COMMAND_FAILED) {
+            return false;
+        }
+        signature_status = git_worktree_signature(w, s, &sig, NULL, NULL);
+        if (signature_status == WATCHER_GIT_OK) {
+            s->use_legacy_git_status = true;
+        }
+    }
+    if (signature_status == WATCHER_GIT_COMMAND_FAILED) {
+        /* The repository may have been removed between baseline and poll.
+         * Preserve committed observations and wait for a later clean probe. */
+        return s->owner == NULL;
+    }
+    if (signature_status != WATCHER_GIT_OK) {
+        return false;
+    }
+
+    /* Check HEAD movement (commit, checkout, pull). */
+    if (head[0]) {
         if (s->last_head[0] == '\0') {
-            /* First observed HEAD: adopt as baseline, not a change. */
-            snprintf(s->last_head, sizeof(s->last_head), "%s", head);
+            if (s->owner || w->require_git_roots) {
+                /* Treat the first commit in an unborn repository as a change. */
+                changed = true;
+            } else {
+                snprintf(s->last_head, sizeof(s->last_head), "%s", head);
+            }
         } else if (strcmp(head, s->last_head) != 0) {
             changed = true;
         }
         snprintf(s->pending_head, sizeof(s->pending_head), "%s", head);
-    } else if (head_status != WATCHER_GIT_COMMAND_FAILED) {
-        return false;
     }
 
     /* Working tree: reindex only when the DIRTY STATE ITSELF changed —
      * a persistently dirty tree polled while idle must not re-trigger
      * full reindex/write cycles (#937 write amplification). */
-    uint64_t sig = 0;
-    watcher_git_status_t signature_status = git_dirty_signature(w, s, &sig);
-    if (signature_status == WATCHER_GIT_COMMAND_FAILED) {
-        /* The repository may have been removed between baseline and poll.
-         * Preserve committed observations and wait for a later clean probe. */
-        return true;
-    }
-    if (signature_status != WATCHER_GIT_OK) {
-        return false;
-    }
     if (sig != s->last_dirty_sig) {
         changed = true;
     }
     s->pending_dirty_sig = sig;
 
     *changed_out = changed;
+    if (observed) {
+        *observed = true;
+    }
     return true;
+}
+
+typedef struct {
+    cbm_watcher_t *watcher;
+    project_state_t *project;
+} repository_scan_t;
+
+static bool repository_scan_cancelled(void *context) {
+    repository_scan_t *scan = context;
+    return atomic_load_explicit(&scan->watcher->stopped, memory_order_acquire) ||
+           !atomic_load_explicit(&scan->project->registered, memory_order_acquire);
+}
+
+static project_state_t *find_repository(project_state_t **items, int count, const char *path) {
+    /* ponytail: at most 1024 roots from discovery; use a map if large workspaces
+     * make this once-per-minute reconciliation measurable. */
+    for (int i = 0; i < count; i++) {
+        if (strcmp(items[i]->root_path, path) == 0) {
+            return items[i];
+        }
+    }
+    return NULL;
+}
+
+typedef struct {
+    repository_scan_t *scan;
+    const char *root;
+    size_t relative_offset;
+    uint64_t deadline;
+    char **roots;
+    int count;
+    int capacity;
+} worktree_scan_t;
+
+/* Check directory components without following links. A lexical child can
+ * otherwise send a canonicalization request through a link to another drive. */
+static bool local_worktree_child(const worktree_scan_t *scan, const char *path, char *candidate,
+                                 size_t candidate_size) {
+    size_t length = strlen(path);
+    if (length <= scan->relative_offset || length >= candidate_size) {
+        return false;
+    }
+    memcpy(candidate, path, length + 1U);
+#ifdef _WIN32
+    cbm_normalize_path_sep(candidate);
+#endif
+    if (!path_has_prefix(candidate, scan->root, scan->relative_offset) ||
+        cbm_discover_is_temporary_path(candidate)) {
+        return false;
+    }
+    char *part = candidate + scan->relative_offset;
+    for (;;) {
+        char *slash = strchr(part, '/');
+        if (slash) {
+            *slash = '\0';
+        }
+        cbm_path_info_t info;
+        bool ok = part[0] && strcmp(part, ".") != 0 && strcmp(part, "..") != 0 &&
+                  cbm_path_info_utf8(candidate, &info) == CBM_PATH_INFO_OK && info.is_directory &&
+                  !info.is_symlink;
+        if (slash) {
+            *slash = '/';
+        }
+        if (!ok || !slash) {
+            return ok;
+        }
+        part = slash + 1;
+    }
+}
+
+static bool verify_nested_worktree(const worktree_scan_t *scan, const char *path,
+                                   char canonical[CBM_SZ_4K]) {
+    char candidate[CBM_SZ_4K];
+    if (!local_worktree_child(scan, path, candidate, sizeof(candidate)) ||
+        !cbm_canonical_path(candidate, canonical, CBM_SZ_4K)) {
+        return false;
+    }
+#ifdef _WIN32
+    cbm_normalize_path_sep(canonical);
+#endif
+    return strlen(canonical) > scan->relative_offset &&
+           strncmp(canonical, scan->root, scan->relative_offset) == 0 &&
+           !cbm_discover_is_temporary_path(canonical) &&
+           cbm_git_linked_worktree_belongs_to(canonical, scan->root);
+}
+
+static bool collect_nested_worktree(const char *path, void *opaque) {
+    worktree_scan_t *scan = opaque;
+    if (repository_scan_cancelled(scan->scan) || cbm_now_ms() >= scan->deadline) {
+        return false;
+    }
+    char canonical[CBM_SZ_4K];
+    if (!verify_nested_worktree(scan, path, canonical)) {
+        return true;
+    }
+    for (int i = 0; i < scan->count; i++) {
+        if (strcmp(scan->roots[i], canonical) == 0) {
+            return true;
+        }
+    }
+    if (scan->count == REPOSITORY_DISCOVERY_LIMIT) {
+        return false;
+    }
+    if (scan->count == scan->capacity) {
+        int capacity = scan->capacity ? scan->capacity * 2 : 8;
+        char **roots =
+            cbm_realloc(CBM_MEM_CLASS_OTHER, scan->roots, (size_t)capacity * sizeof(*roots));
+        if (!roots) {
+            return false;
+        }
+        scan->roots = roots;
+        scan->capacity = capacity;
+    }
+    char *copy = cbm_mem_strdup(CBM_MEM_CLASS_OTHER, canonical);
+    if (!copy) {
+        return false;
+    }
+    scan->roots[scan->count++] = copy;
+    return true;
+}
+
+static bool discover_nested_worktrees(worktree_scan_t *scan, char root[CBM_SZ_4K]) {
+    if (!cbm_canonical_path(scan->scan->project->root_path, root, CBM_SZ_4K)) {
+        return false;
+    }
+#ifdef _WIN32
+    cbm_normalize_path_sep(root);
+#endif
+    char dot_git[CBM_SZ_4K];
+    int written = snprintf(dot_git, sizeof(dot_git), "%s/.git", root);
+    cbm_path_info_t info;
+    if (written < 0 || (size_t)written >= sizeof(dot_git) ||
+        cbm_path_info_utf8(dot_git, &info) != CBM_PATH_INFO_OK || info.is_symlink) {
+        return false;
+    }
+    /* A linked worktree or submodule keeps a .git file. Only a main checkout
+     * enumerates its own registrations. */
+    if (!info.is_directory) {
+        return true;
+    }
+    size_t length = strlen(root);
+    if (length == 0U || length + 1U >= CBM_SZ_4K) {
+        return false;
+    }
+    if (root[length - 1U] != '/') {
+        root[length++] = '/';
+        root[length] = '\0';
+    }
+    scan->root = root;
+    scan->relative_offset = length;
+    return cbm_git_visit_linked_worktrees(root, collect_nested_worktree, scan);
+}
+
+typedef struct {
+    const char *root;
+    bool found;
+} live_watch_match_t;
+
+static bool repository_root_equal(const char *path, const char *native) {
+    size_t i = 0;
+    while (path[i] && native[i]) {
+        char character = native[i];
+#ifdef _WIN32
+        character = character == '\\' ? '/' : character;
+#endif
+        if (path[i] != character) {
+            return false;
+        }
+        i++;
+    }
+    return !path[i] && !native[i];
+}
+
+static void find_live_repository_watch(const char *name, void *value, void *opaque) {
+    (void)name;
+    const project_state_t *state = value;
+    live_watch_match_t *match = opaque;
+    match->found |= repository_root_equal(match->root, state->root_path);
+}
+
+/* Poll-thread only. A missing child can be recreated at the very same
+ * path between two discovery passes. Explicit unwatch never comes here. */
+static void retry_pruned_child(const char *name, void *value, void *opaque) {
+    (void)name;
+    project_state_t *parent = value;
+    for (int i = 0; i < parent->repository_count; i++) {
+        project_state_t *child = parent->repositories[i];
+        if (repository_root_equal(child->root_path, opaque)) {
+            child->independent_watch_pending = true;
+            atomic_store_explicit(&parent->rediscover, true, memory_order_release);
+        }
+    }
+}
+
+static bool repository_already_watched(cbm_watcher_t *w, const char *path) {
+    live_watch_match_t match = {.root = path};
+    cbm_mutex_lock(&w->projects_lock);
+    cbm_ht_foreach(w->projects, find_live_repository_watch, &match);
+    cbm_mutex_unlock(&w->projects_lock);
+    return match.found;
+}
+
+static void free_discovery_roots(char **roots, int count, bool worktrees) {
+    if (!worktrees) {
+        cbm_discover_free_excluded(roots, count);
+        return;
+    }
+    for (int i = 0; i < count; i++) {
+        cbm_free(CBM_MEM_CLASS_OTHER, roots[i]);
+    }
+    cbm_free(CBM_MEM_CLASS_OTHER, roots);
+}
+
+/* A new boundary may hide files already present in the parent's graph.
+ * Ordinary untracked worktree creation must not reindex the parent. */
+static void refresh_tracked_boundary(cbm_watcher_t *w, project_state_t *parent, const char *rel,
+                                     uint64_t deadline) {
+    if (!parent->baseline_done || atomic_load(&parent->refresh_pending)) {
+        return;
+    }
+    bool tracked = false;
+    if (cbm_now_ms() >= deadline ||
+        git_tracks_path(w, parent, rel, &tracked) != WATCHER_GIT_OK || tracked) {
+        atomic_store(&parent->refresh_pending, true);
+    }
+}
+
+/* Only a complete discovery replaces the root set. Keep successful
+ * registrations and, for legacy embedders, child baselines. */
+static bool refresh_repositories(cbm_watcher_t *w, project_state_t *s) {
+    repository_scan_t scan = {.watcher = w, .project = s};
+    cbm_discover_opts_t options = {.mode = CBM_MODE_FULL};
+    uint64_t deadline = cbm_now_ms() + REPOSITORY_DISCOVERY_BUDGET_MS;
+    int64_t admission_deadline = now_ns() + (int64_t)REPOSITORY_DISCOVERY_BUDGET_MS * US_PER_MS;
+    char **roots = NULL;
+    int count = 0;
+    bool worktrees = w->require_git_roots && s->is_git;
+    bool worktrees_complete = true;
+    char main_root[CBM_SZ_4K];
+    worktree_scan_t worktree_scan = {.scan = &scan, .deadline = deadline};
+    cbm_discover_status_t status = CBM_DISCOVER_OK;
+    if (worktrees) {
+        cbm_mutex_lock(&w->coordination_lock);
+        bool enabled = w->repository_discovered != NULL;
+        cbm_mutex_unlock(&w->coordination_lock);
+        if (enabled && !discover_nested_worktrees(&worktree_scan, main_root)) {
+            worktrees_complete = false;
+            if (!s->worktree_discovery_incomplete) {
+                cbm_log_warn("watcher.discovery.incomplete", "project", s->project_name, "source",
+                             "linked_worktrees");
+            }
+            status = repository_scan_cancelled(&scan) ? CBM_DISCOVER_ERROR : CBM_DISCOVER_OK;
+        }
+        s->worktree_discovery_incomplete = !worktrees_complete;
+        roots = worktree_scan.roots;
+        count = worktree_scan.count;
+    } else {
+        status = cbm_discover_git_roots(s->root_path, &options, deadline, repository_scan_cancelled,
+                                        &scan, &roots, &count);
+    }
+    if (status != CBM_DISCOVER_OK) {
+        free_discovery_roots(roots, count, worktrees);
+        cbm_log_warn("watcher.discovery.failed", "project", s->project_name, "reason",
+                     status == CBM_DISCOVER_LIMIT_EXCEEDED ? "repository_limit" : "incomplete");
+        return false;
+    }
+    /* Keep prior registrations if worktree metadata changed during the scan.
+     * New roots have independently passed the reciprocal Git checks. */
+    bool keep_worktrees = !worktrees_complete && s->worktree_relative_offset &&
+                          s->worktree_relative_offset == worktree_scan.relative_offset;
+    size_t capacity = (size_t)count + (keep_worktrees ? (size_t)s->repository_count : 0U);
+    project_state_t **next = capacity > 0 ? calloc(capacity, sizeof(*next)) : NULL;
+    if (capacity > 0 && !next) {
+        free_discovery_roots(roots, count, worktrees);
+        return false;
+    }
+    bool complete = true;
+    bool changed = false;
+    int next_count = 0;
+    int file_count = 0;
+    for (int i = 0; i < count; i++) {
+        project_state_t *repository =
+            find_repository(s->repositories, s->repository_count, roots[i]);
+        if (!repository) {
+            repository = state_new(s->project_name, roots[i]);
+            if (repository) {
+                repository->owner = s;
+            }
+            if (!repository || (!w->require_git_roots && !init_baseline(w, repository))) {
+                state_free(repository);
+                complete = false;
+                break;
+            }
+            if (!w->require_git_roots && !repository->is_git) {
+                /* A marker alone does not prove a Git repository exists. */
+                state_free(repository);
+                continue;
+            }
+            repository->independent_watch_pending = true;
+            changed = true;
+            if (worktrees) {
+                refresh_tracked_boundary(w, s, roots[i] + worktree_scan.relative_offset, deadline);
+            }
+        }
+        next[next_count++] = repository;
+        if (repository_scan_cancelled(&scan)) {
+            complete = false;
+            break;
+        }
+        if (repository->file_count > INT_MAX - file_count) {
+            file_count = INT_MAX;
+        } else {
+            file_count += repository->file_count;
+        }
+    }
+    free_discovery_roots(roots, count, worktrees);
+    if (!complete) {
+        for (int i = 0; i < next_count; i++) {
+            if (next[i] &&
+                !find_repository(s->repositories, s->repository_count, next[i]->root_path)) {
+                state_free(next[i]);
+            }
+        }
+        free(next);
+        return false;
+    }
+    for (int i = 0; i < s->repository_count; i++) {
+        if (!find_repository(next, next_count, s->repositories[i]->root_path)) {
+            if (keep_worktrees && next_count < REPOSITORY_DISCOVERY_LIMIT) {
+                next[next_count++] = s->repositories[i];
+            } else {
+                if (worktrees && s->worktree_relative_offset) {
+                    refresh_tracked_boundary(w, s, s->repositories[i]->root_path +
+                                                       s->worktree_relative_offset, deadline);
+                }
+                state_free(s->repositories[i]);
+            }
+        }
+    }
+    free(s->repositories);
+    changed |= next_count != s->repository_count;
+    s->repositories = next;
+    s->repository_count = next_count;
+    s->worktree_relative_offset = worktree_scan.relative_offset;
+    s->verified_worktree_count = worktrees ? count : 0;
+    if (!w->require_git_roots) {
+        s->repositories_changed |= changed;
+    }
+    if (!worktrees) {
+        s->file_count = file_count;
+        s->interval_ms = cbm_watcher_poll_interval_ms(file_count);
+    }
+    int start = s->next_registration;
+    s->next_registration = 0;
+    for (int offset = 0; offset < s->repository_count; offset++) {
+        int i = (start + offset) % s->repository_count;
+        project_state_t *repository = s->repositories[i];
+        if (!repository->owner || !repository->independent_watch_pending) {
+            continue;
+        }
+        if (keep_worktrees && i >= count) {
+            continue; /* Only admit roots verified in this pass. */
+        }
+        /* A slow, repeatedly deferred checkout must not starve its siblings. */
+        if (w->require_git_roots && now_ns() >= admission_deadline) {
+            s->next_registration = i;
+            break;
+        }
+        char confirmed[CBM_SZ_4K];
+        if (worktrees &&
+            (!verify_nested_worktree(&worktree_scan, repository->root_path, confirmed) ||
+             strcmp(confirmed, repository->root_path) != 0)) {
+            continue;
+        }
+        cbm_mutex_lock(&w->coordination_lock);
+        cbm_watcher_repository_discovered_fn discovered = w->repository_discovered;
+        void *context = w->repository_context;
+        bool registered = !repository_scan_cancelled(&scan) && discovered &&
+                          ((worktrees && repository_already_watched(w, repository->root_path)) ||
+                           discovered(s->project_name, repository->root_path, context));
+        cbm_mutex_unlock(&w->coordination_lock);
+        if (registered) {
+            repository->independent_watch_pending = false;
+            repository->independent_watch_retry_logged = false;
+        } else if (discovered && !repository->independent_watch_retry_logged) {
+            cbm_log_info("watcher.repository.deferred", "project", s->project_name, "path",
+                         repository->root_path, "action", "retry");
+            repository->independent_watch_retry_logged = true;
+        }
+    }
+    if (changed || (!s->repositories_discovered && (!worktrees || next_count > 0))) {
+        const char *mode = next_count > 0 ? "git_children" : "disabled_no_git";
+        cbm_log_info("watcher.repositories", "project", s->project_name, "count",
+                     itoa_buf(next_count), "auto_refresh", worktrees ? "linked_worktrees" : mode);
+    }
+    s->repositories_discovered = !worktrees || next_count > 0;
+    s->next_discovery_ns = now_ns() + ((int64_t)REPOSITORY_DISCOVERY_MS * US_PER_MS);
+    return true;
+}
+
+static void refresh_repositories_if_due(cbm_watcher_t *w, project_state_t *s) {
+    bool rediscover = atomic_exchange_explicit(&s->rediscover, false, memory_order_acq_rel);
+    if (rediscover || now_ns() >= s->next_discovery_ns) {
+        if (!refresh_repositories(w, s)) {
+            atomic_store_explicit(&s->rediscover, true, memory_order_release);
+        }
+    }
+}
+
+static bool check_repository_changes(cbm_watcher_t *w, project_state_t *s, bool *changed) {
+    repository_scan_t scan = {.watcher = w, .project = s};
+    refresh_repositories_if_due(w, s);
+    /* Failed discovery leaves known siblings available to check. */
+    *changed = s->repositories_changed;
+    for (int i = 0; i < s->repository_count; i++) {
+        if (repository_scan_cancelled(&scan)) {
+            return false;
+        }
+        project_state_t *repository = s->repositories[i];
+        repository->pending_valid = false;
+        /* A removed marker must not make Git silently inherit an ancestor's
+         * repository. A complete rediscovery will remove this child. */
+        bool child_changed = false;
+        if (!git_has_own_dot_git(repository->root_path) ||
+            !check_changes(w, repository, &child_changed, NULL)) {
+            atomic_store_explicit(&s->rediscover, true, memory_order_release);
+            continue;
+        }
+        repository->pending_valid = true;
+        *changed |= child_changed;
+    }
+    return true;
+}
+
+static void commit_git_baseline(project_state_t *s) {
+    if (s->pending_head[0] != '\0') {
+        snprintf(s->last_head, sizeof(s->last_head), "%s", s->pending_head);
+    }
+    s->last_dirty_sig = s->pending_dirty_sig;
 }
 
 /* Context for poll_once foreach callback */
@@ -1681,27 +2778,22 @@ static void prune_missing_project(cbm_watcher_t *w, project_state_t *s) {
     cbm_mutex_lock(&w->projects_lock);
     project_state_t *current = cbm_ht_get(w->projects, project_name);
     /* Deferred free (same discipline as cbm_watcher_unwatch): this state
-     * is referenced by the poll_once snapshot iterating us. On OOM the
-     * watch stays registered and pruning retries on the next cycle. Re-stat
+     * is referenced by the poll_once snapshot iterating us. Re-stat
      * under the mutation lease so a root restored after the poll snapshot is
      * never pruned. */
     int stat_errno = 0;
     uint64_t now_ms = cbm_now_ms();
     bool still_eligible =
         current == s && strcmp(current->root_path, root_path) == 0 &&
-        current->missing_root_count >= MISSING_ROOT_DELETE_AFTER && current->first_missing_ms > 0 &&
-        now_ms - current->first_missing_ms >= (uint64_t)prune_grace_s() * CBM_MSEC_PER_SEC &&
+        cbm_watcher_root_prune_due(current->missing_root_count, current->first_missing_ms, now_ms) &&
         root_status(root_path, &stat_errno) == ROOT_MISSING;
-    if (still_eligible && defer_state_free(w, s)) {
-        if (delete_cached_project_db(project_name)) {
-            atomic_store_explicit(&s->registered, false, memory_order_release);
-            cbm_ht_delete(w->projects, project_name);
-            removed = true;
-        } else {
-            /* The state stays registered; undo the just-added deferred-free
-             * entry so the next poll can safely retry the failed deletion. */
-            w->pending_free[--w->pending_free_count] = NULL;
+    if (still_eligible) {
+        defer_state_free(w, s);
+        cbm_ht_delete(w->projects, project_name);
+        if (w->require_git_roots) {
+            cbm_ht_foreach(w->projects, retry_pruned_child, root_path);
         }
+        removed = true;
     }
     cbm_mutex_unlock(&w->projects_lock);
 
@@ -1714,7 +2806,8 @@ static void prune_missing_project(cbm_watcher_t *w, project_state_t *s) {
     cbm_mutex_unlock(&w->coordination_lock);
 
     if (removed) {
-        cbm_log_info("watcher.root_pruned", "project", project_name);
+        cbm_log_info("watcher.root_unwatched", "project", project_name,
+                     "reason", "root_missing");
     }
     free(project_name);
     free(root_path);
@@ -1727,13 +2820,18 @@ static void prune_missing_project(cbm_watcher_t *w, project_state_t *s) {
 static void commit_baselines(cbm_watcher_t *w, project_state_t *s) {
     if (!s->is_git) {
         /* Tree strategy (#1948): the walk already refreshed the file count. */
-        s->last_tree_sig = s->pending_tree_sig;
+        if (s->tree_poll) {
+            s->last_tree_sig = s->pending_tree_sig;
+        }
+        for (int i = 0; i < s->repository_count; i++) {
+            if (s->repositories[i]->pending_valid) {
+                commit_git_baseline(s->repositories[i]);
+            }
+        }
+        s->repositories_changed = false;
         return;
     }
-    if (s->pending_head[0] != '\0') {
-        snprintf(s->last_head, sizeof(s->last_head), "%s", s->pending_head);
-    }
-    s->last_dirty_sig = s->pending_dirty_sig;
+    commit_git_baseline(s);
     /* Refresh file count for interval */
     int file_count = 0;
     if (git_file_count(w, s, &file_count) == WATCHER_GIT_OK) {
@@ -1751,34 +2849,38 @@ static void poll_project(const char *key, void *val, void *ud) {
         return;
     }
 
-    /* Stale-root pruning (#286): classify the root BEFORE the baseline /
-     * is_git / interval gates so vanished roots are noticed even for
-     * non-git projects and regardless of adaptive backoff. */
+    /* 先于基线、Git 类型和退避检查根目录，确保非 Git 项目也能及时解除失效 watcher。 */
     int stat_errno = 0;
     root_status_t rs = root_status(s->root_path, &stat_errno);
+#ifdef _WIN32
+    if (rs != ROOT_PRESENT && s->notifications) {
+        watcher_close_notifications(s);
+        s->next_git_reconcile_ns = 0;
+    }
+#endif
     if (rs == ROOT_UNCERTAIN) {
-        /* EACCES / EIO / network blip / TCC revocation — the root may still
-         * exist. Never count toward pruning; restart the streak so only an
-         * uninterrupted run of genuine ENOENT/ENOTDIR observations can
-         * delete user data. */
+        /* 权限、I/O 或挂载错误不能证明目录已删除；清空缺失计数，并按错误码抑制重复日志。 */
         if (s->missing_root_count > 0) {
             s->missing_root_count = 0;
             s->first_missing_ms = 0;
         }
-        cbm_log_warn("watcher.root_stat_error", "project", s->project_name, "path", s->root_path,
-                     "errno", itoa_buf(stat_errno));
+        if (s->last_root_stat_errno != stat_errno) {
+            cbm_log_warn("watcher.root_stat_error", "project", s->project_name, "path",
+                         s->root_path, "errno", itoa_buf(stat_errno));
+            s->last_root_stat_errno = stat_errno;
+        }
         return;
     }
+    s->last_root_stat_errno = 0;
     if (rs == ROOT_MISSING) {
         uint64_t now_ms = cbm_now_ms();
         if (s->missing_root_count == 0) {
             s->first_missing_ms = now_ms;
+            cbm_log_warn("watcher.root_missing", "project", s->project_name, "path",
+                         s->root_path, "polls", "1");
         }
         s->missing_root_count++;
-        cbm_log_warn("watcher.root_missing", "project", s->project_name, "path", s->root_path,
-                     "polls", itoa_buf(s->missing_root_count));
-        if (s->missing_root_count >= MISSING_ROOT_DELETE_AFTER &&
-            now_ms - s->first_missing_ms >= (uint64_t)prune_grace_s() * CBM_MSEC_PER_SEC) {
+        if (cbm_watcher_root_prune_due(s->missing_root_count, s->first_missing_ms, now_ms)) {
             prune_missing_project(ctx->w, s);
         }
         return;
@@ -1789,49 +2891,137 @@ static void poll_project(const char *key, void *val, void *ud) {
         s->first_missing_ms = 0;
     }
 
+    int_fast64_t next_poll_ns = atomic_load_explicit(&s->next_poll_ns, memory_order_acquire);
+#ifdef _WIN32
+    bool notifications_idle = false;
+    bool reconcile_git = ctx->now >= s->next_git_reconcile_ns;
+#endif
+    if (ctx->w->require_git_roots) {
+        if (ctx->now < next_poll_ns) {
+            return;
+        }
+#ifdef _WIN32
+        notifications_idle = watcher_notifications_idle(s);
+        /* An adaptive poll interval need not divide the reconciliation period. */
+        int64_t next_idle = ctx->now + (int64_t)s->interval_ms * US_PER_MS;
+        if (next_idle > s->next_git_reconcile_ns) {
+            next_idle = s->next_git_reconcile_ns;
+        }
+        if (notifications_idle && !reconcile_git && s->have_git_sample && !s->index_pending &&
+            next_poll_ns != 0 &&
+            !atomic_load_explicit(&s->refresh_pending, memory_order_acquire) &&
+            !atomic_load_explicit(&s->rediscover, memory_order_acquire) &&
+            ctx->now < s->next_discovery_ns &&
+            !state_needs_sync(ctx->w, s) &&
+            atomic_compare_exchange_strong(&s->next_poll_ns, &next_poll_ns, next_idle)) {
+            return;
+        }
+#endif
+        if (!cbm_git_is_project_root(s->root_path)) {
+#ifdef _WIN32
+            watcher_close_notifications(s);
+            s->next_git_reconcile_ns = 0;
+#endif
+            if (s->is_git) {
+                atomic_store_explicit(&s->rediscover, true, memory_order_release);
+            }
+            /* A manual graph may predate the checkout. Keep a refresh pending
+             * until the root itself becomes Git, even on a clean first HEAD. */
+            atomic_store_explicit(&s->refresh_pending, true, memory_order_release);
+            s->is_git = false;
+            s->baseline_done = false;
+            refresh_repositories_if_due(ctx->w, s);
+            publish_status(s, true);
+            atomic_store_explicit(&s->next_poll_ns,
+                                  ctx->now + ((int64_t)s->interval_ms * US_PER_MS),
+                                  memory_order_release);
+            return;
+        }
+        s->is_git = true;
+        refresh_repositories_if_due(ctx->w, s);
+    }
+    bool refresh_pending = atomic_load_explicit(&s->refresh_pending, memory_order_acquire);
+    bool force_refresh = refresh_pending && ctx->now >= next_poll_ns;
+    bool baseline_refresh = refresh_pending && !s->baseline_done;
+
     /* Initialize baseline on first poll */
     if (!s->baseline_done) {
         if (!init_baseline(ctx->w, s)) {
             return;
         }
-        if (!state_needs_sync(ctx->w, s)) {
+        force_refresh |= baseline_refresh;
+        if (!force_refresh && !state_needs_sync(ctx->w, s)) {
             return;
         }
-        /* This replacement overlapped an in-flight retired callback: do not
-         * defer synchronization behind the baseline poll interval. */
+        /* Restores and overlapping replacements must refresh without delay. */
         atomic_store_explicit(&s->next_poll_ns, 0, memory_order_release);
     }
 
-    /* Non-git projects are skipped unless the watch_non_git opt-in turned on
-     * tree polling for them at baseline (#1948). */
-    if (!s->is_git && !s->tree_poll) {
-        return;
-    }
-
     /* Respect adaptive interval */
-    if (ctx->now < atomic_load_explicit(&s->next_poll_ns, memory_order_acquire)) {
+    if (!force_refresh && ctx->now < atomic_load_explicit(&s->next_poll_ns, memory_order_acquire)) {
         return;
     }
 
-    /* Check for changes */
-    bool changed = false;
-    if (!check_changes(ctx->w, s, &changed)) {
+    /* Async completion must acknowledge its original sample, including children. */
+    bool changed = s->index_pending;
+    bool checked = true;
+    if (!s->index_pending) {
+        bool observed = false;
+#ifdef _WIN32
+        if (ctx->w->require_git_roots && s->is_git &&
+            (reconcile_git || (s->notifications && !notifications_idle))) {
+            watcher_close_notifications(s);
+            watcher_open_notifications(s);
+            if (reconcile_git) {
+                s->next_git_reconcile_ns =
+                    ctx->now + (int64_t)GIT_NOTIFICATION_CHECK_MS * US_PER_MS;
+            }
+        }
+#endif
+        checked = s->is_git ? check_changes(ctx->w, s, &changed, &observed)
+                            : check_repository_changes(ctx->w, s, &changed);
+        if (checked && s->tree_poll) {
+            bool tree_changed = false;
+            checked = check_tree_changes(s, &tree_changed);
+            changed |= tree_changed;
+        }
+#ifdef _WIN32
+        s->have_git_sample = observed && !changed && !force_refresh;
+#endif
+    }
+    if (force_refresh) {
+        changed = true;
+    }
+    if (!checked) {
+        atomic_store_explicit(&s->next_poll_ns, ctx->now + ((int64_t)s->interval_ms * US_PER_MS),
+                              memory_order_release);
         return;
     }
-    publish_status(s, true);
+    if (!s->index_pending) {
+        publish_status(s, true);
+    }
     if (!changed && !state_needs_sync(ctx->w, s)) {
+        s->index_retry_logged = false;
         atomic_store_explicit(&s->next_poll_ns, ctx->now + ((int64_t)s->interval_ms * US_PER_MS),
                               memory_order_release);
         return;
     }
 
+    if (ctx->w->require_git_roots && !cbm_git_is_project_root(s->root_path)) {
+        return;
+    }
     /* Trigger reindex: admit under projects_lock so unwatch/replacement and
      * callback entry are strictly ordered. */
     cbm_mutex_lock(&ctx->w->projects_lock);
     bool admitted = atomic_load_explicit(&s->registered, memory_order_acquire) &&
+                    !atomic_load_explicit(&ctx->w->stopped, memory_order_acquire) &&
                     cbm_ht_get(ctx->w->projects, s->project_name) == s;
-    uint64_t sync_target = s->sync_requested_seq;
     if (admitted && ctx->w->index_fn) {
+        /* A pending result can acknowledge only the requests that preceded
+         * its submission. A retired callback may request another sync later. */
+        if (!s->index_pending) {
+            s->index_sync_target = s->sync_requested_seq;
+        }
         s->in_callback = true;
     }
     cbm_mutex_unlock(&ctx->w->projects_lock);
@@ -1842,11 +3032,17 @@ static void poll_project(const char *key, void *val, void *ud) {
          * after that ownership boundary. */
         return;
     }
-    cbm_log_info("watcher.changed", "project", s->project_name, "strategy",
-                 s->is_git ? "git" : "tree");
+    if (!s->index_pending) {
+        cbm_log_info("watcher.changed", "project", s->project_name, "strategy",
+                     s->is_git ? "git" : (s->tree_poll ? "tree" : "git_children"));
+    }
     int delay_ms = -1;            /* < 0: use the failure-backoff cadence below */
     int64_t anchor_ns = ctx->now; /* success re-anchors to when the index finished */
     if (ctx->w->index_fn) {
+        if (!s->index_pending) {
+            s->index_refresh =
+                atomic_exchange_explicit(&s->refresh_pending, false, memory_order_acq_rel);
+        }
         int64_t index_start = now_ns();
         active_callback_t prev_cb = g_active_callback;
         g_active_callback = (active_callback_t){
@@ -1873,7 +3069,7 @@ static void poll_project(const char *key, void *val, void *ud) {
                 atomic_store_explicit(&current->next_poll_ns, 0, memory_order_release);
             }
         } else if (rc == 0) {
-            s->sync_completed_seq = sync_target;
+            s->sync_completed_seq = s->index_sync_target;
             more_sync_pending = s->sync_completed_seq < s->sync_requested_seq;
         }
         cbm_mutex_unlock(&ctx->w->projects_lock);
@@ -1883,9 +3079,17 @@ static void poll_project(const char *key, void *val, void *ud) {
             return;
         }
 
+        s->index_pending = rc == CBM_WATCHER_INDEX_PENDING;
+        if (!s->index_pending) {
+            if (rc != 0 && s->index_refresh) {
+                atomic_store_explicit(&s->refresh_pending, true, memory_order_release);
+            }
+            s->index_refresh = false;
+        }
         if (rc == 0) {
             ctx->reindexed++;
             s->index_failures = 0;
+            s->index_retry_logged = false;
             commit_baselines(ctx->w, s);
             anchor_ns = now_ns();
             delay_ms =
@@ -1899,9 +3103,13 @@ static void poll_project(const char *key, void *val, void *ud) {
                 return;
             }
         } else if (rc > 0) {
-            /* Busy-skip: baseline stays uncommitted, next poll retries. */
-            cbm_log_info("watcher.index.retry", "project", s->project_name);
+            /* Pending keeps its sample; busy-skips resample on the next poll. */
+            if (!s->index_retry_logged) {
+                cbm_log_info("watcher.index.retry", "project", s->project_name);
+                s->index_retry_logged = true;
+            }
         } else {
+            s->index_retry_logged = false;
             /* itoa_buf returns one shared per-thread buffer, so two of them
              * in one call would print the same value twice. */
             char rc_text[CBM_SZ_32];
@@ -1954,21 +3162,9 @@ int cbm_watcher_poll_once(cbm_watcher_t *w) {
     /* Snapshot project pointers under lock, then poll without holding it.
      * This keeps the critical section small — poll_project does git I/O
      * and may invoke index_fn which runs the full pipeline. */
+    drain_pending_free(w);
+
     cbm_mutex_lock(&w->projects_lock);
-
-    /* Free deferred entries from prior cycles that are no longer referenced
-     * by any in-flight poll snapshot. */
-    int kept = 0;
-    for (int i = 0; i < w->pending_free_count; i++) {
-        project_state_t *entry = w->pending_free[i];
-        if (entry && entry->in_poll) {
-            w->pending_free[kept++] = entry;
-        } else {
-            state_free(entry);
-        }
-    }
-    w->pending_free_count = kept;
-
     int n = cbm_ht_count(w->projects);
     if (n == 0) {
         cbm_mutex_unlock(&w->projects_lock);
@@ -2018,9 +3214,8 @@ void cbm_watcher_stop(cbm_watcher_t *w) {
         atomic_store_explicit(&w->stopped, 1, memory_order_release);
         cbm_mutex_lock(&w->projects_lock);
         cbm_ht_foreach(w->projects, cancel_active_git_entry, NULL);
-        for (int i = 0; i < w->pending_free_count; i++) {
-            project_state_t *state = w->pending_free[i];
-            if (state && state->active_git) {
+        for (project_state_t *state = w->pending_free; state; state = state->next_pending_free) {
+            if (state->active_git) {
                 (void)cbm_subprocess_request_cancel(state->active_git);
             }
         }
@@ -2090,9 +3285,16 @@ int cbm_watcher_test_pending_free_count(cbm_watcher_t *w) {
         return -1;
     }
     cbm_mutex_lock(&w->projects_lock);
-    int count = w->pending_free_count;
+    int count = 0;
+    for (project_state_t *state = w->pending_free; state; state = state->next_pending_free) {
+        count++;
+    }
     cbm_mutex_unlock(&w->projects_lock);
     return count;
+}
+
+bool cbm_watcher_test_close_git_output(FILE *file) {
+    return watcher_git_output_close(file);
 }
 
 void cbm_watcher_test_set_clock_ns(int64_t ns) {
@@ -2109,4 +3311,35 @@ int64_t cbm_watcher_test_next_poll_ns(cbm_watcher_t *w, const char *project) {
     cbm_mutex_unlock(&w->projects_lock);
     return next;
 }
+
+#ifdef _WIN32
+/* Leave a live request outstanding until the test writes to its directory. */
+bool cbm_watcher_test_delay_notification(cbm_watcher_t *w, const char *project) {
+    project_state_t *s = cbm_ht_get(w->projects, project);
+    if (!s || s->notifications)
+        return false;
+    s->notifications = calloc(1, sizeof(*s->notifications));
+    if (!s->notifications || !watcher_listen_directory(s->notifications, s->root_path)) {
+        watcher_close_notifications(s);
+        return false;
+    }
+    s->notifications->directories[0]->delay_cancel = true;
+    return true;
+}
+
+unsigned cbm_watcher_test_directory_count(void) {
+    return atomic_load(&watcher_directory_count);
+}
+
+/* Test-only observation of a single-threaded poll. */
+int64_t cbm_watcher_test_notification_deadline(cbm_watcher_t *w, const char *project) {
+    project_state_t *s = cbm_ht_get(w->projects, project);
+    return s && s->notifications ? s->next_git_reconcile_ns : 0;
+}
+
+unsigned cbm_watcher_test_git_samples(cbm_watcher_t *w, const char *project) {
+    project_state_t *s = cbm_ht_get(w->projects, project);
+    return s ? s->git_samples : 0;
+}
+#endif
 #endif
