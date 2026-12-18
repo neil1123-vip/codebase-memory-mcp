@@ -87,13 +87,18 @@ static bool ipc_test_parent_new(char out[TEST_PATH_CAP], const char *tag) {
     return th_secure_runtime_parent_new(out, TEST_PATH_CAP, tag);
 }
 
-static void ipc_test_copy_path(char out[TEST_PATH_CAP], const char *path) {
+static void ipc_test_copy_path_impl(char *out, size_t out_cap, const char *path) {
+    if (!out || out_cap == 0) {
+        return;
+    }
     if (!path) {
         out[0] = '\0';
         return;
     }
-    (void)snprintf(out, TEST_PATH_CAP, "%s", path);
+    (void)snprintf(out, out_cap, "%s", path);
 }
+
+#define ipc_test_copy_path(out, path) ipc_test_copy_path_impl((out), sizeof(out), (path))
 
 static bool ipc_test_full_path(char out[TEST_PATH_CAP], const char *path) {
 #ifdef _WIN32
@@ -1146,8 +1151,8 @@ TEST(daemon_ipc_windows_sid_trust_accepts_local_admin_rejects_foreign_500) {
     (void)CreateWellKnownSid(WinBuiltinAdministratorsSid, NULL, NULL, &builtin_needed);
     if (builtin_needed > 0) {
         builtin_admins = malloc(builtin_needed);
-        if (builtin_admins &&
-            !CreateWellKnownSid(WinBuiltinAdministratorsSid, NULL, builtin_admins, &builtin_needed)) {
+        if (builtin_admins && !CreateWellKnownSid(WinBuiltinAdministratorsSid, NULL, builtin_admins,
+                                                  &builtin_needed)) {
             free(builtin_admins);
             builtin_admins = NULL;
         }
@@ -2419,6 +2424,11 @@ static void *ipc_roundtrip_server(void *opaque) {
     if (cbm_daemon_ipc_accept(server->listener, 2000, &connection) != 1 || !connection) {
         goto done;
     }
+#if defined(CBM_ENABLE_TEST_SEAMS) && !defined(_WIN32)
+    if (!cbm_daemon_ipc_socket_flags_for_test(server->listener, connection)) {
+        goto done;
+    }
+#endif
     server->peer_pid = cbm_daemon_ipc_connection_peer_pid(connection);
     if (server->peer_pid == 0) {
         goto done;
@@ -2491,6 +2501,11 @@ TEST(daemon_ipc_local_frame_roundtrip) {
         memcmp(response_payload, expected_response, sizeof(expected_response)) != 0) {
         goto cleanup;
     }
+#if defined(CBM_ENABLE_TEST_SEAMS) && !defined(_WIN32)
+    if (!cbm_daemon_ipc_socket_flags_for_test(listener, client)) {
+        goto cleanup;
+    }
+#endif
     result = 0;
 
 cleanup:
@@ -2511,6 +2526,102 @@ cleanup:
     ASSERT_EQ(server.peer_pid, ipc_test_process_id());
     PASS();
 }
+
+#ifdef _WIN32
+TEST(daemon_ipc_windows_listener_closes_pending_connect) {
+    static const char key[] = "50495045504f4c4c";
+    char parent[TEST_PATH_CAP] = {0};
+    char runtime_dir[TEST_PATH_CAP] = {0};
+    bool parent_ok = ipc_test_parent_new(parent, "pending-connect");
+    cbm_daemon_ipc_endpoint_t *endpoint =
+        parent_ok ? cbm_daemon_ipc_endpoint_new(key, parent) : NULL;
+    if (endpoint) {
+        ipc_test_copy_path(runtime_dir, cbm_daemon_ipc_endpoint_runtime_dir(endpoint));
+    }
+
+    int empty_polls = 0;
+    int accepted = -1;
+    bool completed_before_close = false;
+    for (int generation = 0; endpoint && generation < 3; generation++) {
+        cbm_daemon_ipc_listener_t *listener = cbm_daemon_ipc_listen(endpoint);
+        if (!listener) {
+            break;
+        }
+        cbm_daemon_ipc_connection_t *server = NULL;
+        cbm_daemon_ipc_connection_t *client = NULL;
+        if (cbm_daemon_ipc_accept(listener, 0, &server) == 0 && !server &&
+            cbm_daemon_ipc_accept(listener, 0, &server) == 0 && !server) {
+            empty_polls++;
+            if (generation == 1) {
+                /* Cover a completed connect still owned by the listener. */
+                client = cbm_daemon_ipc_connect(endpoint, 500);
+                completed_before_close = client != NULL;
+            } else if (generation == 2) {
+                client = cbm_daemon_ipc_connect(endpoint, 500);
+                if (client) {
+                    accepted = cbm_daemon_ipc_accept(listener, 500, &server);
+                }
+            }
+        }
+        cbm_daemon_ipc_listener_close(listener);
+        cbm_daemon_ipc_connection_close(server);
+        cbm_daemon_ipc_connection_close(client);
+    }
+    cbm_daemon_ipc_endpoint_free(endpoint);
+    ipc_test_remove_tree(runtime_dir, parent);
+
+    ASSERT_TRUE(parent_ok);
+    ASSERT_EQ(empty_polls, 3);
+    ASSERT_TRUE(completed_before_close);
+    ASSERT_EQ(accepted, 1);
+    PASS();
+}
+
+TEST(daemon_ipc_windows_expired_drain_preserves_buffered_frame) {
+    static const char key[] = "7069706564726169";
+    static const uint8_t sent_payload[] = {'q', 'u', 'e', 'u', 'e', 'd'};
+    char parent[TEST_PATH_CAP] = {0};
+    char runtime_dir[TEST_PATH_CAP] = {0};
+    bool parent_ok = ipc_test_parent_new(parent, "drain-deadline");
+    cbm_daemon_ipc_endpoint_t *endpoint =
+        parent_ok ? cbm_daemon_ipc_endpoint_new(key, parent) : NULL;
+    if (endpoint) {
+        ipc_test_copy_path(runtime_dir, cbm_daemon_ipc_endpoint_runtime_dir(endpoint));
+    }
+    cbm_daemon_ipc_listener_t *listener = endpoint ? cbm_daemon_ipc_listen(endpoint) : NULL;
+    cbm_daemon_ipc_connection_t *client = listener ? cbm_daemon_ipc_connect(endpoint, 500) : NULL;
+    cbm_daemon_ipc_connection_t *server = NULL;
+    int accepted = client ? cbm_daemon_ipc_accept(listener, 500, &server) : -1;
+    bool sent =
+        accepted == 1 && cbm_daemon_ipc_send_frame(client, CBM_DAEMON_FRAME_REQUEST, 0x1215,
+                                                   sent_payload, (uint32_t)sizeof(sent_payload));
+    cbm_daemon_frame_t frame = {0};
+    uint8_t *received_payload = NULL;
+    int received = -1;
+    if (sent) {
+        /* Buffered writes allow the first read to finish synchronously.
+         * A drain whose deadline has expired must never consume the frame. */
+        cbm_daemon_ipc_connection_drain(server, 0);
+        received = cbm_daemon_ipc_receive_frame(server, 100, &frame, &received_payload);
+    }
+    bool intact = received == 1 && frame.type == CBM_DAEMON_FRAME_REQUEST &&
+                  frame.flags == 0x1215 && frame.length == sizeof(sent_payload) &&
+                  received_payload &&
+                  memcmp(received_payload, sent_payload, sizeof(sent_payload)) == 0;
+    free(received_payload);
+    cbm_daemon_ipc_connection_close(client);
+    cbm_daemon_ipc_connection_close(server);
+    cbm_daemon_ipc_listener_close(listener);
+    cbm_daemon_ipc_endpoint_free(endpoint);
+    ipc_test_remove_tree(runtime_dir, parent);
+
+    ASSERT_TRUE(parent_ok);
+    ASSERT_EQ(accepted, 1);
+    ASSERT_TRUE(sent);
+    ASSERT_TRUE(intact);
+    PASS();
+}
+#endif
 
 TEST(daemon_ipc_bounded_receive_rejects_oversize_before_payload) {
     static const char key[] = "2021222324252627";
@@ -3169,6 +3280,19 @@ TEST(daemon_ipc_windows_startup_release_retains_retry_authority) {
     bool retained_after_failure = startup != NULL;
     int blocked_while_retained =
         retained_after_failure ? cbm_daemon_ipc_startup_lock_try_acquire(endpoint, &blocked) : -1;
+#ifdef CBM_ENABLE_TEST_SEAMS
+    /* This time the owner exits, but closing the native thread handle fails.
+     * Preserve both the handle and serialization authority for the retry. */
+    int saved = cbm_thread_fail_detaches_for_testing(1);
+    bool detached = cbm_daemon_ipc_startup_lock_release(&startup);
+    int unused = cbm_thread_fail_detaches_for_testing(saved);
+    bool retained_after_detach = startup != NULL;
+    int blocked_after_detach = retained_after_detach && !blocked
+                                   ? cbm_daemon_ipc_startup_lock_try_acquire(endpoint, &blocked)
+                                   : -1;
+    int probe_after_detach = cbm_daemon_ipc_generation_probe_under_startup_lock(endpoint, startup);
+    bool prepared_after_detach = cbm_daemon_ipc_startup_lock_prepare_handoff(startup);
+#endif
     bool retry_release = cbm_daemon_ipc_startup_lock_release(&startup);
     cbm_daemon_ipc_windows_legacy_guard_release_failures_set_for_test(0);
     int acquired_after =
@@ -3184,6 +3308,14 @@ TEST(daemon_ipc_windows_startup_release_retains_retry_authority) {
     ASSERT_FALSE(first_release);
     ASSERT_TRUE(retained_after_failure);
     ASSERT_EQ(blocked_while_retained, 0);
+#ifdef CBM_ENABLE_TEST_SEAMS
+    ASSERT_FALSE(detached);
+    ASSERT_EQ(unused, 0);
+    ASSERT_TRUE(retained_after_detach);
+    ASSERT_EQ(blocked_after_detach, 0);
+    ASSERT_EQ(probe_after_detach, -1);
+    ASSERT_FALSE(prepared_after_detach);
+#endif
     ASSERT_TRUE(retry_release);
     ASSERT_NULL(startup);
     ASSERT_EQ(acquired_after, 1);
@@ -3191,6 +3323,175 @@ TEST(daemon_ipc_windows_startup_release_retains_retry_authority) {
     PASS();
 #endif
 }
+
+#if defined(_WIN32) && defined(CBM_ENABLE_TEST_SEAMS)
+static int check_windows_partial_handoff_retains_claim(bool startup_handoff) {
+    static const char key[] = "717281829394a4a5";
+    char parent[TEST_PATH_CAP] = {0};
+    char canonical_parent[TEST_PATH_CAP] = {0};
+    char runtime_dir[TEST_PATH_CAP] = {0};
+    char legacy_pipe[CBM_DAEMON_IPC_WINDOWS_NAME_CAP] = {0};
+    char legacy_startup[CBM_DAEMON_IPC_WINDOWS_NAME_CAP] = {0};
+    cbm_daemon_ipc_local_transition_t *transition = NULL;
+    cbm_daemon_ipc_local_transition_t *blocked = NULL;
+    cbm_daemon_ipc_startup_lock_t *startup = NULL;
+
+    bool names_ok =
+        ipc_test_parent_new(parent, "partial-handoff") &&
+        ipc_test_full_path(canonical_parent, parent) &&
+        cbm_daemon_ipc_windows_legacy_names(canonical_parent, key, legacy_pipe, legacy_startup);
+    cbm_daemon_ipc_endpoint_t *endpoint =
+        names_ok ? cbm_daemon_ipc_endpoint_new(key, parent) : NULL;
+    if (endpoint) {
+        ipc_test_copy_path(runtime_dir, cbm_daemon_ipc_endpoint_runtime_dir(endpoint));
+    }
+    int acquired = startup_handoff
+                       ? cbm_daemon_ipc_startup_lock_try_acquire(endpoint, &startup)
+                       : cbm_daemon_ipc_local_transition_try_acquire(endpoint, &transition);
+    int saved = cbm_thread_fail_detaches_for_testing(1);
+    int prepared = startup_handoff ? cbm_daemon_ipc_startup_lock_prepare_handoff(startup)
+                                   : cbm_daemon_ipc_local_transition_seal_legacy(transition);
+    int unused = cbm_thread_fail_detaches_for_testing(saved);
+    int repeated = startup_handoff ? cbm_daemon_ipc_startup_lock_prepare_handoff(startup)
+                                   : cbm_daemon_ipc_local_transition_seal_legacy(transition);
+
+    /* Hold the legacy mutex from the test thread after the failed detach.
+     * The old owner has exited, so its retained handle grants no authority. */
+    wchar_t *legacy_name = names_ok ? cbm_utf8_to_wide(legacy_startup) : NULL;
+    HANDLE mutex =
+        legacy_name ? OpenMutexW(SYNCHRONIZE | MUTEX_MODIFY_STATE, FALSE, legacy_name) : NULL;
+    free(legacy_name);
+    DWORD waited = mutex ? WaitForSingleObject(mutex, 0) : WAIT_FAILED;
+    bool mutex_owned = waited == WAIT_OBJECT_0 || waited == WAIT_ABANDONED;
+    int release_while_held = -1;
+    int startup_v2_blocked = -1;
+    if (mutex_owned) {
+        release_while_held = startup_handoff
+                                 ? cbm_daemon_ipc_startup_lock_release(&startup)
+                                 : cbm_daemon_ipc_local_transition_try_release(&transition);
+        startup_v2_blocked = cbm_daemon_ipc_local_transition_try_acquire(endpoint, &blocked);
+    }
+    bool retained = startup_handoff ? startup != NULL : transition != NULL;
+    bool mutex_released = mutex_owned && ReleaseMutex(mutex);
+    if (mutex) {
+        (void)CloseHandle(mutex);
+    }
+    (void)cbm_daemon_ipc_local_transition_release(&blocked);
+    bool released = startup_handoff ? cbm_daemon_ipc_startup_lock_release(&startup)
+                                    : cbm_daemon_ipc_local_transition_release(&transition);
+    int legacy_after = endpoint ? cbm_daemon_ipc_legacy_generation_probe(endpoint) : -1;
+    cbm_daemon_ipc_endpoint_free(endpoint);
+    ipc_test_remove_tree(runtime_dir, parent);
+
+    ASSERT_TRUE(names_ok);
+    ASSERT_EQ(acquired, 1);
+    ASSERT_EQ(prepared, startup_handoff ? 0 : -1);
+    ASSERT_EQ(unused, 0);
+    ASSERT_EQ(repeated, startup_handoff ? 0 : -1);
+    ASSERT_TRUE(mutex_released);
+    ASSERT_EQ(release_while_held, 0);
+    ASSERT_EQ(startup_v2_blocked, 0);
+    ASSERT_TRUE(retained);
+    ASSERT_TRUE(released);
+    ASSERT_NULL(startup);
+    ASSERT_NULL(transition);
+    ASSERT_EQ(legacy_after, 0);
+    return 0;
+}
+
+TEST(daemon_ipc_windows_partial_local_seal_reacquires_legacy_for_cleanup) {
+    return check_windows_partial_handoff_retains_claim(false);
+}
+
+TEST(daemon_ipc_windows_local_release_reacquires_unlocked_startup_gate) {
+    static const char key[] = "b120fd7ce2908024";
+    char parent[TEST_PATH_CAP] = {0};
+    char runtime_dir[TEST_PATH_CAP] = {0};
+    bool parent_ok = ipc_test_parent_new(parent, "startup-close-retry");
+    cbm_daemon_ipc_endpoint_t *endpoint =
+        parent_ok ? cbm_daemon_ipc_endpoint_new(key, parent) : NULL;
+    if (endpoint) {
+        ipc_test_copy_path(runtime_dir, cbm_daemon_ipc_endpoint_runtime_dir(endpoint));
+    }
+    cbm_daemon_ipc_local_transition_t *transition = NULL;
+    cbm_daemon_ipc_local_transition_t *contender = NULL;
+    int acquired = cbm_daemon_ipc_local_transition_try_acquire(endpoint, &transition);
+    int sealed = cbm_daemon_ipc_local_transition_seal_legacy(transition);
+    bool injected =
+        sealed == 1 && cbm_daemon_ipc_local_transition_fail_startup_close_for_testing(transition);
+    bool began_work = injected && cbm_daemon_ipc_local_transition_begin_work(transition);
+    int competed = cbm_daemon_ipc_local_transition_try_acquire(endpoint, &contender);
+    int lifetime = cbm_daemon_ipc_local_transition_lifetime_probe(endpoint, transition);
+    int seal_retry = cbm_daemon_ipc_local_transition_seal_legacy(transition);
+    bool began_retry = cbm_daemon_ipc_local_transition_begin_work(transition);
+    int blocked = cbm_daemon_ipc_local_transition_try_release(&transition);
+    bool retained = transition != NULL;
+    bool released_contender = cbm_daemon_ipc_local_transition_release(&contender);
+    bool released = cbm_daemon_ipc_local_transition_release(&transition);
+    int legacy_after = cbm_daemon_ipc_legacy_generation_probe(endpoint);
+    cbm_daemon_ipc_endpoint_free(endpoint);
+    ipc_test_remove_tree(runtime_dir, parent);
+
+    ASSERT_EQ(acquired, 1);
+    ASSERT_EQ(sealed, 1);
+    ASSERT_TRUE(injected);
+    ASSERT_FALSE(began_work);
+    ASSERT_EQ(competed, 1);
+    ASSERT_EQ(lifetime, -1);
+    ASSERT_EQ(seal_retry, -1);
+    ASSERT_FALSE(began_retry);
+    ASSERT_EQ(blocked, 0);
+    ASSERT_TRUE(retained);
+    ASSERT_TRUE(released_contender);
+    ASSERT_TRUE(released);
+    ASSERT_EQ(legacy_after, 0);
+    PASS();
+}
+
+TEST(daemon_ipc_windows_partial_startup_handoff_reacquires_legacy_for_cleanup) {
+    return check_windows_partial_handoff_retains_claim(true);
+}
+
+TEST(daemon_ipc_windows_participant_join_rolls_back_after_detach_failure) {
+    static const char key[] = "727382839293a2a3";
+    char parent[TEST_PATH_CAP] = {0};
+    char runtime_dir[TEST_PATH_CAP] = {0};
+    bool parent_ok = ipc_test_parent_new(parent, "partial-participant-join");
+    cbm_daemon_ipc_endpoint_t *endpoint =
+        parent_ok ? cbm_daemon_ipc_endpoint_new(key, parent) : NULL;
+    if (endpoint) {
+        ipc_test_copy_path(runtime_dir, cbm_daemon_ipc_endpoint_runtime_dir(endpoint));
+    }
+    cbm_daemon_ipc_startup_lock_t *startup = NULL;
+    cbm_daemon_ipc_participant_guard_t *failed = NULL;
+    cbm_daemon_ipc_participant_guard_t *guard = NULL;
+    int acquired = cbm_daemon_ipc_startup_lock_try_acquire(endpoint, &startup);
+    bool prepared = acquired == 1 && cbm_daemon_ipc_startup_lock_prepare_handoff(startup);
+    int saved = cbm_thread_fail_detaches_for_testing(1);
+    int joined = prepared ? cbm_daemon_ipc_participant_guard_try_join(endpoint, &failed) : 0;
+    int unused = cbm_thread_fail_detaches_for_testing(saved);
+    bool rolled_back = failed == NULL;
+    /* The bootstrap still holds startup-v2 during both join attempts. */
+    int retried = prepared ? cbm_daemon_ipc_participant_guard_try_join(endpoint, &guard) : -1;
+    bool startup_released = cbm_daemon_ipc_startup_lock_release(&startup);
+    (void)cbm_daemon_ipc_participant_guard_release(&failed);
+    bool guard_released = cbm_daemon_ipc_participant_guard_release(&guard);
+    int legacy_after = endpoint ? cbm_daemon_ipc_legacy_generation_probe(endpoint) : -1;
+    cbm_daemon_ipc_endpoint_free(endpoint);
+    ipc_test_remove_tree(runtime_dir, parent);
+
+    ASSERT_TRUE(parent_ok);
+    ASSERT_TRUE(prepared);
+    ASSERT_EQ(joined, -1);
+    ASSERT_EQ(unused, 0);
+    ASSERT_TRUE(rolled_back);
+    ASSERT_EQ(retried, 1);
+    ASSERT_TRUE(startup_released);
+    ASSERT_TRUE(guard_released);
+    ASSERT_EQ(legacy_after, 0);
+    PASS();
+}
+#endif
 
 /* A frame deadline is a fail-stop boundary.  In particular, Windows
  * overlapped I/O can complete while cancellation races a timeout, so an
@@ -3254,6 +3555,92 @@ TEST(daemon_ipc_frame_timeout_poisons_connection) {
     ASSERT_EQ(reuse_result, -1);
     PASS();
 }
+
+#ifdef CBM_ENABLE_TEST_SEAMS
+typedef struct {
+    cbm_daemon_ipc_connection_t *connection;
+    atomic_bool idle_tick;
+    atomic_bool finished;
+    int received;
+} ipc_test_frame_reader_t;
+
+static bool ipc_test_frame_idle_tick(void *opaque) {
+    ipc_test_frame_reader_t *reader = opaque;
+    atomic_store_explicit(&reader->idle_tick, true, memory_order_release);
+    return true;
+}
+
+static void *ipc_test_frame_reader(void *opaque) {
+    ipc_test_frame_reader_t *reader = opaque;
+    cbm_daemon_frame_t frame;
+    uint8_t *payload = NULL;
+    reader->received = cbm_daemon_ipc_receive_frame_idle(reader->connection, 50, &frame, &payload,
+                                                         ipc_test_frame_idle_tick, reader);
+    free(payload);
+    atomic_store_explicit(&reader->finished, true, memory_order_release);
+    return NULL;
+}
+
+TEST(daemon_ipc_idle_receive_bounds_started_header_and_payload) {
+    static const char key[] = "c120fd7ce2908025";
+    char parent[TEST_PATH_CAP] = {0};
+    char runtime_dir[TEST_PATH_CAP] = {0};
+    bool parent_ok = ipc_test_parent_new(parent, "idle-frame-deadline");
+    cbm_daemon_ipc_endpoint_t *endpoint =
+        parent_ok ? cbm_daemon_ipc_endpoint_new(key, parent) : NULL;
+    if (endpoint) {
+        ipc_test_copy_path(runtime_dir, cbm_daemon_ipc_endpoint_runtime_dir(endpoint));
+    }
+    cbm_daemon_ipc_listener_t *listener = endpoint ? cbm_daemon_ipc_listen(endpoint) : NULL;
+    bool passed = listener != NULL;
+    const size_t prefixes[] = {1, CBM_DAEMON_FRAME_HEADER_SIZE};
+    for (size_t i = 0; passed && i < sizeof(prefixes) / sizeof(prefixes[0]); ++i) {
+        ipc_test_frame_reader_t reader = {.received = -2};
+        atomic_init(&reader.idle_tick, false);
+        atomic_init(&reader.finished, false);
+        /* A Windows accept creates the next named-pipe instance. */
+        int empty = cbm_daemon_ipc_accept(listener, 0, &reader.connection);
+        cbm_daemon_ipc_connection_t *client =
+            empty == 0 ? cbm_daemon_ipc_connect(endpoint, 500) : NULL;
+        cbm_thread_t thread;
+        bool started = client && cbm_daemon_ipc_accept(listener, 500, &reader.connection) == 1 &&
+                       cbm_thread_create(&thread, 0, ipc_test_frame_reader, &reader) == 0;
+        uint64_t deadline = cbm_now_ms() + 2000;
+        while (started && !atomic_load_explicit(&reader.idle_tick, memory_order_acquire) &&
+               !atomic_load_explicit(&reader.finished, memory_order_acquire) &&
+               cbm_now_ms() < deadline) {
+            cbm_usleep(1000);
+        }
+        /* The idle tick takes longer than the frame timeout. Receiving it
+         * before any bytes confirms the frame clock has not started yet. */
+        bool sent = atomic_load_explicit(&reader.idle_tick, memory_order_acquire) &&
+                    cbm_daemon_ipc_send_header_prefix_for_testing(client, prefixes[i]);
+        deadline = cbm_now_ms() + 2000;
+        while (sent && !atomic_load_explicit(&reader.finished, memory_order_acquire) &&
+               cbm_now_ms() < deadline) {
+            cbm_usleep(1000);
+        }
+        bool finished = atomic_load_explicit(&reader.finished, memory_order_acquire);
+        cbm_daemon_ipc_connection_close(client);
+        if (started && !finished) {
+            cbm_daemon_ipc_connection_interrupt(reader.connection);
+        }
+        int joined = started ? cbm_thread_join(&thread) : -1;
+        cbm_daemon_frame_t frame;
+        uint8_t *payload = NULL;
+        passed = sent && finished && joined == 0 && reader.received == 0 &&
+                 cbm_daemon_ipc_receive_frame(reader.connection, 20, &frame, &payload) == -1;
+        free(payload);
+        cbm_daemon_ipc_connection_close(reader.connection);
+    }
+    cbm_daemon_ipc_listener_close(listener);
+    cbm_daemon_ipc_endpoint_free(endpoint);
+    ipc_test_remove_tree(runtime_dir, parent);
+
+    ASSERT_TRUE(passed);
+    PASS();
+}
+#endif
 
 #ifndef _WIN32
 
@@ -5351,6 +5738,85 @@ TEST(daemon_ipc_posix_private_log_creates_first_ever_cache_tree_safely) {
     PASS();
 }
 
+TEST(daemon_ipc_posix_log_rotation_refusal_closes_active_descriptor) {
+    char parent[TEST_PATH_CAP] = {0};
+    char log_path[TEST_PATH_CAP] = {0};
+    char rotated_path[TEST_PATH_CAP] = {0};
+    bool parent_ok = ipc_test_parent_new(parent, "private-log-rotation");
+    bool paths_ok = false;
+    if (parent_ok) {
+        int log_length = snprintf(log_path, sizeof(log_path), "%s/daemon.log", parent);
+        int rotated_length =
+            snprintf(rotated_path, sizeof(rotated_path), "%s/daemon.log.1", parent);
+        paths_ok = log_length > 0 && log_length < (int)sizeof(log_path) && rotated_length > 0 &&
+                   rotated_length < (int)sizeof(rotated_path);
+    }
+    FILE *log = paths_ok ? cbm_daemon_ipc_private_log_open(parent, "daemon.log", 1) : NULL;
+    bool seeded = false;
+    if (log) {
+        bool wrote = fputs("before rotation\n", log) >= 0;
+        seeded = fclose(log) == 0 && wrote;
+    }
+    bool blocked = seeded && mkdir(rotated_path, 0700) == 0;
+    bool unchanged = false;
+    bool refused = false;
+    int before[2] = {-1, -1};
+    int after[2] = {-1, -1};
+    if (blocked) {
+        /* Opening the log holds the private directory descriptor alongside
+         * it. Either of the two lowest free descriptors can be the log. */
+        for (size_t i = 0; i < 2; i++) {
+            before[i] = open(log_path, O_RDONLY);
+        }
+        for (size_t i = 0; i < 2; i++) {
+            if (before[i] >= 0) {
+                (void)close(before[i]);
+            }
+        }
+        log = cbm_daemon_ipc_private_log_open(parent, "daemon.log", 1);
+        refused = log == NULL;
+        if (log) {
+            (void)fclose(log);
+        }
+        for (size_t i = 0; i < 2; i++) {
+            after[i] = open(log_path, O_RDONLY);
+        }
+        for (size_t i = 0; i < 2; i++) {
+            if (after[i] >= 0) {
+                (void)close(after[i]);
+            }
+        }
+        struct stat rotated;
+        struct stat active;
+        unchanged = lstat(rotated_path, &rotated) == 0 && S_ISDIR(rotated.st_mode) &&
+                    stat(log_path, &active) == 0 &&
+                    active.st_size == sizeof("before rotation\n") - 1;
+        /* Consume the descriptors the old implementation leaked so an
+         * intentional regression run does not affect the rest of the suite. */
+        for (size_t i = 0; i < 2 && unchanged; i++) {
+            int fd = before[i];
+            struct stat leaked;
+            if (fd >= 0 && fstat(fd, &leaked) == 0 && leaked.st_dev == active.st_dev &&
+                leaked.st_ino == active.st_ino) {
+                (void)close(fd);
+            }
+        }
+    }
+    (void)unlink(log_path);
+    (void)rmdir(rotated_path);
+    ipc_test_remove_flat_dir(parent);
+
+    ASSERT_TRUE(paths_ok);
+    ASSERT_TRUE(seeded);
+    ASSERT_TRUE(blocked);
+    ASSERT_TRUE(refused);
+    ASSERT_TRUE(unchanged);
+    ASSERT_TRUE(before[0] >= 0 && before[1] >= 0);
+    ASSERT_EQ(after[0], before[0]);
+    ASSERT_EQ(after[1], before[1]);
+    PASS();
+}
+
 TEST(daemon_ipc_posix_private_directory_hardens_existing_cache_root) {
     char parent[TEST_PATH_CAP] = {0};
     char cache[TEST_PATH_CAP] = {0};
@@ -6494,8 +6960,7 @@ TEST(daemon_ipc_posix_single_uid_userns_real_smoke_issue1830) {
     if (WEXITSTATUS(status) != 0 && WEXITSTATUS(status) != 1) {
         char unexpected[128];
         (void)snprintf(unexpected, sizeof(unexpected),
-                       "userns probe exited %d -- not a security verdict",
-                       WEXITSTATUS(status));
+                       "userns probe exited %d -- not a security verdict", WEXITSTATUS(status));
         FAIL(unexpected);
     }
     ASSERT_EQ(0, WEXITSTATUS(status));
@@ -6762,6 +7227,8 @@ SUITE(daemon_ipc) {
     RUN_TEST(daemon_ipc_windows_generation_rotates_and_escapes_occupied_old_pipe);
     RUN_TEST(daemon_ipc_windows_corrupt_rendezvous_fails_closed_until_startup_repairs);
     RUN_TEST(daemon_ipc_windows_startup_and_lifetime_locks_are_cross_process);
+    RUN_TEST(daemon_ipc_windows_listener_closes_pending_connect);
+    RUN_TEST(daemon_ipc_windows_expired_drain_preserves_buffered_frame);
 #endif
     RUN_TEST(daemon_ipc_endpoint_is_namespaced_by_instance_key);
     RUN_TEST(daemon_ipc_relative_runtime_parent_is_canonical_and_stable);
@@ -6781,7 +7248,16 @@ SUITE(daemon_ipc) {
     RUN_TEST(daemon_ipc_windows_local_transition_release_reports_live_gate_contention);
     RUN_TEST(daemon_ipc_windows_local_transition_release_retries_retained_mutex);
     RUN_TEST(daemon_ipc_windows_startup_release_retains_retry_authority);
+#if defined(_WIN32) && defined(CBM_ENABLE_TEST_SEAMS)
+    RUN_TEST(daemon_ipc_windows_partial_local_seal_reacquires_legacy_for_cleanup);
+    RUN_TEST(daemon_ipc_windows_local_release_reacquires_unlocked_startup_gate);
+    RUN_TEST(daemon_ipc_windows_partial_startup_handoff_reacquires_legacy_for_cleanup);
+    RUN_TEST(daemon_ipc_windows_participant_join_rolls_back_after_detach_failure);
+#endif
     RUN_TEST(daemon_ipc_frame_timeout_poisons_connection);
+#ifdef CBM_ENABLE_TEST_SEAMS
+    RUN_TEST(daemon_ipc_idle_receive_bounds_started_header_and_payload);
+#endif
 #ifndef _WIN32
     RUN_TEST(daemon_ipc_posix_group_writable_ancestor_is_admitted_issue1537);
     RUN_TEST(daemon_ipc_posix_world_writable_ancestor_still_refused_issue1537);
@@ -6821,6 +7297,7 @@ SUITE(daemon_ipc) {
 #endif
     RUN_TEST(daemon_ipc_posix_runtime_and_socket_are_owner_only);
     RUN_TEST(daemon_ipc_posix_private_log_creates_first_ever_cache_tree_safely);
+    RUN_TEST(daemon_ipc_posix_log_rotation_refusal_closes_active_descriptor);
     RUN_TEST(daemon_ipc_posix_private_directory_hardens_existing_cache_root);
     RUN_TEST(daemon_ipc_posix_private_directory_rejects_world_writable_ancestor);
     RUN_TEST(daemon_ipc_linux_private_directory_secures_inside_landlock_issue3014);
