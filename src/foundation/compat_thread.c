@@ -16,6 +16,7 @@
 #include <errno.h> /* EINVAL — a refused stack-size hint, see cbm_thread_create */
 #include <pthread.h>
 #include <stdlib.h>
+#include <time.h>
 
 /* Default 8MB stack for all threads. macOS ARM64 default is only 512KB,
  * which is too small for deep pipeline passes (configlink, etc.). */
@@ -55,6 +56,30 @@ static size_t cbm_thread_default_stack_size(void) {
 }
 
 /* ── Thread ───────────────────────────────────────────────────── */
+
+#ifdef CBM_ENABLE_TEST_SEAMS
+static _Thread_local int fail_creates;
+static _Thread_local int fail_joins;
+static _Thread_local int fail_detaches;
+
+int cbm_thread_fail_creates_for_testing(int count) {
+    int old = fail_creates;
+    fail_creates = count;
+    return old;
+}
+
+int cbm_thread_fail_joins_for_testing(int count) {
+    int old = fail_joins;
+    fail_joins = count;
+    return old;
+}
+
+int cbm_thread_fail_detaches_for_testing(int count) {
+    int old = fail_detaches;
+    fail_detaches = count;
+    return old;
+}
+#endif
 
 #ifdef _WIN32
 
@@ -130,6 +155,12 @@ static DWORD WINAPI win_thread_wrapper(LPVOID lpParam) {
 }
 
 int cbm_thread_create(cbm_thread_t *t, size_t stack_size, void *(*fn)(void *), void *arg) {
+#ifdef CBM_ENABLE_TEST_SEAMS
+    if (fail_creates > 0) {
+        fail_creates--;
+        return CBM_NOT_FOUND;
+    }
+#endif
     if (stack_size == 0) {
         stack_size = cbm_thread_default_stack_size();
     } else {
@@ -141,7 +172,12 @@ int cbm_thread_create(cbm_thread_t *t, size_t stack_size, void *(*fn)(void *), v
     }
     a->fn = fn;
     a->arg = arg;
-    t->handle = CreateThread(NULL, stack_size, win_thread_wrapper, a, 0, NULL);
+    /* Without the reservation flag Windows commits the whole hint up front.
+     * Small hints previously inherited the executable's 8 MiB reserve. Keep
+     * that headroom for daemon callbacks and grow committed pages on demand. */
+    size_t reserve = stack_size < CBM_DEFAULT_STACK_SIZE ? CBM_DEFAULT_STACK_SIZE : stack_size;
+    t->handle = CreateThread(NULL, reserve, win_thread_wrapper, a,
+                             STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
     if (!t->handle) {
         free(a);
         return CBM_NOT_FOUND;
@@ -150,17 +186,29 @@ int cbm_thread_create(cbm_thread_t *t, size_t stack_size, void *(*fn)(void *), v
 }
 
 int cbm_thread_join(cbm_thread_t *t) {
+#ifdef CBM_ENABLE_TEST_SEAMS
+    if (fail_joins > 0) {
+        fail_joins--;
+        return CBM_NOT_FOUND;
+    }
+#endif
     if (WaitForSingleObject(t->handle, INFINITE) != WAIT_OBJECT_0) {
         return CBM_NOT_FOUND;
     }
-    CloseHandle(t->handle);
-    t->handle = NULL;
-    return 0;
+    return cbm_thread_detach(t);
 }
 
 int cbm_thread_detach(cbm_thread_t *t) {
+#ifdef CBM_ENABLE_TEST_SEAMS
+    if (fail_detaches > 0) {
+        fail_detaches--;
+        return CBM_NOT_FOUND;
+    }
+#endif
     if (t->handle) {
-        CloseHandle(t->handle);
+        if (!CloseHandle(t->handle)) {
+            return CBM_NOT_FOUND;
+        }
         t->handle = NULL;
     }
     return 0;
@@ -169,6 +217,12 @@ int cbm_thread_detach(cbm_thread_t *t) {
 #else /* POSIX */
 
 int cbm_thread_create(cbm_thread_t *t, size_t stack_size, void *(*fn)(void *), void *arg) {
+#ifdef CBM_ENABLE_TEST_SEAMS
+    if (fail_creates > 0) {
+        fail_creates--;
+        return EAGAIN;
+    }
+#endif
     if (stack_size == 0) {
         stack_size = cbm_thread_default_stack_size();
     } else {
@@ -201,6 +255,12 @@ int cbm_thread_create(cbm_thread_t *t, size_t stack_size, void *(*fn)(void *), v
 }
 
 int cbm_thread_join(cbm_thread_t *t) {
+#ifdef CBM_ENABLE_TEST_SEAMS
+    if (fail_joins > 0) {
+        fail_joins--;
+        return EINVAL;
+    }
+#endif
     int rc = pthread_join(t->handle, NULL);
     if (rc == 0) {
         memset(&t->handle, 0, sizeof(t->handle));
@@ -209,6 +269,12 @@ int cbm_thread_join(cbm_thread_t *t) {
 }
 
 int cbm_thread_detach(cbm_thread_t *t) {
+#ifdef CBM_ENABLE_TEST_SEAMS
+    if (fail_detaches > 0) {
+        fail_detaches--;
+        return EINVAL;
+    }
+#endif
     int rc = pthread_detach(t->handle);
     if (rc == 0) {
         memset(&t->handle, 0, sizeof(t->handle));
@@ -217,6 +283,22 @@ int cbm_thread_detach(cbm_thread_t *t) {
 }
 
 #endif
+
+void cbm_thread_join_required(cbm_thread_t *t) {
+    if (cbm_thread_join(t) == 0) {
+        return;
+    }
+    /* A failed join leaves the original handle in place. Retry that same
+     * handle before the owner can release or overwrite the worker's data.
+     * Detaching cannot establish that the worker has stopped using it. */
+    if (cbm_thread_join(t) != 0) {
+        /* No stdio here: the failed worker may still own a stream lock. */
+#ifdef _WIN32
+        (void)TerminateProcess(GetCurrentProcess(), EXIT_FAILURE);
+#endif
+        _Exit(EXIT_FAILURE);
+    }
+}
 
 /* ── Mutex ────────────────────────────────────────────────────── */
 
@@ -273,6 +355,71 @@ void cbm_mutex_destroy(cbm_mutex_t *m) {
 }
 
 #endif
+
+int cbm_cond_init(cbm_cond_t *cond) {
+#ifdef _WIN32
+    InitializeConditionVariable(cond);
+    return 0;
+#elif defined(__APPLE__)
+    return pthread_cond_init(cond, NULL);
+#else
+    pthread_condattr_t attr;
+    int rc = pthread_condattr_init(&attr);
+    if (rc != 0) {
+        return rc;
+    }
+    rc = pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+    if (rc == 0) {
+        rc = pthread_cond_init(cond, &attr);
+    }
+    (void)pthread_condattr_destroy(&attr);
+    return rc;
+#endif
+}
+
+int cbm_cond_wait_until(cbm_cond_t *cond, cbm_mutex_t *mutex, uint64_t deadline_ms) {
+#ifdef _WIN32
+    DWORD timeout = INFINITE;
+    if (deadline_ms != UINT64_MAX) {
+        uint64_t now = cbm_now_ms();
+        uint64_t remaining = deadline_ms > now ? deadline_ms - now : 0;
+        timeout = remaining < INFINITE ? (DWORD)remaining : INFINITE - 1;
+    }
+    if (SleepConditionVariableCS(cond, &mutex->cs, timeout)) {
+        return 0;
+    }
+    return GetLastError() == ERROR_TIMEOUT ? ETIMEDOUT : EINVAL;
+#else
+    if (deadline_ms == UINT64_MAX) {
+        return pthread_cond_wait(cond, &mutex->mtx);
+    }
+#ifdef __APPLE__
+    uint64_t now = cbm_now_ms();
+    deadline_ms = deadline_ms > now ? deadline_ms - now : 0;
+#endif
+    struct timespec timeout = {.tv_sec = (time_t)(deadline_ms / 1000U),
+                               .tv_nsec = (long)((deadline_ms % 1000U) * 1000000U)};
+#ifdef __APPLE__
+    return pthread_cond_timedwait_relative_np(cond, &mutex->mtx, &timeout);
+#else
+    return pthread_cond_timedwait(cond, &mutex->mtx, &timeout);
+#endif
+#endif
+}
+
+void cbm_cond_broadcast(cbm_cond_t *cond) {
+#ifdef _WIN32
+    WakeAllConditionVariable(cond);
+#else
+    (void)pthread_cond_broadcast(cond);
+#endif
+}
+
+void cbm_cond_destroy(cbm_cond_t *cond) {
+#ifndef _WIN32
+    (void)pthread_cond_destroy(cond);
+#endif
+}
 
 /* ── Aligned allocation ───────────────────────────────────────── */
 

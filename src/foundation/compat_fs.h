@@ -54,17 +54,32 @@ cbm_dir_t *cbm_opendir(const char *path);
  * valid until the next cbm_readdir call on the same handle. */
 cbm_dirent_t *cbm_readdir(cbm_dir_t *d);
 
+/* Reports any iteration, encoding, or name-truncation failure seen on this
+ * handle. Normal end-of-directory is not a failure; NULL is a failure. */
+bool cbm_dir_failed(const cbm_dir_t *d);
+
 /* Close directory handle. */
 void cbm_closedir(cbm_dir_t *d);
 
 /* ── Portable popen/pclose ────────────────────────────────────── */
 
+#ifndef _WIN32
+/* Called at worker startup before any captures. Keep helper groups inside
+ * the index supervisor's session, including on loss of the parent. */
+void cbm_capture_use_worker_session(void);
+#endif
+
+/* POSIX "r" uses the same bounded capture as cbm_popen_git with the
+ * original environment. Close with cbm_pclose. */
 FILE *cbm_popen(const char *cmd, const char *mode);
 
 /* Read-mode cbm_popen for a `git ...` command line: the child environment
  * omits git's repository-local variables (foundation/git_env.h), so an
  * inherited GIT_DIR/GIT_WORK_TREE/... can never override `git -C <repo>`.
- * The caller's own environment is untouched. Close with cbm_pclose. */
+ * Waits for supervised capture before returning a binary stream. Each
+ * command has a 30 s deadline and accepts up to 32 MiB of stdout. Returns
+ * NULL on timeout, excessive output or failed supervision. The caller's own
+ * environment is untouched. Close with cbm_pclose for the exit status. */
 FILE *cbm_popen_git(const char *cmd);
 
 int cbm_pclose(FILE *f);
@@ -137,6 +152,10 @@ void cbm_lockfile_close(int fd);
  * non-ASCII characters (accents, CJK, etc.) are handled correctly.
  * On POSIX, delegates to fopen. mode must be an ASCII string. */
 FILE *cbm_fopen(const char *path, const char *mode);
+
+/* Open an indexed regular source under root, rejecting link redirection.
+ * The caller supplies a normalized relative path with no empty, . or .. segments. */
+FILE *cbm_fopen_indexed_source(const char *root, const char *relative);
 
 /* Execute a command without shell interpretation.
  * argv is a NULL-terminated array: {"cmd", "arg1", "arg2", NULL}.

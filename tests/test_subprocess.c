@@ -14,8 +14,11 @@
 #include "../src/foundation/compat.h"
 #include "../src/foundation/platform.h"
 #include "../src/foundation/compat_fs.h"
+#include "../src/foundation/compat_fs_internal.h"
+#include "../src/foundation/compat_thread.h"
 #include "../src/foundation/git_env.h"
 #include "../src/foundation/mem_core.h"
+#include "../src/foundation/str_util.h"
 
 #include <errno.h>
 #include <limits.h>
@@ -26,6 +29,8 @@
 #ifndef _WIN32
 #include <fcntl.h>
 #include <signal.h>
+#include <stdatomic.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/wait.h>
@@ -1648,12 +1653,21 @@ TEST(subprocess_posix_child_closes_unrelated_descriptors) {
     opts.argv = argv;
     cbm_proc_result_t result;
     int run_rc = cbm_subprocess_run(&opts, &result);
+    char command[128];
+    snprintf(command, sizeof(command), "if [ -e /dev/fd/%d ]; then exit 42; else exit 0; fi",
+             sentinel);
+    FILE *capture = cbm_popen_git_for_testing(command, 5000, 64);
+    int capture_status = capture ? cbm_pclose(capture) : -1;
+    FILE *listing = cbm_popen(command, "r");
+    int listing_status = listing ? cbm_pclose(listing) : -1;
     (void)close(sentinel);
     (void)unlink(sentinel_path);
 
     ASSERT_EQ(run_rc, 0);
     ASSERT_EQ(result.outcome, CBM_PROC_CLEAN);
     ASSERT_EQ(result.exit_code, 0);
+    ASSERT_EQ(capture_status, 0);
+    ASSERT_EQ(listing_status, 0);
     PASS();
 #endif
 }
@@ -2152,16 +2166,207 @@ int tf_role_subprocess_stdin_probe(int argc, char **argv) {
     return sp_stdin_probe(argc, argv);
 }
 
+#ifndef _WIN32
+#if defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__)
+#ifdef CBM_ENABLE_TEST_SEAMS
+static atomic_bool sp_launch_ready, sp_launch_release;
+static bool sp_launch_rejected;
+
+static void sp_posix_pause_before_launch(void) {
+    atomic_store(&sp_launch_ready, true);
+    while (!atomic_load(&sp_launch_release))
+        subprocess_test_pause();
+}
+
+static void *sp_posix_spawn_paused(void *opaque) {
+    const cbm_proc_opts_t *options = opaque;
+    cbm_proc_result_t result;
+    cbm_subprocess_before_launch_for_testing(sp_posix_pause_before_launch);
+    sp_launch_rejected = cbm_subprocess_run(options, &result) == -1 &&
+                         result.outcome == CBM_PROC_SPAWN_FAILED;
+    return NULL;
+}
+
+static int sp_posix_stop_during_spawn(const char *capture, const char *log) {
+    const char *argv[] = {"/bin/sh", "-c", "exit 0", NULL};
+    cbm_proc_opts_t opts = {.bin = argv[0], .argv = argv, .stdout_file = capture, .log_file = log};
+    cbm_thread_t thread;
+    if (cbm_thread_create(&thread, 0, sp_posix_spawn_paused, &opts) != 0) {
+        return 99;
+    }
+    uint64_t deadline = cbm_now_ms() + 3000U;
+    while (!atomic_load(&sp_launch_ready)) {
+        if (cbm_now_ms() >= deadline) {
+            _exit(100);
+        }
+        subprocess_test_pause();
+    }
+
+    /* Hold setup outside the launch slot until shutdown closes admission. */
+    cbm_subprocess_stop_own_session();
+    atomic_store(&sp_launch_release, true);
+    cbm_thread_join_required(&thread);
+    if (!sp_launch_rejected)
+        return 101;
+    cbm_proc_opts_t later = {.bin = argv[0], .argv = argv};
+    cbm_proc_result_t result;
+    return cbm_subprocess_run(&later, &result) == -1 ? 0 : 102;
+}
+#endif
+#endif
+
+static int sp_posix_session_probe(int argc, char **argv) {
+    if (argc < 4 || signal(SIGTERM, SIG_IGN) == SIG_ERR) {
+        return 96;
+    }
+#if defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__)
+#ifdef CBM_ENABLE_TEST_SEAMS
+    if (strcmp(argv[2], "session-stop-during-spawn") == 0 && argc == 5) {
+        return sp_posix_stop_during_spawn(argv[3], argv[4]);
+    }
+#endif
+    if (strcmp(argv[2], "session-file-limit") == 0 && argc == 4) {
+        struct rlimit limit = {.rlim_cur = 4, .rlim_max = 4};
+        if (signal(SIGXFSZ, SIG_DFL) == SIG_ERR || setrlimit(RLIMIT_FSIZE, &limit) != 0)
+            return 112;
+        FILE *exact = cbm_popen_git("printf 1234");
+        char data[4];
+        bool ok = exact && fread(data, 1, sizeof(data), exact) == sizeof(data) &&
+                  memcmp(data, "1234", 4) == 0;
+        if (!exact || cbm_pclose(exact) != 0 || !ok)
+            return 113;
+        FILE *over = cbm_popen_git("printf 12345");
+        if (over) {
+            (void)cbm_pclose(over);
+            return 114;
+        }
+        return 0;
+    }
+    if (strcmp(argv[2], "session-output-fifo") == 0 && argc == 5) {
+        cbm_proc_opts_t opts = {.bin = "/bin/true", .log_file = argv[3]};
+        cbm_proc_result_t result;
+        if (cbm_subprocess_run(&opts, &result) != -1 || result.outcome != CBM_PROC_SPAWN_FAILED)
+            return 103;
+        opts.log_file = argv[4];
+        opts.stdout_file = argv[3];
+        return cbm_subprocess_run(&opts, &result) == -1 &&
+                       result.outcome == CBM_PROC_SPAWN_FAILED
+                   ? 0
+                   : 104;
+    }
+    if (strcmp(argv[2], "session-worker") == 0 && argc == 5) {
+        cbm_capture_use_worker_session();
+        FILE *capture = cbm_popen_git_for_testing(argv[3], 5000, SP_STDOUT_BYTES * 128);
+        if (capture) {
+            (void)cbm_pclose(capture);
+            return 115;
+        }
+        return cbm_file_exists(argv[4]) ? 0 : 116;
+    }
+    bool nested = strcmp(argv[2], "session-nested-capture") == 0;
+    if ((nested || strcmp(argv[2], "session-capture") == 0) && argc == 4) {
+        /* More than one pipeful, then a different process group keeping
+         * stdout open after the root exits. The helper is deliberately
+         * silent so closing the reader alone cannot terminate it. */
+        struct stat st;
+        if (getsid(0) != (nested ? getppid() : getpid()) || fstat(STDOUT_FILENO, &st) ||
+            !S_ISFIFO(st.st_mode))
+            return 105;
+        for (int i = 0; i < 128; i++) {
+            unsigned char payload[SP_STDOUT_BYTES];
+            sp_stdout_payload(payload);
+            if (fwrite(payload, 1, sizeof(payload), stdout) != sizeof(payload))
+                return 106;
+        }
+        if (fflush(stdout) != 0)
+            return 107;
+        pid_t child = fork();
+        if (child < 0)
+            return 108;
+        if (child == 0) {
+            if (setpgid(0, 0) != 0 || signal(SIGTERM, SIG_DFL) == SIG_ERR)
+                _exit(109);
+            int fd = open(argv[3], O_WRONLY | O_CREAT | O_EXCL, 0600);
+            if (fd < 0)
+                _exit(110);
+            (void)close(fd);
+            sleep(10);
+            _exit(0);
+        }
+        uint64_t until = cbm_now_ms() + 3000;
+        while (!cbm_file_exists(argv[3]) && cbm_now_ms() < until)
+            subprocess_test_pause();
+        return cbm_file_exists(argv[3]) ? 0 : 111;
+    }
+#endif
+    uint64_t deadline = cbm_now_ms() + 15000U;
+    if (strcmp(argv[2], "session-helper") == 0 && argc == 4) {
+        printf("%ld %ld\n", (long)getppid(), (long)getpid());
+        while (cbm_now_ms() < deadline && (!argv[3][0] || !cbm_file_exists(argv[3]))) {
+            if (fputs("running\n", stdout) < 0 || fflush(stdout) != 0) {
+                return 97;
+            }
+            subprocess_test_pause();
+        }
+        return 0;
+    }
+    if (argc != 5 ||
+        (strcmp(argv[2], "session-root") != 0 && strcmp(argv[2], "session-local-cancel") != 0)) {
+        return 96;
+    }
+    /* Without a release gate, the helper stays alive until it is terminated. */
+    const char *child_argv[] = {argv[0], argv[1], "session-helper", "", NULL};
+    cbm_proc_opts_t opts = {
+        .bin = argv[0], .argv = child_argv, .stdout_file = argv[4], .cancel_grace_ms = 50};
+    cbm_subprocess_t *helper = NULL;
+    if (cbm_subprocess_spawn(&opts, &helper) != 0) {
+        return 97;
+    }
+    while (cbm_now_ms() < deadline && !cbm_file_exists(argv[3])) {
+        subprocess_test_pause();
+    }
+    if (strcmp(argv[2], "session-root") == 0) {
+        _exit(23);
+    }
+    cbm_proc_result_t result = {0};
+    bool terminal =
+        cbm_subprocess_request_cancel(helper) && poll_until_terminal(helper, 3000, &result);
+    cbm_subprocess_destroy(helper);
+    return terminal && result.tree_quiesced && result.term_signal == SIGKILL ? 0 : 98;
+}
+#endif
+
 int tf_role_subprocess_stdout_probe(int argc, char **argv);
 int tf_role_subprocess_stdout_probe(int argc, char **argv) {
-    if (argc != 4 || (strcmp(argv[2], "binary") != 0 && strcmp(argv[2], "text") != 0 &&
-                      strcmp(argv[2], "empty") != 0))
+#ifndef _WIN32
+    if (argc >= 3 && strncmp(argv[2], "session-", 8) == 0) {
+        return sp_posix_session_probe(argc, argv);
+    }
+#endif
+    if (argc != 4)
+        return 91;
+    bool stalls = strcmp(argv[2], "stall-after-output") == 0;
+    if (!stalls && strcmp(argv[2], "binary") != 0 && strcmp(argv[2], "text") != 0 &&
+        strcmp(argv[2], "empty") != 0)
         return 91;
 #ifdef _WIN32
     if (_setmode(cbm_fileno(stdout), _O_BINARY) == -1 ||
         _setmode(cbm_fileno(stderr), _O_BINARY) == -1)
         return 92;
 #endif
+    if (stalls) {
+        if (fputs(sp_stdout_text, stdout) == EOF || fflush(stdout) != 0)
+            return 94;
+        FILE *ready = cbm_fopen(argv[3], "wb");
+        if (!ready || fclose(ready) != 0)
+            return 93;
+        /* Exit on our own if the timeout is broken. The marker proves that
+         * the capture reached the child and that there was partial output. */
+        uint64_t deadline = cbm_now_ms() + 12000U;
+        while (cbm_now_ms() < deadline)
+            cbm_usleep(10000);
+        return 0;
+    }
     if (argv[3][0]) {
         /* A state barrier, not a transient timing assertion. The deadline only
          * bounds cleanup if the parent fails before releasing this child. */
@@ -2220,6 +2425,309 @@ static bool sp_stdout_fixture_open(sp_stdout_fixture_t *fx) {
         (void)th_rmtree(root);
     return ok;
 }
+
+static bool sp_git_capture_command(char *command, size_t capacity, const char *mode,
+                                   const char *argument) {
+    if (!sp_stdout_test_binary || !cbm_validate_shell_path_arg(sp_stdout_test_binary) ||
+        (argument[0] && !cbm_validate_shell_path_arg(argument))) {
+        return false;
+    }
+#ifdef _WIN32
+    int n = snprintf(command, capacity, "\"\"%s\" __cbm_subprocess_stdout_probe %s \"%s\"\"",
+                     sp_stdout_test_binary, mode, argument);
+#else
+    int n = snprintf(command, capacity, "exec '%s' __cbm_subprocess_stdout_probe %s '%s'",
+                     sp_stdout_test_binary, mode, argument);
+#endif
+    return n > 0 && (size_t)n < capacity;
+}
+
+TEST(popen_git_capture_accepts_exact_binary_limit) {
+    char command[4096 + SP_STDOUT_PATH + 128];
+    ASSERT_TRUE(sp_git_capture_command(command, sizeof(command), "binary", ""));
+    FILE *capture = cbm_popen_git_for_testing(command, 5000, SP_STDOUT_BYTES);
+    unsigned char expected[SP_STDOUT_BYTES];
+    unsigned char actual[SP_STDOUT_BYTES];
+    sp_stdout_payload(expected);
+    bool exact = capture && fread(actual, 1, sizeof(actual), capture) == sizeof(actual) &&
+                 memcmp(actual, expected, sizeof(actual)) == 0 && fgetc(capture) == EOF &&
+                 !ferror(capture);
+    int status = capture ? cbm_pclose(capture) : -1;
+
+    FILE *over_limit = cbm_popen_git_for_testing(command, 5000, SP_STDOUT_BYTES - 1);
+    bool rejected = !over_limit;
+    if (over_limit)
+        (void)cbm_pclose(over_limit);
+
+    ASSERT_TRUE(exact);
+    ASSERT_EQ(status, 0);
+    ASSERT_TRUE(rejected);
+    PASS();
+}
+
+TEST(popen_git_capture_discards_partial_output_at_deadline) {
+    sp_stdout_fixture_t fx;
+    ASSERT_TRUE(sp_stdout_fixture_open(&fx));
+    char command[4096 + SP_STDOUT_PATH + 128];
+    bool prepared = sp_git_capture_command(command, sizeof(command), "stall-after-output", fx.gate);
+    uint64_t started = cbm_now_ms();
+    FILE *capture = prepared ? cbm_popen_git_for_testing(command, 3000, 64) : NULL;
+    uint64_t elapsed = cbm_now_ms() - started;
+    bool partial_written = cbm_file_exists(fx.gate);
+    bool rejected = !capture;
+    if (capture)
+        (void)cbm_pclose(capture);
+    ASSERT_EQ(th_rmtree(fx.root), 0);
+
+    ASSERT_TRUE(prepared);
+    ASSERT_TRUE(partial_written);
+    ASSERT_TRUE(rejected);
+    ASSERT_TRUE(elapsed < 9000U);
+    PASS();
+}
+
+#if defined(_WIN32) || defined(__linux__)
+static int sp_open_handles(void) {
+#ifdef _WIN32
+    DWORD count = 0;
+    return GetProcessHandleCount(GetCurrentProcess(), &count) ? (int)count : -1;
+#else
+    cbm_dir_t *dir = cbm_opendir("/proc/self/fd");
+    if (!dir)
+        return -1;
+    int count = 0;
+    while (cbm_readdir(dir))
+        count++;
+    bool ok = !cbm_dir_failed(dir);
+    cbm_closedir(dir);
+    return ok ? count : -1;
+#endif
+}
+
+TEST(popen_git_releases_handles_after_success_and_rejection) {
+    int before = -1;
+    for (int i = 0; i <= 16; i++) {
+        FILE *fp = cbm_popen_git("echo probe");
+        ASSERT_NOT_NULL(fp);
+        ASSERT_EQ(cbm_pclose(fp), 0);
+        FILE *rejected = cbm_popen_git_for_testing("echo probe", 5000, 1);
+        if (rejected) {
+            (void)cbm_pclose(rejected);
+            FAIL("oversized capture returned a stream");
+        }
+        if (i == 0) {
+            before = sp_open_handles(); /* warm up process-wide state first */
+            ASSERT_TRUE(before >= 0);
+        }
+    }
+    int after = sp_open_handles();
+    ASSERT_TRUE(after >= 0);
+    fprintf(stderr, "capture handles before=%d after=%d ", before, after);
+    /* Allow small fluctuations in the test runtime across 32 spawns. */
+    ASSERT_TRUE(after <= before + 2);
+    PASS();
+}
+#endif
+
+#ifndef _WIN32
+#if defined(CBM_ENABLE_TEST_SEAMS) || defined(__linux__) || defined(__APPLE__) || \
+    defined(__FreeBSD__)
+static bool sp_posix_open_gate(const char *path) {
+    FILE *gate = cbm_fopen(path, "wb");
+    return gate && fclose(gate) == 0;
+}
+#endif
+
+#if defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__)
+TEST(popen_git_capture_drains_helper_group_and_large_output) {
+    sp_stdout_fixture_t fx;
+    ASSERT_TRUE(sp_stdout_fixture_open(&fx));
+    char command[4096 + SP_STDOUT_PATH + 128];
+    bool prepared = sp_git_capture_command(command, sizeof(command), "session-capture", fx.gate);
+    FILE *capture = prepared ? cbm_popen_git_for_testing(command, 5000, SP_STDOUT_BYTES * 128) : NULL;
+    unsigned char expected[SP_STDOUT_BYTES], actual[SP_STDOUT_BYTES];
+    sp_stdout_payload(expected);
+    bool ok = capture && cbm_file_exists(fx.gate);
+    for (int i = 0; ok && i < 128; i++)
+        ok = fread(actual, 1, sizeof(actual), capture) == sizeof(actual) &&
+             memcmp(actual, expected, sizeof(actual)) == 0;
+    ok = ok && fgetc(capture) == EOF && !ferror(capture);
+    int status = capture ? cbm_pclose(capture) : -1;
+    ASSERT_EQ(th_rmtree(fx.root), 0);
+    ASSERT_TRUE(ok);
+    ASSERT_EQ(status, 0);
+    PASS();
+}
+
+TEST(popen_git_worker_rejects_incomplete_pipe_and_keeps_helper_in_session) {
+    sp_stdout_fixture_t fx;
+    ASSERT_TRUE(sp_stdout_fixture_open(&fx));
+    char command[4096 + SP_STDOUT_PATH + 128];
+    bool ready = sp_git_capture_command(command, sizeof(command), "session-nested-capture", fx.gate);
+    /* A nested capture must leave the helper in the outer worker session.
+     * Its writer is still open when the command exits. Reject the prefix,
+     * then let the outer supervisor drain the helper on worker exit. */
+    const char *argv[] = {sp_stdout_test_binary, "__cbm_subprocess_stdout_probe",
+                          "session-worker", command, fx.gate, NULL};
+    cbm_proc_opts_t opts = {.bin = argv[0], .argv = argv, .posix_session = true,
+                            .quiet_timeout_ms = 7000, .cancel_grace_ms = 50};
+    cbm_proc_result_t result = {0};
+    int rc = ready ? cbm_subprocess_run(&opts, &result) : -1;
+    ASSERT_EQ(th_rmtree(fx.root), 0);
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ(result.outcome, CBM_PROC_CLEAN);
+    ASSERT_TRUE(result.tree_quiesced);
+    PASS();
+}
+
+TEST(popen_git_capture_obeys_host_file_limit) {
+    const char *argv[] = {sp_stdout_test_binary, "__cbm_subprocess_stdout_probe",
+                          "session-file-limit", "", NULL};
+    cbm_proc_opts_t opts = {.bin = argv[0], .argv = argv, .quiet_timeout_ms = 5000};
+    cbm_proc_result_t result = {0};
+    ASSERT_EQ(cbm_subprocess_run(&opts, &result), 0);
+    ASSERT_EQ(result.outcome, CBM_PROC_CLEAN);
+    PASS();
+}
+
+TEST(subprocess_posix_rejects_output_fifos_without_readers) {
+    sp_stdout_fixture_t fx;
+    ASSERT_TRUE(sp_stdout_fixture_open(&fx));
+    const char *argv[] = {sp_stdout_test_binary, "__cbm_subprocess_stdout_probe",
+                          "session-output-fifo", fx.out, fx.log, NULL};
+    /* Isolate a regressed blocking open in a supervised child. */
+    cbm_proc_opts_t opts = {.bin = argv[0], .argv = argv, .quiet_timeout_ms = 5000,
+                            .cancel_grace_ms = 50};
+    cbm_proc_result_t result = {0};
+    bool made = mkfifo(fx.out, 0600) == 0;
+    int rc = made ? cbm_subprocess_run(&opts, &result) : -1;
+    ASSERT_EQ(th_rmtree(fx.root), 0);
+    ASSERT_TRUE(made);
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ(result.outcome, CBM_PROC_CLEAN);
+    PASS();
+}
+
+TEST(subprocess_posix_session_contains_nested_supervisors) {
+    const char *modes[] = {"session-root", "session-root", "session-local-cancel"};
+    for (size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); i++) {
+        sp_stdout_fixture_t fx;
+        ASSERT_TRUE(sp_stdout_fixture_open(&fx));
+        const char *argv[] = {sp_stdout_test_binary,
+                              "__cbm_subprocess_stdout_probe",
+                              modes[i],
+                              fx.gate,
+                              fx.out,
+                              NULL};
+        cbm_proc_opts_t opts = {
+            .bin = argv[0], .argv = argv, .posix_session = true, .cancel_grace_ms = 50};
+        cbm_subprocess_t *worker = NULL;
+        pid_t worker_pid = 0;
+        pid_t helper_pid = 0;
+        bool spawned = cbm_subprocess_spawn(&opts, &worker) == 0;
+        bool ready = spawned && wait_for_tree_pids(fx.out, worker, &worker_pid, &helper_pid, 5000);
+        bool scoped = ready && getsid(worker_pid) == worker_pid &&
+                      getsid(helper_pid) == worker_pid && getpgid(worker_pid) == worker_pid &&
+                      getpgid(helper_pid) == helper_pid;
+        bool proceeded = scoped && (i == 0 ? cbm_subprocess_request_cancel(worker)
+                                           : sp_posix_open_gate(fx.gate));
+        cbm_proc_result_t result = {0};
+        bool terminal = proceeded && poll_until_terminal(worker, 5000, &result);
+        struct stat before, after;
+        bool stopped = terminal && stat(fx.out, &before) == 0;
+        if (stopped) {
+            cbm_usleep(80000);
+            stopped = stat(fx.out, &after) == 0 && before.st_size == after.st_size;
+        }
+        if (!stopped || !result.tree_quiesced) {
+            force_probe_cleanup(worker_pid, helper_pid);
+            if (worker && !terminal) {
+                (void)cbm_subprocess_request_cancel(worker);
+                (void)poll_until_terminal(worker, 3000, &result);
+            }
+        }
+        cbm_subprocess_destroy(worker);
+        ASSERT_EQ(th_rmtree(fx.root), 0);
+        ASSERT_TRUE(scoped && proceeded && terminal && stopped);
+        ASSERT_TRUE(result.tree_quiesced);
+        ASSERT_FALSE(result.supervision_failed);
+        if (i == 0) {
+            ASSERT_EQ(result.term_signal, SIGKILL);
+        } else {
+            ASSERT_EQ(result.exit_code, i == 1 ? 23 : 0);
+        }
+    }
+    PASS();
+}
+
+#ifdef CBM_ENABLE_TEST_SEAMS
+TEST(subprocess_posix_session_stop_ignores_blocked_launch_setup) {
+    sp_stdout_fixture_t fx;
+    ASSERT_TRUE(sp_stdout_fixture_open(&fx));
+    const char *argv[] = {sp_stdout_test_binary,
+                          "__cbm_subprocess_stdout_probe",
+                          "session-stop-during-spawn",
+                          fx.out,
+                          fx.log,
+                          NULL};
+    cbm_proc_opts_t opts = {.bin = argv[0],
+                            .argv = argv,
+                            .posix_session = true,
+                            .quiet_timeout_ms = 6000,
+                            .cancel_grace_ms = 50};
+    cbm_proc_result_t result = {0};
+    int rc = cbm_subprocess_run(&opts, &result);
+    int cleanup = th_rmtree(fx.root);
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ(result.exit_code, 0);
+    ASSERT_EQ(cleanup, 0);
+    PASS();
+}
+#endif
+#endif
+
+#ifdef CBM_ENABLE_TEST_SEAMS
+TEST(subprocess_posix_reaps_root_after_force_deadline) {
+    sp_stdout_fixture_t fx;
+    ASSERT_TRUE(sp_stdout_fixture_open(&fx));
+    const char *argv[] = {sp_stdout_test_binary, "__cbm_subprocess_stdout_probe", "session-helper",
+                          fx.gate, NULL};
+    cbm_proc_opts_t opts = {
+        .bin = argv[0], .argv = argv, .stdout_file = fx.out, .cancel_grace_ms = 50};
+    cbm_subprocess_t *process = NULL;
+    pid_t parent_pid = 0;
+    pid_t child_pid = 0;
+    bool spawned = cbm_subprocess_spawn(&opts, &process) == 0;
+    bool ready = spawned && wait_for_tree_pids(fx.out, process, &parent_pid, &child_pid, 5000);
+    cbm_proc_result_t result = {0};
+    cbm_subprocess_postpone_force_for_testing(true);
+    cbm_subprocess_refuse_reaper_for_testing(true);
+    bool cancelled = ready && cbm_subprocess_request_cancel(process);
+    int force_window = opts.cancel_grace_ms + CBM_SUBPROCESS_FORCE_SETTLE_MS + 200;
+    bool retained = cancelled && !poll_until_terminal(process, force_window, &result) &&
+                    cbm_subprocess_poll(process, NULL) == CBM_PROC_POLL_RUNNING;
+    cbm_subprocess_refuse_reaper_for_testing(false);
+    bool failed_terminal = retained && poll_until_terminal(process, 3500, &result);
+    cbm_subprocess_postpone_force_for_testing(false);
+    bool owned_child = ready && parent_pid == getpid() && kill(child_pid, 0) == 0;
+    if (process && !failed_terminal) {
+        (void)cbm_subprocess_request_cancel(process);
+        (void)poll_until_terminal(process, 3000, &result);
+    }
+    cbm_subprocess_destroy(process);
+    bool released = sp_posix_open_gate(fx.gate);
+    bool reaped = owned_child && released && wait_pid_gone(child_pid, 3000);
+    if (owned_child && !released) {
+        (void)kill(child_pid, SIGKILL);
+    }
+    ASSERT_EQ(th_rmtree(fx.root), 0);
+    ASSERT_TRUE(retained && failed_terminal && owned_child && released && reaped);
+    ASSERT_TRUE(result.supervision_failed);
+    ASSERT_FALSE(result.tree_quiesced);
+    PASS();
+}
+#endif
+#endif
 
 static bool sp_stdout_file_equals(const char *path, const void *bytes, size_t count) {
     FILE *file = cbm_fopen(path, "rb");
@@ -2342,6 +2850,84 @@ TEST(subprocess_stdout_capture_exact_binary_and_stderr_isolation) {
     ASSERT_TRUE(callbacks);
     PASS();
 }
+
+#ifdef _WIN32
+#ifdef CBM_ENABLE_TEST_SEAMS
+TEST(subprocess_windows_assigns_job_at_creation_for_every_output_mode) {
+    sp_stdout_fixture_t fx;
+    ASSERT_TRUE(sp_stdout_fixture_open(&fx));
+    char borrowed_path[SP_STDOUT_PATH];
+    bool ready = sp_stdout_path(borrowed_path, fx.root, "borrowed-XXXXXX");
+    int fd = ready ? cbm_mkstemp_delete_on_close(borrowed_path) : -1;
+    HANDLE file = fd >= 0 ? (HANDLE)_get_osfhandle(fd) : INVALID_HANDLE_VALUE;
+    cbm_proc_opts_t modes[] = {
+        {0},
+        {.log_file = fx.log},
+        {.log_file = fx.log, .stdout_file = fx.out},
+        {.log_file = fx.log, .windows_stdout_handle = file},
+    };
+    bool assigned[sizeof(modes) / sizeof(modes[0])] = {false};
+    bool clean[sizeof(modes) / sizeof(modes[0])] = {false};
+    if (fd >= 0 && file != INVALID_HANDLE_VALUE) {
+        for (size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); i++) {
+            cbm_proc_result_t result = {0};
+            cbm_subprocess_observe_job_at_create_for_testing(&assigned[i]);
+            int rc = sp_stdout_run("text", &modes[i], &result);
+            cbm_subprocess_observe_job_at_create_for_testing(NULL);
+            clean[i] = rc == 0 && result.outcome == CBM_PROC_CLEAN && result.tree_quiesced;
+        }
+    }
+    bool deleted = fd >= 0 && _close(fd) == 0 && !cbm_file_exists(borrowed_path);
+    int cleanup = th_rmtree(fx.root);
+
+    ASSERT_TRUE(deleted);
+    ASSERT_EQ(cleanup, 0);
+    for (size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); i++) {
+        ASSERT_TRUE(assigned[i]);
+        ASSERT_TRUE(clean[i]);
+    }
+    PASS();
+}
+#endif
+
+TEST(subprocess_stdout_delete_on_close_keeps_only_the_borrowed_handle) {
+    sp_stdout_fixture_t fx;
+    ASSERT_TRUE(sp_stdout_fixture_open(&fx));
+    ASSERT_TRUE(sp_stdout_path(fx.out, fx.root, "capture-XXXXXX"));
+    int fd = cbm_mkstemp_delete_on_close(fx.out);
+    ASSERT_TRUE(fd >= 0);
+    HANDLE file = (HANDLE)_get_osfhandle(fd);
+    DWORD flags = 0;
+    bool private_handle = GetHandleInformation(file, &flags) && !(flags & HANDLE_FLAG_INHERIT);
+    cbm_proc_opts_t opts = {
+        .windows_stdout_handle = file, .stdout_file = fx.other, .log_file = fx.log};
+    cbm_proc_result_t result = {0};
+    bool rejected = sp_stdout_run("binary", &opts, &result) != 0 && !cbm_file_exists(fx.other);
+    opts.stdout_file = NULL;
+    int rc = sp_stdout_run("binary", &opts, &result);
+    unsigned char expected[SP_STDOUT_BYTES], actual[SP_STDOUT_BYTES + 1];
+    sp_stdout_payload(expected);
+    bool exact = _lseeki64(fd, 0, SEEK_SET) == 0 &&
+                 _read(fd, actual, sizeof(actual)) == SP_STDOUT_BYTES &&
+                 memcmp(actual, expected, sizeof(expected)) == 0;
+    bool stderr_exact = sp_stdout_file_equals(fx.log, sp_stderr_text, sizeof(sp_stderr_text) - 1);
+    bool present = cbm_file_exists(fx.out);
+    bool deleted = _close(fd) == 0 && !cbm_file_exists(fx.out);
+    int cleanup = th_rmtree(fx.root);
+
+    ASSERT_TRUE(private_handle);
+    ASSERT_TRUE(rejected);
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ(result.outcome, CBM_PROC_CLEAN);
+    ASSERT_TRUE(result.tree_quiesced);
+    ASSERT_TRUE(exact);
+    ASSERT_TRUE(stderr_exact);
+    ASSERT_TRUE(present);
+    ASSERT_TRUE(deleted);
+    ASSERT_EQ(cleanup, 0);
+    PASS();
+}
+#endif
 
 TEST(subprocess_stdout_capture_without_log_discards_only_stderr) {
     sp_stdout_fixture_t fx;
@@ -2970,6 +3556,12 @@ SUITE(subprocess) {
     RUN_TEST(subprocess_stdin_posix_fifo_and_symlink_reject_without_blocking_runner);
     RUN_TEST(subprocess_stdout_null_preserves_merged_log);
     RUN_TEST(subprocess_stdout_capture_exact_binary_and_stderr_isolation);
+#ifdef _WIN32
+#ifdef CBM_ENABLE_TEST_SEAMS
+    RUN_TEST(subprocess_windows_assigns_job_at_creation_for_every_output_mode);
+#endif
+    RUN_TEST(subprocess_stdout_delete_on_close_keeps_only_the_borrowed_handle);
+#endif
     RUN_TEST(subprocess_stdout_capture_without_log_discards_only_stderr);
     RUN_TEST(subprocess_stdout_empty_capture_survives_log_deletion);
     RUN_TEST(subprocess_stdout_capture_owns_caller_path);
@@ -3014,11 +3606,29 @@ SUITE(subprocess) {
     RUN_TEST(subprocess_poll_log_delivery_is_bounded_and_terminal_is_lossless);
     RUN_TEST(subprocess_final_log_drain_error_is_terminal_and_preserves_classification);
     RUN_TEST(subprocess_posix_child_closes_unrelated_descriptors);
+#if defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__)
+    RUN_TEST(popen_git_capture_drains_helper_group_and_large_output);
+    RUN_TEST(popen_git_worker_rejects_incomplete_pipe_and_keeps_helper_in_session);
+    RUN_TEST(popen_git_capture_obeys_host_file_limit);
+    RUN_TEST(subprocess_posix_rejects_output_fifos_without_readers);
+    RUN_TEST(subprocess_posix_session_contains_nested_supervisors);
+#ifdef CBM_ENABLE_TEST_SEAMS
+    RUN_TEST(subprocess_posix_session_stop_ignores_blocked_launch_setup);
+#endif
+#endif
+#if !defined(_WIN32) && defined(CBM_ENABLE_TEST_SEAMS)
+    RUN_TEST(subprocess_posix_reaps_root_after_force_deadline);
+#endif
     RUN_TEST(subprocess_child_close_fds_uses_one_syscall_not_rlimit_loop);
     RUN_TEST(subprocess_fd_close_cap_is_bounded_for_fork_children);
     RUN_TEST(subprocess_root_exit_drains_surviving_descendant);
     RUN_TEST(subprocess_strip_git_repo_env_is_per_child);
     RUN_TEST(popen_git_strips_repo_env_and_reports_exit_status);
+    RUN_TEST(popen_git_capture_accepts_exact_binary_limit);
+    RUN_TEST(popen_git_capture_discards_partial_output_at_deadline);
+#if defined(_WIN32) || defined(__linux__)
+    RUN_TEST(popen_git_releases_handles_after_success_and_rejection);
+#endif
     RUN_TEST(win_cmdline_index_worker_json);
     RUN_TEST(win_cmdline_roundtrip_battery);
     RUN_TEST(win_cmdline_overflow_rejected);
