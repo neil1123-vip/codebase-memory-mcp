@@ -1,16 +1,18 @@
 import type { CoverageReading } from '../app/coverage-source';
 import type { CoverageIndex, CoveragePathAnswer, CoverageRecord } from '../app/tree-model';
 
-export type DiagnosticCategory = 'partial' | 'unresolved' | 'excluded' | 'unsupported' | 'skipped' | 'unknown';
-export const DIAGNOSTIC_CATEGORIES: readonly DiagnosticCategory[] = ['partial', 'unresolved', 'excluded', 'unsupported', 'skipped', 'unknown'];
+export type DiagnosticCategory = 'partial' | 'limited' | 'unresolved' | 'excluded' | 'unsupported' | 'skipped' | 'unknown';
+export const DIAGNOSTIC_CATEGORIES: readonly DiagnosticCategory[] = ['partial', 'limited', 'unresolved', 'excluded', 'unsupported', 'skipped', 'unknown'];
 export const DIAGNOSTIC_LABELS: Record<DiagnosticCategory, string> = {
-    partial: 'Partial parse', unresolved: 'Unresolved calls', excluded: 'Excluded by index rules', unsupported: 'Unsupported language',
+    partial: 'Partial parse', limited: 'Analysis limited', unresolved: 'Unresolved calls',
+    excluded: 'Excluded by index rules', unsupported: 'Unsupported language',
     skipped: 'Indexing skipped', unknown: 'Unclassified coverage record',
 };
 
 /** Display the existing coverage join; only a specific recorded reason identifies unsupported input. */
 export function diagnosticCategory(record: CoverageRecord): DiagnosticCategory {
     if (record.state === 'partial') return 'partial';
+    if (record.state === 'limited') return 'limited';
     if (record.state === 'unresolved') return 'unresolved';
     if (record.state === 'ignored' || record.state === 'not-indexed') return 'excluded';
     // cbm.c emits this exact error; don't guess support from a file extension.
@@ -21,7 +23,8 @@ export function diagnosticCategory(record: CoverageRecord): DiagnosticCategory {
 export function diagnosticAction(record: CoverageRecord): string {
     const category = diagnosticCategory(record);
     if (category === 'partial') return 'Read the reported source ranges; verify missing symbols before relying on graph paths.';
-    if (category === 'unresolved') return 'Read the source to verify unresolved calls; this file is indexed, but calls without an in-project definition have no graph edges.';
+    if (category === 'limited') return 'This file remains indexed; definitions and observed calls are available. Read the recorded reason and verify call targets in source.';
+    if (category === 'unresolved') return 'Read the source to verify unresolved calls. This file is indexed. Edges for those calls may be missing.';
     if (category === 'excluded') return 'Review the recorded exclusion rule; open the source directly or adjust that rule before reindexing.';
     if (category === 'unsupported') return 'Read this file directly; check parser support before requesting another index run.';
     if (category === 'skipped') return 'Inspect the recorded reason and source; correct the cause before reindexing.';
@@ -29,7 +32,7 @@ export function diagnosticAction(record: CoverageRecord): string {
 }
 
 export function diagnosticRecords(index: CoverageIndex | null | undefined): CoverageRecord[] {
-    const priority: Record<DiagnosticCategory, number> = { partial: 0, skipped: 1, unsupported: 2, unknown: 3, unresolved: 4, excluded: 5 };
+    const priority: Record<DiagnosticCategory, number> = { partial: 0, skipped: 1, unsupported: 2, limited: 3, unknown: 4, unresolved: 5, excluded: 6 };
     return [...(index?.records.values() ?? [])].sort((a, b) => priority[diagnosticCategory(a)] - priority[diagnosticCategory(b)] || a.path.localeCompare(b.path));
 }
 

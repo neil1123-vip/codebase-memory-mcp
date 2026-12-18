@@ -168,6 +168,8 @@ import { loadCoverage, loadPathCoverage } from './app/coverage-source';
 import { keepsReadyTwinForTarget } from './app/ready-twin-target';
 import type { CoveragePathAnswer } from './app/tree-model';
 import {
+    callDiagnosticFileNote,
+    COVERAGE_LABELS,
     freshnessNote,
     freshnessNoteNeeded,
     partialFileNote,
@@ -846,6 +848,11 @@ function ProjectWindowView({ projectWindow }: { projectWindow: ProjectWindow<Win
     const openProject = projectWindow.open;
 
     const [project, setProject] = useState('');
+    const loadRuntimeArchive = useCallback(async (digest: string): Promise<unknown> => {
+        const { rootPath } = await api.repoInfo(project);
+        if (!rootPath) throw new Error('Indexed project root is unavailable.');
+        return client.checkRuntimeArchive(project, rootPath, digest);
+    }, [api, client, project]);
     const selectionScope = `${project}:${workspace}`;
     const onSelectionEvidence = useCallback((context: BrowserChatContext | undefined) => {
         setProactiveSelection(previous => context
@@ -4064,7 +4071,8 @@ function ProjectWindowView({ projectWindow }: { projectWindow: ProjectWindow<Win
         treeNoteParts.push('joining the coverage lists ...');
     } else {
         treeNoteParts.push(
-            `${coverage.counts.partial} partial, ${coverage.counts.skipped} skipped, `
+            `${coverage.counts.partial} partial, ${coverage.counts.callbackLimited} files with callback limits, `
+            + `${coverage.counts.skipped} skipped, `
             + `${coverage.counts.notIndexedFiles} files and ${coverage.counts.notIndexedDirs} folders `
             + `not indexed, ${coverage.counts.scopeEntries} coverage entries joined in`,
         );
@@ -4158,19 +4166,17 @@ function ProjectWindowView({ projectWindow }: { projectWindow: ProjectWindow<Win
         status.push({ label: messages.statusbar.chipExplored, value: explored, state: 'ok' });
     }
 
-    /*
-     * Die Notiz ueber dem Editor.
-     *
-     * Nur fuer die eine Lage, in der der Text dasteht und trotzdem
-     * unvollstaendig gelesen wurde: eine partiell geparste Datei. Die Faelle
-     * ohne Inhalt sagen ihre Begruendung an der Stelle, an der sonst der Text
-     * stuende, und brauchen darum keine zweite Zeile darueber.
-     */
+    // Parsing and call diagnostics can accompany readable source.
     const openRecord = coverage.records.get(activePath);
     const coverageNote =
         readerStatus === 'ready' && openRecord?.state === 'partial'
             ? { state: 'partially parsed', text: partialFileNote(activePath, openRecord.reason) }
-            : undefined;
+            : readerStatus === 'ready' && (openRecord?.state === 'limited' || openRecord?.state === 'unresolved')
+                ? {
+                    state: COVERAGE_LABELS[openRecord.state],
+                    text: callDiagnosticFileNote(activePath, openRecord.state, openRecord.reason),
+                }
+                : undefined;
 
     useEffect(() => {
         globalThis.__atlasCoverage = {
@@ -4740,6 +4746,7 @@ function ProjectWindowView({ projectWindow }: { projectWindow: ProjectWindow<Win
         ) : explainTab === 'bug' && project.length > 0 ? (
             <BugWizard
                 project={project}
+                loadRuntimeArchive={loadRuntimeArchive}
                 target={bugTarget}
                 paths={bugPathsDto}
                 status={bugStatus}

@@ -190,6 +190,16 @@ describe('die Werkzeuge, die von sich aus JSON liefern', () => {
         await expect(c.checkIndexCoverage(RECORDED_PROJECT, { scopes: ['.'] }))
             .rejects.toBeInstanceOf(EngineUnavailableError);
     });
+
+    it('reads a runtime archive by its project root and report digest', async () => {
+        const digest = 'a'.repeat(64);
+        const payload = { status: 'not_found', runtime_sha256: digest, call_sites: [] };
+        const { client: c, rpc } = client([{ tool: 'check_index_coverage', json: payload }]);
+        expect(await c.checkRuntimeArchive(RECORDED_PROJECT, 'E:/fixtures/project', digest)).toEqual(payload);
+        expect(rpc.calls[0]?.args).toEqual({
+            project: RECORDED_PROJECT, root_path: 'E:/fixtures/project', runtime_sha256: digest, format: 'json',
+        });
+    });
 });
 
 describe('die Werkzeuge, die erst auf Bitte JSON liefern', () => {

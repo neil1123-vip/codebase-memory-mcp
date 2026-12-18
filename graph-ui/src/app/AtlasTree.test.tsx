@@ -168,6 +168,23 @@ const withCoverage = (row: TreeRow, coverage: TreeRow['coverage'], reason?: stri
 
 describe('AtlasTree und die Coverage-Stufen', () => {
 
+    it('retains indexed symbols and opening for limited analysis, with a warning instead of an absent dot', async () => {
+        const limited = withCoverage(file('src/callbacks.ts'), 'limited', 'callback context budget exceeded');
+        const onOpen = vi.fn();
+        await render(props({ rows: [limited], onOpen }));
+        expect(rows()[0]?.getAttribute('data-coverage')).toBe('limited');
+        expect(rows()[0]?.querySelector('.atlas-tree-symbols')?.textContent).toBe('6');
+        expect(rows()[0]?.getAttribute('data-hint')).toContain('definitions and observed calls remain available');
+        expect(container.querySelector('[data-testid="atlas-tree-dot"]')?.getAttribute('data-tone')).toBe('partial');
+        expect(container.querySelector('[data-testid="atlas-tree-mark"]')?.textContent).toBe('!');
+        await act(async () => rows()[0]?.click());
+        expect(onOpen).toHaveBeenCalledWith(limited);
+        await renderIndexDetails(props({ rows: [limited] }));
+        const legend = container.querySelector('[data-testid="atlas-tree-legend-entry"][data-coverage="limited"]');
+        expect(legend?.textContent).toContain('analysis limited');
+        expect(legend?.textContent).toContain('indexed; some call targets need source verification');
+    });
+
     const coveredRows = [
         withCoverage(dir('src', true), 'partial'),
         withCoverage(file('src/broken.ts'), 'partial', '12-18'),
@@ -255,12 +272,17 @@ describe('AtlasTree und die Coverage-Stufen', () => {
     });
 
     it('zeigt eine Datei mit unaufgeloesten Aufrufen als indiziert und nicht als uebersprungen', async () => {
-        await render(props({ rows: [withCoverage(file('src/Order.java'), 'unresolved')] }));
+        const unresolved = withCoverage(file('src/Order.java'), 'unresolved', '3 unresolved calls');
+        const onOpen = vi.fn();
+        await render(props({ rows: [unresolved], onOpen }));
         expect(rows()[0]?.getAttribute('data-coverage')).toBe('unresolved');
         expect(container.querySelector('[data-testid="atlas-tree-dot"]')?.getAttribute('data-tone'))
             .toBe('indexed');
         expect(container.querySelector('[data-testid="atlas-tree-mark"]')?.textContent).toBe('?');
+        expect(rows()[0]?.getAttribute('data-hint')).toContain('3 unresolved calls');
         expect(rows()[0]?.getAttribute('data-hint')).not.toContain('skipped');
+        await act(async () => rows()[0]?.click());
+        expect(onOpen).toHaveBeenCalledWith(unresolved);
     });
 
     it('legt den Grund des Servers in den Tooltip', async () => {

@@ -10,6 +10,10 @@ describe('Existing index evidence in diagnostics', () => {
         expect(diagnosticCategory(row('skipped', 'unsupported language / extract'))).toBe('unsupported');
         expect(diagnosticCategory(row('partial', '2-4'))).toBe('partial');
         expect(diagnosticCategory(row('unresolved', '[{"leaf":"printf","line":4}]'))).toBe('unresolved');
+        expect(diagnosticCategory(row('limited', 'callback context budget exceeded'))).toBe('limited');
+        expect(diagnosticCategory(row('limited', '3 unresolved calls'))).toBe('limited');
+        expect(diagnosticAction(row('limited', '3 unresolved calls'))).toContain('definitions and observed calls are available');
+        expect(diagnosticAction(row('limited', '3 unresolved calls'))).not.toMatch(/budget|reindexing|skipped/);
         expect(diagnosticCategory(row('not-indexed', 'gitignore'))).toBe('excluded');
         expect(diagnosticCategory(row('ignored', 'cbmignore'))).toBe('excluded');
         expect(diagnosticCategory(row('skipped', 'unknown'))).toBe('skipped');
@@ -33,7 +37,7 @@ describe('Existing index evidence in diagnostics', () => {
         const mixed = index.records.get('src/Mixed.java')!;
         expect(diagnosticCategory(order)).toBe('unresolved');
         expect(DIAGNOSTIC_LABELS[diagnosticCategory(order)]).toBe('Unresolved calls');
-        expect(diagnosticAction(order)).toContain('this file is indexed');
+        expect(diagnosticAction(order)).toContain('This file is indexed');
         expect(diagnosticAction(order)).toContain('verify unresolved calls');
         expect(diagnosticCategory(mixed)).toBe('partial');
 
@@ -46,7 +50,7 @@ describe('Existing index evidence in diagnostics', () => {
         expect(report).toContain(`Next check: ${diagnosticAction(order)}`);
         expect(report).not.toContain('Unclassified coverage record');
     });
-    it('orders unresolved calls below parse and skip failures and above exclusions', () => {
+    it('orders call diagnostics below parse and skip failures and above exclusions', () => {
         const records = new Map<string, CoverageRecord>([
             ['a-excluded.ts', { path: 'a-excluded.ts', kind: 'file', state: 'not-indexed', reason: 'gitignore', sources: ['check_index_coverage'] }],
             ['b-unresolved.ts', { path: 'b-unresolved.ts', kind: 'file', state: 'unresolved', reason: '[]', sources: ['check_index_coverage'] }],
@@ -54,10 +58,11 @@ describe('Existing index evidence in diagnostics', () => {
             ['d-unsupported.ts', { path: 'd-unsupported.ts', kind: 'file', state: 'skipped', reason: 'unsupported language / extract', sources: ['check_index_coverage'] }],
             ['e-skipped.ts', { path: 'e-skipped.ts', kind: 'file', state: 'skipped', reason: 'read failed', sources: ['check_index_coverage'] }],
             ['f-partial.ts', { path: 'f-partial.ts', kind: 'file', state: 'partial', reason: '2-3', sources: ['check_index_coverage'] }],
+            ['g-limited.ts', { path: 'g-limited.ts', kind: 'file', state: 'limited', reason: 'callback context budget exceeded', sources: ['check_index_coverage'] }],
         ]);
-        const index: CoverageIndex = { records, truncations: [], counts: { partial: 1, skipped: 2, notIndexedDirs: 0, notIndexedFiles: 1, scopeEntries: 6 } };
+        const index: CoverageIndex = { records, truncations: [], counts: { partial: 1, callbackLimited: 1, skipped: 2, notIndexedDirs: 0, notIndexedFiles: 1, scopeEntries: 7 } };
         expect(diagnosticRecords(index).map((record) => diagnosticCategory(record))).toEqual([
-            'partial', 'skipped', 'unsupported', 'unknown', 'unresolved', 'excluded',
+            'partial', 'skipped', 'unsupported', 'limited', 'unknown', 'unresolved', 'excluded',
         ]);
     });
     it('does not claim metadata matches prove equal content or untracked means pending', () => {

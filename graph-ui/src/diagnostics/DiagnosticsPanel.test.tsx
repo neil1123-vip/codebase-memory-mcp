@@ -36,6 +36,27 @@ function clientFixture() {
 }
 
 describe('Local diagnosis user boundary', () => {
+    it('counts limited analysis separately while retaining reasons and source navigation', async () => {
+        const fixture = clientFixture();
+        const onNavigate = vi.fn();
+        const entries = [
+            { path: 'src/callbacks.ts', kind: 'callback_context', detail: 'callback context budget exceeded' },
+            { path: 'src/callbacks.ts', kind: 'unresolved_calls', detail: '3 unresolved calls' },
+        ];
+        const coverage = buildCoverageIndex({ scopes: [{ scope: '.', requestedScope: '.', status: 'known_gaps', total: 2, hasMore: false, entries }] });
+        await act(async () => root.render(<DiagnosticsPanel project="fixture" client={fixture.client} coverage={coverage} active onNavigate={onNavigate} />));
+        expect(container.querySelector('.diagnostics-counts')?.textContent).toContain('Analysis limited: 1');
+        expect(container.querySelector('.diagnostics-counts')?.textContent).toContain('Unresolved calls: 0');
+        expect(container.querySelector('.diagnostics-counts')?.textContent).toContain('Indexing skipped: 0');
+        const record = container.querySelector('.diagnostics-record-limited');
+        expect(record?.textContent).toContain('callback context budget exceeded');
+        expect(record?.textContent).toContain('3 unresolved calls');
+        expect(record?.textContent).toContain('definitions and observed calls are available');
+        await click('src/callbacks.ts');
+        expect(onNavigate).toHaveBeenCalledWith('src/callbacks.ts');
+        expect(fixture.calls).toHaveLength(0);
+    });
+
     it('keeps recorded paths collapsed, pages all records and preserves source navigation without search', async () => {
         const fixture = clientFixture(); const onNavigate = vi.fn();
         const entries = Array.from({ length: 101 }, (_, index) => ({ path: `src/file-${String(index).padStart(3, '0')}.ts`, kind: 'parse_partial', detail: '3-5' }));
@@ -115,13 +136,14 @@ describe('Local diagnosis user boundary', () => {
         const counts = [...container.querySelectorAll('.diagnostics-counts span')].map((span) => span.textContent);
         expect(counts).toEqual([
             'Partial parse: 0',
+            'Analysis limited: 0',
             'Unresolved calls: 1',
             'Excluded by index rules: 1',
             'Unsupported language: 0',
             'Indexing skipped: 0',
             'Unclassified coverage record: 0',
         ]);
-        expect(container.textContent).toContain('Unresolved calls mark indexed files with calls that name no definition in the project.');
+        expect(container.textContent).toContain('Unresolved calls mark indexed files with call targets the index could not resolve.');
         const disclosure = [...container.querySelectorAll('details')].find((item) => item.querySelector('summary')?.textContent === 'Recorded paths · 2')!;
         await act(async () => disclosure.querySelector('summary')!.click());
         expect(container.querySelector('.diagnostics-record-unknown')).toBeNull();
@@ -129,7 +151,7 @@ describe('Local diagnosis user boundary', () => {
         expect(unresolvedItem).not.toBeNull();
         expect(unresolvedItem?.textContent).toContain('Unresolved calls');
         expect(unresolvedItem?.textContent).toContain('[{"leaf":"externalPay","line":14}]');
-        expect(unresolvedItem?.textContent).toContain('this file is indexed');
+        expect(unresolvedItem?.textContent).toContain('This file is indexed');
         await click('src/Order.java');
         expect(onNavigate).toHaveBeenCalledExactlyOnceWith('src/Order.java');
     });

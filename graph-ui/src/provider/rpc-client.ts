@@ -331,6 +331,14 @@ export class RpcIntelligenceClient {
         });
     }
 
+    async checkRuntimeArchive(project: string, rootPath: string, digest: string): Promise<unknown> {
+        return this.json('check_index_coverage', {
+            project,
+            root_path: rootPath,
+            runtime_sha256: digest,
+        });
+    }
+
     /**
      * Pfade von einem Symbol aus laufen. Liefert die Vereinigung: eine
      * Ablehnung wegen Mehrdeutigkeit ist hier eine normale Antwort, kein

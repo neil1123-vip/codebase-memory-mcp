@@ -70,7 +70,7 @@ export default function DiagnosticsPanel({ project, client, coverage, coverageEr
         {index && <>
             <div className="diagnostics-counts">{DIAGNOSTIC_CATEGORIES.map((category) => <span key={category}>{DIAGNOSTIC_LABELS[category]}: <strong>{records.filter((record) => diagnosticCategory(record) === category).length}</strong></span>)}</div>
             <p className="diagnostics-caveat">Counts describe returned path records, including directories. They do not measure all repository files. Unsupported inputs and files never discovered may be absent from these records.</p>
-            <p className="diagnostics-caveat">Partial parses mark source ranges the index parser could not interpret reliably. Grammar or preprocessor limitations and malformed source can cause this; a partial parse alone does not establish a build or runtime failure. Unresolved calls mark indexed files with calls that name no definition in the project. Exclusions follow indexing rules.</p>
+            <p className="diagnostics-caveat">Partial parses mark source ranges the index parser could not interpret reliably. Grammar or preprocessor limitations and malformed source can cause this; a partial parse alone does not establish a build or runtime failure. Unresolved calls mark indexed files with call targets the index could not resolve. Exclusions follow indexing rules.</p>
             {index.listingComplete && <p className="diagnostics-caveat">All recorded coverage entries have been loaded. The parser limitations and exclusions listed below still apply.</p>}
             {index.truncations.map((note) => <p key={note} className="diagnostics-caveat">Incomplete list: {note}</p>)}
         </>}
