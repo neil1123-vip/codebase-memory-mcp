@@ -9,6 +9,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 /* Read-only test diagnostic for a live session. The caller must serialize
  * this check with request, cancellation, and close callbacks. */
@@ -20,6 +21,13 @@ bool cbm_daemon_application_session_retains_store_for_test(
  * path deterministic and verifies that its linked job reservation is rolled
  * back rather than retained as terminal background state. */
 void cbm_daemon_application_fail_next_job_thread_start_for_test(void);
+
+#if defined(_WIN32) && defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS
+/* Replace a terminal job's joinable thread handle with one lacking SYNCHRONIZE
+ * to exercise the native wait failure. Returns the borrowed replacement. */
+uintptr_t cbm_daemon_application_restrict_completed_job_thread_for_test(
+    cbm_daemon_application_t *application, const char *project_key);
+#endif
 
 /* Park every new job thread before its first pre-start cancel check while
  * held. This makes the cancel-wins-before-worker-start interleaving — which

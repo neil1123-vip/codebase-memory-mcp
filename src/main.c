@@ -66,6 +66,7 @@ enum {
     MAIN_HOOK_CONNECT_TIMEOUT_MS = 250,
     MAIN_HOOK_REQUEST_TIMEOUT_MS = 1500,
     MAIN_HOOK_CLOSE_TIMEOUT_MS = 250,
+    MAIN_HOOK_STARTUP_GRACE_SECONDS = 30,
     MAIN_HOOK_NOTICE_INTERVAL_SECONDS = 900,
     MAIN_CLOSE_TIMEOUT_MS = 5000,
     MAIN_COORDINATION_CLEANUP_MS = 500,
@@ -111,6 +112,7 @@ static uint32_t main_startup_timeout_ms(void) {
 #include "foundation/profile.h"
 #include "foundation/sha256.h"
 #include "foundation/secure_random.h"
+#include "foundation/subprocess.h"
 #include "foundation/win_utf8.h" /* cbm_wide_to_utf8 — Windows UTF-8 argv (#423/#20); no-op on POSIX */
 #ifdef _WIN32
 #include <shellapi.h> /* CommandLineToArgvW — not pulled in by windows.h under WIN32_LEAN_AND_MEAN */
@@ -129,6 +131,7 @@ static uint32_t main_startup_timeout_ms(void) {
 #include <string.h>
 #include <signal.h>
 #include <stdatomic.h>
+#include <time.h>
 #ifndef _WIN32
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -460,9 +463,8 @@ static void *parent_watchdog_thread(void *arg) {
             static const char msg[] = "level=warn msg=parent.exited reason=ppid_changed\n";
             (void)write(STDERR_FILENO, msg, sizeof(msg) - 1);
             if (config.kill_worker_group) {
-                /* Valid workers establish pgid == pid before any stateful work.
-                 * SIGKILL is deliberate: no non-escaped descendant may continue
-                 * after the owning daemon disappears. */
+                /* The session contains helper groups created by the worker. */
+                cbm_subprocess_stop_own_session();
                 (void)kill(-getpid(), SIGKILL);
             }
             if (config.exit_on_parent_death) {
@@ -510,7 +512,7 @@ static void worker_containment_unavailable(const char *why) {
 
 /* Test-only crash-orphan probe used by tests/test_worker_watchdog.sh. It is
  * created before the watchdog thread so fork never occurs in a multithreaded
- * worker, and inherits the worker's isolated process group.
+ * worker. The nested probe models a helper with its own process group.
  *
  * COMPILED OUT of ordinary builds (see TEST_SEAMS in Makefile.cbm). "Fork a
  * child that ignores SIGTERM and loops forever, then write its PID to a path
@@ -537,6 +539,13 @@ static bool worker_start_watchdog_test_descendant(void) {
         for (;;) {
             cbm_usleep(100000);
         }
+    }
+    char nested[2] = {0};
+    if (cbm_safe_getenv("CBM_TEST_WORKER_NESTED_GROUP", nested, sizeof(nested), NULL) &&
+        nested[0] == '1' && (getsid(0) != getpid() || setpgid(descendant, descendant) != 0)) {
+        (void)kill(descendant, SIGKILL);
+        (void)waitpid(descendant, NULL, 0);
+        return false;
     }
     int open_flags = O_WRONLY | O_CREAT | O_EXCL;
 #ifdef O_NOFOLLOW
@@ -590,7 +599,7 @@ static bool client_start_parent_watchdog(pid_t initial_ppid) {
     }
     if (cbm_thread_detach(&watchdog) != 0) {
         atomic_store(&g_shutdown, 1);
-        (void)cbm_thread_join(&watchdog);
+        cbm_thread_join_required(&watchdog);
         return false;
     }
     return true;
@@ -612,33 +621,19 @@ static bool client_start_parent_watchdog(pid_t initial_ppid) {
  * The worker path keeps its POSIX-only guard: workers are spawned by CBM's own
  * subprocess layer inside a kill-on-close job, so containment there is already
  * the job object's job. */
-typedef struct {
-    HANDLE parent_process;
-    bool exit_on_parent_death;
-} parent_watchdog_config_t;
-
 static void *parent_watchdog_thread(void *arg) {
-    parent_watchdog_config_t config = *(parent_watchdog_config_t *)arg;
-
-    while (!atomic_load(&g_shutdown)) {
-        DWORD wait_status = WaitForSingleObject(config.parent_process, 500);
-        if (wait_status == WAIT_OBJECT_0) {
-            static const char msg[] = "level=warn msg=parent.exited reason=handle_signaled\n";
-            (void)_write(_fileno(stderr), msg, sizeof(msg) - 1);
-            if (config.exit_on_parent_death) {
-                /* Same deliberate hard stop as the POSIX branch: a lingering
-                 * orphan must release its daemon connection, file locks and
-                 * WAL read lock through kernel handle reclamation, and no
-                 * atexit cleanup is trustworthy after the owning client is
-                 * gone. */
-                _exit(0);
-            }
-            request_shutdown();
-            break;
-        }
-        if (wait_status != WAIT_TIMEOUT) {
-            break; /* handle became unwaitable — stop watching, never spin */
-        }
+    HANDLE parent_process = arg;
+    DWORD wait_status = WAIT_TIMEOUT;
+    while (!atomic_load(&g_shutdown) && wait_status == WAIT_TIMEOUT) {
+        wait_status = WaitForSingleObject(parent_process, 500);
+    }
+    (void)CloseHandle(parent_process);
+    if (wait_status == WAIT_OBJECT_0) {
+        static const char msg[] = "level=warn msg=parent.exited reason=handle_signaled\n";
+        (void)_write(_fileno(stderr), msg, sizeof(msg) - 1);
+        /* Hard stop as on POSIX. An orphan must release its daemon
+         * connection and file locks without relying on atexit cleanup. */
+        _exit(0);
     }
     return NULL;
 }
@@ -682,19 +677,17 @@ static bool client_start_parent_watchdog(DWORD initial_ppid) {
     if (!parent_process) {
         return true;
     }
-    static parent_watchdog_config_t client_config;
-    client_config.parent_process = parent_process;
-    client_config.exit_on_parent_death = true;
+    /* A successful create transfers the process handle to the watchdog,
+     * even if detaching the thread subsequently fails. */
     cbm_thread_t watchdog;
     if (cbm_thread_create(&watchdog, PARENT_WATCHDOG_STACK_SIZE, parent_watchdog_thread,
-                          &client_config) != 0) {
+                          parent_process) != 0) {
         CloseHandle(parent_process);
         return false;
     }
     if (cbm_thread_detach(&watchdog) != 0) {
         atomic_store(&g_shutdown, 1);
-        (void)cbm_thread_join(&watchdog);
-        CloseHandle(parent_process);
+        cbm_thread_join_required(&watchdog);
         return false;
     }
     return true;
@@ -2018,21 +2011,91 @@ static char *main_hook_cwd(const char *input_json) {
     return copy;
 }
 
-/* Hooks never spawn a daemon (a cold spawn livelocks against the fail-open
- * budget), so augmentation is absent until an MCP session or `daemon start`
- * brings one up. That state must be VISIBLE, not silent — but a notice per
- * tool call would nag, so a cache-scoped marker rate-limits it. */
-static bool main_hook_absent_notice_due(void) {
+static bool main_hook_marker_path(char *path, const char *name) {
     const char *cache_dir = cbm_resolve_cache_dir();
     if (!cache_dir) {
         return false;
     }
+    int written = snprintf(path, MAIN_PATH_CAP, "%s/%s", cache_dir, name);
+    return written > 0 && written < MAIN_PATH_CAP;
+}
+
+/* A hook can precede its MCP client. Never start a daemon or wait here. Only
+ * a later observation can confirm an outage. The empty marker records the
+ * first miss, not the last one, so repeated starts cannot extend the grace. */
+static const char main_hook_pending[] = ".hook-daemon-startup-pending";
+
+static void main_hook_daemon_ready(void) {
     char marker[MAIN_PATH_CAP];
-    int written = snprintf(marker, sizeof(marker), "%s/.hook-daemon-absent-notice", cache_dir);
-    if (written <= 0 || (size_t)written >= sizeof(marker)) {
+    cbm_path_info_t info;
+    if (main_hook_marker_path(marker, main_hook_pending) &&
+        cbm_path_info_utf8(marker, &info) == CBM_PATH_INFO_OK && info.is_regular &&
+        info.size == 0) {
+        (void)cbm_unlink(marker);
+    }
+}
+
+static bool main_hook_startup_pending(const char *forced_event) {
+    bool startup = forced_event && strcmp(forced_event, "SessionStart") == 0;
+    bool child = forced_event && strcmp(forced_event, "SubagentStart") == 0;
+    if (!forced_event || (startup && !cli_isatty(0))) {
+        /* The no-op gate prefetched unforced input. An adapter can force the
+         * event but still send source=compact or clear. Bound that read just
+         * like the connected frontend (POSIX armed its deadline on entry). */
+#ifdef _WIN32
+        if (forced_event) {
+            cbm_hook_augment_arm_deadline();
+        }
+#endif
+        char *input = cbm_hook_augment_read_stdin();
+        yyjson_doc *doc = input ? yyjson_read(input, strlen(input), 0) : NULL;
+        yyjson_val *root = doc ? yyjson_doc_get_root(doc) : NULL;
+        yyjson_val *event = yyjson_obj_get(root, "hook_event_name");
+        if (!yyjson_is_str(event)) {
+            event = yyjson_obj_get(root, "hookEventName");
+        }
+        yyjson_val *source = yyjson_obj_get(root, "source");
+        startup = (startup || yyjson_equals_str(event, "SessionStart")) &&
+                  (!source || yyjson_equals_str(source, "startup") ||
+                   yyjson_equals_str(source, "resume"));
+        child = !forced_event && yyjson_equals_str(event, "SubagentStart");
+        yyjson_doc_free(doc);
+        free(input);
+    }
+    char marker[MAIN_PATH_CAP];
+    if ((!startup && !child) || !main_hook_marker_path(marker, main_hook_pending)) {
         return false;
     }
-    uint64_t now_seconds = cbm_now_ms() / 1000U;
+    cbm_path_info_t info;
+    int status = cbm_path_info_utf8(marker, &info);
+    if (status == CBM_PATH_INFO_OK && info.is_regular && info.size == 0) {
+        int64_t age = (int64_t)time(NULL) - info.mtime_ns / (int64_t)CBM_NSEC_PER_SEC;
+        if (age >= 0) {
+            return age < MAIN_HOOK_STARTUP_GRACE_SECONDS;
+        }
+        /* Recover from clock rollback without extending a normal outage. */
+        (void)cbm_unlink(marker);
+    } else if (status != CBM_PATH_INFO_ABSENT) {
+        return false;
+    }
+    if (!startup) {
+        return false;
+    }
+    FILE *pending = cbm_fopen(marker, "wbx");
+    if (!pending) {
+        return errno == EEXIST;
+    }
+    (void)fclose(pending);
+    return true;
+}
+
+/* A previous outage must never hide a new build conflict. */
+static bool main_hook_notice_due(const char *name) {
+    char marker[MAIN_PATH_CAP];
+    if (!main_hook_marker_path(marker, name)) {
+        return false;
+    }
+    uint64_t now_seconds = cbm_now_ms() / CBM_MSEC_PER_SEC;
     uint64_t stamp_seconds = 0;
     FILE *stamp = cbm_fopen(marker, "r");
     if (stamp) {
@@ -2097,7 +2160,7 @@ static void main_daemon_apply_unproven_seam(void) {
 #endif
 
 static void main_hook_report_absent_daemon(const char *hook_dialect) {
-    if (!main_hook_absent_notice_due()) {
+    if (!main_hook_notice_due(".hook-daemon-absent-notice")) {
         return;
     }
     (void)fprintf(stderr, "codebase-memory-mcp: no CBM daemon is running, so graph "
@@ -2127,7 +2190,7 @@ static void main_hook_report_unadmitted_daemon(const char *hook_dialect,
         (void)fprintf(stderr, "codebase-memory-mcp: the CBM daemon did not admit this hook: %s\n",
                       connect->message[0] ? connect->message : "no reason given");
     }
-    if (!main_hook_absent_notice_due()) {
+    if (!main_hook_notice_due(".hook-daemon-absent-notice")) {
         return;
     }
     const char *notice =
@@ -2145,7 +2208,7 @@ static void main_hook_report_unadmitted_daemon(const char *hook_dialect,
  * "no daemon is running" text pointed at `daemon start`, which cannot heal a
  * build conflict). */
 static void main_hook_report_conflicted_daemon(const char *hook_dialect) {
-    if (hook_dialect || !main_hook_absent_notice_due()) {
+    if (hook_dialect || !main_hook_notice_due(".hook-daemon-conflict-notice")) {
         return;
     }
     const char *notice = cbm_hook_admission_notice(CBM_HOOK_ADMISSION_BUILD_CONFLICT, hook_dialect);
@@ -2838,6 +2901,7 @@ static int main_run_daemon_ctl(int argc, char **argv, const cbm_daemon_ipc_endpo
         return EXIT_FAILURE;
     }
 
+    main_hook_daemon_ready();
     /* The committed control connection satisfied the daemon's no-client
      * startup window; configure the UI before departing.
      *
@@ -3336,8 +3400,8 @@ int main(int argc, char **argv) {
         /* Split into three ordered steps rather than one condition, because the
          * ORDER is load-bearing and the middle step only exists in test builds:
          *   1. establish the isolated process group,
-         *   2. (test builds) start the crash-orphan probe, which must inherit
-         *      that group and must fork BEFORE the watchdog thread exists —
+         *   2. (test builds) start the crash-orphan probe, which must fork
+         *      BEFORE the watchdog thread exists —
          *      forking a multithreaded process is the bug this ordering avoids,
          *   3. start the parent-death watchdog thread.
          * Keeping the probe inside a single `||` chain made its call
@@ -3347,6 +3411,7 @@ int main(int argc, char **argv) {
         if (!worker_prepare_process_group()) {
             worker_containment_unavailable("own process group not established");
         }
+        cbm_capture_use_worker_session();
         if (process_initial_ppid <= 1) {
             worker_containment_unavailable("no supervising parent at startup");
         }
@@ -3462,7 +3527,9 @@ int main(int argc, char **argv) {
     if (client_cohort_status == CBM_VERSION_COHORT_ABSENT) {
         /* Nothing holds the cohort, so no daemon is serving: same as a
          * connect that finds no daemon. */
-        main_hook_report_absent_daemon(hook_dialect);
+        if (!main_hook_startup_pending(hook_event)) {
+            main_hook_report_absent_daemon(hook_dialect);
+        }
         (void)main_version_cohort_close(&client_cohort_lease, &client_cohort_manager);
         cbm_daemon_ipc_endpoint_free(endpoint);
         return EXIT_SUCCESS;
@@ -3493,15 +3560,24 @@ int main(int argc, char **argv) {
     }
 
     if (role == CBM_DAEMON_PROCESS_HOOK_CLIENT) {
-        /* Connect-only: recycle an active daemon or fail open fast. */
-        cbm_daemon_runtime_connect_result_t hook_connect;
-        cbm_daemon_runtime_client_t *hook_client =
-            hook_build_unproven
+        /* Avoid polling an absent daemon. Keep the normal handshake for a
+         * starting, busy or unverified peer, including a legacy Unix socket. */
+        bool absent = cbm_version_cohort_daemon_claim_presence(client_cohort_manager) ==
+                          CBM_VERSION_COHORT_DAEMON_ABSENT &&
+                      cbm_daemon_ipc_lifetime_reservation_probe(endpoint) == 0;
+#ifndef _WIN32
+        absent = absent && cbm_daemon_ipc_legacy_generation_probe(endpoint) == 0;
+#endif
+        cbm_daemon_runtime_connect_result_t hook_connect = {0};
+        cbm_daemon_runtime_client_t *hook_client = NULL;
+        if (!absent) {
+            hook_client = hook_build_unproven
                 ? cbm_daemon_runtime_client_connect_unproven(
                       endpoint, &identity, MAIN_HOOK_CONNECT_TIMEOUT_MS, &hook_connect)
                 : cbm_daemon_runtime_client_connect(endpoint, &identity,
                                                     MAIN_HOOK_CONNECT_TIMEOUT_MS, &hook_connect);
-        if (!hook_client && hook_build_unproven &&
+        }
+        if (!absent && !hook_client && hook_build_unproven &&
             hook_connect.status == CBM_DAEMON_RUNTIME_CONNECT_PROOF_REQUIRED &&
             cbm_index_supervisor_capture_build_fingerprint()) {
             /* The daemon could not examine this image (sandbox, ptrace
@@ -3523,11 +3599,12 @@ int main(int argc, char **argv) {
                     (void)fprintf(stderr, "codebase-memory-mcp: %s\n", conflict_detail);
                 }
                 main_hook_report_conflicted_daemon(hook_dialect);
-            } else if (hook_connect.status == CBM_DAEMON_RUNTIME_CONNECT_REJECTED ||
-                       hook_connect.status == CBM_DAEMON_RUNTIME_CONNECT_PROOF_REQUIRED ||
-                       hook_connect.muted_endpoint_holder_pid != 0) {
+            } else if (!absent &&
+                       (hook_connect.status == CBM_DAEMON_RUNTIME_CONNECT_REJECTED ||
+                        hook_connect.status == CBM_DAEMON_RUNTIME_CONNECT_PROOF_REQUIRED ||
+                        hook_connect.muted_endpoint_holder_pid != 0)) {
                 main_hook_report_unadmitted_daemon(hook_dialect, &hook_connect);
-            } else {
+            } else if (!absent || !main_hook_startup_pending(hook_event)) {
                 main_hook_report_absent_daemon(hook_dialect);
             }
             (void)main_version_cohort_close(&client_cohort_lease, &client_cohort_manager);
@@ -3541,6 +3618,7 @@ int main(int argc, char **argv) {
         /* Fail-open: a hook must never block the caller's tool use, so the
          * exit code is EXIT_SUCCESS even when augmentation failed — the
          * frontend already emitted any visible notice. */
+        main_hook_daemon_ready();
         (void)main_run_hook_frontend(hook_client, hook_event, hook_dialect);
         (void)cbm_daemon_runtime_client_close(hook_client, MAIN_HOOK_CLOSE_TIMEOUT_MS);
         (void)main_version_cohort_close(&client_cohort_lease, &client_cohort_manager);
@@ -3575,6 +3653,7 @@ int main(int argc, char **argv) {
     char mcp_allowed_root[MAIN_PATH_CAP] = {0};
     const char *mcp_allowed_root_ptr = NULL;
     if (role == CBM_DAEMON_PROCESS_MCP_CLIENT) {
+        main_hook_daemon_ready();
         bool context_resolved =
             main_session_context(NULL, mcp_session_root, mcp_allowed_root, &mcp_allowed_root_ptr);
         cbm_daemon_runtime_application_status_t context_status =

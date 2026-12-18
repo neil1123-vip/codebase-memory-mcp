@@ -5,6 +5,7 @@
 #include "daemon/application_internal.h"
 
 #include "cli/cli.h"
+#include "discover/discover.h"
 #include "foundation/compat.h"
 #include "foundation/compat_fs.h"
 #include "foundation/compat_thread.h"
@@ -16,6 +17,7 @@
 #include "foundation/secure_random.h"
 #include "foundation/sha256.h"
 #include "foundation/subprocess.h"
+#include "foundation/str_util.h"
 #include "foundation/workspace.h"
 #include "git/git_context.h"
 #include "mcp/index_supervisor.h"
@@ -23,6 +25,7 @@
 #include "mcp/mcp_internal.h"
 #include "pipeline/pipeline.h"
 #include "store/graph_mem.h"
+#include "store/store.h"
 #include "ui/config.h"
 #include "watcher/watcher.h"
 
@@ -44,6 +47,7 @@
 #endif
 #include <io.h>
 #include <windows.h>
+#include "foundation/win_utf8.h"
 #define application_close _close
 #else
 #include <unistd.h>
@@ -108,6 +112,16 @@ struct cbm_daemon_application_watch {
     bool has_doc_candidates;
     bool doc_candidates;
     size_t subscribers;
+    bool daemon_owned;
+    bool physical_registered;
+    bool initial_index_pending;
+    bool restored_refresh_pending;
+    int missing_polls;
+    uint64_t first_missing_ms;
+    bool prune_due;
+    cbm_daemon_application_job_t *refresh_job;
+    bool refresh_completed;
+    int refresh_result;
     cbm_daemon_application_watch_t *next;
 };
 
@@ -146,6 +160,13 @@ struct cbm_daemon_application_session {
     bool auto_index_subscribed;
     bool auto_index_evaluated;
     bool auto_index_retry_pending;
+    cbm_daemon_application_watch_t *deferred_auto_watch;
+    bool auto_index_refresh_retry;
+    /* Sessions without a watcher drain discovered repositories one at a time
+     * through the same admission, cancellation and retry slot as a Git root. */
+    char **auto_children;
+    int auto_child_count;
+    int auto_child_next;
     bool background_eligible;
     bool update_owner;
     bool update_notice_delivered;
@@ -169,6 +190,7 @@ struct cbm_daemon_application_job {
     size_t watcher_waiters;
     bool thread_started;
     bool thread_done;
+    bool thread_reaping;
     bool terminal;
     bool successful;
     bool cancelled;
@@ -239,6 +261,9 @@ struct cbm_daemon_application {
     cbm_project_lock_manager_t *project_locks;
     size_t physical_job_limit;
     size_t aggregate_memory_budget_bytes;
+#ifdef _WIN64
+    bool go_prewarm_active;
+#endif
     size_t active_mutations;
     size_t update_owners;
     cbm_daemon_application_update_worker_t update_worker;
@@ -257,16 +282,26 @@ struct cbm_daemon_application {
 };
 
 static void application_job_unsubscribe_locked(cbm_daemon_application_job_t *job);
+static void application_watch_job_unsubscribe_job_locked(
+    cbm_daemon_application_t *application, cbm_daemon_application_job_t *job);
 static void application_watch_job_unsubscribe_session_locked(
     cbm_daemon_application_session_t *session, const cbm_daemon_application_watch_t *watch);
 static bool application_watch_job_subscribe_late_session_locked(
     cbm_daemon_application_session_t *session, cbm_daemon_application_watch_t *watch);
+static void application_promote_watch_locked(cbm_daemon_application_session_t *session,
+                                             const char *project, const char *root);
 static bool application_unique_recovery_file(char out[APPLICATION_PATH_CAP], const char *kind);
 static bool application_update_reap(cbm_daemon_application_t *application, bool wait,
                                     uint32_t timeout_ms);
 static void *application_job_thread(void *opaque);
+static size_t application_active_job_count_locked(cbm_daemon_application_t *application);
+static void application_auto_index_retry_pending_locked(cbm_daemon_application_t *application);
 static char *application_auto_index_args(cbm_daemon_application_t *application,
-                                         const char *root_path);
+                                         const char *root_path,
+                                         const cbm_daemon_application_watch_t *watch);
+static bool application_watch_encode_index_args_locked(const cbm_daemon_application_watch_t *watch,
+                                                       yyjson_mut_doc *document,
+                                                       yyjson_mut_val *root);
 static cbm_daemon_application_job_t *application_job_subscribe_locked(
     cbm_daemon_application_t *application, const char *project_key, const char *root_path,
     const char *args_json, application_job_subscribe_status_t *status_out);
@@ -474,18 +509,25 @@ static char *application_text_copy(const uint8_t *bytes, uint32_t length) {
     return copy;
 }
 
-static bool application_regular_db_exists(const char *project) {
+static int application_project_db_status(const char *project) {
     const char *cache = cbm_resolve_cache_dir();
     if (!cache || !project || !project[0]) {
-        return false;
+        return CBM_PATH_INFO_UNAVAILABLE;
     }
     char path[APPLICATION_PATH_CAP];
     int written = snprintf(path, sizeof(path), "%s/%s.db", cache, project);
     if (written <= 0 || (size_t)written >= sizeof(path)) {
-        return false;
+        return CBM_PATH_INFO_UNAVAILABLE;
     }
     cbm_path_info_t status;
-    return cbm_path_info_utf8(path, &status) == CBM_PATH_INFO_OK && status.is_regular;
+    int rc = cbm_path_info_utf8(path, &status);
+    return rc == CBM_PATH_INFO_OK && (!status.is_regular || status.is_symlink)
+               ? CBM_PATH_INFO_UNAVAILABLE
+               : rc;
+}
+
+static bool application_regular_db_exists(const char *project) {
+    return application_project_db_status(project) == CBM_PATH_INFO_OK;
 }
 
 static bool application_canonical_directory_exists(const char *path) {
@@ -522,6 +564,28 @@ bool cbm_daemon_application_watch_roots_equal_for_test(const char *left, const c
     return application_watch_roots_equal(left, right, windows_paths);
 }
 
+static bool application_path_is_absolute(const char *path) {
+    if (!path || !path[0]) {
+        return false;
+    }
+#ifdef _WIN32
+    bool drive_rooted = ((path[0] >= 'A' && path[0] <= 'Z') ||
+                         (path[0] >= 'a' && path[0] <= 'z')) &&
+                        path[1] == ':' && (path[2] == '/' || path[2] == '\\');
+    bool unc_rooted = (path[0] == '/' || path[0] == '\\') &&
+                      (path[1] == '/' || path[1] == '\\');
+    return drive_rooted || unc_rooted;
+#else
+    return path[0] == '/';
+#endif
+}
+
+static bool application_watch_root_allowed(const char *root, char *error, size_t error_size) {
+    const char *configured_root = getenv("CBM_ALLOWED_ROOT");
+    return cbm_workspace_root_allowed(root, cbm_workspace_home_dir(), cbm_workspace_cache_dir(),
+                                      configured_root, error, error_size);
+}
+
 static cbm_daemon_application_watch_t *application_find_watch_locked(
     cbm_daemon_application_t *application, const char *project) {
     for (cbm_daemon_application_watch_t *watch = application->watches; watch; watch = watch->next) {
@@ -530,6 +594,18 @@ static cbm_daemon_application_watch_t *application_find_watch_locked(
         }
     }
     return NULL;
+}
+
+static void application_watch_release_refresh_job_locked(cbm_daemon_application_watch_t *watch) {
+    cbm_daemon_application_job_t *job = watch ? watch->refresh_job : NULL;
+    if (!job) {
+        return;
+    }
+    watch->refresh_job = NULL;
+    if (job->watcher_waiters > 0) {
+        job->watcher_waiters--;
+    }
+    application_job_unsubscribe_locked(job);
 }
 
 static void application_remove_watch_entry_locked(cbm_daemon_application_t *application,
@@ -543,8 +619,12 @@ static void application_remove_watch_entry_locked(cbm_daemon_application_t *appl
         return;
     }
     *cursor = watch->next;
+    application_watch_release_refresh_job_locked(watch);
     for (cbm_daemon_application_session_t *session = application->sessions; session;
          session = session->next) {
+        if (session->deferred_auto_watch == watch) {
+            session->deferred_auto_watch = NULL;
+        }
         application_watch_membership_t **membership = &session->watches;
         while (*membership && (*membership)->watch != watch) {
             membership = &(*membership)->next;
@@ -556,7 +636,7 @@ static void application_remove_watch_entry_locked(cbm_daemon_application_t *appl
             cbm_free(CBM_MEM_CLASS_OTHER, removed);
         }
     }
-    if (unregister_physical_watch && application->watcher) {
+    if (unregister_physical_watch && application->watcher && watch->physical_registered) {
         cbm_watcher_unwatch(application->watcher, watch->project);
     }
     free(watch->project);
@@ -577,8 +657,23 @@ static bool application_watches_disabled_locked(cbm_daemon_application_t *applic
         cbm_config_get_bool(application->config, CBM_CONFIG_AUTO_WATCH, true)) {
         return false;
     }
+    /* Disabling watches must not cancel a live client's startup request.
+     * Explicit project deletion and pruning, in contrast, drop the request. */
+    bool retry = false;
+    for (cbm_daemon_application_session_t *session = application->sessions; session;
+         session = session->next) {
+        if (session->deferred_auto_watch && !session->session_cancelled) {
+            session->deferred_auto_watch = NULL;
+            session->auto_index_retry_pending = true;
+            session->auto_index_refresh_retry = true;
+            retry = true;
+        }
+    }
     while (application->watches) {
         application_remove_watch_locked(application, application->watches);
+    }
+    if (retry) {
+        application_auto_index_retry_pending_locked(application);
     }
     return true;
 }
@@ -593,8 +688,7 @@ static void application_release_session_watch_locked(cbm_daemon_application_sess
      * session's logical subscription; the watcher remains available for
      * background change detection while the daemon generation is alive.
      *
-     * Non-permanent applications retain the historical session-scoped
-     * lifecycle and remove the physical watch after the final subscriber.
+     * Successfully indexed daemon-owned watches also survive disconnects.
      * A release decided by workspace policy (session_ending false: the
      * session's root is no longer allowed) is not a disconnect and removes
      * the watch in both modes. Daemon shutdown and auto_watch=false remove
@@ -602,17 +696,18 @@ static void application_release_session_watch_locked(cbm_daemon_application_sess
      * ends at its next watcher callback
      * (application_permanent_watch_orphaned_locked).
      */
-    bool daemon_keeps_watch = session_ending && session->application->permanent;
     while (session->watches) {
         application_watch_membership_t *membership = session->watches;
         cbm_daemon_application_watch_t *watch = membership->watch;
+        bool daemon_keeps_watch =
+            session_ending && (session->application->permanent || watch->daemon_owned);
         session->watches = membership->next;
         cbm_free(CBM_MEM_CLASS_OTHER, membership);
         if (watch->subscribers > 0) {
             watch->subscribers--;
-            if (!daemon_keeps_watch && watch->subscribers == 0) {
-                application_remove_watch_locked(session->application, watch);
-            }
+        }
+        if (!daemon_keeps_watch && watch->subscribers == 0) {
+            application_remove_watch_locked(session->application, watch);
         }
     }
 }
@@ -652,6 +747,10 @@ static bool application_session_workspace_allowed(cbm_daemon_application_session
     return false;
 }
 
+static void application_mcp_project_deleted(void *context, const char *project) {
+    cbm_daemon_application_project_deleted((cbm_daemon_application_t *)context, project);
+}
+
 /* Caller holds application->mutex. */
 static bool application_session_has_watch_locked(const cbm_daemon_application_session_t *session,
                                                  const cbm_daemon_application_watch_t *watch) {
@@ -688,13 +787,21 @@ static bool application_watch_set_options(cbm_daemon_application_watch_t *watch,
     return true;
 }
 
+static bool application_auto_root(cbm_daemon_application_t *application, const char *root) {
+    bool ignore_worktrees =
+        application->config &&
+        cbm_config_get_bool(application->config, CBM_CONFIG_IGNORE_WORKTREES, false);
+    return cbm_mcp_auto_index_root(root, ignore_worktrees);
+}
+
 static bool application_watch_registration_allowed(const cbm_daemon_application_session_t *session,
                                                    const char *project, const char *root) {
     const cbm_daemon_application_t *application = session->application;
     if (!application->watcher || !session->context_set ||
         session->tool_profile != CBM_MCP_TOOL_PROFILE_ALL || session->hook_event ||
         session->hook_dialect || session->session_cancelled || application->stopping || !project ||
-        !project[0] || !root || !root[0]) {
+        !project[0] || !root || !root[0] || cbm_discover_is_temporary_path(root) ||
+        (cbm_mcp_ignore_worktrees_enabled(session->mcp) && cbm_git_is_linked_worktree(root))) {
         return false;
     }
     char boundary_error[CBM_SZ_1K];
@@ -712,7 +819,12 @@ static void application_register_watch_locked(cbm_daemon_application_session_t *
         return;
     }
     cbm_daemon_application_watch_t *watch = application_find_watch_locked(application, project);
-    if (!application_regular_db_exists(project)) {
+    /* A non-Git session can own discovery without owning a database. */
+    bool discovery = !args_json && session->background_eligible && application->config &&
+                     cbm_config_get_bool(application->config, CBM_CONFIG_AUTO_INDEX, false) &&
+                     !cbm_git_is_project_root(root);
+    bool has_database = application_regular_db_exists(project);
+    if (!discovery && !(watch && watch->initial_index_pending) && !has_database) {
         if (watch) {
             application_remove_watch_locked(application, watch);
         }
@@ -722,6 +834,19 @@ static void application_register_watch_locked(cbm_daemon_application_session_t *
         cbm_log_warn("daemon.watch.project_collision", "project", project, "existing_root",
                      watch->root, "requested_root", root);
         return;
+    }
+    if (watch && !watch->physical_registered) {
+        if (watch->initial_index_pending && !application_auto_root(application, root)) {
+            return;
+        }
+        if (!cbm_watcher_watch(application->watcher, project, root)) {
+            cbm_log_warn("daemon.watch.registration_failed", "project", project, "action", "retry");
+            return;
+        }
+        watch->physical_registered = true;
+        if (watch->daemon_owned && application_auto_root(application, root)) {
+            cbm_watcher_schedule_refresh(application->watcher, project);
+        }
     }
     if (watch && application_session_has_watch_locked(session, watch)) {
         (void)application_watch_set_options(watch, args_json);
@@ -761,6 +886,14 @@ static void application_register_watch_locked(cbm_daemon_application_session_t *
         }
         watch->next = application->watches;
         application->watches = watch;
+        watch->physical_registered = true;
+        watch->initial_index_pending = !has_database;
+        watch->daemon_owned = has_database && cbm_git_is_linked_worktree_root(root);
+        if (watch->initial_index_pending) {
+            /* A newly initialized Git root needs a first scan even if the
+             * checkout is already clean at the next poll. */
+            cbm_watcher_schedule_refresh(application->watcher, project);
+        }
     }
     watch->subscribers++;
     membership->watch = watch;
@@ -798,6 +931,7 @@ static void application_index_watch_subscribe_locked(cbm_daemon_application_sess
         if (job->successful) {
             application_register_watch_locked(session, job->project_key, job->root_path,
                                               job->args_json);
+            application_promote_watch_locked(session, job->project_key, job->root_path);
         }
         return;
     }
@@ -842,6 +976,7 @@ static void application_index_watch_publish_locked(cbm_daemon_application_job_t 
         if (job->successful) {
             application_register_watch_locked(owner->session, job->project_key, job->root_path,
                                               job->args_json);
+            application_promote_watch_locked(owner->session, job->project_key, job->root_path);
         }
         cbm_free(CBM_MEM_CLASS_OTHER, owner);
     }
@@ -861,11 +996,8 @@ static const char *application_watch_strategy_name(cbm_watcher_strategy_t strate
 }
 
 /* index_status watch visibility (#2167). The physical watcher is the truth for
- * "watched"; session roots and successful explicit targets stay watched while
- * at least one owning MCP session remains open (under `daemon start`, also
- * after the last one closes, until the daemon stops, the project is deleted,
- * its root disappears, or auto_watch is switched off). Takes the
- * application mutex and the watcher lock one after the other, never nested. */
+ * session-owned and persistent project watches. Takes the application mutex
+ * and the watcher lock one after the other, never nested. */
 static void application_watch_status(void *context, const char *project,
                                      cbm_mcp_watch_status_t *out) {
     cbm_daemon_application_session_t *session = context;
@@ -909,6 +1041,20 @@ static void application_refresh_watch(cbm_daemon_application_session_t *session)
     cbm_mutex_unlock(&session->application->mutex);
 }
 
+/* Successful indexes can keep their project watch after the owning session closes. */
+static void application_promote_watch_locked(cbm_daemon_application_session_t *session,
+                                             const char *project, const char *root) {
+    if (!session || !session->application || !project || !project[0] || !root || !root[0]) {
+        return;
+    }
+    cbm_daemon_application_watch_t *watch =
+        application_find_watch_locked(session->application, project);
+    if (watch && application_watch_root_matches(watch->root, root) &&
+        application_session_has_watch_locked(session, watch)) {
+        watch->daemon_owned = true;
+        watch->initial_index_pending = false;
+    }
+}
 static void application_job_free(cbm_daemon_application_job_t *job) {
     if (!job) {
         return;
@@ -1051,29 +1197,56 @@ static void application_index_record_cut_short_locked(cbm_daemon_application_job
 }
 
 /* Reap completed job threads only after every logical demand subscription and
- * watcher callback storage waiter has released the job. Exactly one caller
- * removes a job under the mutex. */
-static void application_jobs_reap_completed(cbm_daemon_application_t *application) {
+ * watcher callback storage waiter has released the job. Keep the job linked
+ * until its thread has been released so shutdown can see ownership throughout. */
+static bool application_jobs_reap_completed(cbm_daemon_application_t *application) {
+    cbm_mutex_lock(&application->mutex);
     for (;;) {
-        cbm_daemon_application_job_t *reap = NULL;
-        cbm_mutex_lock(&application->mutex);
-        cbm_daemon_application_job_t **cursor = &application->jobs;
-        while (*cursor) {
-            if ((*cursor)->thread_done && (*cursor)->subscribers == 0 &&
-                (*cursor)->watcher_waiters == 0) {
-                reap = *cursor;
-                *cursor = reap->next;
-                reap->next = NULL;
+        cbm_daemon_application_job_t *reap = application->jobs;
+        while (reap) {
+            if (reap->thread_done && !reap->thread_reaping && reap->subscribers == 0 &&
+                reap->watcher_waiters == 0) {
                 break;
             }
+            reap = reap->next;
+        }
+        if (!reap) {
+            cbm_mutex_unlock(&application->mutex);
+            return true;
+        }
+        reap->thread_reaping = true;
+        cbm_mutex_unlock(&application->mutex);
+        bool released = true;
+        if (reap->thread_started && cbm_thread_join(&reap->thread) != 0) {
+            /* Publishing completion under the mutex ends the thread's access
+             * to job and application storage. Detaching is safe even if the
+             * native wait failed before observing thread exit. */
+            cbm_log_warn("daemon.index.thread_join_failed", "action", "detach", "project",
+                         reap->project_key);
+            released = cbm_thread_detach(&reap->thread) == 0;
+            if (!released) {
+                cbm_log_error("daemon.index.thread_detach_failed", "action", "retain", "project",
+                              reap->project_key);
+            }
+        }
+
+        cbm_mutex_lock(&application->mutex);
+        cbm_daemon_application_job_t **cursor = &application->jobs;
+        while (*cursor != reap) {
             cursor = &(*cursor)->next;
         }
-        cbm_mutex_unlock(&application->mutex);
-        if (!reap) {
-            return;
-        }
-        if (reap->thread_started) {
-            (void)cbm_thread_join(&reap->thread);
+        *cursor = reap->next;
+        if (!released) {
+            /* Keep ownership and retry on a later pass. Other completed jobs
+             * take precedence over a handle that already failed to close. */
+            while (*cursor) {
+                cursor = &(*cursor)->next;
+            }
+            *cursor = reap;
+            reap->next = NULL;
+            reap->thread_reaping = false;
+            cbm_mutex_unlock(&application->mutex);
+            return false;
         }
         application_job_free(reap);
     }
@@ -1517,6 +1690,144 @@ static void application_watcher_mutation_end(void *context, const char *project)
     cbm_daemon_application_project_mutation_end(context, project);
 }
 
+static bool application_checkout_gone(const char *path) {
+    cbm_path_info_t info;
+    int status = cbm_path_info_utf8(path, &info);
+    return status == CBM_PATH_INFO_ABSENT ||
+           (status == CBM_PATH_INFO_OK && info.is_regular && !info.is_symlink);
+}
+
+/* The Git registry can outlive the checkout (locked/offline worktrees).
+ * A read failure or a matching entry vetoes reclamation. */
+static bool application_other_worktree(const char *registered, void *opaque) {
+    const char *root = opaque;
+#ifdef _WIN32
+    wchar_t *a = cbm_utf8_to_wide_in(CBM_MEM_CLASS_OTHER, registered);
+    wchar_t *b = cbm_utf8_to_wide_in(CBM_MEM_CLASS_OTHER, root);
+    cbm_win_path_normalize_wide_separators(a);
+    cbm_win_path_normalize_wide_separators(b);
+    int order = a && b ? CompareStringOrdinal(a, -1, b, -1, TRUE) : 0;
+    cbm_free(CBM_MEM_CLASS_OTHER, a);
+    cbm_free(CBM_MEM_CLASS_OTHER, b);
+    return order == CSTR_LESS_THAN || order == CSTR_GREATER_THAN;
+#else
+    return strcmp(registered, root) != 0;
+#endif
+}
+
+/* Read the indexed checkout, never infer it from a directory name, a
+ * project-name prefix or the Git repository above a now-missing path. */
+static bool application_removed_worktree(cbm_store_t *store, const char *project,
+                                         const char *root) {
+    cbm_project_t *rows = NULL;
+    int count = 0;
+    if (!cbm_store_check_integrity(store) ||
+        cbm_store_list_projects(store, &rows, &count) != CBM_STORE_OK) {
+        return false;
+    }
+    char shadow[APPLICATION_PATH_CAP];
+    cbm_store_coverage_shadow_project(shadow, sizeof(shadow), project);
+    bool matched = false;
+    for (int i = 0; i < count; i++) {
+        if (rows[i].name && strcmp(rows[i].name, shadow) == 0) {
+            continue;
+        }
+        if (matched || !rows[i].name || strcmp(rows[i].name, project) != 0 ||
+            !rows[i].root_path || !application_watch_root_matches(rows[i].root_path, root)) {
+            matched = false;
+            break;
+        }
+        matched = true;
+    }
+    cbm_store_free_projects(rows, count);
+    cbm_node_t *branches = NULL;
+    int n = 0;
+    if (!matched || cbm_store_find_nodes_by_label(store, project, "Branch", &branches, &n) !=
+                        CBM_STORE_OK) {
+        return false;
+    }
+    const char *props = n == 1 ? branches[0].properties_json : NULL;
+    yyjson_doc *doc = props ? yyjson_read(props, strlen(props), 0) : NULL;
+    yyjson_val *obj = yyjson_doc_get_root(doc);
+    const char *main_root = yyjson_get_str(yyjson_obj_get(obj, "canonical_root"));
+    const char *checkout = yyjson_get_str(yyjson_obj_get(obj, "worktree_root"));
+    const char *common = yyjson_get_str(yyjson_obj_get(obj, "git_common_dir"));
+    char expected[APPLICATION_PATH_CAP], resolved[APPLICATION_PATH_CAP];
+    int len = main_root ? snprintf(expected, sizeof(expected), "%s/.git", main_root) : -1;
+    bool removed = yyjson_is_true(yyjson_obj_get(obj, "is_git")) &&
+                   yyjson_is_true(yyjson_obj_get(obj, "is_worktree")) &&
+                   yyjson_is_true(yyjson_obj_get(obj, "root_exists")) && checkout && common &&
+                   application_watch_root_matches(checkout, root) &&
+                   application_path_is_absolute(main_root) &&
+                   cbm_canonical_path(main_root, resolved, sizeof(resolved)) &&
+                   application_watch_root_matches(resolved, main_root) && len > 0 &&
+                   (size_t)len < sizeof(expected) && application_watch_root_matches(common, expected) &&
+                   !application_watch_root_matches(main_root, root) &&
+                   cbm_git_visit_linked_worktrees(main_root, application_other_worktree, (void *)root);
+    yyjson_doc_free(doc);
+    cbm_store_free_nodes(branches, n);
+    return removed;
+}
+
+/* Caller owns the daemon project mutation lease. Do the SQLite and Git
+ * inspections outside the application mutex. Never run delete_project here:
+ * it intentionally deletes user-authored ADRs and runtime archives as well. */
+static void application_reclaim_worktree(cbm_daemon_application_t *application,
+                                          const char *project) {
+    char root[APPLICATION_PATH_CAP] = {0};
+    cbm_mutex_lock(&application->mutex);
+    cbm_daemon_application_watch_t *watch = application_find_watch_locked(application, project);
+    if (watch && watch->prune_due && !watch->physical_registered && !watch->initial_index_pending &&
+        strlen(watch->root) < sizeof(root)) {
+        memcpy(root, watch->root, strlen(watch->root) + 1);
+    }
+    cbm_mutex_unlock(&application->mutex);
+
+    const char *cache = cbm_resolve_cache_dir();
+    char path[APPLICATION_PATH_CAP];
+    int len = cache ? snprintf(path, sizeof(path), "%s/%s.db", cache, project) : -1;
+    cbm_path_info_t info;
+    if (!application_path_is_absolute(root) || !cbm_validate_project_name(project) ||
+        len <= 0 || (size_t)len > sizeof(path) - sizeof("-journal") ||
+        !cbm_is_project_index_db(path + strlen(cache) + 1) ||
+        !application_checkout_gone(root) ||
+        cbm_path_info_utf8(path, &info) != CBM_PATH_INFO_OK || !info.is_regular || info.is_symlink ||
+        !cbm_pipeline_try_lock()) {
+        return;
+    }
+    cbm_store_t *store = cbm_store_open_path_query(path);
+    bool eligible = store && application_removed_worktree(store, project, root);
+    if (eligible) {
+        /* Preserve the visible ADR, including legacy rows. A migrated
+         * sidecar is authoritative even after an explicit ADR deletion. */
+        cbm_adr_t adr = {0};
+        int rc = cbm_store_adr_get(store, project, &adr);
+        eligible = rc == CBM_STORE_NOT_FOUND ||
+                   (rc == CBM_STORE_OK && cbm_store_adr_migrate_once(store) == CBM_STORE_OK);
+        cbm_store_adr_free(&adr);
+    }
+    cbm_store_close(store);
+    /* Readers can still hold the database open. Leave the watch pending
+     * until both SQLite preparation and file removal succeed. */
+    if (eligible && cbm_store_prepare_path_for_replace(path) == CBM_STORE_OK) {
+        cbm_mutex_lock(&application->mutex);
+        watch = application_find_watch_locked(application, project);
+        if (!application->stopping && watch && watch->prune_due && !watch->physical_registered &&
+            !watch->initial_index_pending && strcmp(watch->root, root) == 0 &&
+            cbm_path_info_utf8(path, &info) == CBM_PATH_INFO_OK && info.is_regular &&
+            !info.is_symlink && application_checkout_gone(root)) {
+            if (cbm_remove_db_sidecars(path) == 0 && cbm_unlink(path) == 0) {
+                application_remove_watch_entry_locked(application, watch, false);
+                cbm_log_info("daemon.worktree.reclaimed", "project", project, "root", root);
+            } else {
+                cbm_log_warn("daemon.worktree.delete_deferred", "project", project);
+            }
+        }
+        cbm_mutex_unlock(&application->mutex);
+    }
+    cbm_pipeline_unlock();
+}
+
 static void application_watcher_project_pruned(void *context, const char *project) {
     cbm_daemon_application_t *application = context;
     if (!application || !project) {
@@ -1525,11 +1836,25 @@ static void application_watcher_project_pruned(void *context, const char *projec
     cbm_mutex_lock(&application->mutex);
     cbm_daemon_application_watch_t *watch = application_find_watch_locked(application, project);
     if (watch) {
-        /* The watcher already removed its physical entry. Invalidate every
-         * logical subscriber so a later successful index can re-register it. */
-        application_remove_watch_entry_locked(application, watch, false);
+        watch->physical_registered = false;
+        application_watch_release_refresh_job_locked(watch);
+        watch->refresh_completed = false;
+        watch->restored_refresh_pending = false;
+        for (cbm_daemon_application_session_t *session = application->sessions; session;
+             session = session->next) {
+            if (session->deferred_auto_watch == watch) {
+                session->deferred_auto_watch = NULL;
+            }
+        }
+        if (!watch->daemon_owned) {
+            application_remove_watch_entry_locked(application, watch, false);
+        } else {
+            watch->prune_due = !watch->initial_index_pending;
+        }
     }
     cbm_mutex_unlock(&application->mutex);
+    /* The host retries pending watches outside the watcher coordination
+     * lock. Leave potentially blocking SQLite and Git reads to that pass. */
 }
 
 static bool application_session_mutation_begin(void *context, const char *project) {
@@ -1557,6 +1882,9 @@ static bool application_job_wait_for_mutations(cbm_daemon_application_job_t *job
         cbm_mutex_lock(&application->mutex);
         bool cancelled = job->cancel_requested || application->stopping;
         bool busy = application_mutation_conflicts_locked(application, job->project_key);
+#ifdef _WIN64
+        busy = busy || application->go_prewarm_active;
+#endif
         cbm_mutex_unlock(&application->mutex);
         if (cancelled) {
             return false;
@@ -1567,6 +1895,99 @@ static bool application_job_wait_for_mutations(cbm_daemon_application_job_t *job
         cbm_usleep(APPLICATION_JOB_POLL_US);
     }
 }
+
+#ifdef _WIN64
+/* The Go compiler needs its own Job before the smaller index Worker Job starts. */
+static bool application_go_prewarm(cbm_daemon_application_job_t *job) {
+    cbm_daemon_application_t *application = job->application;
+    if (application->worker_ops.start != application_worker_start_default) {
+        return true;
+    }
+    char helper[APPLICATION_PATH_CAP];
+    if (!cbm_safe_getenv("CBM_GO_FACTS_HELPER", helper, sizeof(helper), NULL) || !helper[0]) {
+        return true;
+    }
+    char module[APPLICATION_PATH_CAP];
+    int length = snprintf(module, sizeof(module), "%s/go.mod", job->root_path);
+    if (length <= 0 || length >= (int)sizeof(module) || !cbm_file_exists(module)) {
+        return true;
+    }
+    cbm_index_resource_policy_t policy;
+    if (!cbm_mcp_index_policy_from_internal_args(job->args_json, &policy, NULL, 0) ||
+        cbm_index_policy_discovery_enabled(&policy) || policy.max_rss_bytes.enabled) {
+        return true;
+    }
+    cbm_mutex_lock(&application->mutex);
+    bool admitted = !job->cancel_requested && !application->stopping &&
+                    application_active_job_count_locked(application) == 1;
+    if (admitted) {
+        application->go_prewarm_active = true;
+    }
+    cbm_mutex_unlock(&application->mutex);
+    if (!admitted) {
+        return true;
+    }
+
+    uint64_t started = cbm_index_worker_now_ms();
+    job->request_started_ms = started;
+    const uint64_t helper_budget_ms = 60000;
+    uint64_t deadline_ms = helper_budget_ms + 5000;
+    if (policy.max_duration_ms.enabled && policy.max_duration_ms.value < deadline_ms) {
+        deadline_ms = policy.max_duration_ms.value;
+    }
+    char budget[CBM_SZ_32];
+    uint64_t budget_ms = helper_budget_ms < deadline_ms ? helper_budget_ms : deadline_ms;
+    snprintf(budget, sizeof(budget), "%llu", (unsigned long long)budget_ms);
+    const char *argv[] = {helper, "--prewarm", "--root", job->root_path, "--budget-ms", budget, NULL};
+    char log[APPLICATION_PATH_CAP];
+    bool have_log = application_unique_recovery_file(log, "go-prewarm");
+    cbm_proc_opts_t options = {
+        .bin = helper,
+        .argv = argv,
+        .log_file = have_log ? log : NULL,
+        .memory_limit_bytes = 6U * UINT64_C(1024) * 1024U * 1024U,
+    };
+    cbm_subprocess_t *process = NULL;
+    application_tmp_lock();
+    int spawn_status = cbm_subprocess_spawn(&options, &process);
+    application_tmp_unlock();
+    bool safe = true;
+    if (spawn_status == 0) {
+        cbm_proc_result_t result = {0};
+        cbm_proc_poll_t state;
+        while ((state = cbm_subprocess_poll(process, &result)) == CBM_PROC_POLL_RUNNING) {
+            if (application_job_cancel_requested(job) ||
+                cbm_index_worker_now_ms() - started >= deadline_ms) {
+                (void)cbm_subprocess_request_cancel(process);
+            }
+            cbm_usleep(APPLICATION_JOB_POLL_US);
+        }
+        cbm_subprocess_destroy(process);
+        safe = state == CBM_PROC_POLL_TERMINAL && result.tree_quiesced && !result.supervision_failed;
+        char elapsed[CBM_SZ_32], peak[CBM_SZ_32];
+        snprintf(elapsed, sizeof(elapsed), "%llu",
+                 (unsigned long long)(cbm_index_worker_now_ms() - started));
+        snprintf(peak, sizeof(peak), "%zu", result.peak_job_memory_bytes);
+        if (safe && result.outcome == CBM_PROC_CLEAN) {
+            cbm_log_info("daemon.index.go_prewarm", "project", job->project_key,
+                         "elapsed_ms", elapsed, "peak_job_bytes", peak);
+            if (have_log) {
+                (void)cbm_unlink(log);
+            }
+        } else {
+            cbm_log_warn("daemon.index.go_prewarm_failed", "project", job->project_key,
+                         "outcome", cbm_proc_outcome_str(result.outcome),
+                         "log", have_log ? log : "unavailable");
+        }
+    } else if (have_log) {
+        (void)cbm_unlink(log);
+    }
+    cbm_mutex_lock(&application->mutex);
+    application->go_prewarm_active = false;
+    cbm_mutex_unlock(&application->mutex);
+    return safe;
+}
+#endif
 
 static void application_cancelled_result(cbm_index_worker_result_t *result) {
     memset(result, 0, sizeof(*result));
@@ -1994,41 +2415,57 @@ static void application_auto_index_retry_pending_locked(cbm_daemon_application_t
             session->auto_index_retry_pending = false;
             continue;
         }
-        if (!application_session_workspace_allowed(session, "auto_index_retry")) {
+        if (!application->config ||
+            !cbm_config_get_bool(application->config, CBM_CONFIG_AUTO_INDEX, false) ||
+            !application_session_workspace_allowed(session, "auto_index_retry")) {
             session->auto_index_retry_pending = false;
             application_refresh_watch_locked(session);
             continue;
         }
-        if (application_regular_db_exists(project)) {
+        char *child_project = NULL;
+        if (session->auto_children) {
+            while (session->auto_child_next < session->auto_child_count) {
+                root_path = session->auto_children[session->auto_child_next];
+                char error[CBM_SZ_1K];
+                if (application_auto_root(application, root_path) &&
+                    cbm_workspace_root_allowed(
+                        root_path, cbm_workspace_home_dir(), cbm_workspace_cache_dir(),
+                        cbm_mcp_server_allowed_root(session->mcp), error, sizeof(error))) {
+                    child_project = cbm_project_name_from_path(root_path);
+                    break;
+                }
+                session->auto_child_next++;
+            }
+            if (!child_project) {
+                session->auto_index_retry_pending = false;
+                continue;
+            }
+            project = child_project;
+        } else if ((!session->auto_index_refresh_retry && application_regular_db_exists(project)) ||
+                   !application_auto_root(application, root_path)) {
             session->auto_index_retry_pending = false;
             application_refresh_watch_locked(session);
             continue;
         }
-        /* ignore_worktrees can be turned on after this session was queued for
-         * a capacity slot. Initial admission already skips linked worktrees;
-         * retry must apply the same gate or the pending checkout is indexed
-         * once a slot opens. */
-        if (cbm_mcp_ignore_worktrees_enabled(session->mcp) &&
-            cbm_git_is_linked_worktree(root_path)) {
-            session->auto_index_retry_pending = false;
-            cbm_log_info("daemon.autoindex.skipped", "project", project, "reason",
-                         "linked_worktree");
-            application_refresh_watch_locked(session);
-            continue;
-        }
-        char *args = application_auto_index_args(application, root_path);
+        char *args = application_auto_index_args(application, root_path, NULL);
         if (!args) {
+            free(child_project);
             continue;
         }
         application_job_subscribe_status_t subscribe_status = APPLICATION_JOB_SUBSCRIBE_UNAVAILABLE;
         cbm_daemon_application_job_t *retry = application_job_subscribe_locked(
             application, project, root_path, args, &subscribe_status);
         free(args);
+        free(child_project);
         if (retry) {
+            if (session->auto_children) {
+                session->auto_child_next++;
+            }
             session->auto_index_job = retry;
             session->auto_index_subscribed = true;
             session->auto_index_retry_pending = false;
-            cbm_log_info("daemon.autoindex.admission_retried", "project", project);
+            session->auto_index_refresh_retry = false;
+            cbm_log_info("daemon.autoindex.admitted", "project", retry->project_key);
             continue;
         }
         if (subscribe_status == APPLICATION_JOB_SUBSCRIBE_BUSY) {
@@ -2063,13 +2500,35 @@ static void application_job_publish(cbm_daemon_application_job_t *job,
                               (execution->unsafe_terminal && execution->have_last_result &&
                                !execution->last_result.cancellation_requested);
     job->terminal = true;
-    job->thread_done = true;
     application_index_watch_publish_locked(job);
     application_index_record_finish_locked(job);
     if (job->async_owned) {
         /* The async reference ends with the job; terminal, so no cancel. */
         job->async_owned = false;
         application_job_unsubscribe_locked(job);
+    }
+    /* daemon-owned watcher 的回调不等待下一次文件变化才释放 waiter，
+     * 否则 clean 项目在无后续变化时会阻塞 daemon 停止；结果暂存到下次回调消费。 */
+    for (cbm_daemon_application_watch_t *watch = application->watches; watch;
+         watch = watch->next) {
+        if (job->successful && watch->initial_index_pending &&
+            strcmp(watch->project, job->project_key) == 0 &&
+            application_watch_root_matches(watch->root, job->root_path)) {
+            watch->initial_index_pending = false;
+        }
+        if (watch->refresh_job == job) {
+            watch->refresh_job = NULL;
+            watch->refresh_completed = true;
+            watch->refresh_result = job->successful
+                                        ? 0
+                                        : (job->cancelled ? 1 : -1);
+            if (job->watcher_waiters > 0) {
+                job->watcher_waiters--;
+            }
+            /* watcher 提交时暂借的普通 subscriber 也在终态释放，避免 shutdown 永久等待。 */
+            application_job_unsubscribe_locked(job);
+            break;
+        }
     }
     for (cbm_daemon_application_session_t *session = application->sessions; session;
          session = session->next) {
@@ -2079,12 +2538,21 @@ static void application_job_publish(cbm_daemon_application_job_t *job,
         session->auto_index_job = NULL;
         session->auto_index_subscribed = false;
         application_job_unsubscribe_locked(job);
+        if (session->auto_children) {
+            session->auto_index_retry_pending =
+                session->auto_child_next < session->auto_child_count;
+            continue;
+        }
         if (job->successful) {
             application_refresh_watch_locked(session);
+            application_promote_watch_locked(
+                session, cbm_mcp_server_session_project(session->mcp),
+                cbm_mcp_server_session_root(session->mcp));
         }
     }
     application_auto_index_retry_pending_locked(application);
     cbm_mem_class_flush_thread();
+    job->thread_done = true;
     cbm_mutex_unlock(&application->mutex);
 }
 
@@ -2108,6 +2576,10 @@ static void *application_job_thread(void *opaque) {
      * so the daemon must not pre-acquire that same native lease here. */
     if (!application_job_wait_for_mutations(job)) {
         application_job_execution_cancel(&execution);
+#ifdef _WIN64
+    } else if (!application_go_prewarm(job)) {
+        execution.supervision_failed = true;
+#endif
     } else {
         application_attempt_t attempt;
         application_attempt_status_t status =
@@ -2136,6 +2608,28 @@ static cbm_daemon_application_job_t *application_find_job_locked(
     }
     return NULL;
 }
+
+#if defined(_WIN32) && defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS
+uintptr_t cbm_daemon_application_restrict_completed_job_thread_for_test(
+    cbm_daemon_application_t *application, const char *project_key) {
+    HANDLE restricted = NULL;
+    cbm_mutex_lock(&application->mutex);
+    cbm_daemon_application_job_t *job = application_find_job_locked(application, project_key);
+    HANDLE process = GetCurrentProcess();
+    if (job && job->thread_done && !job->thread_reaping &&
+        DuplicateHandle(process, job->thread.handle, process, &restricted,
+                        THREAD_QUERY_LIMITED_INFORMATION, FALSE, 0)) {
+        if (cbm_thread_detach(&job->thread) == 0) {
+            job->thread.handle = restricted;
+        } else {
+            CloseHandle(restricted);
+            restricted = NULL;
+        }
+    }
+    cbm_mutex_unlock(&application->mutex);
+    return (uintptr_t)restricted;
+}
+#endif
 
 /* Terminal jobs may remain linked while their original waiters copy the
  * published response. They are immutable history, not coalescing targets for
@@ -2221,8 +2715,8 @@ static bool application_index_args_normalize_defaults(yyjson_mut_val *root) {
     if (name && (!yyjson_mut_is_str(name) || yyjson_mut_get_len(name) == 0)) {
         (void)yyjson_mut_obj_remove_key(root, "name");
     }
-    /* Automatic jobs carry _cbm_background, which picks the worker count and
-     * never what is indexed, so an explicit request joins them. */
+    /* Only CPU headroom is immaterial. Keep _cbm_auto_index in the comparison
+     * because it changes discovery and can exclude tracked temporary files. */
     (void)yyjson_mut_obj_remove_key(root, "_cbm_background");
     return true;
 }
@@ -2629,7 +3123,8 @@ static bool application_index_args_add_policy(cbm_daemon_application_t *applicat
 }
 
 static char *application_auto_index_args(cbm_daemon_application_t *application,
-                                         const char *root_path) {
+                                         const char *root_path,
+                                         const cbm_daemon_application_watch_t *watch) {
     yyjson_mut_doc *document = yyjson_mut_doc_new(NULL);
     yyjson_mut_val *root = document ? yyjson_mut_obj(document) : NULL;
     if (!document || !root) {
@@ -2639,10 +3134,36 @@ static char *application_auto_index_args(cbm_daemon_application_t *application,
     yyjson_mut_doc_set_root(document, root);
     bool encoded = yyjson_mut_obj_add_strcpy(document, root, "repo_path", root_path) &&
                    application_index_args_add_policy(application, document, root) &&
-                   yyjson_mut_obj_add_bool(document, root, "_cbm_background", true);
+                   yyjson_mut_obj_add_bool(document, root, "_cbm_auto_index", true) &&
+                   yyjson_mut_obj_add_bool(document, root, "_cbm_background", true) &&
+                   (!watch || application_watch_encode_index_args_locked(watch, document, root));
     char *args = encoded ? yyjson_mut_write(document, 0, NULL) : NULL;
     yyjson_mut_doc_free(document);
     return args;
+}
+
+/* A cached project's first watcher scan already covers the refresh requested
+ * by an initializing client. Only hand off to a scan still waiting for
+ * admission. A running job may already have read an earlier source version. */
+static bool application_auto_index_uses_pending_refresh_locked(
+    cbm_daemon_application_session_t *session, const char *project, const char *root_path,
+    const char *args) {
+    cbm_daemon_application_t *application = session->application;
+    cbm_daemon_application_watch_t *watch = application_find_watch_locked(application, project);
+    if (!watch || !watch->daemon_owned || !watch->physical_registered ||
+        !watch->restored_refresh_pending ||
+        !application_watch_root_matches(watch->root, root_path) ||
+        application_find_active_job_locked(application, project) ||
+        !cbm_config_get_bool(application->config, CBM_CONFIG_AUTO_WATCH, true)) {
+        return false;
+    }
+    char *watch_args = application_auto_index_args(application, watch->root, watch);
+    bool equal = application_index_args_equal(args, watch_args);
+    free(watch_args);
+    if (equal) {
+        session->deferred_auto_watch = watch;
+    }
+    return equal;
 }
 
 static void application_background_initialize_impl(cbm_daemon_application_session_t *session) {
@@ -2661,7 +3182,6 @@ static void application_background_initialize_impl(cbm_daemon_application_sessio
      * thread slot. This is non-blocking unless the thread already published
      * terminal state. */
     (void)application_update_reap(application, false, 0);
-    bool db_exists = application_regular_db_exists(project);
     bool auto_index = application->config &&
                       cbm_config_get_bool(application->config, CBM_CONFIG_AUTO_INDEX, false);
     int auto_index_limit =
@@ -2669,7 +3189,15 @@ static void application_background_initialize_impl(cbm_daemon_application_sessio
                                                  CBM_MCP_DEFAULT_AUTO_INDEX_LIMIT)
                             : CBM_MCP_DEFAULT_AUTO_INDEX_LIMIT;
     int tracked_files = -1;
-    bool auto_index_candidate = auto_index && !db_exists;
+    /* Refresh on every eligible startup. A pre-existing DB can lag behind
+     * commits made while the daemon was down; relying on the watcher baseline
+     * would adopt the current HEAD and lose that delta. */
+    cbm_mutex_lock(&application->mutex);
+    bool needs_discovery = !session->auto_index_evaluated ||
+                           (session->auto_index_retry_pending && !session->auto_children);
+    cbm_mutex_unlock(&application->mutex);
+    bool auto_index_candidate =
+        needs_discovery && auto_index && !cbm_discover_is_temporary_path(root_path);
     if (auto_index_candidate &&
         !application_session_workspace_allowed(session, "auto_index_discovery")) {
         auto_index_candidate = false;
@@ -2678,6 +3206,17 @@ static void application_background_initialize_impl(cbm_daemon_application_sessio
         cbm_git_is_linked_worktree(root_path)) {
         cbm_log_info("daemon.autoindex.skipped", "project", project, "reason", "linked_worktree");
         auto_index_candidate = false;
+    }
+    int child_count = 0;
+    char **children = NULL;
+    if (auto_index_candidate && !cbm_git_is_project_root(root_path)) {
+        auto_index_candidate = false;
+        /* The production watcher discovers children on its first poll and
+         * periodically thereafter. Without it, scan once outside the mutex. */
+        if (!application->watcher ||
+            !cbm_config_get_bool(application->config, CBM_CONFIG_AUTO_WATCH, true)) {
+            children = cbm_mcp_auto_index_children(session->mcp, auto_index_limit, &child_count);
+        }
     }
     bool within_auto_index_limit =
         !auto_index_candidate ||
@@ -2692,12 +3231,13 @@ static void application_background_initialize_impl(cbm_daemon_application_sessio
                      files, "limit", limit);
     }
     bool args_required = auto_index_candidate && within_auto_index_limit;
-    char *args = args_required ? application_auto_index_args(application, root_path) : NULL;
+    char *args = args_required ? application_auto_index_args(application, root_path, NULL) : NULL;
     application_jobs_reap_completed(application);
     cbm_mutex_lock(&application->mutex);
     if (application->stopping || application_request_cancelled_locked(session)) {
         cbm_mutex_unlock(&application->mutex);
         free(args);
+        cbm_discover_free_excluded(children, child_count);
         return;
     }
     session->background_eligible = true;
@@ -2708,13 +3248,26 @@ static void application_background_initialize_impl(cbm_daemon_application_sessio
         session->auto_index_evaluated = true;
         session->auto_index_retry_pending = false;
     }
-    if (attempt_auto_index && args) {
+    if (attempt_auto_index && (child_count || session->auto_children)) {
+        if (!session->auto_children) {
+            session->auto_children = children;
+            session->auto_child_count = child_count;
+            children = NULL;
+        }
+        session->auto_index_retry_pending = true;
+        application_auto_index_retry_pending_locked(application);
+    } else if (attempt_auto_index && args &&
+               application_auto_index_uses_pending_refresh_locked(session, project, root_path,
+                                                                  args)) {
+        cbm_log_info("daemon.autoindex.uses_restored_watch", "project", project);
+    } else if (attempt_auto_index && args) {
         application_job_subscribe_status_t subscribe_status = APPLICATION_JOB_SUBSCRIBE_UNAVAILABLE;
         cbm_daemon_application_job_t *job = application_job_subscribe_locked(
             application, project, root_path, args, &subscribe_status);
         if (job) {
             session->auto_index_job = job;
             session->auto_index_subscribed = true;
+            session->auto_index_refresh_retry = false;
         } else {
             session->auto_index_retry_pending =
                 subscribe_status == APPLICATION_JOB_SUBSCRIBE_BUSY ||
@@ -2732,6 +3285,7 @@ static void application_background_initialize_impl(cbm_daemon_application_sessio
     }
     cbm_mutex_unlock(&application->mutex);
     free(args);
+    cbm_discover_free_excluded(children, child_count);
     application_refresh_watch(session);
 }
 
@@ -3242,6 +3796,8 @@ static cbm_daemon_runtime_application_session_t *application_session_open(
     }
     cbm_mcp_server_set_background_tasks(session->mcp, false);
     cbm_mcp_server_set_config(session->mcp, application->config);
+    cbm_mcp_server_set_project_deleted_callback(session->mcp, application_mcp_project_deleted,
+                                                application);
     cbm_mcp_server_set_watch_status_provider(session->mcp, application_watch_status, session);
     cbm_mcp_server_set_index_executor(session->mcp, application_index_execute, session);
     cbm_mcp_server_set_index_status_provider(session->mcp, application_index_status, session);
@@ -3439,6 +3995,8 @@ static cbm_daemon_runtime_application_status_t application_mcp_request(
          * that does not respawn the server, that took every tool on it out for
          * the rest of the session, leaving exit=1 and an empty stderr to debug
          * from (#1375). */
+        if (response_length > CBM_DAEMON_RUNTIME_APPLICATION_PAYLOAD_MAX)
+            cbm_mcp_server_discard_pending_read_tag(session->mcp);
         response = application_framable_response(response, parsed_ok ? &parsed : NULL);
         if (!response) {
             if (parsed_ok) {
@@ -3653,6 +4211,10 @@ static cbm_daemon_runtime_application_status_t application_request(
      * cannot affect the next unique request token. */
     cbm_mutex_lock(&application->mutex);
     bool cancelled = session->session_cancelled || session->request_cancel_token == request_token;
+    if (cancelled || status != CBM_DAEMON_RUNTIME_APPLICATION_OK ||
+        *response_length_out > CBM_DAEMON_RUNTIME_APPLICATION_PAYLOAD_MAX) {
+        cbm_mcp_server_discard_pending_read_tag(session->mcp);
+    }
     cbm_mcp_server_request_scope_end(session->mcp);
     session->request_active = false;
     session->active_request_token = CBM_DAEMON_RUNTIME_APPLICATION_TOKEN_INVALID;
@@ -3823,6 +4385,7 @@ static void application_session_close(void *context,
         }
     }
     cbm_mcp_server_free(session->mcp);
+    cbm_discover_free_excluded(session->auto_children, session->auto_child_count);
     free(session->hook_event);
     free(session->hook_dialect);
     free(session);
@@ -3971,13 +4534,20 @@ bool cbm_daemon_application_shutdown(cbm_daemon_application_t *application, uint
         }
         cbm_mutex_unlock(&application->mutex);
         if (all_done) {
-            application_jobs_reap_completed(application);
-            uint64_t now = cbm_now_ms();
-            uint32_t remaining =
-                now >= deadline
-                    ? 0
-                    : (uint32_t)((deadline - now) > UINT32_MAX ? UINT32_MAX : deadline - now);
-            return application_update_reap(application, true, remaining);
+            if (!application_jobs_reap_completed(application)) {
+                return false;
+            }
+            cbm_mutex_lock(&application->mutex);
+            bool jobs_reaped = application->jobs == NULL;
+            cbm_mutex_unlock(&application->mutex);
+            if (jobs_reaped) {
+                uint64_t now = cbm_now_ms();
+                uint32_t remaining =
+                    now >= deadline
+                        ? 0
+                        : (uint32_t)((deadline - now) > UINT32_MAX ? UINT32_MAX : deadline - now);
+                return application_update_reap(application, true, remaining);
+            }
         }
         if (cbm_now_ms() >= deadline) {
             return false;
@@ -3992,9 +4562,8 @@ bool cbm_daemon_application_free_with_timeout(cbm_daemon_application_t *applicat
         return true;
     }
     if (!cbm_daemon_application_shutdown(application, timeout_ms)) {
-        /* Never detach/free live job threads. The caller must retain the
-         * application and retry shutdown after the containment failure is
-         * resolved. */
+        /* Never release application storage while a worker can access it or
+         * a thread handle is still owned. The caller can retry shutdown. */
         cbm_log_error("daemon.application.free_busy", "action", "retain");
         return false;
     }
@@ -4008,8 +4577,6 @@ bool cbm_daemon_application_free_with_timeout(cbm_daemon_application_t *applicat
     application->sessions = NULL;
     cbm_daemon_application_watch_t *watches = application->watches;
     application->watches = NULL;
-    cbm_daemon_application_job_t *jobs = application->jobs;
-    application->jobs = NULL;
     cbm_daemon_application_watch_job_subscription_t *watch_job_subscriptions =
         application->watch_job_subscriptions;
     application->watch_job_subscriptions = NULL;
@@ -4027,6 +4594,7 @@ bool cbm_daemon_application_free_with_timeout(cbm_daemon_application_t *applicat
             cbm_free(CBM_MEM_CLASS_OTHER, membership);
         }
         cbm_mcp_server_free(sessions->mcp);
+        cbm_discover_free_excluded(sessions->auto_children, sessions->auto_child_count);
         free(sessions);
         sessions = next;
     }
@@ -4045,14 +4613,6 @@ bool cbm_daemon_application_free_with_timeout(cbm_daemon_application_t *applicat
         cbm_daemon_application_watch_job_subscription_t *next = watch_job_subscriptions->next;
         free(watch_job_subscriptions);
         watch_job_subscriptions = next;
-    }
-    while (jobs) {
-        cbm_daemon_application_job_t *next = jobs->next;
-        if (jobs->thread_started) {
-            (void)cbm_thread_join(&jobs->thread);
-        }
-        application_job_free(jobs);
-        jobs = next;
     }
     while (mutations) {
         cbm_daemon_application_mutation_t *next = mutations->next;
@@ -4348,9 +4908,9 @@ enum {
 };
 
 /* Caller holds application->mutex through option encoding and job admission. */
-static void application_watch_encode_index_args_locked(const cbm_daemon_application_watch_t *watch,
+static bool application_watch_encode_index_args_locked(const cbm_daemon_application_watch_t *watch,
                                                        yyjson_mut_doc *document,
-                                                       yyjson_mut_val *root, char **args) {
+                                                       yyjson_mut_val *root) {
     bool encoded =
         !watch->index_mode || yyjson_mut_obj_add_strcpy(document, root, "mode", watch->index_mode);
     encoded = encoded && yyjson_mut_obj_add_bool(document, root, "persistence", watch->persistence);
@@ -4359,8 +4919,7 @@ static void application_watch_encode_index_args_locked(const cbm_daemon_applicat
         encoded = encoded &&
                   yyjson_mut_obj_add_bool(document, root, "doc_candidates", watch->doc_candidates);
     }
-    free(*args);
-    *args = encoded ? yyjson_mut_write(document, 0, NULL) : NULL;
+    return encoded;
 }
 
 /* Under `daemon start` a watch outlives its last session, so delete_project
@@ -4373,9 +4932,25 @@ static void application_watch_encode_index_args_locked(const cbm_daemon_applicat
 static bool application_permanent_watch_orphaned_locked(cbm_daemon_application_t *application,
                                                         const cbm_daemon_application_watch_t *watch,
                                                         const char *project_key) {
-    return application->permanent && watch->subscribers == 0 &&
+    return application->permanent && watch->subscribers == 0 && !watch->initial_index_pending &&
            !application_find_active_job_locked(application, project_key) &&
            !application_regular_db_exists(watch->project);
+}
+
+/* Caller holds application->mutex. Publishing a terminal job moves its result
+ * out of refresh_job under the same lock. */
+static bool application_watch_refresh_status_locked(cbm_daemon_application_watch_t *watch,
+                                                    int *result) {
+    if (watch->refresh_completed) {
+        *result = watch->refresh_result;
+        watch->refresh_completed = false;
+        return true;
+    }
+    if (watch->refresh_job) {
+        *result = CBM_WATCHER_INDEX_PENDING;
+        return true;
+    }
+    return false;
 }
 
 static cbm_daemon_application_job_t *application_background_index_admit(
@@ -4387,21 +4962,51 @@ static cbm_daemon_application_job_t *application_background_index_admit(
     application_jobs_reap_completed(application);
     cbm_mutex_lock(&application->mutex);
     if (require_live_watch) {
+        if (!cbm_watcher_index_callback_is_current(application->watcher)) {
+            *no_job_result = APPLICATION_BACKGROUND_INDEX_SKIPPED;
+            cbm_mutex_unlock(&application->mutex);
+            return NULL;
+        }
         (void)application_watches_disabled_locked(application);
     }
     cbm_daemon_application_watch_t *watch =
         require_live_watch ? application_find_watch_locked(application, project_name) : NULL;
+    if (watch && watch->initial_index_pending &&
+        (!application->config ||
+         !cbm_config_get_bool(application->config, CBM_CONFIG_AUTO_INDEX, false))) {
+        *no_job_result = APPLICATION_BACKGROUND_INDEX_SKIPPED;
+        cbm_mutex_unlock(&application->mutex);
+        return NULL;
+    }
     if (watch && application_permanent_watch_orphaned_locked(application, watch, project_key)) {
         /* End the orphan the way a session refresh ends a deleted project's
          * watch; the callback below becomes a harmless skip. */
         application_remove_watch_locked(application, watch);
         watch = NULL;
     }
+    bool watch_root_matches = watch && application_watch_root_matches(watch->root, canonical_root);
+    bool daemon_owned_watch = watch_root_matches && watch->daemon_owned;
+    bool session_watch_required = require_live_watch && !daemon_owned_watch;
     bool watch_live = !require_live_watch ||
-                      (watch && application_watch_root_matches(watch->root, canonical_root) &&
-                       (watch->subscribers > 0 || application->permanent));
+                      (watch_root_matches &&
+                       (daemon_owned_watch || watch->subscribers > 0 || application->permanent));
+    if (daemon_owned_watch) {
+        if (application_watch_refresh_status_locked(watch, no_job_result)) {
+            cbm_mutex_unlock(&application->mutex);
+            return NULL;
+        }
+        /* An existing job may have scanned files before this watcher sampled them. */
+        if (application_find_active_job_locked(application, project_key)) {
+            *no_job_result = APPLICATION_BACKGROUND_INDEX_SKIPPED;
+            cbm_mutex_unlock(&application->mutex);
+            return NULL;
+        }
+    }
     if (require_live_watch && watch_live) {
-        application_watch_encode_index_args_locked(watch, document, root, args);
+        free(*args);
+        *args = application_watch_encode_index_args_locked(watch, document, root)
+                    ? yyjson_mut_write(document, 0, NULL)
+                    : NULL;
     }
     size_t watch_owner_count = 0;
     bool watch_subscriptions_ok = true;
@@ -4410,7 +5015,39 @@ static cbm_daemon_application_job_t *application_background_index_admit(
             ? application_job_subscribe_locked(application, project_key, canonical_root, *args,
                                                &subscribe_status)
             : NULL;
-    if (job && require_live_watch) {
+    if (job && daemon_owned_watch) {
+        watch->refresh_job = job;
+        watch->refresh_completed = false;
+        watch->restored_refresh_pending = false;
+        /* Keep the client subscription independent once the scan is admitted.
+         * Another request may have changed the watch options while queued. */
+        for (cbm_daemon_application_session_t *session = application->sessions; session;
+             session = session->next) {
+            if (session->deferred_auto_watch != watch) {
+                continue;
+            }
+            session->deferred_auto_watch = NULL;
+            if (session->session_cancelled) {
+                continue;
+            }
+            char *expected = application_auto_index_args(application, watch->root, NULL);
+            bool compatible = application_index_args_equal(expected, job->args_json);
+            free(expected);
+            if (compatible) {
+                session->auto_index_job = job;
+                session->auto_index_subscribed = true;
+                job->subscribers++;
+            } else {
+                session->auto_index_retry_pending = true;
+                session->auto_index_refresh_retry = true;
+            }
+        }
+        job->watcher_waiters++;
+        *no_job_result = CBM_WATCHER_INDEX_PENDING;
+        cbm_mutex_unlock(&application->mutex);
+        return NULL;
+    }
+    if (job && session_watch_required) {
         watch_subscriptions_ok = application_watch_job_subscribe_sessions_locked(
             application, watch, job, &watch_owner_count);
 
@@ -4440,7 +5077,7 @@ static cbm_daemon_application_job_t *application_background_index_admit(
     }
     cbm_mutex_unlock(&application->mutex);
     if (!job) {
-        if (require_live_watch &&
+        if (session_watch_required &&
             (!watch_live || (watch_subscriptions_ok && watch_owner_count == 0))) {
             /* The physical watcher can retain a poll snapshot after the last
              * owning session unwatches it. Treat that stale callback as a
@@ -4502,6 +5139,9 @@ static int application_background_index(cbm_daemon_application_t *application,
         !application_canonical_directory_exists(canonical_root)) {
         return APPLICATION_BACKGROUND_INDEX_FAILED;
     }
+    if (require_live_watch && !application_auto_root(application, canonical_root)) {
+        return APPLICATION_BACKGROUND_INDEX_SKIPPED;
+    }
     yyjson_mut_doc *document = yyjson_mut_doc_new(NULL);
     yyjson_mut_val *root = document ? yyjson_mut_obj(document) : NULL;
     if (!document || !root) {
@@ -4509,9 +5149,11 @@ static int application_background_index(cbm_daemon_application_t *application,
         return APPLICATION_BACKGROUND_INDEX_FAILED;
     }
     yyjson_mut_doc_set_root(document, root);
-    bool encoded = yyjson_mut_obj_add_strcpy(document, root, "repo_path", canonical_root) &&
-                   application_index_args_add_policy(application, document, root) &&
-                   yyjson_mut_obj_add_bool(document, root, "_cbm_background", true);
+    bool encoded =
+        yyjson_mut_obj_add_strcpy(document, root, "repo_path", canonical_root) &&
+        application_index_args_add_policy(application, document, root) &&
+        (!require_live_watch || yyjson_mut_obj_add_bool(document, root, "_cbm_auto_index", true)) &&
+        yyjson_mut_obj_add_bool(document, root, "_cbm_background", true);
     char *default_project = cbm_project_name_from_path(canonical_root);
     bool custom_project =
         project_name[0] && (!default_project || strcmp(default_project, project_name) != 0);
@@ -4551,7 +5193,325 @@ int cbm_daemon_application_index(cbm_daemon_application_t *application, const ch
 
 int cbm_daemon_application_watcher_index(const char *project_name, const char *root_path,
                                          void *context) {
-    return application_background_index(context, project_name, root_path, true);
+    cbm_daemon_application_t *application = context;
+    if (!application || !project_name || !root_path) {
+        return APPLICATION_BACKGROUND_INDEX_FAILED;
+    }
+    /* A paired result can be collected even if preparing a new job would fail. */
+    int result = APPLICATION_BACKGROUND_INDEX_FAILED;
+    cbm_mutex_lock(&application->mutex);
+    if (!cbm_watcher_index_callback_is_current(application->watcher)) {
+        cbm_mutex_unlock(&application->mutex);
+        return APPLICATION_BACKGROUND_INDEX_SKIPPED;
+    }
+    (void)application_watches_disabled_locked(application);
+    cbm_daemon_application_watch_t *watch =
+        application_find_watch_locked(application, project_name);
+    bool resumed =
+        watch && watch->daemon_owned && (watch->refresh_completed || watch->refresh_job) &&
+        application_watch_root_matches(watch->root, root_path) &&
+        !application_permanent_watch_orphaned_locked(application, watch, watch->project) &&
+        application_watch_refresh_status_locked(watch, &result);
+    bool first_index = watch && watch->initial_index_pending;
+    cbm_mutex_unlock(&application->mutex);
+    if (resumed) {
+        if (result != CBM_WATCHER_INDEX_PENDING) {
+            application_jobs_reap_completed(application);
+        }
+        return result;
+    }
+    /* A discovery-only directory may have acquired its own .git since
+     * registration. Count outside the mutex, including after a checkout
+     * disappeared and was restored with different contents. */
+    if (first_index) {
+        if (!application->config ||
+            !cbm_config_get_bool(application->config, CBM_CONFIG_AUTO_INDEX, false) ||
+            !application_auto_root(application, root_path)) {
+            return APPLICATION_BACKGROUND_INDEX_SKIPPED;
+        }
+        int limit = cbm_config_get_int(application->config, CBM_CONFIG_AUTO_INDEX_LIMIT,
+                                       CBM_MCP_DEFAULT_AUTO_INDEX_LIMIT);
+        if (!cbm_mcp_auto_index_within_file_limit(root_path, limit, NULL)) {
+            return APPLICATION_BACKGROUND_INDEX_SKIPPED;
+        }
+    }
+    return application_background_index(application, project_name, root_path, true);
+}
+
+bool cbm_daemon_application_register_project_watch(cbm_daemon_application_t *application,
+                                                   const char *project_name, const char *root_path,
+                                                   bool refresh_after_registration) {
+    if (!application || !project_name || !project_name[0] || !root_path || !root_path[0] ||
+        !cbm_validate_project_name(project_name) || !application->watcher ||
+        (application->config &&
+         !cbm_config_get_bool(application->config, CBM_CONFIG_AUTO_WATCH, true))) {
+        return false;
+    }
+    char canonical_root[APPLICATION_PATH_CAP];
+    if (!cbm_canonical_path(root_path, canonical_root, sizeof(canonical_root)) ||
+        !application_canonical_directory_exists(canonical_root)) {
+        return false;
+    }
+    char boundary_error[CBM_SZ_1K];
+    if (!application_watch_root_allowed(canonical_root, boundary_error, sizeof(boundary_error))) {
+        cbm_log_warn("daemon.watch.restore_skipped", "project", project_name, "detail",
+                     boundary_error);
+        return false;
+    }
+
+    if (cbm_discover_is_temporary_path(canonical_root) ||
+        (application->config &&
+         cbm_config_get_bool(application->config, CBM_CONFIG_IGNORE_WORKTREES, false) &&
+         cbm_git_is_linked_worktree(canonical_root))) {
+        return false;
+    }
+    bool refresh = refresh_after_registration && cbm_git_is_project_root(canonical_root);
+    bool registered = false;
+    cbm_mutex_lock(&application->mutex);
+    if (!application->stopping) {
+        cbm_daemon_application_watch_t *watch =
+            application_find_watch_locked(application, project_name);
+        if (watch) {
+            if (application_watch_root_matches(watch->root, canonical_root)) {
+                watch->daemon_owned = true;
+                if (watch->physical_registered ||
+                    cbm_watcher_watch(application->watcher, project_name, canonical_root)) {
+                    watch->physical_registered = true;
+                    registered = true;
+                }
+            }
+        } else {
+            watch = calloc(1, sizeof(*watch));
+            if (watch) {
+                watch->project = strdup(project_name);
+                watch->root = strdup(canonical_root);
+            }
+            if (watch && watch->project && watch->root &&
+                cbm_watcher_watch(application->watcher, project_name, canonical_root)) {
+                watch->daemon_owned = true;
+                watch->physical_registered = true;
+                watch->next = application->watches;
+                application->watches = watch;
+                registered = true;
+            } else if (watch) {
+                free(watch->project);
+                free(watch->root);
+                free(watch);
+            }
+        }
+        if (registered) {
+            bool active_job = application_find_active_job_locked(application, project_name) != NULL;
+            if (!active_job) {
+                watch->initial_index_pending = !application_regular_db_exists(project_name);
+            }
+            if (refresh) {
+                /* The initial baseline records the current HEAD. Schedule a
+                 * real scan for commits made before the watch was restored. */
+                cbm_watcher_schedule_refresh(application->watcher, project_name);
+                watch->restored_refresh_pending = !active_job && !watch->initial_index_pending;
+            }
+        }
+    }
+    cbm_mutex_unlock(&application->mutex);
+    return registered;
+}
+
+bool cbm_daemon_application_restore_project_watch(cbm_daemon_application_t *application,
+                                                  const char *project_name, const char *root_path,
+                                                  bool *pending_out) {
+    if (pending_out) {
+        *pending_out = false;
+    }
+    if (!application || !project_name || !cbm_validate_project_name(project_name) || !root_path ||
+        !root_path[0] || !application->watcher ||
+        (application->config &&
+         !cbm_config_get_bool(application->config, CBM_CONFIG_AUTO_WATCH, true))) {
+        return false;
+    }
+
+    char canonical_root[APPLICATION_PATH_CAP];
+    if (cbm_canonical_path(root_path, canonical_root, sizeof(canonical_root)) &&
+        application_canonical_directory_exists(canonical_root)) {
+        return cbm_daemon_application_register_project_watch(application, project_name, canonical_root,
+                                                             true);
+    }
+
+    if (!application_path_is_absolute(root_path) || !application_checkout_gone(root_path)) {
+        return false;
+    }
+
+    bool accepted = false;
+    bool pending = false;
+    cbm_mutex_lock(&application->mutex);
+    if (!application->stopping) {
+        cbm_daemon_application_watch_t *watch =
+            application_find_watch_locked(application, project_name);
+        if (watch) {
+            if (strcmp(watch->root, root_path) == 0) {
+                watch->daemon_owned = true;
+                accepted = true;
+                pending = !watch->physical_registered;
+            }
+        } else {
+            watch = calloc(1, sizeof(*watch));
+            if (watch) {
+                watch->project = strdup(project_name);
+                watch->root = strdup(root_path);
+            }
+            if (watch && watch->project && watch->root) {
+                watch->daemon_owned = true;
+                watch->next = application->watches;
+                application->watches = watch;
+                accepted = true;
+                pending = true;
+            } else if (watch) {
+                free(watch->project);
+                free(watch->root);
+                free(watch);
+            }
+        }
+    }
+    cbm_mutex_unlock(&application->mutex);
+    if (accepted && pending_out) {
+        *pending_out = pending;
+    }
+    return accepted;
+}
+
+/* Snapshot names only. A physical watch can be restored or deleted while
+ * we acquire its mutation lease outside the application mutex. */
+typedef struct application_prune_candidate {
+    struct application_prune_candidate *next;
+    char project[];
+} application_prune_candidate_t;
+
+size_t cbm_daemon_application_retry_pending_project_watches(
+    cbm_daemon_application_t *application) {
+    if (!application) {
+        return 0;
+    }
+    /* No further requests may arrive after the last asynchronous index. */
+    (void)application_jobs_reap_completed(application);
+    if (!application->watcher ||
+        (application->config &&
+         !cbm_config_get_bool(application->config, CBM_CONFIG_AUTO_WATCH, true))) {
+        return 0;
+    }
+
+    size_t restored = 0;
+    application_prune_candidate_t *candidates = NULL;
+    cbm_mutex_lock(&application->mutex);
+    if (application->stopping) {
+        cbm_mutex_unlock(&application->mutex);
+        return 0;
+    }
+    cbm_daemon_application_watch_t *watch = application->watches;
+    while (watch) {
+        cbm_daemon_application_watch_t *next = watch->next;
+        if (!watch->daemon_owned || watch->physical_registered) {
+            watch = next;
+            continue;
+        }
+        if (!watch->initial_index_pending) {
+            int status = application_project_db_status(watch->project);
+            if (status != CBM_PATH_INFO_OK) {
+                if (status == CBM_PATH_INFO_ABSENT) {
+                    application_remove_watch_entry_locked(application, watch, false);
+                }
+                watch = next;
+                continue;
+            }
+        }
+        if (application_checkout_gone(watch->root)) {
+            uint64_t now = cbm_now_ms();
+            if (watch->missing_polls == 0) {
+                watch->first_missing_ms = now;
+            }
+            if (watch->missing_polls < INT_MAX) {
+                watch->missing_polls++;
+            }
+            if (!watch->initial_index_pending &&
+                (watch->prune_due || cbm_watcher_root_prune_due(
+                                         watch->missing_polls, watch->first_missing_ms, now))) {
+                watch->prune_due = true;
+                size_t bytes = strlen(watch->project) + 1;
+                application_prune_candidate_t *item =
+                    cbm_alloc(CBM_MEM_CLASS_OTHER, sizeof(*item) + bytes);
+                if (item) {
+                    memcpy(item->project, watch->project, bytes);
+                    item->next = candidates;
+                    candidates = item;
+                }
+            }
+            watch = next;
+            continue;
+        }
+        watch->missing_polls = 0;
+        watch->prune_due = false;
+        char canonical_root[APPLICATION_PATH_CAP];
+        if (!cbm_canonical_path(watch->root, canonical_root, sizeof(canonical_root)) ||
+            !application_canonical_directory_exists(canonical_root)) {
+            watch = next;
+            continue;
+        }
+        char boundary_error[CBM_SZ_1K];
+        if (!application_watch_root_allowed(canonical_root, boundary_error,
+                                            sizeof(boundary_error))) {
+            cbm_log_warn("daemon.watch.restore_skipped", "project", watch->project, "detail",
+                         boundary_error);
+            application_remove_watch_entry_locked(application, watch, false);
+            watch = next;
+            continue;
+        }
+        if (!application_watch_root_matches(watch->root, canonical_root)) {
+            cbm_log_warn("daemon.watch.restore_skipped", "project", watch->project, "detail",
+                         "canonical_root_changed");
+            watch = next;
+            continue;
+        }
+        bool eligible = application_auto_root(application, canonical_root);
+        if (watch->initial_index_pending && !eligible) {
+            /* The directory can reappear before the Git checkout is ready. */
+            watch = next;
+            continue;
+        }
+        if (cbm_watcher_watch(application->watcher, watch->project, canonical_root)) {
+            watch->physical_registered = true;
+            watch->refresh_completed = false;
+            if (eligible) {
+                cbm_watcher_schedule_refresh(application->watcher, watch->project);
+            }
+            restored++;
+        }
+        watch = next;
+    }
+    cbm_mutex_unlock(&application->mutex);
+    while (candidates) {
+        application_prune_candidate_t *item = candidates;
+        candidates = item->next;
+        if (cbm_daemon_application_project_mutation_try_begin(application, item->project)) {
+            application_reclaim_worktree(application, item->project);
+            cbm_daemon_application_project_mutation_end(application, item->project);
+        }
+        cbm_free(CBM_MEM_CLASS_OTHER, item);
+    }
+    return restored;
+}
+
+void cbm_daemon_application_project_deleted(cbm_daemon_application_t *application,
+                                            const char *project_name) {
+    if (!application || !project_name || !project_name[0]) {
+        return;
+    }
+    cbm_mutex_lock(&application->mutex);
+    cbm_daemon_application_watch_t *watch =
+        application_find_watch_locked(application, project_name);
+    if (watch) {
+        application_remove_watch_locked(application, watch);
+    } else if (application->watcher) {
+        cbm_watcher_unwatch(application->watcher, project_name);
+    }
+    cbm_mutex_unlock(&application->mutex);
 }
 
 size_t cbm_daemon_application_active_jobs(cbm_daemon_application_t *application) {
