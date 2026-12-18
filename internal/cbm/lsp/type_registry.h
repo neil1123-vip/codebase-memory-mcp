@@ -60,6 +60,13 @@ typedef struct {
     const char *origin_module;
 } CBMRegisteredFunc;
 
+typedef enum {
+    CBM_GO_IDENTITY_UNKNOWN,
+    CBM_GO_IDENTITY_ALIAS,
+    CBM_GO_IDENTITY_CONCRETE,
+    CBM_GO_IDENTITY_INTERFACE,
+} CBMGoTypeIdentity;
+
 // Registered type with fields and method names.
 typedef struct {
     const char *qualified_name;    // e.g., "proj.pkg.TypeName"
@@ -70,6 +77,7 @@ typedef struct {
     const char **method_qns;       // NULL-terminated (qualified names, parallel)
     const char **embedded_types;   // NULL-terminated (embedded/anonymous field type QNs)
     const char *alias_of;          // QN of aliased type (type Foo = Bar), NULL if not alias
+    const CBMType *underlying_type; // Go shape only; defined types keep their own method sets
     const char **type_param_names; // NULL-terminated, e.g., ["T", "K", NULL] for template classes
     bool is_interface;
     bool is_object; // Kotlin `object`/`companion object` singleton (member calls are static)
@@ -103,6 +111,7 @@ typedef struct {
     // The definition's file module in a registry that serves many files
     // (CBMRegistryVisibility); NULL = visible to every file.
     const char *origin_module;
+    CBMGoTypeIdentity go_identity; // Declaration evidence; zero is not proof of a defined type.
 } CBMRegisteredType;
 
 /* What one file may see of a registry that serves many (Kotlin's shared cross
@@ -336,6 +345,9 @@ typedef struct CBMTypeRegistry {
      * A shared registry's builder fills and seals them before the seal of
      * the registry; a per-file registry's owner attaches its own. */
     struct CBMMemberOrders *member_orders;
+    /* Source declarations sorted by QN for exact Go package-variable dispatch. */
+    const struct CBMLSPDef **go_source_defs;
+    int go_source_def_count;
 } CBMTypeRegistry;
 
 // Initialize a registry.

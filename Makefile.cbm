@@ -477,12 +477,14 @@ ZSTD_SRCS = $(CBM_DIR)/zstd_store.c
 
 # Preprocessor (C++)
 PREPROCESSOR_SRC = $(CBM_DIR)/preprocessor.cpp
+PREPROCESSOR_DEPS = $(PREPROCESSOR_SRC) $(CBM_DIR)/preprocessor.h \
+                    $(CBM_DIR)/vendored/simplecpp/simplecpp.cpp $(CBM_DIR)/vendored/simplecpp/simplecpp.h
 
 # SQLite writer
 SQLITE_WRITER_SRC = $(CBM_DIR)/sqlite_writer.c
 
 # Store module (new)
-STORE_SRCS = src/store/store.c src/store/graph_mem.c src/store/architecture_projection.c src/store/store_impact.c src/store/store_graph_digest.c src/store/store_content_digest.c
+STORE_SRCS = src/store/store.c src/store/call_sites.c src/store/graph_mem.c src/store/architecture_projection.c src/store/store_impact.c src/store/store_graph_digest.c src/store/store_content_digest.c src/store/runtime_observations.c
 
 # Cypher module (new)
 CYPHER_SRCS = src/cypher/cypher.c
@@ -530,6 +532,8 @@ GRAPH_BUFFER_SRCS = src/graph_buffer/graph_buffer.c
 PIPELINE_SRCS = \
     src/pipeline/fqn.c \
     src/pipeline/lsp_surface.c \
+    src/pipeline/compiler_facts.c \
+    src/pipeline/compiler_runner.c \
     src/pipeline/pipeline_delta.c \
     src/pipeline/path_alias.c \
     src/pipeline/laravel_routing.c \
@@ -778,7 +782,7 @@ EXISTING_C_SRCS = $(EXTRACTION_SRCS) $(LSP_SRCS) $(TS_RUNTIME_SRC) \
 # own explicit dep lists (TS_RUNTIME_DEPS, GRAMMAR_UNITY_DEPS), and globbing
 # tens of thousands of grammar headers would cost more than it protects.
 PROJECT_HDRS = $(wildcard src/*.h src/*/*.h $(CBM_DIR)/*.h $(CBM_DIR)/lsp/*.h tests/*.h \
-               tests/repro/*.h)
+               tests/repro/*.h) src/pipeline/compiler_facts_dictionary_function.inc
 
 # ── Test sources ─────────────────────────────────────────────────
 
@@ -1033,6 +1037,7 @@ TEST_REPRO_SRCS = \
     tests/repro/repro_lsp_java_cs.c \
     tests/repro/repro_lsp_kt_php_rust.c
 
+
 ALL_TEST_SRCS =$(TEST_FOUNDATION_SRCS) $(TEST_EXTRACTION_SRCS) $(TEST_STORE_SRCS) $(TEST_CYPHER_SRCS) $(TEST_MCP_SRCS) $(TEST_DAEMON_SRCS) $(TEST_DISCOVER_SRCS) $(TEST_GRAPH_BUFFER_SRCS) $(TEST_PIPELINE_SRCS) $(TEST_WATCHER_SRCS) $(TEST_LZ4_SRCS) $(TEST_ZSTD_SRCS) $(TEST_ARTIFACT_SRCS) $(TEST_SQLITE_WRITER_SRCS) $(TEST_GO_LSP_SRCS) $(TEST_C_LSP_SRCS) $(TEST_PHP_LSP_SRCS) $(TEST_CS_LSP_SRCS) $(TEST_CS_LSP_BENCH_SRCS) $(TEST_PERL_LSP_SRCS) $(TEST_RUBY_LSP_SRCS) $(TEST_SCOPE_SRCS) $(TEST_TYPE_REP_SRCS) $(TEST_PY_LSP_SRCS) $(TEST_PY_LSP_BENCH_SRCS) $(TEST_PY_LSP_STRESS_SRCS) $(TEST_PY_LSP_SCALE_SRCS) $(TEST_TS_LSP_SRCS) $(TEST_JAVA_LSP_SRCS) $(TEST_KOTLIN_LSP_SRCS) $(TEST_RUST_LSP_SRCS) $(TEST_TRACES_SRCS) $(TEST_CLI_SRCS) $(TEST_MEM_SRCS) $(TEST_UI_SRCS) $(TEST_HTTPD_SRCS) $(TEST_SECURITY_SRCS) $(TEST_YAML_SRCS) $(TEST_SEMANTIC_SRCS) $(TEST_AST_PROFILE_SRCS) $(TEST_SLAB_ALLOC_SRCS) $(TEST_SIMHASH_SRCS) $(TEST_STACK_OVERFLOW_SRCS) $(TEST_INTEGRATION_SRCS)
 
 
@@ -1156,9 +1161,9 @@ $(BUILD_DIR)/ts_runtime.o: $(TS_RUNTIME_DEPS) $(BUILD_DIR)/.test-build-config | 
 	$(CC) $(GRAMMAR_CFLAGS_TEST) -c -o $@ $<
 
 $(BUILD_DIR)/lsp_all.o: $(CBM_DIR)/lsp_all.c $(BUILD_DIR)/.test-build-config | $(BUILD_DIR)
-	$(CC) $(LSP_CFLAGS_TEST) $(TEST_COVERAGE_FLAGS) -MMD -MP -MF $(@:.o=.d) -c -o $@ $<
+	$(CC) $(LSP_CFLAGS_TEST) $(TEST_COVERAGE_FLAGS) -Isrc -MMD -MP -MF $(@:.o=.d) -c -o $@ $<
 
-$(BUILD_DIR)/preprocessor.o: $(CBM_DIR)/preprocessor.cpp $(BUILD_DIR)/.test-build-config | $(BUILD_DIR)
+$(BUILD_DIR)/preprocessor.o: $(PREPROCESSOR_DEPS) $(BUILD_DIR)/.test-build-config | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS_TEST) -w -I$(CBM_DIR)/vendored -c -o $@ $<
 
 $(BUILD_DIR)/tsan_%.o: $(CBM_DIR)/%.c $(GRAMMAR_UNITY_DEPS) $(BUILD_DIR)/.tsan-build-config | $(BUILD_DIR)
@@ -1168,9 +1173,9 @@ $(BUILD_DIR)/tsan_ts_runtime.o: $(TS_RUNTIME_DEPS) $(BUILD_DIR)/.tsan-build-conf
 	$(CC) $(GRAMMAR_CFLAGS_TSAN) -c -o $@ $<
 
 $(BUILD_DIR)/tsan_lsp_all.o: $(CBM_DIR)/lsp_all.c $(BUILD_DIR)/.tsan-build-config | $(BUILD_DIR)
-	$(CC) $(LSP_CFLAGS_TSAN) -MMD -MP -MF $(@:.o=.d) -c -o $@ $<
+	$(CC) $(LSP_CFLAGS_TSAN) -Isrc -MMD -MP -MF $(@:.o=.d) -c -o $@ $<
 
-$(BUILD_DIR)/tsan_preprocessor.o: $(CBM_DIR)/preprocessor.cpp $(BUILD_DIR)/.tsan-build-config | $(BUILD_DIR)
+$(BUILD_DIR)/tsan_preprocessor.o: $(PREPROCESSOR_DEPS) $(BUILD_DIR)/.tsan-build-config | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS_TSAN) -w -I$(CBM_DIR)/vendored -c -o $@ $<
 
 # ── Full test binary ─────────────────────────────────────────────
@@ -1468,9 +1473,9 @@ $(BUILD_DIR)/prod_ts_runtime.o: $(TS_RUNTIME_DEPS) $(BUILD_DIR)/.build-config | 
 	$(CC) $(GRAMMAR_CFLAGS) -c -o $@ $<
 
 $(BUILD_DIR)/prod_lsp_all.o: $(CBM_DIR)/lsp_all.c $(BUILD_DIR)/.build-config | $(BUILD_DIR)
-	$(CC) $(GRAMMAR_CFLAGS) $(TEST_COVERAGE_FLAGS) -MMD -MP -MF $(@:.o=.d) -c -o $@ $<
+	$(CC) $(GRAMMAR_CFLAGS) -Isrc $(TEST_COVERAGE_FLAGS) -MMD -MP -MF $(@:.o=.d) -c -o $@ $<
 
-$(BUILD_DIR)/prod_preprocessor.o: $(CBM_DIR)/preprocessor.cpp $(BUILD_DIR)/.build-config | $(BUILD_DIR)
+$(BUILD_DIR)/prod_preprocessor.o: $(PREPROCESSOR_DEPS) $(BUILD_DIR)/.build-config | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS_PROD) -w -I$(CBM_DIR)/vendored -c -o $@ $<
 
 # Vendored LZ4 (compiled separately, not unity-built via lz4_store.c)

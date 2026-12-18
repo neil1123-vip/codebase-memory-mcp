@@ -136,10 +136,9 @@ static int parse_section(CBMArena* a, const char* s, int len, int from,
 /* For the `[dependencies]` / `[dev-dependencies]` / `[workspace.dependencies]`
  * sections, parse `key = value` lines until the next section. The value
  * may be a string (the version) or an inline table. We capture both
- * shapes — only the key (crate name) and optional `path = "..."` field
- * matter for us. */
+ * shapes, including local paths and package renames. */
 static int parse_dep_entry(CBMArena* a, const char* s, int len, int from,
-    CBMCargoManifest* out) {
+    CBMCargoDep* out) {
     from = skip_ws_and_comment(s, len, from);
     if (from >= len || s[from] == '[') return from;
     const char* key = NULL;
@@ -151,7 +150,7 @@ static int parse_dep_entry(CBMArena* a, const char* s, int len, int from,
     }
     const char* path_val = NULL;
     if (from < len && s[from] == '{') {
-        /* Inline table — scan for `path = "..."`. */
+        /* Inline table. */
         int depth = 1;
         from++;
         while (from < len && depth > 0) {
@@ -170,6 +169,11 @@ static int parse_dep_entry(CBMArena* a, const char* s, int len, int from,
             }
             if (sub_key && strcmp(sub_key, "path") == 0) {
                 from = parse_string(a, s, len, from, &path_val);
+            } else if (sub_key && strcmp(sub_key, "package") == 0) {
+                from = parse_string(a, s, len, from, &out->package);
+            } else if (from < len && !strchr("\"'[{", s[from])) {
+                /* A boolean such as optional = true can precede package. */
+                while (from < len && !strchr(",}\n", s[from])) from++;
             } else {
                 from = skip_value(s, len, from);
             }
@@ -177,11 +181,8 @@ static int parse_dep_entry(CBMArena* a, const char* s, int len, int from,
     } else {
         from = skip_value(s, len, from);
     }
-    if (key && out->dep_count < CBM_CARGO_MAX_DEPS) {
-        out->deps[out->dep_count].name = key;
-        out->deps[out->dep_count].path = path_val;
-        out->dep_count++;
-    }
+    out->name = key;
+    out->path = path_val;
     return from;
 }
 
@@ -258,6 +259,8 @@ void cbm_cargo_parse(CBMArena* arena, const char* src, int src_len,
     int from = 0;
     /* Default: pre-header content treated as [package]. */
     const char* section = "package";
+    CBMCargoDep* patches = NULL;
+    int patch_count = 0;
 
     while (from < src_len) {
         from = skip_ws_and_comment(src, src_len, from);
@@ -280,12 +283,31 @@ void cbm_cargo_parse(CBMArena* arena, const char* src, int src_len,
                    strcmp(section, "dev-dependencies") == 0 ||
                    strcmp(section, "build-dependencies") == 0 ||
                    strcmp(section, "workspace.dependencies") == 0) {
-            from = parse_dep_entry(arena, src, src_len, from, out);
+            CBMCargoDep dep = {0};
+            from = parse_dep_entry(arena, src, src_len, from, &dep);
+            if (dep.name && out->dep_count < CBM_CARGO_MAX_DEPS)
+                out->deps[out->dep_count++] = dep;
+        } else if (strncmp(section, "patch.", 6) == 0) {
+            CBMCargoDep patch = {0};
+            from = parse_dep_entry(arena, src, src_len, from, &patch);
+            if (patch.name && patch.path && patch_count < CBM_CARGO_MAX_DEPS) {
+                if (!patches)
+                    patches = cbm_arena_alloc(arena, CBM_CARGO_MAX_DEPS * sizeof(*patches));
+                if (patches) patches[patch_count++] = patch;
+            }
         } else {
             /* Section we don't care about — skip the line. */
             while (from < src_len && src[from] != '\n' && src[from] != '[') {
                 from++;
             }
+        }
+    }
+    /* A patch may precede the dependency, or only affect a transitive crate.
+     * Do not add new direct dependencies while applying path overrides. */
+    for (int p = 0; p < patch_count; p++) {
+        for (int i = 0; i < out->dep_count; i++) {
+            if (!out->deps[i].path && strcmp(out->deps[i].name, patches[p].name) == 0)
+                out->deps[i].path = patches[p].path;
         }
     }
 }

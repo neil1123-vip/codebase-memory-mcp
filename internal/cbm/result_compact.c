@@ -300,6 +300,8 @@ static void cr_walk_def(cr_ctx_t *c, CBMDefinition *d) {
         cr_str(c, &facts->mixin_kinds);
         cr_str(c, &facts->member_rules);
     }
+    cr_str(c, &d->go_underlying_type);
+    cr_str(c, &d->go_generic_declaration);
 }
 
 static void cr_walk_call(cr_ctx_t *c, CBMCall *call) {
@@ -407,7 +409,9 @@ static void cr_walk(cr_ctx_t *c, CBMFileResult *r) {
     cr_array(c, (void **)&r->usages.items, r->usages.count, sizeof(CBMUsage));
     for (int i = 0; i < r->usages.count && r->usages.items; i++) {
         cr_str(c, &r->usages.items[i].ref_name);
-        cr_str(c, &r->usages.items[i].enclosing_func_qn);
+        CBMUsage *usage = &r->usages.items[i];
+        cr_str(c, usage->kind == CBM_USAGE_SQL_INDEX_DECLARATION ? &usage->sql_index_properties
+                                                            : &usage->enclosing_func_qn);
     }
     cr_array(c, (void **)&r->throws.items, r->throws.count, sizeof(CBMThrow));
     for (int i = 0; i < r->throws.count && r->throws.items; i++) {
@@ -490,6 +494,8 @@ static void cr_walk(cr_ctx_t *c, CBMFileResult *r) {
     cr_list(c, &r->global_vars);
     cr_list(c, &r->macros);
     cr_list(c, &r->included_files);
+    cr_blob(c, (const void **)&r->test_owner_joins,
+            r->test_owner_join_count * sizeof(*r->test_owner_joins));
     cr_str(c, &r->error_msg);
     cr_str(c, &r->error_ranges);
     cr_str(c, &r->module_doc);

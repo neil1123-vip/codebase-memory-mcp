@@ -2101,18 +2101,20 @@ static int build_edge_indexes(FILE *fp, uint32_t *next_page, CBMDumpEdge *edges,
 static void parallel_sort_indexes(SortJob *nsorts, int n_node, SortJob *esorts, int n_edge) {
     cbm_thread_t st[TOTAL_SORT_THREADS];
     int nt = 0;
-    for (int i = 0; i < n_node; i++) {
-        if (nsorts[i].count > 0) {
-            cbm_thread_create(&st[nt++], 0, sort_worker, &nsorts[i]);
+    for (int i = 0; i < n_node + n_edge; i++) {
+        SortJob *job = i < n_node ? &nsorts[i] : &esorts[i - n_node];
+        if (job->count <= 0) {
+            continue;
         }
-    }
-    for (int i = 0; i < n_edge; i++) {
-        if (esorts[i].count > 0) {
-            cbm_thread_create(&st[nt++], 0, sort_worker, &esorts[i]);
+        if (cbm_thread_create(&st[nt], 0, sort_worker, job) == 0) {
+            nt++;
+        } else {
+            /* Keep this permutation and never join an uninitialized slot. */
+            (void)sort_worker(job);
         }
     }
     for (int i = 0; i < nt; i++) {
-        cbm_thread_join(&st[i]);
+        cbm_thread_join_required(&st[i]);
     }
 }
 

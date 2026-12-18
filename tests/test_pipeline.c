@@ -43022,7 +43022,7 @@ TEST(pipeline_lsp_index_find_agrees_with_the_matcher) {
                 rows[i].source_origin = rows[i - 1].source_origin;
             }
         }
-        CBMResolvedCallArray arr = {rows, nrows, nrows};
+        CBMResolvedCallArray arr = {.items = rows, .count = nrows, .cap = nrows};
         CBMCall call;
         memset(&call, 0, sizeof(call));
         call.callee_name = names[lsp_prop_next(&seed) % 7];
@@ -43142,7 +43142,7 @@ TEST(pipeline_lsp_index_built_without_tail_asks_the_matcher) {
     row.strategy = "lsp_direct";
     row.confidence = 0.9f;
     row.kind = CBM_RESOLVED_INVOCATION; /* no span: a row the tail table would hold */
-    CBMResolvedCallArray arr = {&row, 1, 1};
+    CBMResolvedCallArray arr = {.items = &row, .count = 1, .cap = 1};
     CBMCall call;
     memset(&call, 0, sizeof(call));
     call.enclosing_func_qn = "b.K.f"; /* the same Class.method tail, another package */
@@ -43186,7 +43186,7 @@ TEST(pipeline_lsp_index_own_caller_disagreement_ends_the_lookup) {
     rows[2].callee_qn = "r.C.m1";
     rows[2].site_start_byte = 10;
     rows[2].site_end_byte = 20;
-    CBMResolvedCallArray arr = {rows, 3, 3};
+    CBMResolvedCallArray arr = {.items = rows, .count = 3, .cap = 3};
     CBMCall call;
     memset(&call, 0, sizeof(call));
     call.enclosing_func_qn = "b.K.f";
@@ -43203,7 +43203,7 @@ TEST(pipeline_lsp_index_own_caller_disagreement_ends_the_lookup) {
     cbm_pipeline_lsp_index_free(&idx);
 
     /* Without the two disagreeing rows the same call takes the tail row. */
-    CBMResolvedCallArray tail_only = {&rows[2], 1, 1};
+    CBMResolvedCallArray tail_only = {.items = &rows[2], .count = 1, .cap = 1};
     cbm_pipeline_lsp_index_build(&idx, &tail_only, NULL, NULL, true);
     ASSERT_TRUE(cbm_pipeline_lsp_index_find(&idx, &tail_only, &call, true, NULL, NULL) ==
                 &rows[2]);
@@ -43230,7 +43230,7 @@ TEST(pipeline_lsp_index_empty_leaf_row_keeps_the_index_complete) {
     rows[1].callee_qn = "p.A.m1";
     rows[1].site_start_byte = 30;
     rows[1].site_end_byte = 40;
-    CBMResolvedCallArray arr = {rows, 2, 2};
+    CBMResolvedCallArray arr = {.items = rows, .count = 2, .cap = 2};
     ASSERT_TRUE(cbm_lsp_bare_segment(rows[0].callee_qn)[0] == '\0'); /* the premise */
 
     cbm_pipeline_lsp_index_t idx;
@@ -43397,7 +43397,7 @@ TEST(pipeline_lsp_index_php_receiver_check_agrees_with_the_scan) {
             rows[i].source_origin = lsp_prop_next(&seed) % 6 == 0 ? CBM_SOURCE_ORIGIN_PREPROCESSED
                                                                   : CBM_SOURCE_ORIGIN_RAW;
         }
-        CBMResolvedCallArray arr = {rows, nrows, nrows};
+        CBMResolvedCallArray arr = {.items = rows, .count = nrows, .cap = nrows};
         CBMCall call;
         memset(&call, 0, sizeof(call));
         call.callee_name = names[lsp_prop_next(&seed) % 7];

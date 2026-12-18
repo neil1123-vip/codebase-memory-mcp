@@ -5,6 +5,7 @@
 #include "preprocessor.h"
 #include "vendored/simplecpp/simplecpp.h"
 
+#include <algorithm>
 #include <deque>
 #include <map>
 #include <sstream>
@@ -74,15 +75,22 @@ simplecpp::Token *next_on_line(simplecpp::Token *tok) {
 class IncludeTree {
   public:
     IncludeTree(const CBMIncludeReader *reader, std::vector<std::string> &files,
-                simplecpp::FileDataCache &cache)
-        : reader_(reader), files_(files), cache_(cache) {}
+                simplecpp::FileDataCache &cache, const std::string &src)
+        : reader_(reader), files_(files), cache_(cache),
+          track_enum_names_(src.find("enum") != std::string::npos),
+          track_definitions_(track_enum_names_ || src.find("RUN_TEST") != std::string::npos) {}
 
     // Resolve everything the main file reaches. Every file name its own
     // tokens registered (itself, and names from its #line directives) is the
     // main file's; every later one belongs to a header.
-    void add_main_file(simplecpp::TokenList &tokens) {
+    void add_main_file(simplecpp::TokenList &tokens, bool track_strings) {
         first_header_file_ = static_cast<unsigned int>(files_.size());
-        prepare(tokens);
+        physical_lines_ = !tokens.hasLocationDirectives;
+        prepare(tokens, track_strings, true);
+        drain_pending();
+    }
+
+    void drain_pending() {
         while (!pending_.empty()) {
             Pending next = std::move(pending_.front());
             pending_.pop_front();
@@ -96,6 +104,8 @@ class IncludeTree {
         return first_header_file_;
     }
 
+    bool physical_lines() const { return physical_lines_; }
+
     // The repository files the lookup read, sorted (the map's order).
     void read_files(std::vector<std::string> *out) const {
         for (std::map<std::string, bool>::const_iterator it = loaded_.begin(); it != loaded_.end();
@@ -106,7 +116,195 @@ class IncludeTree {
         }
     }
 
+    // Recognize a public header re-exported by an indexed wrapper. This
+    // lookup is evidence for the RAW iterator walk only. Never inject these
+    // files into simplecpp's expansion or change its include search order.
+    uint32_t iterator_include(simplecpp::TokenList &main, const simplecpp::DUI &dui) {
+        const std::string dir = dirPath(files_[0]);
+        std::map<std::string, unsigned> definitions;
+        for (const auto &def : dui.defines)
+            ++definitions[def.substr(0, def.find('='))];
+        std::vector<std::pair<std::string, uint32_t>> wrappers;
+        int depth = 0;
+        unsigned quoted_includes = 0;
+        for (auto *tok = main.front(); tok; tok = tok->next) {
+            if (tok->op != '#' || sameline(tok->previous, tok))
+                continue;
+            auto *directive = next_on_line(tok);
+            if (!directive)
+                continue;
+            const auto &word = directive->str();
+            if (word == "if" || word == "ifdef" || word == "ifndef") {
+                ++depth;
+                continue;
+            }
+            if (word == "endif") {
+                if (--depth < 0)
+                    return 0;
+                continue;
+            }
+            if (word == kUnresolvedIncludeDirective)
+                return UINT32_MAX;
+            auto *arg = next_on_line(directive);
+            if (!arg)
+                continue;
+            if (word == "define") {
+                ++definitions[arg->str()];
+                continue;
+            }
+            if (word != INCLUDE || !arg->startsWithOneOf("\"") ||
+                arg->str().size() < 3 || next_on_line(arg))
+                continue;
+            if (quoted_includes++ >= 64)
+                return 0;
+            std::string header = arg->str().substr(1, arg->str().size() - 2);
+            std::string key = simplecpp::simplifyPath(dir + header);
+            if (!names_tree_file(header, key) || names_main_file(key))
+                continue;
+            if (!load(key, true)) {
+                // Prefer the local file. For a qualified path only, allow
+                // a unique indexed target under a conventional include root.
+                if (header.find('/') == std::string::npos || header[0] == '.' ||
+                    header.find("..") != std::string::npos)
+                    continue;
+                key.clear();
+                for (const char *prefix : {"", "src/", "include/"}) {
+                    const auto candidate = simplecpp::simplifyPath(prefix + header);
+                    if (names_tree_file(header, candidate) && load(candidate, true)) {
+                        if (!key.empty())
+                            return 0;
+                        key = candidate;
+                    }
+                }
+                if (key.empty())
+                    continue;
+            }
+            if (!depth)
+                wrappers.emplace_back(key, arg->sourceOffset);
+        }
+        if (depth)
+            return 0;
+        // Resolve the wrapper's own quoted includes through the same
+        // indexed reader. read_files() will bind the entire dependency set.
+        drain_pending();
+        std::vector<IteratorImport> imports;
+        for (size_t i = 0; i < cache_.size(); ++i) {
+            // load() can grow cache_ while examining a qualified include.
+            // Its FileData objects remain stable, its iterators do not.
+            auto *entry = (cache_.begin() + i)->get();
+            if (!entry->tokens.empty() && !iterator_wrapper(*entry, definitions, imports))
+                return UINT32_MAX;
+            drain_pending();
+        }
+        std::set<std::string> proven;
+        for (int pass = 0; pass < 8; ++pass) {
+            size_t before = proven.size();
+            for (const auto &edge : imports)
+                if ((edge.guard.empty() || definitions[edge.guard] == 1) &&
+                    (edge.target.empty() || proven.count(edge.target)))
+                    proven.insert(edge.path);
+            if (proven.size() == before)
+                break;
+        }
+        for (const auto &w : wrappers)
+            if (proven.count(w.first))
+                return w.second;
+        return 0;
+    }
+
   private:
+    struct IteratorImport {
+        std::string path, target, guard;
+    };
+
+    // Only a conventional outer include guard may surround the include.
+    // A replacement or undef anywhere in a wrapper invalidates the proof.
+    bool iterator_wrapper(simplecpp::FileData &file, std::map<std::string, unsigned> &definitions,
+                          std::vector<IteratorImport> &imports) {
+        const auto &path = file.filename;
+        auto *first = file.tokens.front();
+        while (first && first->op == '#' && next_on_line(first) &&
+               next_on_line(first)->str() == INCLUDE) {
+            auto *arg = next_on_line(next_on_line(first));
+            if (!arg || next_on_line(arg))
+                break;
+            first = arg->next;
+        }
+        std::string outer;
+        bool guarded = false;
+        int depth = 0;
+        for (auto *p = file.tokens.front(); p; p = p->next) {
+            if (p->str() == "%:")
+                return false;
+            if (p->op != '#' || sameline(p->previousSkipComments(), p))
+                continue;
+            auto *directive = next_on_line(p);
+            if (!directive)
+                continue;
+            const auto &word = directive->str();
+            auto *arg = next_on_line(directive);
+            if (word == kUnresolvedIncludeDirective)
+                return false;
+            if (word == "if" || word == "ifdef" || word == "ifndef") {
+                if (p == first && word == "ifndef" && arg && !next_on_line(arg))
+                    outer = arg->str();
+                ++depth;
+            } else if (word == "endif") {
+                if (--depth < 0)
+                    return false;
+                if (!depth) {
+                    guarded = false;
+                    outer.clear();
+                }
+            } else if (word == "else" || word == "elif") {
+                if (depth == 1) {
+                    guarded = false;
+                    outer.clear();
+                }
+            } else if (arg && (word == "define" || word == "undef")) {
+                if (arg->str() == "YYJSON_H" || arg->str().compare(0, 7, "yyjson_") == 0)
+                    return false;
+                ++definitions[arg->str()];
+                if (word == "define" && depth == 1 && arg->str() == outer)
+                    guarded = true;
+            } else if (word == INCLUDE && arg && !next_on_line(arg)) {
+                // Conditional includes cannot prove visibility but may overwrite the macro.
+                const bool proves_visibility = !depth || (depth == 1 && guarded);
+                const auto &name = arg->str();
+                if (name == "<yyjson/yyjson.h>" || name == "<yyjson.h>") {
+                    if (proves_visibility)
+                        imports.push_back({path, "", outer});
+                } else if (name.size() > 2 && name.front() == '"') {
+                    auto header = name.substr(1, name.size() - 2);
+                    auto dir = dirPath(path);
+                    auto key = simplecpp::simplifyPath(dir + header);
+                    if (!names_tree_file(header, key))
+                        continue;
+                    if (key == "vendored/yyjson/yyjson.h") {
+                        if (proves_visibility)
+                            imports.push_back({path, "", outer});
+                        continue;
+                    }
+                    // A module may repeat its directory in its own imports.
+                    // Do not search unrelated directories transitively.
+                    if (!load(key, true)) {
+                        auto prefix = dirPath(header);
+                        if (prefix.empty() || prefix.size() > dir.size() ||
+                            dir.compare(dir.size() - prefix.size(), prefix.size(), prefix) ||
+                            cache_.size() >= 256)
+                            continue;
+                        key = dir.substr(0, dir.size() - prefix.size()) + header;
+                        if (!names_tree_file(header, key) || !load(key, true))
+                            continue;
+                    }
+                    if (proves_visibility)
+                        imports.push_back({path, key, outer});
+                }
+            }
+        }
+        return depth == 0;
+    }
+
     struct Pending {
         std::string key;
         simplecpp::TokenList tokens;
@@ -114,14 +312,46 @@ class IncludeTree {
 
     // Rewrite one file's __has_include tests and computed includes, and
     // resolve the headers its #include lines name.
-    void prepare(simplecpp::TokenList &tokens) {
+    void prepare(simplecpp::TokenList &tokens, bool track_strings = false, bool main = false) {
+        // Strip comments before macro replacement. A trailing line comment
+        // in a definition would consume the rest of the use site. Keep
+        // locations for the line map and whitespace for # stringification.
+        for (simplecpp::Token *tok = tokens.front(); tok;) {
+            simplecpp::Token *next = tok->next;
+            if (tok->comment) {
+                if (tok->previous) {
+                    tok->previous->whitespaceahead = true;
+                }
+                tokens.deleteToken(tok);
+            }
+            tok = next;
+        }
         for (simplecpp::Token *tok = tokens.front(); tok; tok = tok->next) {
+            tok->trackStrings = track_strings;
+            if (main && track_enum_names_ && tok->str() == "enum")
+                tok->spellingOffset = tok->sourceOffset;
             if (tok->str() == HAS_INCLUDE) {
                 rewrite_has_include(tokens, tok);
             } else if (tok->op == '#' && !sameline(tok->previousSkipComments(), tok)) {
                 simplecpp::Token *directive = next_on_line(tok);
                 if (directive && directive->str() == INCLUDE) {
                     resolve_include(directive);
+                } else if (track_definitions_ && directive && directive->str() == "define") {
+                    if (auto *name = next_on_line(directive)) {
+                        if (main) {
+                            auto entry = local_definitions_.emplace(name->str(), name);
+                            entry.first->second->uniqueLocalDefinition = entry.second;
+                            if (track_enum_names_)
+                                for (auto *value = name->next; sameline(name, value);
+                                     value = value->next)
+                                    if (value->name)
+                                        value->spellingOffset = value->sourceOffset;
+                        } else {
+                            auto prior = local_definitions_.find(name->str());
+                            if (prior != local_definitions_.end())
+                                prior->second->uniqueLocalDefinition = false;
+                        }
+                    }
                 }
             }
         }
@@ -136,6 +366,7 @@ class IncludeTree {
             return; // no header name: simplecpp reports it and opens nothing
         }
         if (operand->name) {
+            physical_lines_ = false;
             directive->setstr(kUnresolvedIncludeDirective);
             return;
         }
@@ -227,7 +458,10 @@ class IncludeTree {
             return false;
         }
         std::istringstream istr(text);
-        pending_.push_back(Pending{key, simplecpp::TokenList(istr, files_, key)});
+        simplecpp::OutputList diagnostics;
+        simplecpp::TokenList tokens(istr, files_, key, &diagnostics);
+        physical_lines_ = physical_lines_ && !tokens.hasLocationDirectives && diagnostics.empty();
+        pending_.push_back(Pending{key, std::move(tokens)});
         return true;
     }
 
@@ -262,13 +496,17 @@ class IncludeTree {
     std::map<std::string, bool> loaded_;
     std::deque<Pending> pending_;
     unsigned int first_header_file_ = 0;
+    bool track_enum_names_;
+    bool track_definitions_ = false;
+    bool physical_lines_ = true;
+    std::map<std::string, simplecpp::Token *> local_definitions_;
 };
 
 } // namespace
 
 extern "C" {
 
-static bool has_preprocessor_work(const char *source, int source_len) {
+static bool has_preprocessor_work(const char *source, int source_len, bool &quoted_include) {
     if (!source || source_len <= 0) {
         return false;
     }
@@ -279,6 +517,14 @@ static bool has_preprocessor_work(const char *source, int source_len) {
             while (j < source_len && (source[j] == ' ' || source[j] == '\t'))
                 j++;
             int remaining = source_len - j;
+            if (remaining >= 8 && strncmp(source + j, "include", 7) == 0) {
+                j += 7;
+                while (j < source_len && (source[j] == ' ' || source[j] == '\t'))
+                    j++;
+                if (j < source_len && source[j] == '"')
+                    quoted_include = true;
+                continue;
+            }
             if (remaining >= 6 && strncmp(source + j, "define", 6) == 0) {
                 return true;
             }
@@ -650,6 +896,12 @@ static bool tokens_source_adjacent(const simplecpp::Token *prev, const simplecpp
     return prev->location.col + s.size() == tok->location.col;
 }
 
+struct ExpansionProof {
+    std::vector<CBMEnumNameSpelling> names;
+    std::vector<uint32_t> test_heads;
+    bool trusted = false;
+};
+
 // The expanded buffer in the source's own spelling. Mirrors
 // simplecpp::TokenList::stringify() line for line — the same newlines and
 // #line directives, so build_line_map and every line-based remap are unchanged —
@@ -669,11 +921,14 @@ static bool tokens_source_adjacent(const simplecpp::Token *prev, const simplecpp
 // carry the location of their use. With no header body in the buffer, the main
 // file's lines keep their own numbers, as they do when nothing is included.
 static std::string stringify_source_spacing(const simplecpp::TokenList &tokens,
-                                            unsigned int first_header_file) {
+                                            unsigned int first_header_file,
+                                            const std::string &src, ExpansionProof &proof) {
     std::ostringstream ret;
     simplecpp::Location loc;
     loc.line = 1;
     const simplecpp::Token *prev = nullptr;
+    constexpr size_t max_names = 4096;
+    uint32_t enum_offset = UINT32_MAX;
     for (const simplecpp::Token *tok = tokens.cfront(); tok; tok = tok->next) {
         if (tok->location.fileIndex >= first_header_file) {
             continue;
@@ -690,9 +945,43 @@ static std::string stringify_source_spacing(const simplecpp::TokenList &tokens,
         if (prev && prev->location.sameline(tok->location) && !tokens_source_adjacent(prev, tok)) {
             ret << ' ';
         }
+        const auto &spelling = tok->str();
+        if (spelling == "enum")
+            enum_offset = tok->spellingOffset;
+        if (proof.trusted && spelling == "static" && tok->macro == "TEST" &&
+            proof.test_heads.size() <= max_names)
+            proof.test_heads.push_back(static_cast<uint32_t>(ret.tellp()));
+        const size_t from = tok->spellingOffset;
+        if (proof.trusted && enum_offset != UINT32_MAX && proof.names.size() <= max_names &&
+            tok->spellingInvocation != UINT32_MAX && from < src.size() &&
+            !src.compare(from, spelling.size(), spelling)) {
+            const auto offset = static_cast<size_t>(ret.tellp());
+            if (offset <= UINT32_MAX && spelling.size() <= UINT32_MAX)
+                proof.names.push_back({static_cast<uint32_t>(offset), tok->spellingOffset, 0,
+                                       tok->spellingInvocation, enum_offset,
+                                       static_cast<uint32_t>(spelling.size())});
+        }
         ret << tok->str();
         loc.adjust(tok->str());
         prev = tok;
+    }
+    if (proof.names.size() > max_names)
+        proof.names.clear();
+    if (proof.test_heads.size() > max_names)
+        proof.test_heads.clear();
+    if (!proof.names.empty()) {
+        // Bound memory by the number of spellings, independent of the file's line count.
+        std::sort(proof.names.begin(), proof.names.end(),
+                  [](const auto &a, const auto &b) { return a.source_offset < b.source_offset; });
+        size_t pos = 0;
+        uint32_t line = 1;
+        for (auto &name : proof.names) {
+            while (pos < name.source_offset)
+                line += src[pos++] == '\n';
+            name.source_line = line;
+        }
+        std::sort(proof.names.begin(), proof.names.end(),
+                  [](const auto &a, const auto &b) { return a.expanded_offset < b.expanded_offset; });
     }
     return ret.str();
 }
@@ -713,6 +1002,40 @@ static bool expansion_discarded(const simplecpp::TokenList &output,
     return false;
 }
 
+// A call next to a string is invalid in the raw C grammar. Keep only exact
+// physical gaps where both operands were strings in the retained expansion.
+static void string_joins(const std::string &src, const simplecpp::TokenList &raw,
+                         std::vector<uint32_t> &joins) {
+    for (const auto *left = raw.cfront(); left && left->next; left = left->next) {
+        const auto *right = left->next;
+        if (right->endsStringExpansion && right->next && right->next->op == '(')
+            continue; // Object macro followed by an unconsumed argument list.
+        if (!(left->endsStringExpansion && right->beginsStringExpansion) &&
+            !(left->endsStringExpansion && left->op == ')') &&
+            !(right->beginsStringExpansion && !right->endsStringExpansion &&
+              right->next && right->next->op == '('))
+            continue;
+        if ((!left->endsStringExpansion && !left->startsWithOneOf("\"")) ||
+            (!right->beginsStringExpansion && !right->startsWithOneOf("\"")) ||
+            left->sourceFile != 0 || right->sourceFile != 0)
+            continue;
+        size_t a = left->sourceOffset, b = right->sourceOffset;
+        if (b >= src.size() || a >= b || left->str().size() >= b - a ||
+            src.compare(a, left->str().size(), left->str()) ||
+            src.compare(b, right->str().size(), right->str()))
+            continue;
+        size_t op = b;
+        for (a += left->str().size(); a < b; ++a) {
+            if (src[a] == ' ' || src[a] == '\t')
+                op = a;
+            else if (src[a] != '\r' && src[a] != '\n')
+                break;
+        }
+        if (a == b && op < b)
+            joins.push_back(static_cast<uint32_t>(op));
+    }
+}
+
 // One simplecpp run over the file. Every header its #include and
 // __has_include lines reach is resolved through `reader` first (none when it
 // is NULL); `read` (may be NULL) receives the repository files the lookup
@@ -720,21 +1043,32 @@ static bool expansion_discarded(const simplecpp::TokenList &output,
 // expansion.
 static bool preprocess_file(const std::string &src, const std::string &main_name,
                             const simplecpp::DUI &dui, const CBMIncludeReader *reader,
-                            std::string *expanded, std::vector<std::string> *read) {
+                            std::string *expanded, std::vector<std::string> *read,
+                            std::vector<CBMMacroInvocation> &calls, std::vector<uint32_t> &joins,
+                            uint32_t &iterator_include, ExpansionProof &proof) {
     std::vector<std::string> files;
     files.push_back(main_name);
-    std::istringstream istr(src);
-    simplecpp::TokenList rawtokens(istr, files, files[0]);
+    simplecpp::OutputList diagnostics;
+    simplecpp::TokenList rawtokens(src.data(), src.size(), files, files[0], &diagnostics);
     simplecpp::FileDataCache cache;
-    IncludeTree tree(reader, files, cache);
+    IncludeTree tree(reader, files, cache, src);
     bool kept = false;
+    std::vector<simplecpp::MacroCall> sites;
     try {
-        tree.add_main_file(rawtokens);
+        tree.add_main_file(rawtokens, dui.trackStrings);
         simplecpp::TokenList output(files);
         simplecpp::OutputList outputs;
-        simplecpp::preprocess(output, rawtokens, files, cache, dui, &outputs);
+        simplecpp::preprocess(output, rawtokens, files, cache, dui, &outputs, nullptr, nullptr,
+                              &sites);
         kept = !expansion_discarded(output, outputs);
-        *expanded = stringify_source_spacing(output, tree.first_header_file());
+        if (kept && reader && dui.trackStrings && src.find("yyjson_") != std::string::npos &&
+            src.find("_foreach") != std::string::npos)
+            iterator_include = tree.iterator_include(rawtokens, dui);
+        proof.trusted = kept && tree.physical_lines() && diagnostics.empty() &&
+                        std::none_of(outputs.begin(), outputs.end(), [](const auto &out) {
+                            return out.type == simplecpp::Output::INCLUDE_NESTED_TOO_DEEPLY;
+                        });
+        *expanded = stringify_source_spacing(output, tree.first_header_file(), src, proof);
     } catch (...) {
         if (read) {
             tree.read_files(read);
@@ -745,6 +1079,25 @@ static bool preprocess_file(const std::string &src, const std::string &main_name
         tree.read_files(read);
     }
     simplecpp::cleanup(cache);
+    // Only the retained run can prove a call. Keep the physical header
+    // identity, never the logical filename supplied by a #line directive.
+    if (kept) {
+        if (dui.trackStrings)
+            string_joins(src, rawtokens, joins);
+        for (const auto &site : sites) {
+            int header = -1;
+            if (site.definitionFile != 0) {
+                if (!read || site.definitionFile >= files.size())
+                    continue;
+                const std::string &path = files[site.definitionFile];
+                auto it = std::lower_bound(read->begin(), read->end(), path);
+                if (it == read->end() || *it != path)
+                    continue;
+                header = static_cast<int>(it - read->begin());
+            }
+            calls.push_back({site.start, site.end, header, site.uniqueLocalDefinition});
+        }
+    }
     return kept;
 }
 
@@ -756,19 +1109,35 @@ static bool preprocess_file(const std::string &src, const std::string &main_name
 static std::string preprocess_with_fallback(const std::string &src, const std::string &main_name,
                                             const simplecpp::DUI &dui,
                                             const CBMIncludeReader *reader,
-                                            std::vector<std::string> *read) {
+                                            std::vector<std::string> *read,
+                                            std::vector<CBMMacroInvocation> &calls,
+                                            std::vector<uint32_t> &joins, uint32_t &iterator_include,
+                                            ExpansionProof &proof) {
     std::string expanded;
     if (reader) {
         try {
-            if (preprocess_file(src, main_name, dui, reader, &expanded, read)) {
+            if (preprocess_file(src, main_name, dui, reader, &expanded, read, calls, joins,
+                                iterator_include, proof)) {
                 return expanded;
             }
         } catch (...) {
             // fall through to the expansion without includes
         }
         expanded.clear();
+        calls.clear();
+        joins.clear();
+        iterator_include = 0;
+        proof = {};
     }
-    (void)preprocess_file(src, main_name, dui, nullptr, &expanded, nullptr);
+    (void)preprocess_file(src, main_name, dui, nullptr, &expanded, nullptr, calls, joins,
+                          iterator_include, proof);
+    // Keep fallback calls, but an omitted header may have replaced either macro.
+    if (reader && dui.trackStrings) {
+        joins.clear();
+        iterator_include = UINT32_MAX;
+    }
+    if (reader)
+        proof = {};
     return expanded;
 }
 
@@ -833,21 +1202,23 @@ static bool build_line_map(const std::string &expanded, const std::string &main_
     return true;
 }
 
-CBMPreprocessedSource *cbm_preprocess_with_map(const char *source, int source_len,
-                                               const char *filename, const char **extra_defines,
-                                               const char **include_paths, int cpp_mode,
-                                               const CBMIncludeReader *reader) {
-    (void)include_paths; // lookups resolve through `reader` only (preprocessor.h)
+static CBMPreprocessedSource *preprocess_mapped(const char *source, int source_len,
+                                              const char *filename, const char **extra_defines,
+                                              int cpp_mode, const CBMIncludeReader *reader,
+                                              bool recovery) {
     // Run the second pass when there are directives to evaluate OR when the file
     // carries export-macro-shaped identifiers to predefine empty (#1989) — a UE
     // plugin header with only `#pragma once` + `#include` lines still needs it.
-    if (!has_preprocessor_work(source, source_len) &&
-        !has_export_macro_candidates(source, source_len)) {
+    bool quoted_include = false;
+    const bool expand = has_preprocessor_work(source, source_len, quoted_include) ||
+                        has_export_macro_candidates(source, source_len);
+    if (!expand && !(reader && quoted_include)) {
         return NULL; // NULL = no expansion needed, use original
     }
 
     try {
         simplecpp::DUI dui;
+        dui.trackStrings = recovery;
         if (extra_defines) {
             for (int i = 0; extra_defines[i]; i++)
                 dui.defines.push_back(extra_defines[i]);
@@ -879,16 +1250,63 @@ CBMPreprocessedSource *cbm_preprocess_with_map(const char *source, int source_le
         const std::string src(source, source_len);
         const std::string main_name(filename ? filename : "<input>");
         std::vector<std::string> read;
-        std::string result = preprocess_with_fallback(src, main_name, dui, reader, &read);
+        std::vector<CBMMacroInvocation> calls;
+        std::vector<uint32_t> joins;
+        uint32_t iterator_include = 0;
+        ExpansionProof proof;
+        std::string result = preprocess_with_fallback(src, main_name, dui, reader, &read, calls,
+                                                      joins, iterator_include, proof);
 
         CBMPreprocessedSource *pp = (CBMPreprocessedSource *)calloc(1, sizeof(*pp));
         if (!pp) {
             return NULL;
         }
+        pp->iterator_include = iterator_include;
+        pp->trusted_expansion = proof.trusted;
         if (!copy_included_files(read, pp)) {
             cbm_preprocessed_source_free(pp);
             return NULL;
         }
+        if (!joins.empty()) {
+            const size_t bytes = joins.size() * sizeof(uint32_t);
+            pp->string_joins = static_cast<uint32_t *>(malloc(bytes));
+            if (!pp->string_joins) {
+                cbm_preprocessed_source_free(pp);
+                return NULL;
+            }
+            memcpy(pp->string_joins, joins.data(), bytes);
+            pp->string_join_count = joins.size();
+        }
+        if (!calls.empty()) {
+            const size_t bytes = calls.size() * sizeof(CBMMacroInvocation);
+            pp->macro_calls = static_cast<CBMMacroInvocation *>(malloc(bytes));
+            if (!pp->macro_calls) {
+                cbm_preprocessed_source_free(pp);
+                return NULL;
+            }
+            memcpy(pp->macro_calls, calls.data(), bytes);
+            pp->macro_call_count = calls.size();
+        }
+        if (!proof.names.empty()) {
+            const size_t bytes = proof.names.size() * sizeof(CBMEnumNameSpelling);
+            pp->enum_names = static_cast<CBMEnumNameSpelling *>(malloc(bytes));
+            if (pp->enum_names) {
+                memcpy(pp->enum_names, proof.names.data(), bytes);
+                pp->enum_name_count = proof.names.size();
+            }
+        }
+        if (!proof.test_heads.empty()) {
+            const size_t bytes = proof.test_heads.size() * sizeof(uint32_t);
+            pp->test_heads = static_cast<uint32_t *>(malloc(bytes));
+            if (pp->test_heads) {
+                memcpy(pp->test_heads, proof.test_heads.data(), bytes);
+                pp->test_head_count = proof.test_heads.size();
+            }
+        }
+        // A quoted header alone can supply direct macro calls. Keep their
+        // evidence and read dependencies without duplicating the RAW AST.
+        if (!expand)
+            return pp;
         int line_count = count_expanded_lines(result);
         pp->source = (char *)malloc(result.size() + 1);
         pp->original_line_by_expanded_line =
@@ -910,6 +1328,30 @@ CBMPreprocessedSource *cbm_preprocess_with_map(const char *source, int source_le
         // Graceful fallback: return NULL = use original source
         return NULL;
     }
+}
+
+const CBMEnumNameSpelling *cbm_preprocessed_enum_name(const CBMPreprocessedSource *pp,
+                                                     uint32_t expanded_offset) {
+    if (!pp || !pp->enum_name_count)
+        return nullptr;
+    auto *end = pp->enum_names + pp->enum_name_count;
+    const auto *it = std::lower_bound(pp->enum_names, end, expanded_offset,
+        [](const CBMEnumNameSpelling &n, uint32_t at) { return n.expanded_offset < at; });
+    return it != end && it->expanded_offset == expanded_offset ? it : nullptr;
+}
+
+CBMPreprocessedSource *cbm_preprocess_with_map(const char *source, int source_len,
+                                               const char *filename, const char **extra_defines,
+                                               const char **include_paths, int cpp_mode,
+                                               const CBMIncludeReader *reader) {
+    (void)include_paths;
+    return preprocess_mapped(source, source_len, filename, extra_defines, cpp_mode, reader, false);
+}
+
+CBMPreprocessedSource *cbm_preprocess_c_recovery(const char *source, int source_len,
+                                                const char *filename, const char **extra_defines,
+                                                const CBMIncludeReader *reader) {
+    return preprocess_mapped(source, source_len, filename, extra_defines, false, reader, true);
 }
 
 char *cbm_preprocess(const char *source, int source_len, const char *filename,
@@ -940,6 +1382,10 @@ void cbm_preprocessed_source_free(CBMPreprocessedSource *pp) {
         free(pp->included_files[i]);
     }
     free(pp->included_files);
+    free(pp->macro_calls);
+    free(pp->enum_names);
+    free(pp->test_heads);
+    free(pp->string_joins);
     free(pp);
 }
 

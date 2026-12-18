@@ -5,12 +5,16 @@
 #include "foundation/mem_core.h"   // class accounting for the bound allocators
 #include "foundation/mem_events.h" // waste sanitizer: the bound allocators bypass every observer
 #include "foundation/log.h"        // cbm_log_warn -- extract.lsp.skipped
+#include "foundation/sha256.h"
+#include "discover/test_conventions.h"
 #include "cbm.h"
 #include "arena.h"   // CBMArena, cbm_arena_init/alloc/strdup/destroy
 #include "doclink.h" // cbm_doclinks_extract: doc-comment references + doc-link scope
 #include "helpers.h"
 #include "lang_specs.h"
 #include "extract_unified.h"
+#include "extract_plan9.h"
+#include "extract_sqlite.h"
 #include "lsp/go_lsp.h"
 #include "lsp/c_lsp.h"
 #include "lsp/php_lsp.h"
@@ -558,6 +562,22 @@ static TSPoint cbm_source_end_point(const char *source, uint32_t len) {
     return end;
 }
 
+static TSTree *cbm_c_reparse_declarations(TSParser *parser, TSTree *raw, CBMStringInput input,
+                                          TSParseOptions opts, bool cpp);
+
+enum { CBM_C_MAX_SPLIT_BRANCHES = 4 };
+typedef struct {
+    struct CBMCGuardRef items[2 * CBM_C_MAX_SPLIT_BRANCHES + 1];
+    size_t count;
+} cbm_c_guard_refs_t;
+
+static TSTree *cbm_c_reparse_split_branches(TSParser *parser, TSTree *raw, CBMStringInput input,
+                                            TSParseOptions opts, char **projected,
+                                            cbm_c_guard_refs_t *refs);
+
+static char *cbm_grammar_compat_source(TSNode root, CBMLanguage language, const char *source,
+                                       int source_len, const char *original, bool sqlite_dialect);
+
 /* #2078: parse every file as if its last line were terminated.
  *
  * Many grammars treat the line terminator as part of the construct it ends --
@@ -575,15 +595,109 @@ static TSPoint cbm_source_end_point(const char *source, uint32_t len) {
  * row/column points -- so every consumer (def line ranges, node text, call
  * byte spans, parse-coverage ranges, the retained tree the LSP passes reuse)
  * sees only real bytes and real lines; nothing downstream needs to know. The
- * caller's buffer is never copied or written.
+ * caller's buffer is never written. Compatibility reparses copy only
+ * recognized grammar failures.
  *
  * A file that is empty or already ends in "\n" is parsed exactly as before. */
-TSTree *cbm_parse_source(TSParser *parser, const char *source, uint32_t source_len,
-                         TSParseOptions opts) {
+static TSTree *parse_source_with_guards(TSParser *parser, const char *source, uint32_t source_len,
+                                        TSParseOptions opts, cbm_c_guard_refs_t *refs) {
     CBMStringInput input = {source, source_len, source_len > 0 && source[source_len - 1] != '\n',
                             source_len > 0 && memchr(source, '\0', source_len) != NULL};
     TSInput ts_input = {&input, cbm_string_read, TSInputEncodingUTF8, NULL};
     TSTree *tree = ts_parser_parse_with_options(parser, NULL, ts_input, opts);
+    /* Extraction and uncached cross-file LSP passes must consume the same
+     * compatibility tree, under the same budget and included ranges. */
+    if (tree && source_len <= INT_MAX &&
+        (ts_node_has_error(ts_tree_root_node(tree)) ||
+         (ts_parser_language(parser) == cbm_ts_language(CBM_LANG_C) &&
+          memchr(source, '#', source_len)))) {
+        static const CBMLanguage compat_languages[] = {
+            CBM_LANG_GO, CBM_LANG_JAVASCRIPT, CBM_LANG_CSS, CBM_LANG_SCSS,
+            CBM_LANG_POWERSHELL, CBM_LANG_SQL, CBM_LANG_ASSEMBLY, CBM_LANG_C, CBM_LANG_CPP,
+        };
+        const TSLanguage *parser_language = ts_parser_language(parser);
+        for (size_t i = 0; i < sizeof(compat_languages) / sizeof(compat_languages[0]); i++) {
+            if (parser_language != cbm_ts_language(compat_languages[i])) {
+                continue;
+            }
+            if (compat_languages[i] == CBM_LANG_C || compat_languages[i] == CBM_LANG_CPP) {
+                char *projected = NULL;
+                if (compat_languages[i] == CBM_LANG_C)
+                    tree = cbm_c_reparse_split_branches(parser, tree, input, opts, &projected, refs);
+                CBMStringInput declaration_input = input;
+                if (projected)
+                    declaration_input.string = projected;
+                if (ts_node_has_error(ts_tree_root_node(tree)))
+                    tree = cbm_c_reparse_declarations(parser, tree, declaration_input, opts,
+                                                      compat_languages[i] == CBM_LANG_CPP);
+                free(projected);
+                break;
+            }
+            char *compat_source = NULL;
+            TSTree *raw_sql_tree = NULL;
+            bool sql = compat_languages[i] == CBM_LANG_SQL;
+            bool bracket_recovery = sql && memchr(source, '[', source_len) != NULL;
+            bool sqlite_dialect = sql &&
+                                  cbm_sqlite_dialect_evidence(source, (int)source_len);
+            /* shortcut: compatibility deeper than 32 recovery layers remains
+             * partial; raise this only with a bounded-cost parser strategy. */
+            for (int attempt = 0; attempt < 32 && ts_node_has_error(ts_tree_root_node(tree));
+                 attempt++) {
+                const char *view = compat_source ? compat_source : source;
+                char *next_source = cbm_grammar_compat_source(
+                    ts_tree_root_node(tree), compat_languages[i], view, (int)source_len,
+                    source, sqlite_dialect);
+                if (!next_source) {
+                    break;
+                }
+                if (memcmp(next_source, view, source_len) == 0) {
+                    free(next_source);
+                    break;
+                }
+                ts_parser_reset(parser);
+                input.string = next_source;
+                TSTree *compat_tree =
+                    ts_parser_parse_with_options(parser, NULL, ts_input, opts);
+                if (!compat_tree) {
+                    free(next_source);
+                    break;
+                }
+                free(compat_source);
+                compat_source = next_source;
+                if (bracket_recovery && !raw_sql_tree)
+                    raw_sql_tree = tree;
+                else
+                    ts_tree_delete(tree);
+                tree = compat_tree;
+            }
+            if (bracket_recovery && ts_node_has_error(ts_tree_root_node(tree))) {
+                TSNode raw = ts_tree_root_node(raw_sql_tree ? raw_sql_tree : tree);
+                const char *view = compat_source ? compat_source : source;
+                CBMSQLiteBracketProjection projection =
+                    cbm_sqlite_bracket_projection(raw, source, view, source_len);
+                if (projection.source) {
+                    ts_parser_reset(parser);
+                    input.string = projection.source;
+                    TSTree *candidate = ts_parser_parse_with_options(parser, NULL, ts_input, opts);
+                    if (candidate && cbm_sqlite_bracket_projection_valid(
+                                         ts_tree_root_node(candidate), &projection)) {
+                        ts_tree_delete(tree);
+                        tree = candidate;
+                    } else if (candidate) {
+                        ts_tree_delete(candidate);
+                    } else {
+                        ts_parser_reset(parser);
+                    }
+                    free(projection.source);
+                    free(projection.edits);
+                }
+            }
+            if (raw_sql_tree)
+                ts_tree_delete(raw_sql_tree);
+            free(compat_source);
+            break;
+        }
+    }
     if (tree && input.virtual_newline) {
         TSPoint end = cbm_source_end_point(source, source_len);
         TSInputEdit drop_virtual_newline = {
@@ -597,6 +711,11 @@ TSTree *cbm_parse_source(TSParser *parser, const char *source, uint32_t source_l
         ts_tree_edit(tree, &drop_virtual_newline);
     }
     return tree;
+}
+
+TSTree *cbm_parse_source(TSParser *parser, const char *source, uint32_t source_len,
+                         TSParseOptions opts) {
+    return parse_source_with_guards(parser, source, source_len, opts, NULL);
 }
 
 // --- Parse timeout callback ---
@@ -1612,7 +1731,8 @@ static bool cbm_is_eof_terminator_miss(TSNode n, const char *source, int source_
  * level of the indexed file, and a deep enough nest ran the worker thread out
  * of stack. The cursor keeps that path on the heap. The nodes visited and
  * their order are those of the child-index loop it replaced: the cursor
- * stops on exactly the visible children ts_node_child enumerates. */
+ * stops on the visible children ts_node_child enumerates. A hidden missing
+ * token is reported through its nearest visible owner. */
 typedef void (*cbm_error_node_fn)(TSNode node, void *arg);
 
 static void cbm_walk_error_nodes(TSNode root, const char *source, int source_len,
@@ -1620,10 +1740,7 @@ static void cbm_walk_error_nodes(TSNode root, const char *source, int source_len
     /* The thread's reusable cursor: the walk completes before anything else on
      * this thread can ask for it, and the callbacks never do. */
     TSTreeCursor *cursor = cbm_thread_cursor(root);
-    if (!ts_tree_cursor_goto_first_child(cursor)) {
-        return;
-    }
-    int depth = 0; /* 0 while on a direct child of root */
+    int depth = 0;
     for (;;) {
         TSNode c = ts_tree_cursor_current_node(cursor);
         bool descend = false;
@@ -1634,7 +1751,20 @@ static void cbm_walk_error_nodes(TSNode root, const char *source, int source_len
                 fn(c, arg);
             }
         } else if (ts_node_has_error(c)) {
-            descend = true;
+            uint32_t children = ts_node_child_count(c);
+            for (uint32_t i = 0; i < children; i++) {
+                if (ts_node_has_error(ts_node_child(c, i))) {
+                    descend = true;
+                    break;
+                }
+            }
+            /* SQL can hide MISSING _identifier under a visible zero-width
+             * identifier. Preserve the existing exact-EOF terminator exemption. */
+            uint32_t start = ts_node_start_byte(c), end = ts_node_end_byte(c);
+            bool eof_miss = start == end && source_len >= 0 && end == (uint32_t)source_len;
+            if (!descend && !eof_miss) {
+                fn(c, arg);
+            }
         }
         if (descend && ts_tree_cursor_goto_first_child(cursor)) {
             depth++;
@@ -1661,6 +1791,747 @@ static void cbm_collect_error_region(TSNode c, void *arg) {
 static void cbm_collect_error_regions(TSNode n, cbm_error_regions_t *acc, const char *source,
                                       int source_len) {
     cbm_walk_error_nodes(n, source, source_len, cbm_collect_error_region, acc);
+}
+
+typedef struct {
+    cbm_error_regions_t *regions;
+    const CBMCIteratorLoops *loops;
+    uint32_t next;
+} cbm_c_error_walk_t;
+
+static void cbm_c_collect_remaining(TSNode error, void *arg) {
+    cbm_c_error_walk_t *walk = arg;
+    uint32_t pos = ts_node_start_byte(error);
+    while (walk->next < walk->loops->count &&
+           ts_node_start_byte(walk->loops->errors[walk->next]) < pos)
+        walk->next++;
+    if (walk->next < walk->loops->count && ts_node_eq(error, walk->loops->errors[walk->next])) {
+        walk->next++;
+        return;
+    }
+    cbm_error_regions_push(walk->regions, error);
+}
+
+/* A few widely-used dialect extensions are valid source but are not accepted
+ * by the pinned grammars. Keep byte offsets stable while hiding only the
+ * offending token/statement from tree-sitter; extraction still reads the
+ * original source. */
+static void cbm_mask_compat_bytes(char *source, uint32_t start, uint32_t end) {
+    for (uint32_t i = start; i < end; i++) {
+        if (source[i] != '\n' && source[i] != '\r') {
+            source[i] = ' ';
+        }
+    }
+}
+
+static bool cbm_sql_compat_word(const char *source, uint32_t end, uint32_t *at,
+                                 const char *word) {
+    uint32_t p = *at;
+    while (p < end && isspace((unsigned char)source[p])) {
+        p++;
+    }
+    for (const char *c = word; *c; c++, p++) {
+        if (p >= end || toupper((unsigned char)source[p]) != *c) {
+            return false;
+        }
+    }
+    if (p < end && (isalnum((unsigned char)source[p]) || source[p] == '_')) {
+        return false;
+    }
+    *at = p;
+    return true;
+}
+
+static bool cbm_sql_grammar_compat_error(TSNode node, const char *source, int source_len,
+                                         char *masked, bool sqlite_dialect) {
+    uint32_t start = ts_node_start_byte(node);
+    uint32_t end = ts_node_end_byte(node);
+    uint32_t at = start;
+    if (cbm_sql_compat_word(source, end, &at, "PRAGMA") && at == start + 6) {
+        while (at < end && isspace((unsigned char)source[at])) {
+            at++;
+        }
+        uint32_t name_start = at;
+        while (at < end && (isalnum((unsigned char)source[at]) || source[at] == '_')) {
+            at++;
+        }
+        uint32_t name_end = at;
+        while (at < end && isspace((unsigned char)source[at])) {
+            at++;
+        }
+        if (name_end > name_start && at < end && source[at] == '=') {
+            at++;
+            while (at < end && isspace((unsigned char)source[at])) {
+                at++;
+            }
+            if (at < end && source[at] != ';') {
+                memcpy(masked + start, "SET   ", 6);
+                return true;
+            }
+        }
+    }
+
+    at = start;
+    if (cbm_sql_compat_word(source, end, &at, "WITHOUT") &&
+        cbm_sql_compat_word(source, end, &at, "ROWID") && at == end) {
+        TSNode previous = ts_node_prev_named_sibling(node);
+        TSNode declaration = {0};
+        if (!ts_node_is_null(previous)) {
+            declaration = ts_node_named_child(previous, 0);
+        }
+        if (!ts_node_is_null(declaration) &&
+            strcmp(ts_node_type(declaration), "create_table") == 0) {
+            uint32_t p = ts_node_end_byte(previous);
+            while (p < start && isspace((unsigned char)source[p])) {
+                p++;
+            }
+            if (p == start) {
+                cbm_mask_compat_bytes(masked, start, end);
+                return true;
+            }
+        }
+    }
+
+    TSNode parent = ts_node_parent(node);
+    TSNode comma = {0}, columns = {0};
+    if (cbm_sqlite_node_is(parent, "column_definitions")) {
+        comma = ts_node_child(node, 0);
+        columns = ts_node_named_child(node, ts_node_named_child_count(node) - 1);
+        if (!ts_node_is_null(columns) && ts_node_has_error(columns)) {
+            TSNode marker = ts_node_named_child(node, 0);
+            TSNode foreign = cbm_sqlite_next_named(cbm_sqlite_next_named(marker));
+            TSNode key = cbm_sqlite_next_named(foreign);
+            if (cbm_sqlite_node_is(marker, "keyword_constraint") &&
+                cbm_sqlite_node_is(foreign, "keyword_foreign") &&
+                cbm_sqlite_node_is(key, "keyword_key")) {
+                TSNode tail = ts_node_next_sibling(key);
+                if (cbm_sqlite_node_is(tail, "ERROR"))
+                    columns = ts_node_child(tail, 0);
+            }
+        }
+    } else if (cbm_sqlite_node_is(parent, "constraint") &&
+               cbm_sqlite_node_is(ts_node_parent(parent), "constraints")) {
+        comma = cbm_sqlite_prev_token(parent);
+        if (cbm_sqlite_node_is(ts_node_child(node, ts_node_child_count(node) - 1), ","))
+            columns = ts_node_named_child(node, ts_node_named_child_count(node) - 1);
+        else
+            columns = cbm_sqlite_prev_token(node);
+    }
+    uint32_t fk_start, fk_end;
+    if (cbm_sqlite_fk_without_parent(comma, columns, source, (uint32_t)source_len,
+                                     &fk_start, &fk_end)) {
+        cbm_mask_compat_bytes(masked, fk_start, fk_end);
+        return true;
+    }
+    if (!sqlite_dialect && !ts_node_is_null(parent) &&
+        strcmp(ts_node_type(parent), "constraints") == 0 &&
+        ts_node_named_child_count(node) == 2) {
+        TSNode keyword = ts_node_named_child(node, 0);
+        TSNode name = ts_node_named_child(node, 1);
+        at = ts_node_end_byte(name);
+        if (strcmp(ts_node_type(keyword), "keyword_constraint") == 0 &&
+            strcmp(ts_node_type(name), "identifier") == 0 &&
+            cbm_sql_compat_word(source, end, &at, "FOREIGN") && at == end) {
+            cbm_mask_compat_bytes(masked, start, ts_node_end_byte(name));
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool cbm_identifier_char(char c);
+static int cbm_skip_comment_or_literal(const char *src, int len, int i, uint32_t *line);
+
+/* C dialect recovery gets one reparse, only for damaged declarations.
+ * The edited buffer never reaches extraction. Accept each edit only if its
+ * bytes end up inside the expected, error-free syntactic construct. */
+typedef enum {
+    C_REPAIR_TLS, C_REPAIR_THREAD_LOCAL, C_REPAIR_WIN_CALL, C_REPAIR_ATOMIC, C_REPAIR_ATOMIC_TYPE,
+    C_REPAIR_POSTFIX_ATTRIBUTE
+} cbm_c_repair_kind_t;
+
+typedef struct {
+    uint32_t first, last;
+    cbm_c_repair_kind_t kind;
+} cbm_c_repair_t;
+
+static uint32_t cbm_c_skip_space(const char *s, uint32_t at, uint32_t end) {
+    while (at < end && isspace((unsigned char)s[at]))
+        at++;
+    return at;
+}
+
+static bool cbm_c_identifier_start(char c) {
+    return isalpha((unsigned char)c) || c == '_';
+}
+
+static uint32_t cbm_c_skip_identifier(const char *s, uint32_t at, uint32_t end) {
+    if (at < end && cbm_c_identifier_start(s[at])) {
+        at++;
+        while (at < end && (isalnum((unsigned char)s[at]) || s[at] == '_'))
+            at++;
+    }
+    return at;
+}
+
+/* An SDK modifier is ambiguous if also used as a typedef, a local macro,
+ * or a value. Check each known spelling at most once per file. */
+static bool cbm_c_modifier_only(const char *s, uint32_t len, uint32_t start, uint32_t n,
+                                bool storage) {
+    uint32_t line = 1;
+    if (len > INT_MAX - 2)
+        return false;
+    for (uint32_t i = 0; i + n <= len; i++) {
+        if (s[i] == '/' || s[i] == '"' || s[i] == '\'') {
+            uint32_t next = (uint32_t)cbm_skip_comment_or_literal(s, (int)len, (int)i, &line);
+            if (next != i) {
+                i = next - 1;
+                continue;
+            }
+        }
+        if (s[i] != s[start] || memcmp(s + i, s + start, n) != 0 ||
+            (i && cbm_identifier_char(s[i - 1])) ||
+            (i + n < len && cbm_identifier_char(s[i + n])))
+            continue;
+        uint32_t word = i;
+        while (word && isspace((unsigned char)s[word - 1]))
+            word--;
+        if (storage) {
+            if (word < 6 || (word > 6 && cbm_identifier_char(s[word - 7])) ||
+                (memcmp(s + word - 6, "static", 6) && memcmp(s + word - 6, "extern", 6)))
+                return false;
+        } else {
+            uint32_t next = cbm_c_skip_space(s, i + n, len);
+            if (!word || s[word - 1] != '(' || next == len || s[next] != '*')
+                return false;
+        }
+        i += n - 1;
+    }
+    return true;
+}
+
+static bool cbm_c_storage_edit(TSNode node, const char *s, uint32_t len,
+                               bool compat, int *tls, cbm_c_repair_t *edit) {
+    TSNode type = ts_node_child_by_field_name(node, TS_FIELD("type"));
+    if (ts_node_is_null(type) || strcmp(ts_node_type(type), "type_identifier") != 0)
+        return false;
+    uint32_t a = ts_node_start_byte(type), b = ts_node_end_byte(type);
+    uint32_t n = b - a;
+    /* Shared C headers use the C++ grammar, which knows thread_local. */
+    if (n == 13 && memcmp(s + a, "_Thread_local", 13) == 0) {
+        *edit = (cbm_c_repair_t){a, b, C_REPAIR_THREAD_LOCAL};
+        return true;
+    }
+    if (!compat || n != 7 || memcmp(s + a, "CBM_TLS", 7) ||
+        ts_node_is_null(cbm_find_child_by_kind(node, "storage_class_specifier")))
+        return false;
+
+    /* Only static/extern CBM_TLS Type name, *name or (*name). The raw
+     * declaration can end at a missing semicolon just after Type. */
+    uint32_t at = cbm_c_skip_space(s, b, len);
+    uint32_t after = cbm_c_skip_identifier(s, at, len);
+    if (after == at)
+        return false;
+    at = cbm_c_skip_space(s, after, len);
+    if (at < len && s[at] == '(') {
+        at = cbm_c_skip_space(s, at + 1, len);
+        if (at == len || s[at] != '*')
+            return false;
+    }
+    if (at == len || (!cbm_c_identifier_start(s[at]) && s[at] != '*'))
+        return false;
+    if (!*tls)
+        *tls = cbm_c_modifier_only(s, len, a, n, true) ? 1 : -1;
+    if (*tls < 0)
+        return false;
+    *edit = (cbm_c_repair_t){a, b, C_REPAIR_TLS};
+    return true;
+}
+
+/* The calling convention must occupy the modifier slot of a named
+ * function pointer, never a parameter type such as CALLBACK *. */
+static bool cbm_c_call_modifier(const char *s, uint32_t len, uint32_t at, uint32_t end,
+                                int checked[4], cbm_c_repair_t *edit) {
+    if (end - at < 7 || memcmp(s + at, "typedef", 7))
+        return false;
+    at = cbm_c_skip_space(s, at + 7, end);
+    at = cbm_c_skip_space(s, cbm_c_skip_identifier(s, at, end), end);
+    if (at >= end || s[at] != '(')
+        return false;
+    uint32_t a = cbm_c_skip_space(s, at + 1, end);
+    uint32_t b = cbm_c_skip_identifier(s, a, end);
+    uint32_t n = b - a;
+    static const char *const modifiers[] = {"WINAPI", "NTAPI", "CALLBACK", "APIENTRY"};
+    size_t index = 0;
+    while (index < 4 && (strlen(modifiers[index]) != n || memcmp(s + a, modifiers[index], n)))
+        index++;
+    if (index == 4)
+        return false;
+    at = cbm_c_skip_space(s, b, end);
+    if (at == end || s[at] != '*')
+        return false;
+    at = cbm_c_skip_space(s, at + 1, end);
+    uint32_t name_end = cbm_c_skip_identifier(s, at, end);
+    if (name_end == at)
+        return false;
+    at = cbm_c_skip_space(s, name_end, end);
+    if (at == end || s[at] != ')')
+        return false;
+    at = cbm_c_skip_space(s, at + 1, end);
+    if (at == end || s[at] != '(')
+        return false;
+    if (!checked[index])
+        checked[index] = cbm_c_modifier_only(s, len, a, n, false) ? 1 : -1;
+    if (checked[index] < 0)
+        return false;
+    *edit = (cbm_c_repair_t){a, b, C_REPAIR_WIN_CALL};
+    return true;
+}
+
+/* The C grammar treats _Atomic as a qualifier, inserting a missing
+ * macro name before (T) or reading (T) x as a cast. Parse the spelling
+ * as a macro_type_specifier to keep the pointer inside _Atomic(T *). */
+static bool cbm_c_atomic_edit(TSNode node, const char *s, uint32_t len, cbm_c_repair_t *edit) {
+    if (strcmp(ts_node_type(node), "macro_type_specifier") == 0) {
+        TSNode name = ts_node_child_by_field_name(node, TS_FIELD("name"));
+        if (ts_node_is_null(name) || !ts_node_is_missing(name))
+            return false;
+        node = ts_node_prev_named_sibling(node);
+        if (ts_node_is_null(node) || strcmp(ts_node_type(node), "type_qualifier") != 0)
+            return false;
+    } else if (!ts_node_is_error(node)) {
+        return false;
+    }
+    uint32_t a = ts_node_start_byte(node), b = ts_node_end_byte(node);
+    if (b - a != 7 || memcmp(s + a, "_Atomic", 7))
+        return false;
+    uint32_t paren = cbm_c_skip_space(s, b, len);
+    if (paren == len || s[paren] != '(')
+        return false;
+    if (ts_node_is_error(node)) {
+        TSNode stmt = ts_node_next_named_sibling(node);
+        if (ts_node_is_null(stmt) || strcmp(ts_node_type(stmt), "expression_statement"))
+            return false;
+        TSNode cast = ts_node_named_child(stmt, 0);
+        if (ts_node_is_null(cast) || strcmp(ts_node_type(cast), "cast_expression"))
+            return false;
+        TSNode value = ts_node_child_by_field_name(cast, TS_FIELD("value"));
+        if (ts_node_is_null(value) || ts_node_start_byte(value) >= len ||
+            !cbm_c_identifier_start(s[ts_node_start_byte(value)]))
+            return false;
+    }
+    *edit = (cbm_c_repair_t){a, paren + 1, C_REPAIR_ATOMIC};
+    return true;
+}
+
+/* Shared headers are parsed as C++. Only _Atomic(single_type) name is
+ * equivalent to _Atomic single_type name; qualifiers and pointers inside
+ * the parentheses cannot be flattened this way. */
+static bool cbm_c_header_atomic(TSNode error, const char *s, uint32_t end, cbm_c_repair_t *edit) {
+    TSNode qual = cbm_find_child_by_kind(error, "type_qualifier");
+    if (ts_node_is_null(qual) || ts_node_end_byte(qual) - ts_node_start_byte(qual) != 7 ||
+        memcmp(s + ts_node_start_byte(qual), "_Atomic", 7))
+        return false;
+    uint32_t a = cbm_c_skip_space(s, ts_node_end_byte(qual), end);
+    if (a == end || s[a] != '(')
+        return false;
+    uint32_t type = cbm_c_skip_space(s, a + 1, end);
+    uint32_t b = cbm_c_skip_identifier(s, type, end);
+    if (b == type)
+        return false;
+    b = cbm_c_skip_space(s, b, end);
+    if (b == end || s[b] != ')')
+        return false;
+    uint32_t name = cbm_c_skip_space(s, b + 1, end);
+    if (name == end || cbm_c_skip_identifier(s, name, end) != end)
+        return false;
+    *edit = (cbm_c_repair_t){a, b + 1, C_REPAIR_ATOMIC_TYPE};
+    return true;
+}
+
+static TSNode cbm_c_postfix_name(TSNode decl) {
+    TSNode name = ts_node_child_by_field_name(decl, TS_FIELD("declarator"));
+    if (!ts_node_is_null(name) && !strcmp(ts_node_type(name), "init_declarator"))
+        name = ts_node_child_by_field_name(name, TS_FIELD("declarator"));
+    while (!ts_node_is_null(name) && !strcmp(ts_node_type(name), "pointer_declarator"))
+        name = ts_node_child_by_field_name(name, TS_FIELD("declarator"));
+    return !ts_node_is_null(name) && !strcmp(ts_node_type(name), "identifier") ? name : (TSNode){0};
+}
+
+/* shortcut: only the exact used/unused spellings on simple data declarators;
+ * extend after confirming another attribute has the same recovery shape. */
+static bool cbm_c_postfix_attribute(TSNode decl, const char *s, uint32_t len, cbm_c_repair_t *edit) {
+    uint32_t children = ts_node_child_count(decl);
+    if (!children)
+        return false;
+    TSNode tail = ts_node_child(decl, children - 1);
+    TSNode data = ts_node_child_by_field_name(decl, TS_FIELD("declarator"));
+    if (ts_node_is_null(tail) || !ts_node_is_missing(tail) || strcmp(ts_node_type(tail), ";") ||
+        ts_node_is_null(data) || ts_node_has_error(data) ||
+        !strcmp(ts_node_type(data), "init_declarator") || ts_node_is_null(cbm_c_postfix_name(decl)))
+        return false;
+
+    uint32_t first = ts_node_end_byte(data);
+    while (first < len && (s[first] == ' ' || s[first] == '\t'))
+        first++;
+    if (ts_node_end_byte(decl) > first)
+        return false;
+    static const char *const spellings[] = {"__attribute__((used))", "__attribute__((unused))"};
+    for (size_t i = 0; i < sizeof(spellings) / sizeof(spellings[0]); i++) {
+        uint32_t n = (uint32_t)strlen(spellings[i]);
+        if (len - first < n || memcmp(s + first, spellings[i], n))
+            continue;
+        uint32_t after = cbm_c_skip_space(s, first + n, len);
+        if (after == len || (s[after] != '=' && s[after] != ';'))
+            return false;
+        if (s[after] == '=') {
+            uint32_t value = cbm_c_skip_space(s, after + 1, len);
+            if (value == len || s[value] == ';')
+                return false;
+        }
+        *edit = (cbm_c_repair_t){first, first + n, C_REPAIR_POSTFIX_ATTRIBUTE};
+        return true;
+    }
+    return false;
+}
+
+static bool cbm_c_postfix_recovered(TSNode decl, TSNode raw) {
+    TSNode prior_scope = ts_node_parent(raw), scope = ts_node_parent(decl);
+    TSNode prior_name = cbm_c_postfix_name(raw), name = cbm_c_postfix_name(decl);
+    return !ts_node_is_null(scope) && !ts_node_is_null(prior_scope) && !ts_node_is_null(name) &&
+           !strcmp(ts_node_type(scope), ts_node_type(prior_scope)) &&
+           ts_node_start_byte(scope) == ts_node_start_byte(prior_scope) &&
+           ts_node_start_byte(decl) == ts_node_start_byte(raw) &&
+           ts_node_start_byte(name) == ts_node_start_byte(prior_name) &&
+           ts_node_end_byte(name) == ts_node_end_byte(prior_name);
+}
+
+/* A conditional SDK include can only vouch for declarations under the
+ * same positive Windows guard, including a later, independent guard. */
+static bool cbm_c_windows_branch(TSNode node, TSNode root, const char *s) {
+    TSNode guard = ts_node_parent(node);
+    while (!ts_node_is_null(guard) && !ts_node_eq(guard, root) &&
+           strncmp(ts_node_type(guard), "preproc_", 8))
+        guard = ts_node_parent(guard);
+    if (ts_node_is_null(guard) || ts_node_eq(guard, root))
+        return false;
+    bool other = !strcmp(ts_node_type(guard), "preproc_else");
+    if (other)
+        guard = ts_node_parent(guard);
+    if (ts_node_is_null(guard) || strcmp(ts_node_type(guard), "preproc_ifdef") ||
+        !ts_node_eq(ts_node_parent(guard), root))
+        return false;
+    TSNode name = ts_node_child_by_field_name(guard, TS_FIELD("name"));
+    TSNode directive = ts_node_child(guard, 0);
+    return !ts_node_is_null(name) && !ts_node_is_null(directive) &&
+           ts_node_end_byte(name) - ts_node_start_byte(name) == 6 &&
+           !memcmp(s + ts_node_start_byte(name), "_WIN32", 6) &&
+           !strcmp(ts_node_type(directive), other ? "#ifndef" : "#ifdef");
+}
+
+static TSTree *cbm_c_parse_declaration_edits(TSParser *parser, CBMStringInput input,
+                                            TSParseOptions opts, const cbm_c_repair_t *edits,
+                                            size_t count, const TSNode *attributes) {
+    char *view = malloc(input.length);
+    if (!view)
+        return NULL;
+    memcpy(view, input.string, input.length);
+    for (size_t i = 0; i < count; i++) {
+        cbm_c_repair_t edit = edits[i];
+        if (edit.kind == C_REPAIR_ATOMIC)
+            view[edit.first + 1] = 'a';
+        else if (edit.kind == C_REPAIR_ATOMIC_TYPE)
+            view[edit.first] = view[edit.last - 1] = ' ';
+        else if (edit.kind == C_REPAIR_THREAD_LOCAL)
+            memcpy(view + edit.first, "thread_local ", 13);
+        else
+            cbm_mask_compat_bytes(view, edit.first, edit.last);
+    }
+    input.string = view;
+    TSInput ts_input = {&input, cbm_string_read, TSInputEncodingUTF8, NULL};
+    ts_parser_reset(parser);
+    TSTree *candidate = ts_parser_parse_with_options(parser, NULL, ts_input, opts);
+    free(view);
+    if (!candidate) {
+        ts_parser_reset(parser);
+        return NULL;
+    }
+    TSNode root = ts_tree_root_node(candidate);
+    for (size_t i = 0; i < count; i++) {
+        cbm_c_repair_t edit = edits[i];
+        const char *expected = edit.kind == C_REPAIR_ATOMIC ? "macro_type_specifier" :
+                               edit.kind == C_REPAIR_WIN_CALL ? "type_definition" : "declaration";
+        TSNode node = ts_node_named_descendant_for_byte_range(root, edit.first, edit.last);
+        for (int d = 0; d < 5 && !ts_node_is_null(node) && strcmp(ts_node_type(node), expected);
+             d++)
+            node = ts_node_parent(node);
+        if (ts_node_is_null(node) || strcmp(ts_node_type(node), expected) ||
+            ts_node_has_error(node) || (edit.kind == C_REPAIR_POSTFIX_ATTRIBUTE &&
+                                        !cbm_c_postfix_recovered(node, *attributes++))) {
+            ts_tree_delete(candidate);
+            return NULL;
+        }
+    }
+    return candidate;
+}
+
+static TSTree *cbm_c_reparse_declarations(TSParser *parser, TSTree *raw, CBMStringInput input,
+                                          TSParseOptions opts, bool cpp) {
+    enum { MAX_ATTRIBUTES = 16 };
+    cbm_c_repair_t edits[CBM_MAX_ERROR_REGIONS + MAX_ATTRIBUTES];
+    TSNode attributes[MAX_ATTRIBUTES];
+    size_t count = 0, attribute_count = 0;
+    int tls = 0, checked[4] = {0};
+    bool compat = false, windows = false, guarded_windows = false;
+    const char *s = input.string;
+    TSNode root = ts_tree_root_node(raw);
+    TSTreeCursor *cursor = cbm_thread_cursor(root);
+    for (;;) {
+        TSNode node = ts_tree_cursor_current_node(cursor);
+        const char *kind = ts_node_type(node);
+        if (!strcmp(kind, "preproc_include") && !ts_node_has_error(node)) {
+            TSNode path = ts_node_child_by_field_name(node, TS_FIELD("path"));
+            if (!ts_node_is_null(path) && ts_node_end_byte(path) <= input.length) {
+                uint32_t a = ts_node_start_byte(path), n = ts_node_end_byte(path) - a;
+                if (n == 11 && !memcmp(s + a, "<windows.h>", 11)) {
+                    windows |= ts_node_eq(ts_node_parent(node), root);
+                    guarded_windows |= cbm_c_windows_branch(node, root, s);
+                }
+                if ((n == 21 && !memcmp(s + a, "\"foundation/compat.h\"", 21)) ||
+                    (n == 28 && !memcmp(s + a, "\"../src/foundation/compat.h\"", 28)))
+                    compat |= ts_node_eq(ts_node_parent(node), root);
+            }
+        } else if (ts_node_has_error(node)) {
+            uint32_t start = ts_node_start_byte(node), end = ts_node_end_byte(node);
+            if (start < end && end <= input.length) {
+                cbm_c_repair_t *edit = &edits[count];
+                if ((!strcmp(kind, "declaration") &&
+                     cbm_c_storage_edit(node, s, input.length, compat, &tls, edit)) ||
+                    ((windows || guarded_windows) && !strcmp(kind, "type_definition") &&
+                     cbm_c_call_modifier(s, input.length, start, end, checked, edit) &&
+                     (windows || cbm_c_windows_branch(node, root, s))) ||
+                    (cpp && ts_node_is_error(node) && cbm_c_header_atomic(node, s, end, edit)) ||
+                    (!cpp && cbm_c_atomic_edit(node, s, input.length, edit))) {
+                    if (++count == CBM_MAX_ERROR_REGIONS)
+                        break;
+                } else if (!cpp && !strcmp(kind, "declaration") &&
+                           attribute_count < MAX_ATTRIBUTES &&
+                           cbm_c_postfix_attribute(node, s, input.length,
+                                                   &edits[CBM_MAX_ERROR_REGIONS + attribute_count])) {
+                    attributes[attribute_count++] = node;
+                }
+            }
+        }
+        if ((ts_node_has_error(node) || !strcmp(kind, "preproc_ifdef") ||
+             !strcmp(kind, "preproc_else")) &&
+            ts_tree_cursor_goto_first_child(cursor))
+            continue;
+        while (!ts_tree_cursor_goto_next_sibling(cursor))
+            if (!ts_tree_cursor_goto_parent(cursor))
+                goto collected;
+    }
+collected:
+    if (!count && !attribute_count)
+        return raw;
+    memmove(edits + count, edits + CBM_MAX_ERROR_REGIONS, attribute_count * sizeof(*edits));
+    TSTree *candidate = cbm_c_parse_declaration_edits(parser, input, opts, edits,
+                                                     count + attribute_count, attributes);
+    /* A malformed attribute or initializer must not discard earlier repairs. */
+    if (!candidate && count && attribute_count)
+        candidate = cbm_c_parse_declaration_edits(parser, input, opts, edits, count, NULL);
+    if (!candidate)
+        return raw;
+    ts_tree_delete(raw);
+    return candidate;
+}
+
+static bool cbm_mask_grammar_compat_error(TSNode node, CBMLanguage language, const char *source,
+                                          int source_len, char *masked, bool sqlite_dialect) {
+    const char *type = ts_node_type(node);
+    uint32_t start = ts_node_start_byte(node);
+    uint32_t end = ts_node_end_byte(node);
+    if (strcmp(type, "ERROR") != 0 || end > (uint32_t)source_len || start >= end) {
+        return false;
+    }
+    if (language == CBM_LANG_SQL) {
+        return cbm_sql_grammar_compat_error(node, source, source_len, masked, sqlite_dialect);
+    }
+
+    if (language == CBM_LANG_JAVASCRIPT && end - start == 1 && source[start] == '.') {
+        TSNode parent = ts_node_parent(node);
+        if (!ts_node_is_null(parent) && strcmp(ts_node_type(parent), "using_declaration") == 0) {
+            TSNode keyword = cbm_find_child_by_kind(parent, "using");
+            if (!ts_node_is_null(keyword)) {
+                uint32_t begin = ts_node_start_byte(keyword);
+                uint32_t after = ts_node_end_byte(keyword);
+                uint32_t i = after;
+                while (i < start && isspace((unsigned char)source[i]))
+                    i++;
+                if (after <= start && after - begin == 5 &&
+                    memcmp(source + begin, "using", 5) == 0 && i == start) {
+                    // Only the misread member receiver changes; resource declarations stay intact.
+                    masked[begin] = '_';
+                    return true;
+                }
+            }
+        }
+    } else if (language == CBM_LANG_CSS) {
+        TSNode parent = ts_node_parent(node);
+        TSNode keyword = ts_node_prev_named_sibling(node);
+        TSNode query = ts_node_next_named_sibling(node);
+        if (!ts_node_is_null(parent) && strcmp(ts_node_type(parent), "at_rule") == 0 &&
+            !ts_node_is_null(keyword) && strcmp(ts_node_type(keyword), "at_keyword") == 0 &&
+            ts_node_end_byte(keyword) - ts_node_start_byte(keyword) == 10 &&
+            memcmp(source + ts_node_start_byte(keyword), "@container", 10) == 0 &&
+            ts_node_named_child_count(node) == 1 &&
+            strcmp(ts_node_type(ts_node_named_child(node, 0)), "keyword_query") == 0 &&
+            !ts_node_is_null(query) && strcmp(ts_node_type(query), "feature_query") == 0 &&
+            !ts_node_has_error(query) &&
+            !(end - start == 3 && (memcmp(source + start, "not", 3) == 0 ||
+                                  memcmp(source + start, "and", 3) == 0)) &&
+            !(end - start == 2 && memcmp(source + start, "or", 2) == 0)) {
+            // The pinned grammar accepts the full query/body once its optional name is hidden.
+            cbm_mask_compat_bytes(masked, start, end);
+            return true;
+        }
+        uint32_t line_start = start;
+        while (line_start > 0 && source[line_start - 1] != '\n') {
+            line_start--;
+        }
+        uint32_t first = line_start;
+        while (first < (uint32_t)source_len &&
+               (source[first] == ' ' || source[first] == '\t')) {
+            first++;
+        }
+        static const char custom_variant[] = "@custom-variant";
+        size_t keyword_len = sizeof(custom_variant) - 1;
+        if (first + keyword_len <= (uint32_t)source_len &&
+            memcmp(source + first, custom_variant, keyword_len) == 0) {
+            for (uint32_t i = first; i < (uint32_t)source_len && source[i] != '\n'; i++) {
+                if (source[i] == ';') {
+                    cbm_mask_compat_bytes(masked, line_start, i + 1);
+                    return true;
+                }
+            }
+        }
+    } else if (language == CBM_LANG_SCSS && end - start == 8 &&
+               memcmp(source + start, "!default", 8) == 0) {
+        cbm_mask_compat_bytes(masked, start, end);
+        return true;
+    } else if (language == CBM_LANG_POWERSHELL && end - start == 2 && start > 0 &&
+               isdigit((unsigned char)source[start - 1])) {
+        char unit[3] = {(char)toupper((unsigned char)source[start]),
+                        (char)toupper((unsigned char)source[start + 1]), '\0'};
+        if (strcmp(unit, "KB") == 0 || strcmp(unit, "MB") == 0 ||
+            strcmp(unit, "GB") == 0 || strcmp(unit, "TB") == 0) {
+            cbm_mask_compat_bytes(masked, start, end);
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool cbm_collect_grammar_compat_errors(TSNode root, CBMLanguage language,
+                                               const char *source, int source_len, char *masked,
+                                               bool sqlite_dialect) {
+    TSTreeCursor *cursor = cbm_thread_cursor(root);
+    int depth = 0;
+    bool changed = false;
+    for (;;) {
+        TSNode node = ts_tree_cursor_current_node(cursor);
+        bool descend = ts_node_has_error(node);
+        if (descend &&
+            cbm_mask_grammar_compat_error(node, language, source, source_len, masked,
+                                          sqlite_dialect)) {
+            changed = true;
+        }
+        if (descend && ts_tree_cursor_goto_first_child(cursor)) {
+            depth++;
+            continue;
+        }
+        while (!ts_tree_cursor_goto_next_sibling(cursor)) {
+            if (depth == 0)
+                return changed;
+            (void)ts_tree_cursor_goto_parent(cursor);
+            depth--;
+        }
+    }
+}
+
+/* The Go grammar reserves new's first argument for a type. Reparse failed
+ * expression arguments as ordinary calls; extraction retains the source's
+ * actual callee and every argument byte instead of masking the expression. */
+static bool cbm_go_new_expression_compat(TSNode root, const char *source, int source_len,
+                                         char *masked) {
+    TSTreeCursor *cursor = cbm_thread_cursor(root);
+    int depth = 0;
+    bool changed = false;
+    for (;;) {
+        TSNode node = ts_tree_cursor_current_node(cursor);
+        bool descend = ts_node_has_error(node);
+        const char *kind = ts_node_type(node);
+        if (strcmp(kind, "identifier") == 0 || strcmp(kind, "type_identifier") == 0) {
+            uint32_t start = ts_node_start_byte(node);
+            uint32_t end = ts_node_end_byte(node);
+            if (end <= (uint32_t)source_len && end - start == 3 &&
+                memcmp(source + start, "new", 3) == 0) {
+                uint32_t next = end;
+                while (next < (uint32_t)source_len &&
+                       isspace((unsigned char)source[next])) {
+                    next++;
+                }
+                if (next < (uint32_t)source_len && source[next] == '(') {
+                    masked[start + 1] = '_';
+                    changed = true;
+                }
+            }
+        }
+        if (descend && ts_tree_cursor_goto_first_child(cursor)) {
+            depth++;
+            continue;
+        }
+        while (!ts_tree_cursor_goto_next_sibling(cursor)) {
+            if (depth == 0) {
+                return changed;
+            }
+            (void)ts_tree_cursor_goto_parent(cursor);
+            depth--;
+        }
+    }
+}
+
+static char *cbm_grammar_compat_source(TSNode root, CBMLanguage language, const char *source,
+                                       int source_len, const char *original, bool sqlite_dialect) {
+    if (language == CBM_LANG_ASSEMBLY) {
+        return cbm_plan9_compat_source(source, source_len);
+    }
+    if (!source || source_len <= 0 ||
+        (language != CBM_LANG_CSS && language != CBM_LANG_SCSS &&
+         language != CBM_LANG_POWERSHELL && language != CBM_LANG_GO &&
+         language != CBM_LANG_JAVASCRIPT && language != CBM_LANG_SQL)) {
+        return NULL;
+    }
+    char *masked = (char *)malloc((size_t)source_len + 1);
+    if (!masked) {
+        return NULL;
+    }
+    memcpy(masked, source, (size_t)source_len);
+    masked[source_len] = '\0';
+    bool changed = language == CBM_LANG_GO
+                       ? cbm_go_new_expression_compat(root, source, source_len, masked)
+                       : cbm_collect_grammar_compat_errors(root, language, source, source_len,
+                                                            masked, sqlite_dialect);
+    if (language == CBM_LANG_SQL) {
+        changed |= cbm_sqlite_strict_compat_source(root, original, source_len, masked);
+        changed |= cbm_sqlite_trigger_compat_source(source, source_len, masked);
+        changed |= cbm_sqlite_default_not_null_compat_source(root, source, source_len, masked);
+        changed |= cbm_sqlite_column_compat_source(root, original, source_len, sqlite_dialect, masked);
+    }
+    if (!changed) {
+        free(masked);
+        return NULL;
+    }
+    return masked;
 }
 
 /* ── Phase 2 line map: what the preprocessed parse already explained ───────
@@ -1900,8 +2771,7 @@ static void cbm_region_uncovered_gaps(uint32_t rs, uint32_t re, const CBMDefArra
             continue; /* recovery evidence must originate inside the region */
         }
         /* A one-line definition salvaged from inside an error region is the
-         * walker's guess at broken text (`def x(:` comes back as a def, a
-         * mis-parsed `static _Thread_local int x` as a Variable named `int`,
+         * walker's guess at broken text (`def x(:` comes back as a def,
          * and Python's synthetic builtins all sit on line 1); only a construct
          * whose body spans lines proves it was understood. Conservative: real
          * one-line variables and macros inside a failed region keep their line
@@ -2320,6 +3190,84 @@ static int cbm_skip_comment_or_literal(const char *src, int len, int i, uint32_t
     return i;
 }
 
+/* The public yyjson foreach macros expand to a for loop. Tree-sitter
+ * keeps the call and the following block, inserting a zero-width ';'.
+ * Require a direct include or an indexed wrapper, and decline overrides. */
+static CBMCIteratorLoops *c_iterator_loops(CBMExtractCtx *ctx, const char **defines,
+                                           const CBMPreprocessedSource *pp) {
+    if (ctx->language != CBM_LANG_C || !ts_node_has_error(ctx->root) ||
+        (pp && pp->iterator_include == UINT32_MAX))
+        return NULL;
+    for (int i = 0; defines && defines[i]; i++) {
+        if (!strncmp(defines[i], "yyjson_", 7) ||
+            (!strncmp(defines[i], "YYJSON_H", 8) && !cbm_identifier_char(defines[i][8])))
+            return NULL;
+    }
+    uint32_t header_end = 0;
+    TSTreeCursor cursor = ts_tree_cursor_new(ctx->root);
+    for (bool more = ts_tree_cursor_goto_first_child(&cursor); more;
+         more = ts_tree_cursor_goto_next_sibling(&cursor)) {
+        TSNode node = ts_tree_cursor_current_node(&cursor);
+        if (strcmp(ts_node_type(node), "preproc_include") || ts_node_has_error(node))
+            continue;
+        TSNode path = ts_node_child_by_field_name(node, TS_FIELD("path"));
+        if (ts_node_is_null(path))
+            continue;
+        uint32_t a = ts_node_start_byte(path), b = ts_node_end_byte(path);
+        if (b > (uint32_t)ctx->source_len || b <= a + 2)
+            continue;
+        const char *s = ctx->source + a;
+        if ((s[0] == '"' && pp && pp->iterator_include && a == pp->iterator_include) ||
+            ((s[0] == '"' || s[0] == '<') &&
+             ((b - a == 10 && !memcmp(s + 1, "yyjson.h", 8)) ||
+              (b - a == 17 && !memcmp(s + 1, "yyjson/yyjson.h", 15))))) {
+            header_end = ts_node_end_byte(node);
+            break;
+        }
+    }
+    ts_tree_cursor_delete(&cursor);
+    if (!header_end)
+        return NULL;
+    /* A conditional #define or #undef can also replace a header macro.
+     * Inspect directive lines regardless of which branch is active. */
+    const char *s = ctx->source;
+    int len = ctx->source_len;
+    if (len > INT_MAX - 2)
+        return NULL;
+    uint32_t line = 1;
+    for (int i = 0; i < len; i++) {
+        int next = cbm_skip_comment_or_literal(s, len, i, &line);
+        if (next != i) {
+            i = next - 1;
+            continue;
+        }
+        if (s[i] == '%' && i + 1 < len && s[i + 1] == ':')
+            i++; /* C digraph for '#' */
+        else if (s[i] != '#')
+            continue;
+        uint32_t at = cbm_c_skip_space(s, i + 1, len);
+        uint32_t word = cbm_c_skip_identifier(s, at, len);
+        /* Decline comments and splices in a directive or its macro name.
+         * References in another macro's replacement do not redefine it. */
+        if (word < (uint32_t)len && (s[word] == '/' || s[word] == '\\'))
+            return NULL;
+        if (!((word - at == 6 && !memcmp(s + at, "define", 6)) ||
+              (word - at == 5 && !memcmp(s + at, "undef", 5))))
+            continue;
+        at = cbm_c_skip_space(s, word, len);
+        word = cbm_c_skip_identifier(s, at, len);
+        if (word == at || (word < (uint32_t)len && s[word] == '\\') ||
+            (word - at >= 7 && !memcmp(s + at, "yyjson_", 7)) ||
+            (word - at == 8 && !memcmp(s + at, "YYJSON_H", 8)))
+            return NULL;
+    }
+    CBMCIteratorLoops *loops = cbm_arena_calloc(ctx->scratch ? ctx->scratch : ctx->arena,
+                                               sizeof(*loops));
+    if (loops)
+        loops->header_end = header_end;
+    return loops;
+}
+
 /* True when the ORIGINAL text, read from the start of `start_line`, opens a
  * brace and closes it again exactly on `end_line`: the source itself ends the
  * definition there. Comments, literals and directive lines are skipped. */
@@ -2510,7 +3458,8 @@ static void cbm_requalify_result(CBMArena *a, CBMFileResult *r, cbm_requalify_ru
     }
     for (int i = 0; i < r->usages.count; i++) {
         CBMUsage *u = &r->usages.items[i];
-        u->enclosing_func_qn = cbm_requalify_qn(a, u->enclosing_func_qn, rules, n, false);
+        if (u->kind != CBM_USAGE_SQL_INDEX_DECLARATION)
+            u->enclosing_func_qn = cbm_requalify_qn(a, u->enclosing_func_qn, rules, n, false);
     }
     for (int i = 0; i < r->throws.count; i++) {
         CBMThrow *t = &r->throws.items[i];
@@ -3232,6 +4181,426 @@ static char *cbm_first_branch_projection(const char *src, int len) {
     return out;
 }
 
+/* A guard around half of an if statement is valid C after preprocessing.
+ * Keep its body only when both choices produce valid syntax at the split.
+ * A separate limit keeps the number of whole-file parses bounded. */
+typedef struct {
+    uint32_t open, body, close, end, first;
+    bool leading_else, false_definition, initializer;
+    struct CBMCGuardRef refs[2];
+} cbm_c_split_branch_t;
+
+typedef struct {
+    const char *source;
+    uint32_t length;
+    cbm_c_split_branch_t branches[CBM_C_MAX_SPLIT_BRANCHES];
+    size_t count;
+} cbm_c_split_branches_t;
+
+static bool cbm_proj_node_is(TSNode node, const char *kind) {
+    return !ts_node_is_null(node) && !strcmp(ts_node_type(node), kind);
+}
+
+/* Support feature guards with both choices. Do not project constant or
+ * arbitrary expressions (for example, putting dead `#if 0` calls in the graph). */
+static bool cbm_c_split_feature(TSNode cond, const char *source, struct CBMCGuardRef refs[2]) {
+    if (cbm_proj_node_is(cond, "binary_expression")) {
+        TSNode right = ts_node_child_by_field_name(cond, TS_FIELD("right"));
+        TSNode op = ts_node_child_by_field_name(cond, TS_FIELD("operator"));
+        cond = ts_node_child_by_field_name(cond, TS_FIELD("left"));
+        if (!cbm_proj_node_is(op, "&&") || !cbm_proj_node_is(cond, "preproc_defined") ||
+            !cbm_proj_node_is(right, "identifier"))
+            return false;
+        refs[1] = (struct CBMCGuardRef){ts_node_start_byte(right), ts_node_end_byte(right)};
+    }
+    if (cbm_proj_node_is(cond, "preproc_defined"))
+        cond = ts_node_named_child(cond, 0);
+    if (!cbm_proj_node_is(cond, "identifier"))
+        return false;
+    refs[0] = (struct CBMCGuardRef){ts_node_start_byte(cond), ts_node_end_byte(cond)};
+    uint32_t length = refs[0].end - refs[0].start;
+    return !refs[1].end || (refs[1].end - refs[1].start == length &&
+                            !memcmp(source + refs[0].start, source + refs[1].start, length));
+}
+
+static bool cbm_c_split_if(const char *source, uint32_t first, uint32_t end) {
+    return end - first > 2 && !memcmp(source + first, "if", 2) &&
+           !cbm_identifier_char(source[first + 2]);
+}
+
+static bool cbm_c_split_directive_start(const char *source, uint32_t at) {
+    while (at && cbm_is_blank_not_newline(source[at - 1]))
+        at--;
+    if (at == 0)
+        return true;
+    if (source[--at] != '\n')
+        return false;
+    while (at && cbm_is_blank_not_newline(source[at - 1]))
+        at--;
+    return at == 0 || source[at - 1] != '\\';
+}
+
+/* In an initializer tree-sitter reports the two directives as separate
+ * errors. Accept only an optional, comma-terminated list of literals. */
+static void cbm_c_split_initializer(TSNode error, TSNode list, cbm_c_split_branches_t *found) {
+    const char *s = found->source;
+    uint32_t a = ts_node_start_byte(error), end = ts_node_end_byte(list);
+    if (end > found->length || end - a < 8 || !cbm_c_split_directive_start(s, a))
+        return;
+    uint32_t i = a;
+    if (!memcmp(s + i, "#ifndef", 7))
+        i += 7;
+    else if (!memcmp(s + i, "#ifdef", 6))
+        i += 6;
+    else
+        return;
+    if (!cbm_is_blank_not_newline(s[i]))
+        return;
+    while (i < end && cbm_is_blank_not_newline(s[i]))
+        i++;
+    uint32_t name_start = i, name_end = cbm_c_skip_identifier(s, i, end);
+    if (name_end == i)
+        return;
+    i = name_end;
+    while (i < end && cbm_is_blank_not_newline(s[i]))
+        i++;
+    if (i == end || s[i] != '\n')
+        return;
+    uint32_t body = i + 1, first = cbm_c_skip_space(s, body, end);
+    i = first;
+    while (i < end && s[i] == '"') {
+        uint32_t line = 0;
+        int after = cbm_skip_comment_or_literal(s, (int)end, (int)i, &line);
+        if (after <= (int)i || (uint32_t)after >= end || s[after - 1] != '"')
+            return;
+        i = cbm_c_skip_space(s, (uint32_t)after, end);
+        if (i == end || s[i] != ',')
+            return;
+        i = cbm_c_skip_space(s, i + 1, end);
+    }
+    if (first == i || end - i < 7 || memcmp(s + i, "#endif", 6) ||
+        !cbm_c_split_directive_start(s, i))
+        return;
+    uint32_t close = i;
+    i += 6;
+    while (i < end && cbm_is_blank_not_newline(s[i]))
+        i++;
+    if (i < end && s[i] == '\n')
+        found->branches[found->count++] = (cbm_c_split_branch_t){
+            .open = a, .body = body, .close = close, .end = i, .first = first, .initializer = true,
+            .refs = {{name_start, name_end}}};
+}
+
+static void cbm_c_find_split_branch(TSNode error, void *arg) {
+    cbm_c_split_branches_t *found = arg;
+    if (found->count == CBM_C_MAX_SPLIT_BRANCHES)
+        return;
+    TSNode guard = ts_node_parent(error);
+    if (cbm_proj_node_is(guard, "initializer_list")) {
+        cbm_c_split_initializer(error, guard, found);
+        return;
+    }
+    for (int i = 0; i < 8 && !ts_node_is_null(guard) &&
+                    !cbm_proj_node_is(guard, "preproc_if") &&
+                    !cbm_proj_node_is(guard, "preproc_ifdef"); i++)
+        guard = ts_node_parent(guard);
+    bool ifdef = cbm_proj_node_is(guard, "preproc_ifdef");
+    if ((!ifdef && !cbm_proj_node_is(guard, "preproc_if")) ||
+        !cbm_proj_node_is(ts_node_parent(guard), "compound_statement") ||
+        !ts_node_is_null(ts_node_child_by_field_name(guard, TS_FIELD("alternative"))))
+        return;
+    uint32_t open = ts_node_start_byte(guard);
+    for (size_t i = 0; i < found->count; i++)
+        if (found->branches[i].open == open)
+            return;
+    TSNode closing = ts_node_child(guard, ts_node_child_count(guard) - 1);
+    if (!cbm_proj_node_is(closing, "#endif") || ts_node_is_missing(closing) ||
+        ts_node_end_byte(closing) > found->length)
+        return;
+    const char *source = found->source;
+    uint32_t close = ts_node_start_byte(closing);
+    if (close <= open || !cbm_c_split_directive_start(source, open) ||
+        !cbm_c_split_directive_start(source, close))
+        return;
+    const char *newline = memchr(source + open, '\n', close - open);
+    if (!newline)
+        return;
+    uint32_t body = (uint32_t)(newline - source) + 1;
+    uint32_t end = ts_node_end_byte(closing);
+    while (end < found->length && source[end] != '\n' && cbm_is_blank_not_newline(source[end]))
+        end++;
+    TSNode cond = ifdef ? ts_node_child_by_field_name(guard, TS_FIELD("name")) :
+                        ts_node_child_by_field_name(guard, TS_FIELD("condition"));
+    if (ts_node_is_null(cond) || ts_node_has_error(cond) || ts_node_end_byte(cond) >= body ||
+        cbm_c_skip_space(source, ts_node_end_byte(cond), body) != body ||
+        (end < found->length && source[end] != '\n') ||
+        memchr(source + body, '#', close - body))
+        return;
+    uint32_t first = cbm_c_skip_space(source, body, close);
+    /* An optional check may declare its predicate before the split if.
+     * Skip only complete declaration nodes, never unparsed prefix text. */
+    for (uint32_t i = 0; i < ts_node_named_child_count(guard); i++) {
+        TSNode child = ts_node_named_child(guard, i);
+        if (ts_node_start_byte(child) < body)
+            continue;
+        if (ts_node_start_byte(child) != first || !cbm_proj_node_is(child, "declaration") ||
+            ts_node_has_error(child) || ts_node_end_byte(child) >= close)
+            break;
+        first = cbm_c_skip_space(source, ts_node_end_byte(child), close);
+    }
+    bool leading_else = close - first > 4 && !memcmp(source + first, "else", 4) &&
+                        !cbm_identifier_char(source[first + 4]);
+    uint32_t head = leading_else ? cbm_c_skip_space(source, first + 4, close) : first;
+    bool false_definition = cbm_proj_node_is(error, "function_definition");
+    if (false_definition && (!leading_else || first != ts_node_start_byte(error)))
+        return;
+    if (!cbm_c_split_if(source, head, close))
+        return;
+    cbm_c_split_branch_t *branch = &found->branches[found->count];
+    *branch = (cbm_c_split_branch_t){.open = open, .body = body, .close = close, .end = end,
+                                     .first = first, .leading_else = leading_else,
+                                     .false_definition = false_definition};
+    if (cbm_c_split_feature(cond, source, branch->refs))
+        found->count++;
+}
+
+typedef struct {
+    cbm_c_split_branch_t branch;
+    TSNode outside[CBM_MAX_ERROR_REGIONS];
+    size_t outside_count, next;
+    bool baseline, has_split_error, mismatch;
+} cbm_c_split_errors_t;
+
+static void cbm_c_split_error(TSNode node, void *arg) {
+    cbm_c_split_errors_t *errors = arg;
+    if (errors->mismatch)
+        return;
+    uint32_t a = ts_node_start_byte(node), b = ts_node_end_byte(node);
+    if (a >= errors->branch.open && b <= errors->branch.end) {
+        errors->has_split_error = true;
+        errors->mismatch = !errors->baseline;
+    } else if (errors->baseline) {
+        if (errors->outside_count == CBM_MAX_ERROR_REGIONS)
+            errors->mismatch = true;
+        else
+            errors->outside[errors->outside_count++] = node;
+    } else if (errors->next == errors->outside_count) {
+        errors->mismatch = true;
+    } else {
+        TSNode expected = errors->outside[errors->next++];
+        errors->mismatch = ts_node_start_byte(expected) != a || ts_node_end_byte(expected) != b ||
+                           ts_node_symbol(expected) != ts_node_symbol(node) ||
+                           ts_node_is_missing(expected) != ts_node_is_missing(node);
+    }
+}
+
+static bool cbm_c_split_keeps_errors(TSNode root, CBMStringInput input,
+                                     cbm_c_split_errors_t *errors) {
+    errors->next = 0;
+    cbm_walk_error_nodes(root, input.string, (int)input.length, cbm_c_split_error, errors);
+    return !errors->mismatch && errors->next == errors->outside_count;
+}
+
+static bool cbm_c_split_joins_if(TSNode root, cbm_c_split_branch_t branch) {
+    TSNode node = ts_node_named_descendant_for_byte_range(root, branch.first, branch.first + 2);
+    if (branch.initializer)
+        return cbm_proj_node_is(node, "string_literal") &&
+               cbm_proj_node_is(ts_node_parent(node), "initializer_list") && !ts_node_has_error(node);
+    for (int i = 0; i < 4 && !ts_node_is_null(node) && !cbm_proj_node_is(node, "if_statement"); i++)
+        node = ts_node_parent(node);
+    if (!cbm_proj_node_is(node, "if_statement") || ts_node_has_error(node))
+        return false;
+    if (!branch.leading_else)
+        return ts_node_start_byte(node) == branch.first && ts_node_end_byte(node) > branch.end;
+    TSNode otherwise = ts_node_child_by_field_name(node, TS_FIELD("alternative"));
+    return ts_node_start_byte(node) < branch.open && cbm_proj_node_is(otherwise, "else_clause") &&
+           ts_node_start_byte(otherwise) == branch.first &&
+           ts_node_end_byte(otherwise) <= branch.close;
+}
+
+static TSTree *cbm_c_reparse_split_branches(TSParser *parser, TSTree *raw, CBMStringInput input,
+                                            TSParseOptions opts, char **projected,
+                                            cbm_c_guard_refs_t *refs) {
+    uint32_t range_count;
+    const TSRange *ranges = ts_parser_included_ranges(parser, &range_count);
+    if (input.has_nul || range_count != 1 || ranges[0].start_byte ||
+        ranges[0].end_byte < input.length || !memchr(input.string, '#', input.length))
+        return raw;
+    cbm_c_split_branches_t found = {.source = input.string, .length = input.length};
+    cbm_walk_error_nodes(ts_tree_root_node(raw), input.string, (int)input.length,
+                         cbm_c_find_split_branch, &found);
+    /* A standalone 'else if (predicate()) {}' may parse without any
+     * ERROR as a function named 'if' returning type 'else'. Only inspect
+     * the first physical statement following a conditional directive. */
+    const char *end = input.string + input.length;
+    for (const char *p = input.string; p < end && found.count < CBM_C_MAX_SPLIT_BRANCHES;) {
+        p = memchr(p, '#', (size_t)(end - p));
+        if (!p)
+            break;
+        p++;
+        if (end - p < 3 || memcmp(p, "if", 2))
+            continue;
+        const char *nl = memchr(p, '\n', (size_t)(end - p));
+        if (!nl)
+            break;
+        p = nl + 1;
+        uint32_t a = cbm_c_skip_space(input.string, (uint32_t)(p - input.string), input.length);
+        if (input.length - a < 5 || memcmp(input.string + a, "else", 4))
+            continue;
+        TSNode type = ts_node_named_descendant_for_byte_range(ts_tree_root_node(raw), a, a + 4);
+        if (cbm_proj_node_is(type, "type_identifier") &&
+            cbm_proj_node_is(ts_node_parent(type), "function_definition"))
+            cbm_c_find_split_branch(ts_node_parent(type), &found);
+    }
+    if (!found.count)
+        return raw;
+    char *view = malloc(input.length);
+    if (!view)
+        return raw;
+    memcpy(view, input.string, input.length);
+    CBMStringInput mutable_input = input;
+    mutable_input.string = view;
+    TSInput ts_input = {&mutable_input, cbm_string_read, TSInputEncodingUTF8, NULL};
+    for (size_t i = 0; i < found.count; i++) {
+        cbm_c_split_branch_t branch = found.branches[i];
+        cbm_c_split_errors_t errors = {.branch = branch, .baseline = true};
+        cbm_walk_error_nodes(ts_tree_root_node(raw), input.string, (int)input.length,
+                             cbm_c_split_error, &errors);
+        if ((!errors.has_split_error && !branch.false_definition) || errors.mismatch)
+            continue;
+        errors.baseline = false;
+        cbm_mask_compat_bytes(view, branch.open, branch.body);
+        cbm_mask_compat_bytes(view, branch.close, branch.end);
+        ts_parser_reset(parser);
+        TSTree *on = ts_parser_parse_with_options(parser, NULL, ts_input, opts);
+        bool cancelled = on == NULL;
+        bool confirmed = on && cbm_c_split_joins_if(ts_tree_root_node(on), branch) &&
+                         cbm_c_split_keeps_errors(ts_tree_root_node(on), input, &errors);
+        if (confirmed) {
+            cbm_mask_compat_bytes(view, branch.body, branch.close);
+            ts_parser_reset(parser);
+            TSTree *off = ts_parser_parse_with_options(parser, NULL, ts_input, opts);
+            cancelled = off == NULL;
+            confirmed = off && cbm_c_split_keeps_errors(ts_tree_root_node(off), input, &errors);
+            if (off)
+                ts_tree_delete(off);
+        }
+        memcpy(view + branch.open, input.string + branch.open, branch.end - branch.open);
+        if (confirmed) {
+            cbm_mask_compat_bytes(view, branch.open, branch.body);
+            cbm_mask_compat_bytes(view, branch.close, branch.end);
+            ts_tree_delete(raw);
+            raw = on;
+            *projected = view;
+            /* Error-free false definitions were discovered in a separate pass. */
+            for (size_t j = 0; refs && j < 2 && branch.refs[j].end; j++) {
+                size_t at = refs->count++;
+                while (at && refs->items[at - 1].start > branch.refs[j].start) {
+                    refs->items[at] = refs->items[at - 1];
+                    at--;
+                }
+                refs->items[at] = branch.refs[j];
+            }
+        } else if (on) {
+            ts_tree_delete(on);
+        }
+        if (cancelled) {
+            ts_parser_reset(parser);
+            break;
+        }
+    }
+    if (!*projected)
+        free(view);
+    return raw;
+}
+
+/* Keep nested calls and their spans by replacing only verified whitespace. */
+static TSTree *cbm_c_parse_joined(TSParser *parser, const char *source, int len,
+                                  TSParseOptions opts, const uint32_t *joins, size_t count,
+                                  cbm_c_guard_refs_t *refs) {
+    char *view = malloc((size_t)len);
+    if (!view)
+        return NULL;
+    memcpy(view, source, len);
+    for (size_t i = 0; i < count; i++) {
+        uint32_t at = joins[i];
+        if (at >= (uint32_t)len || (view[at] != ' ' && view[at] != '\t')) {
+            free(view);
+            return NULL;
+        }
+        view[at] = '+';
+    }
+    ts_parser_reset(parser);
+    TSTree *next = parse_source_with_guards(parser, view, (uint32_t)len, opts, refs);
+    free(view);
+    return next;
+}
+
+static TSTree *cbm_c_reparse_string_joins(TSParser *parser, TSTree *raw, const char *source,
+                                         int len, TSParseOptions opts,
+                                         const CBMPreprocessedSource *pp, cbm_c_guard_refs_t *refs) {
+    if (!pp || !pp->string_join_count || memchr(source, '\0', len))
+        return NULL;
+    cbm_c_guard_refs_t joined_refs = {0};
+    TSTree *next = cbm_c_parse_joined(parser, source, len, opts, pp->string_joins,
+                                      pp->string_join_count, &joined_refs);
+    if (!next) {
+        ts_parser_reset(parser);
+        return NULL;
+    }
+    TSNode root = ts_tree_root_node(next);
+    for (size_t i = 0; i < pp->string_join_count; i++) {
+        uint32_t pos = pp->string_joins[i];
+        TSNode expr = ts_node_named_descendant_for_byte_range(root, pos, pos + 1);
+        if (!cbm_proj_node_is(expr, "binary_expression") || ts_node_has_error(expr))
+            goto reject;
+    }
+    /* Preserve diagnostics outside the old damage, including byte offsets.
+     * A file-spanning ERROR can hide smaller, independent errors: keep
+     * those visible instead of treating the entire suffix as lost. */
+    cbm_c_split_errors_t old = {.branch.open = UINT32_MAX, .baseline = true};
+    cbm_c_split_errors_t now = {.branch.open = UINT32_MAX, .baseline = true};
+    cbm_walk_error_nodes(ts_tree_root_node(raw), source, len, cbm_c_split_error, &old);
+    cbm_walk_error_nodes(root, source, len, cbm_c_split_error, &now);
+    if (old.mismatch || now.mismatch)
+        goto reject;
+    size_t same = 0;
+    for (size_t i = 0, j = 0; i < now.outside_count; i++) {
+        TSNode n = now.outside[i];
+        while (j < old.outside_count && ts_node_end_byte(old.outside[j]) < ts_node_start_byte(n))
+            j++;
+        if (j == old.outside_count || ts_node_start_byte(old.outside[j]) > ts_node_start_byte(n) ||
+            ts_node_end_byte(old.outside[j]) < ts_node_end_byte(n))
+            goto reject;
+        TSNode before = old.outside[j];
+        if (ts_node_start_byte(before) == ts_node_start_byte(n) &&
+            ts_node_end_byte(before) == ts_node_end_byte(n)) {
+            if (ts_node_symbol(before) != ts_node_symbol(n) ||
+                ts_node_is_missing(before) != ts_node_is_missing(n))
+                goto reject;
+            same++;
+            j++;
+        }
+    }
+    if (same == old.outside_count)
+        goto reject;
+    *refs = joined_refs;
+    return next;
+reject:
+    ts_tree_delete(next);
+    return NULL;
+}
+
+/* A configured test walk must independently rebuild the verified bytes.
+ * Never use the caller's cached tree as proof of a function's ownership. */
+TSTree *cbm_parse_c_owner_source(TSParser *parser, const char *source, int len,
+                                 const CBMFileResult *owners) {
+    if (owners && owners->has_test_definition_owners && owners->test_owner_join_count)
+        return cbm_c_parse_joined(parser, source, len, (TSParseOptions){0}, owners->test_owner_joins,
+                                  owners->test_owner_join_count, NULL);
+    return cbm_parse_source(parser, source, (uint32_t)len, (TSParseOptions){0});
+}
+
 /* Only a parse that lost structure wholesale is worth a second parse: the raw
  * root is itself an ERROR, or one top-most error region spans this many lines.
  * Small local errors (a macro the grammar cannot read) are the common case —
@@ -3325,6 +4694,53 @@ static void cbm_rescue_defs_from_projection(CBMExtractCtx *raw_ctx, const TSLang
         ts_tree_delete(tree);
     }
     cbm_free(CBM_MEM_CLASS_EXTRACT, projected);
+}
+
+CBMSQLiteMigrationStatus cbm_sqlite_replay_migrations(const CBMSQLiteMigrationInput *files,
+                                                     uint32_t file_count,
+                                                     CBMSQLiteMigrationFK *proofs,
+                                                     uint32_t *proof_count) {
+    if (!proof_count)
+        return CBM_SQLITE_MIGRATION_ERROR;
+    *proof_count = 0;
+    if (!files || !proofs)
+        return CBM_SQLITE_MIGRATION_ERROR;
+    if (!file_count || file_count > CBM_SQLITE_MIGRATION_MAX_FILES)
+        return CBM_SQLITE_MIGRATION_REJECTED;
+    for (uint32_t i = 0; i < file_count; ++i) {
+        const CBMSQLiteMigrationInput *input = &files[i];
+        if (!input->source || !input->length || input->length > CBM_SQLITE_MAX_REPLAY_BYTES ||
+            memchr(input->source, '\0', input->length) || memchr(input->source, '\v', input->length))
+            return CBM_SQLITE_MIGRATION_REJECTED;
+    }
+    TSParser *parser = ts_parser_new();
+    sqlite3 *db = NULL;
+    int budget = CBM_SQLITE_REPLAY_BUDGET;
+    CBMSQLiteMigrationCatalog catalog = {.files = files};
+    CBMSQLiteMigrationStatus status = CBM_SQLITE_MIGRATION_ERROR;
+    if (!parser || !ts_parser_set_language(parser, cbm_ts_language(CBM_LANG_SQL)) ||
+        !cbm_sqlite_replay_open(&db, &budget))
+        goto done;
+    for (uint32_t i = 0; i < file_count; ++i) {
+        TSTree *tree = ts_parser_parse_string(parser, NULL, files[i].source, files[i].length);
+        if (!tree)
+            goto done;
+        bool valid = cbm_sqlite_migration_replay_file(db, &catalog, i, ts_tree_root_node(tree));
+        ts_tree_delete(tree);
+        if (!valid) {
+            status = sqlite3_errcode(db) == SQLITE_NOMEM ? CBM_SQLITE_MIGRATION_ERROR
+                                                        : CBM_SQLITE_MIGRATION_REJECTED;
+            goto done;
+        }
+    }
+    memcpy(proofs, catalog.proofs, catalog.proof_count * sizeof(*proofs));
+    *proof_count = catalog.proof_count;
+    status = CBM_SQLITE_MIGRATION_OK;
+done:
+    sqlite3_close(db);
+    if (parser)
+        ts_parser_delete(parser);
+    return status;
 }
 
 /* Public entry: run the extraction and journal completion. The DONE mark on
@@ -3977,6 +5393,317 @@ static void record_included_files(CBMArena *a, CBMFileResult *result,
     result->included_files = list;
 }
 
+static const CBMMacroInvocation *macro_at(const CBMPreprocessedSource *pp, uint32_t start) {
+    size_t lo = 0, hi = pp->macro_call_count;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (pp->macro_calls[mid].start < start)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo < pp->macro_call_count && pp->macro_calls[lo].start == start
+               ? &pp->macro_calls[lo] : NULL;
+}
+
+/* Only the complete RAW call span identifies a macro. F()() also has a
+ * second call starting at F, and expanded bytes use a different coordinate
+ * system. The unified walk need not emit calls in source order. */
+static void record_macro_calls(CBMExtractCtx *ctx, const CBMPreprocessedSource *pp) {
+    if (!pp || !pp->macro_call_count || !cbm_macro_extraction_enabled())
+        return;
+    CBMFileResult *result = ctx->result;
+    for (int i = 0; i < result->calls.count; i++) {
+        CBMCall *call = &result->calls.items[i];
+        if (call->source_origin != CBM_SOURCE_ORIGIN_RAW || !call->callee_name ||
+            call->site_end_byte <= call->site_start_byte)
+            continue;
+        const CBMMacroInvocation *site = macro_at(pp, call->site_start_byte);
+        if (!site || site->end != call->site_end_byte)
+            continue;
+        size_t len = strlen(call->callee_name);
+        if (!len || len >= site->end - site->start || site->end > (uint32_t)ctx->source_len ||
+            memcmp(ctx->source + site->start, call->callee_name, len) != 0)
+            continue;
+        if (site->header < 0)
+            call->macro_file = 1;
+        else if (result->included_files && site->header < pp->included_count)
+            call->macro_file = (uint32_t)site->header + 2;
+    }
+}
+
+/* A c-cbm wrapper may emit several functions on one physical line. Match each
+ * expanded body by bytes, never by a guessed RAW test span. */
+typedef struct {
+    const CBMPreprocessedSource *pp;
+    const char *raw;
+    const int *offsets;
+    uint32_t lines;
+    CBMArena *scratch;
+} CTestExpansion;
+
+static uint32_t c_test_line(const CTestExpansion *x, TSNode node) {
+    uint32_t row = ts_node_start_point(node).row + 1;
+    if (row > (uint32_t)x->pp->expanded_line_count || !x->pp->belongs_to_main_file[row])
+        return 0;
+    uint32_t line = x->pp->original_line_by_expanded_line[row];
+    return line <= x->lines ? line : 0;
+}
+
+static uint32_t c_test_begin(const CTestExpansion *x, uint32_t line) {
+    return cbm_c_skip_space(x->raw, x->offsets[line], x->offsets[line + 1]);
+}
+
+/* Exactly NAME(id), with optional whitespace. */
+static const char *c_test_id(CBMArena *a, const char *s, uint32_t pos, uint32_t end,
+                             const char *name) {
+    uint32_t word = cbm_c_skip_identifier(s, pos, end);
+    if (!cbm_proj_word_is(s + pos, (int)(word - pos), name))
+        return NULL;
+    pos = cbm_c_skip_space(s, word, end);
+    if (pos == end || s[pos++] != '(')
+        return NULL;
+    uint32_t id = cbm_c_skip_space(s, pos, end);
+    word = cbm_c_skip_identifier(s, id, end);
+    pos = cbm_c_skip_space(s, word, end);
+    if (word == id || pos == end || s[pos++] != ')' || cbm_c_skip_space(s, pos, end) != end)
+        return NULL;
+    return cbm_arena_strndup(a, s + id, word - id);
+}
+
+static const char *c_registered_test(const CTestExpansion *x, TSNode call) {
+    uint32_t line = c_test_line(x, call);
+    if (!line)
+        return NULL;
+    const char *s = x->pp->source;
+    uint32_t at = ts_node_start_byte(call), end = ts_node_end_byte(call);
+    uint32_t raw = c_test_begin(x, line);
+    const CBMMacroInvocation *site = macro_at(x->pp, raw);
+    const char *id = c_test_id(x->scratch, s, at, end, "RUN_TEST");
+    if (id) {
+        TSNode statement = ts_node_parent(call);
+        if (ts_node_is_null(statement) || strcmp(ts_node_type(statement), "expression_statement"))
+            return NULL;
+        /* A local X table can register many cases in this statement. */
+        if (site)
+            return site->unique_local ? id : NULL;
+        uint32_t stop = x->offsets[line + 1];
+        const char *semi = memchr(x->raw + raw, ';', stop - raw);
+        const char *written = semi ? c_test_id(x->scratch, x->raw, raw,
+                                               (uint32_t)(semi - x->raw), "RUN_TEST") : NULL;
+        return written && !strcmp(written, id) ? id : NULL;
+    }
+    /* With the framework header present, require the exact test_id() call
+     * in the expansion of the corresponding direct RUN_TEST(id). */
+    if (!site || (!site->unique_local && site->header < 0) ||
+        site->end > (uint32_t)x->offsets[line + 1] || end - at < 8 || memcmp(s + at, "test_", 5))
+        return NULL;
+    TSNode parent = ts_node_parent(call);
+    if (!ts_node_is_null(parent) && !strcmp(ts_node_type(parent), "cast_expression"))
+        parent = ts_node_parent(parent);
+    if (ts_node_is_null(parent) || (strcmp(ts_node_type(parent), "init_declarator") &&
+                                   strcmp(ts_node_type(parent), "expression_statement")))
+        return NULL;
+    id = c_test_id(x->scratch, x->raw, raw, site->end, "RUN_TEST");
+    uint32_t word = cbm_c_skip_identifier(s, at, end);
+    if (!id || !cbm_proj_word_is(s + at + 5, (int)(word - at - 5), id))
+        return NULL;
+    at = cbm_c_skip_space(s, word, end);
+    return at < end && s[at] == '(' && cbm_c_skip_space(s, at + 1, end) == end - 1 &&
+                   s[end - 1] == ')' ? id : NULL;
+}
+
+static void c_suite_registrations(const CTestExpansion *x, TSNode body, CBMHashTable *registered) {
+    TSTreeCursor cursor = ts_tree_cursor_new(body);
+    do {
+        TSNode node = ts_tree_cursor_current_node(&cursor);
+        const char *kind = ts_node_type(node);
+        if (!strcmp(kind, "call_expression")) {
+            const char *id = c_registered_test(x, node);
+            if (id)
+                cbm_ht_set(registered, id, registered);
+        } else if (!strcmp(kind, "declaration")) {
+            /* A local function pointer can shadow a test or the registration call. */
+            TSNode name = cbm_resolve_c_declarator_name_node(node);
+            if (ts_node_is_null(name) || ts_node_named_child_count(node) != 2)
+                break;
+            const char *local = x->pp->source + ts_node_start_byte(name);
+            uint32_t length = ts_node_end_byte(name) - ts_node_start_byte(name);
+            if ((length > 5 && !memcmp(local, "test_", 5)) ||
+                cbm_proj_word_is(local, (int)length, "RUN_TEST"))
+                break;
+            if (ts_tree_cursor_goto_first_child(&cursor))
+                continue;
+        } else if ((!strcmp(kind, "compound_statement") || !strcmp(kind, "do_statement") ||
+                    !strcmp(kind, "expression_statement") || !strcmp(kind, "cast_expression") ||
+                    !strcmp(kind, "init_declarator")) && ts_tree_cursor_goto_first_child(&cursor)) {
+            continue;
+        }
+        while (!ts_tree_cursor_goto_next_sibling(&cursor))
+            if (!ts_tree_cursor_goto_parent(&cursor)) {
+                ts_tree_cursor_delete(&cursor);
+                return;
+            }
+    } while (true);
+    ts_tree_cursor_delete(&cursor);
+}
+
+static const char *c_expanded_test_id(const CTestExpansion *x, TSNode fn, TSNode body,
+                                      bool suite, size_t *head) {
+    const char *s = x->pp->source;
+    uint32_t at = ts_node_start_byte(fn), end = ts_node_start_byte(body);
+    const char *id = c_test_id(x->scratch, s, at, end, suite ? "SUITE" : "TEST");
+    if (id)
+        return id;
+    if (!suite) {
+        /* A wrapper spelling its own test_ helper is not a TEST expansion. */
+        while (*head < x->pp->test_head_count && x->pp->test_heads[*head] < at)
+            (*head)++;
+        if (*head == x->pp->test_head_count || x->pp->test_heads[*head] != at)
+            return NULL;
+    }
+    TSNode name = cbm_resolve_func_name(fn, CBM_LANG_C);
+    if (ts_node_is_null(name))
+        return NULL;
+    at = ts_node_start_byte(name);
+    end = ts_node_end_byte(name);
+    uint32_t prefix = suite ? 6 : 5;
+    if (end - at <= prefix || memcmp(s + at, suite ? "suite_" : "test_", prefix) ||
+        cbm_c_skip_identifier(s, at, end) != end)
+        return NULL;
+    return cbm_arena_strndup(x->scratch, s + at + prefix, end - at - prefix);
+}
+
+/* The ordinary test inventory still requires raw name/body locations. These
+ * functions are navigable and own expanded calls, but never grant those roles. */
+static const CBMTestSpanMap *c_generated_tests(CBMTestSpanMap *map, CBMExtractCtx *ctx,
+                                                const CBMPreprocessedSource *pp, TSNode root) {
+    bool enabled = false;
+    if (ctx->language != CBM_LANG_C || !pp->trusted_expansion || !pp->macro_call_count ||
+        !(ctx->result->test_declarations_status == CBM_TEST_EXTRACT_UNSUPPORTED_FORM ||
+          (ctx->result->test_declarations_status == CBM_TEST_EXTRACT_OK &&
+           ctx->result->test_declarations_degraded)) ||
+        !cbm_test_declarations_preset(ctx->test_declarations, CBM_TEST_PRESET_C_CBM, &enabled) ||
+        !enabled)
+        return NULL;
+    uint32_t lines = cbm_source_line_count(ctx->source, ctx->source_len);
+    int *offsets = cbm_build_line_offsets(ctx->source, ctx->source_len, lines);
+    CBMArena *scratch = ctx->scratch ? ctx->scratch : ctx->arena;
+    CTestExpansion x = {pp, ctx->source, offsets, lines, scratch};
+    CBMHashTable *registered = cbm_ht_create(64);
+    CBMHashTable *unique = cbm_ht_create(64);
+    uint32_t capacity = ts_node_named_child_count(root);
+    if (capacity > 4096)
+        capacity = 4096;
+    CBMTestSpan *spans = cbm_arena_alloc(scratch, capacity * sizeof(*spans));
+    CBMTestViewDef *view = cbm_arena_alloc(scratch, capacity * sizeof(*view));
+    int count = 0, used = 0;
+    if (!offsets || !registered || !unique || !spans || !view)
+        goto done;
+
+    for (int i = 0; i < ctx->result->defs.count; i++) {
+        const char *name = ctx->result->defs.items[i].name;
+        if (name && (!strncmp(name, "TEST_", 5) || !strncmp(name, "test_", 5)))
+            cbm_ht_set(unique, name + 5, unique);
+    }
+    size_t head = 0;
+    TSTreeCursor cursor = ts_tree_cursor_new(root);
+    for (bool more = ts_tree_cursor_goto_first_child(&cursor); more;
+         more = ts_tree_cursor_goto_next_sibling(&cursor)) {
+        TSNode fn = ts_tree_cursor_current_node(&cursor);
+        if (strcmp(ts_node_type(fn), "function_definition") || ts_node_has_error(fn))
+            continue;
+        uint32_t line = c_test_line(&x, fn);
+        TSNode body = ts_node_child_by_field_name(fn, TS_FIELD("body"));
+        if (!line || ts_node_is_null(body))
+            continue;
+        uint32_t at = c_test_begin(&x, line);
+        uint32_t word = cbm_c_skip_identifier(x.raw, at, offsets[line + 1]);
+        const CBMMacroInvocation *site = macro_at(pp, at);
+        if (cbm_proj_word_is(x.raw + at, (int)(word - at), "SUITE")) {
+            const char *close = memchr(x.raw + word, ')', offsets[line + 1] - word);
+            if (!close || (site && !site->unique_local && site->header < 0))
+                continue;
+            const char *raw_id = c_test_id(scratch, x.raw, at, (uint32_t)(close - x.raw + 1), "SUITE");
+            const char *id = c_expanded_test_id(&x, fn, body, true, &head);
+            if (raw_id && id && !strcmp(raw_id, id))
+                c_suite_registrations(&x, body, registered);
+            continue;
+        }
+        if (!site || !site->unique_local || site->end > (uint32_t)ctx->source_len ||
+            cbm_proj_word_is(x.raw + at, (int)(word - at), "TEST") ||
+            ts_node_start_point(fn).row != ts_node_end_point(fn).row)
+            continue;
+        uint32_t last = line;
+        while (last < lines && site->end > (uint32_t)offsets[last + 1])
+            last++;
+        if (cbm_c_skip_space(x.raw, site->end, offsets[last + 1]) != (uint32_t)offsets[last + 1])
+            continue;
+        const char *id = c_expanded_test_id(&x, fn, body, false, &head);
+        if (!id)
+            continue;
+        /* The same test can be handwritten on one platform and emitted by
+         * a wrapper on another. Neither body uniquely identifies the node. */
+        if (cbm_ht_get(unique, id) == unique && ctx->result->has_test_definition_owners) {
+            bool have_owners = false;
+            for (int i = 0; i < ctx->result->defs.count; i++) {
+                CBMDefinition *d = &ctx->result->defs.items[i];
+                if (d->test_role == CBM_TEST_ROLE_CASE && d->name &&
+                    !strncmp(d->name, "TEST_", 5) && !strcmp(d->name + 5, id))
+                    cbm_test_clear_role(d);
+                have_owners |= d->test_role != CBM_TEST_ROLE_NONE;
+            }
+            ctx->result->has_test_definition_owners = have_owners;
+        }
+        if ((uint32_t)count == capacity) {
+            count = 0;
+            break;
+        }
+        spans[count] = (CBMTestSpan){line, last, id};
+        view[count] = (CBMTestViewDef){ts_node_start_byte(fn), ts_node_end_byte(fn), count};
+        cbm_ht_set(unique, id, cbm_ht_has(unique, id) ? (void *)unique : &spans[count]);
+        count++;
+    }
+    ts_tree_cursor_delete(&cursor);
+    for (int i = 0; i < count; i++) {
+        const char *id = spans[i].qualified_name;
+        if (cbm_ht_get(unique, id) != &spans[i] || !cbm_ht_has(registered, id))
+            continue;
+        char *name = cbm_arena_sprintf(ctx->arena, "TEST_%s", id);
+        if (!name)
+            continue;
+        const char *qn = cbm_fqn_compute_source_lang(ctx->arena, ctx->project, ctx->rel_path,
+                                                     name, CBM_LANG_C);
+        const char **props = cbm_arena_alloc(ctx->arena, 3 * sizeof(*props));
+        if (!qn || !props)
+            continue;
+        props[0] = CBM_PROP_GENERATED;
+        props[1] = "macro";
+        props[2] = NULL;
+        CBMDefinition def = {.name = name, .qualified_name = qn, .label = "Function",
+                             .file_path = ctx->rel_path, .start_line = spans[i].start_line,
+                             .end_line = spans[i].end_line, .is_test = true, .extra_props = props,
+                             .name_source_origin = CBM_SOURCE_ORIGIN_PREPROCESSED};
+        def.lines = (int)(def.end_line - def.start_line + 1);
+        int before = ctx->result->defs.count;
+        cbm_defs_push(&ctx->result->defs, ctx->arena, def);
+        if (ctx->result->defs.count == before)
+            continue;
+        spans[used] = (CBMTestSpan){def.start_line, def.end_line, qn};
+        view[used] = view[i];
+        view[used].span = used;
+        used++;
+    }
+done:
+    cbm_ht_free(unique);
+    cbm_ht_free(registered);
+    free(offsets);
+    if (!used)
+        return NULL;
+    *map = (CBMTestSpanMap){.spans = spans, .count = used, .view_defs = view, .view_def_count = used};
+    return map;
+}
+
 static int test_span_order(const void *left, const void *right) {
     const CBMTestSpan *a = left;
     const CBMTestSpan *b = right;
@@ -4014,6 +5741,113 @@ static const CBMTestSpanMap *pp_test_span_map(CBMTestSpanMap *map, CBMExtractCtx
     return map;
 }
 
+#if defined(__linux__) || defined(__APPLE__)
+static TSNode cgo_preamble_comment(const CBMExtractCtx *ctx) {
+    uint32_t count = ts_node_named_child_count(ctx->root);
+    for (uint32_t i = 1; i < count; i++) {
+        TSNode decl = ts_node_named_child(ctx->root, i);
+        if (strcmp(ts_node_type(decl), "import_declaration") != 0 ||
+            ts_node_named_child_count(decl) != 1)
+            continue;
+        TSNode spec = ts_node_named_child(decl, 0);
+        if (strcmp(ts_node_type(spec), "import_spec") != 0 ||
+            !ts_node_is_null(ts_node_child_by_field_name(spec, TS_FIELD("name"))))
+            continue;
+        TSNode path = ts_node_child_by_field_name(spec, TS_FIELD("path"));
+        uint32_t start = ts_node_start_byte(path), end = ts_node_end_byte(path);
+        if (end - start != sizeof("\"C\"") - 1 || memcmp(ctx->source + start, "\"C\"", 3) != 0)
+            continue;
+
+        TSNode comment = ts_node_named_child(ctx->root, i - 1);
+        if (strcmp(ts_node_type(comment), "comment") != 0 ||
+            ts_node_end_point(comment).row + 1 != ts_node_start_point(decl).row)
+            return (TSNode){0};
+        start = ts_node_start_byte(comment);
+        end = ts_node_end_byte(comment);
+        if (end - start <= 4 || memcmp(ctx->source + start, "/*", 2) != 0 ||
+            memcmp(ctx->source + end - 2, "*/", 2) != 0)
+            return (TSNode){0};
+        uint32_t column = ts_node_start_point(comment).column;
+        for (uint32_t j = start - column; j < start; j++) {
+            if (ctx->source[j] != ' ' && ctx->source[j] != '\t')
+                return (TSNode){0};
+        }
+        TSNode preceding = ts_node_prev_named_sibling(comment);
+        if (!ts_node_is_null(preceding) && strcmp(ts_node_type(preceding), "comment") == 0 &&
+            ts_node_end_point(preceding).row + 1 >= ts_node_start_point(comment).row)
+            return (TSNode){0};
+        return comment;
+    }
+    return (TSNode){0};
+}
+
+static void extract_go_cgo_preamble(CBMExtractCtx *ctx, TSParseOptions options) {
+    TSNode comment = cgo_preamble_comment(ctx);
+    if (ts_node_is_null(comment))
+        return;
+    TSRange range = {.start_point = ts_node_start_point(comment),
+                     .end_point = ts_node_end_point(comment),
+                     .start_byte = ts_node_start_byte(comment) + 2,
+                     .end_byte = ts_node_end_byte(comment) - 2};
+    range.start_point.column += 2;
+    range.end_point.column -= 2;
+    /* shortcut: single attached block and direct C definitions only, extend with cgo's full comment grouping if needed. */
+    if (range.end_byte - range.start_byte > 128 * 1024)
+        return;
+    TSParser *parser = ts_parser_new();
+    if (!parser)
+        return;
+    CBMLanguage language = CBM_LANG_C;
+#ifdef __APPLE__
+    language = CBM_LANG_OBJC;
+#endif
+    TSTree *tree = ts_parser_set_language(parser, cbm_ts_language(language)) &&
+                           ts_parser_set_included_ranges(parser, &range, 1)
+                       ? cbm_parse_source(parser, ctx->source, (uint32_t)ctx->source_len, options)
+                       : NULL;
+    ts_parser_delete(parser);
+    if (!tree)
+        return;
+
+    TSNode root = ts_tree_root_node(tree);
+    uint32_t count = ts_node_named_child_count(root);
+    char path_sha[CBM_SHA256_HEX_LEN + 1];
+    cbm_sha256_hex(ctx->rel_path, strlen(ctx->rel_path), path_sha);
+    static const char *properties[] = {CBM_CGO_PREAMBLE_PROPERTY, "true", NULL};
+    for (uint32_t i = 0; i < count; i++) {
+        TSNode node = ts_node_named_child(root, i);
+        if (strcmp(ts_node_type(node), "function_definition") != 0 || ts_node_has_error(node))
+            continue;
+        TSNode name = cbm_resolve_func_name(node, language);
+        if (ts_node_is_null(name) || strcmp(ts_node_type(name), "identifier") != 0)
+            continue;
+        const char *text = cbm_func_name_node_text(ctx->arena, name, ctx->source, language);
+        uint32_t start = ts_node_start_byte(name), end = ts_node_end_byte(name);
+        if (!text || start < range.start_byte || end > range.end_byte || start >= end)
+            continue;
+        char *suffix = cbm_arena_sprintf(ctx->arena, CBM_CGO_PREAMBLE_QN_PREFIX "%s:%u:%s",
+                                         path_sha, (unsigned)start, text);
+        if (!suffix)
+            break;
+        const char *qn = cbm_fqn_compute(ctx->arena, ctx->project, ctx->rel_path, suffix);
+        if (!qn)
+            break;
+        CBMDefinition def = {.name = text,
+                             .qualified_name = qn,
+                             .label = "Function",
+                             .file_path = ctx->rel_path,
+                             .start_line = ts_node_start_point(node).row + 1,
+                             .end_line = ts_node_end_point(node).row + 1,
+                             .name_start_byte = start,
+                             .name_end_byte = end,
+                             .name_source_origin = CBM_SOURCE_ORIGIN_RAW,
+                             .extra_props = properties};
+        cbm_defs_push(&ctx->result->defs, ctx->arena, def);
+    }
+    ts_tree_delete(tree);
+}
+#endif
+
 static CBMFileResult *extract_file_ex_body(
     const char *source, int source_len, CBMLanguage language, const char *project,
     const char *rel_path, int64_t timeout_micros, const char **extra_defines,
@@ -4024,6 +5858,9 @@ static CBMFileResult *extract_file_ex_body(
     CBMFileResult *result = cbm_result_alloc();
     if (!result) {
         return NULL;
+    }
+    if (source && source_len >= 0) {
+        cbm_sha256_hex(source, (size_t)source_len, result->raw_source_sha256);
     }
 
     result->py_namespace.version = CBM_PY_NAMESPACE_FACTS_VERSION;
@@ -4130,6 +5967,7 @@ static CBMFileResult *extract_file_ex_body(
         return result;
     }
 
+    const char *raw_source = source;
     source = extract_parse_bytes(a, language, source, source_len);
 
     // Skip pathologically nested Perl before tree-sitter's recursive GLR stack
@@ -4190,18 +6028,21 @@ static CBMFileResult *extract_file_ex_body(
      * supplies (#2078) stays outside a ranged parse. */
     CBMSqlKeptRanges sql_kept = {NULL, 0};
     bool sql_ranged = language == CBM_LANG_SQL && cbm_sql_values_exclusion_on(rel_path) &&
+                      !cbm_sqlite_keep_replay_values(source, (uint32_t)source_len) &&
                       cbm_sql_values_kept_ranges(source, (uint32_t)source_len, &sql_kept) &&
                       ts_parser_set_included_ranges(parser, sql_kept.items, sql_kept.count);
-    TSTree *tree = cbm_parse_source(parser, source, (uint32_t)source_len, opts);
+    cbm_c_guard_refs_t guards = {0};
+    TSTree *tree = parse_source_with_guards(parser, source, (uint32_t)source_len, opts, &guards);
     tree = swift_retry_conditional_parse(a, parser, tree, language, source, source_len, opts);
     tree = groovy_retry_doc_parse(a, parser, tree, language, source, source_len, opts);
     if (sql_ranged) {
         (void)ts_parser_set_included_ranges(parser, NULL, 0);
     }
     cbm_sql_kept_ranges_free(&sql_kept);
-    uint64_t t1 = now_ns();
 #ifdef CBM_ENABLE_TEST_SEAMS
-    t1 += tl_parse_wall_seam_offset_ns; /* the stall seam inflates every wall reading */
+    uint64_t parse_wall_offset_ns = tl_parse_wall_seam_offset_ns;
+#else
+    uint64_t parse_wall_offset_ns = 0;
 #endif
 
     if (!tree) {
@@ -4214,7 +6055,30 @@ static CBMFileResult *extract_file_ex_body(
         return result;
     }
 
+    /* An erroneous C tree may need macro evidence before its first walk.
+     * Reuse this exact run and dependency list in the expanded pass. */
+    CBMIncludeReader include_reader = {include_tree_read, include_tree_release, include_scope};
+    bool include_lookup = include_scope && include_scope->root && include_scope->root[0];
+    CBMPreprocessedSource *preprocessed = NULL;
+    bool early_pp = language == CBM_LANG_C && ts_node_has_error(ts_tree_root_node(tree));
+    bool joined_strings = false;
+    uint64_t early_pp_ns = 0;
+    if (early_pp) {
+        uint64_t start = now_ns();
+        preprocessed = cbm_preprocess_c_recovery(source, source_len, rel_path, extra_defines,
+                                                include_lookup ? &include_reader : NULL);
+        early_pp_ns = now_ns() - start;
+        atomic_fetch_add(&total_preprocess_ns, early_pp_ns);
+        TSTree *joined = cbm_c_reparse_string_joins(parser, tree, source, source_len, opts,
+                                                   preprocessed, &guards);
+        if (joined) {
+            ts_tree_delete(tree);
+            tree = joined;
+            joined_strings = true;
+        }
+    }
     TSNode root = ts_tree_root_node(tree);
+    uint64_t t1 = now_ns() + parse_wall_offset_ns;
 
     /* No file is disqualified from the LSP walks by how long its parse took.
      *
@@ -4273,12 +6137,28 @@ static CBMFileResult *extract_file_ex_body(
         .walk_budget_nodes = cbm_walk_max_nodes(),
         .test_declarations = test_declarations,
         .test_declarations_raw_source = true,
+        .c_guard_refs = guards.count ? guards.items : NULL,
     };
 
     // Run extractors: defs + imports use separate walks (unique recursion patterns),
     // then a single unified cursor walk handles the remaining 7 extractors.
-    cbm_extract_definitions(&ctx);
-    cbm_test_declarations_finish(&ctx);
+    bool plan9_assembly = cbm_extract_plan9_assembly(&ctx);
+    if (!plan9_assembly)
+        cbm_extract_definitions(&ctx);
+    cbm_test_declarations_finish_raw(&ctx, raw_source);
+    /* A later LSP pass lacks the original headers and build defines. Bind
+     * only accepted separator offsets to the same source digest as the owners. */
+    if (joined_strings && result->has_test_definition_owners) {
+        size_t bytes = preprocessed->string_join_count * sizeof(uint32_t);
+        uint32_t *joins = cbm_arena_alloc(a, bytes);
+        if (!joins) {
+            result->has_error = true;
+            result->test_declarations_status = CBM_TEST_EXTRACT_OOM;
+        } else {
+            result->test_owner_joins = memcpy(joins, preprocessed->string_joins, bytes);
+            result->test_owner_join_count = preprocessed->string_join_count;
+        }
+    }
     cbm_extract_imports(&ctx);
     cbm_extract_python_namespace_facts(&ctx);
     // The scope facts (extract_scope.c) step on the unified walk's cursor: one
@@ -4293,12 +6173,23 @@ static CBMFileResult *extract_file_ex_body(
     const char *scope_solo = getenv("CBM_TEST_SCOPE_SOLO");
     scope_alone = scope_solo && scope_solo[0];
 #endif
+    ctx.c_iterator_loops = c_iterator_loops(&ctx, extra_defines, preprocessed);
     cbm_extract_unified_scoped(&ctx, scope_alone ? NULL : scope);
     if (scope_alone) {
         cbm_scope_walk_tree(scope);
     }
     cbm_scope_end(scope);
     cbm_swift_type_imports(result, language);
+    int parsed_def_count = plan9_assembly ? 0 : result->defs.count;
+    cbm_extract_sqlite_triggers(&ctx);
+    if (language == CBM_LANG_SQL) {
+        cbm_sqlite_discard_unproven_schema_usages(&ctx);
+        bool require_replay;
+        TSNode verified_top_level_alter;
+        TSNode verified_transaction =
+            cbm_sqlite_verified_schema(&ctx, &require_replay, &verified_top_level_alter);
+        cbm_bind_sql_columns(&ctx, verified_transaction, require_replay, verified_top_level_alter);
+    }
     if (cbm_lang_needs_cpp_branch_views(language)) {
         extract_cpp_branch_views(&ctx, ts_lang, timeout_micros);
     }
@@ -4419,7 +6310,7 @@ static CBMFileResult *extract_file_ex_body(
     uint32_t pp_line_map_lines = 0;
 
     // Second pass: preprocess C/C++/CUDA and extract additional macro-hidden calls.
-    // Defs keep original-source line numbers; only CALLS are extracted from expanded source.
+    // Recovered definitions always use original-source line numbers.
     if (language == CBM_LANG_C || language == CBM_LANG_CPP || language == CBM_LANG_CUDA) {
         uint64_t pp_start = now_ns();
         /* #1989: collect build-system export-macro candidates from the raw
@@ -4430,12 +6321,12 @@ static CBMFileResult *extract_file_ex_body(
         char export_cands[CBM_EXPORT_MACRO_MAX][CBM_EXPORT_MACRO_NAME_MAX];
         int export_cand_count =
             cbm_export_macro_candidates(source, source_len, export_cands, CBM_EXPORT_MACRO_MAX);
-        CBMIncludeReader include_reader = {include_tree_read, include_tree_release, include_scope};
-        bool include_lookup = include_scope && include_scope->root && include_scope->root[0];
-        CBMPreprocessedSource *preprocessed = cbm_preprocess_with_map(
-            source, source_len, rel_path, extra_defines, include_paths, language != CBM_LANG_C,
-            include_lookup ? &include_reader : NULL);
+        if (!early_pp)
+            preprocessed = cbm_preprocess_with_map(
+                source, source_len, rel_path, extra_defines, include_paths, language != CBM_LANG_C,
+                include_lookup ? &include_reader : NULL);
         record_included_files(a, result, preprocessed);
+        record_macro_calls(&ctx, preprocessed);
         if (preprocessed && preprocessed->source) {
             char *expanded = preprocessed->source;
             int expanded_len = (int)strlen(expanded);
@@ -4463,12 +6354,13 @@ static CBMFileResult *extract_file_ex_body(
                     TSNode pp_root = ts_tree_root_node(pp_tree);
 
                     // Build context for expanded source — extract only calls via unified extractor
-                    /* The raw view's GoogleTest definitions, so that this
-                     * view names their bodies the same way however the
-                     * expanded head reads (cbm_test_span_owner_qn). */
+                    /* Preserve raw GoogleTest owners, or identify registered
+                     * C tests whose bodies exist only after expansion. */
                     CBMTestSpanMap pp_map;
                     const CBMTestSpanMap *pp_spans =
                         pp_test_span_map(&pp_map, &ctx, preprocessed, pp_root);
+                    if (!pp_spans)
+                        pp_spans = c_generated_tests(&pp_map, &ctx, preprocessed, pp_root);
                     CBMExtractCtx pp_ctx = {
                         .arena = a,
                         .scratch = scratch,
@@ -4485,6 +6377,8 @@ static CBMFileResult *extract_file_ex_body(
                         .test_declarations = test_declarations,
                         .test_declarations_raw_source = false,
                         .pp_test_spans = pp_spans,
+                        .preprocessed = preprocessed,
+                        .pp_raw_root = root,
                     };
                     // Re-run unified extraction on expanded source.
                     // This adds macro-expanded calls; duplicates with original calls are
@@ -4665,7 +6559,12 @@ static CBMFileResult *extract_file_ex_body(
                                         }
                                     }
                                 }
-                                if (adopt &&
+                                const CBMEnumNameSpelling *member = NULL;
+                                if (adopt && d->name && d->label && !strcmp(d->label, "Variable") &&
+                                    d->name_source_origin == CBM_SOURCE_ORIGIN_PREPROCESSED &&
+                                    d->name_end_byte > d->name_start_byte)
+                                    member = cbm_preprocessed_enum_name(preprocessed, d->name_start_byte);
+                                if (adopt && !member &&
                                     (!d->name ||
                                      !cbm_line_contains(source, source_len, d->start_line,
                                                         d->name) ||
@@ -4676,11 +6575,18 @@ static CBMFileResult *extract_file_ex_body(
                                                                   d->end_line, d->name)))) {
                                     adopt = false;
                                 }
+                                bool parent_found = !member || !d->parent_class;
                                 for (int j = 0; j < defs_before && adopt; j++) {
                                     if (j == supersede_j || (superseded && superseded[j])) {
                                         continue; // being replaced by this very def
                                     }
                                     const char *q = result->defs.items[j].qualified_name;
+                                    if (!parent_found && q && !strcmp(q, d->parent_class)) {
+                                        CBMDefinition *r = &result->defs.items[j];
+                                        parent_found = r->label && !strcmp(r->label, "Enum") &&
+                                                       r->start_line <= d->start_line &&
+                                                       d->end_line <= r->end_line;
+                                    }
                                     if (q && d->qualified_name &&
                                         strcmp(q, d->qualified_name) == 0) {
                                         /* #1989: a raw def holding the same QN is
@@ -4722,7 +6628,7 @@ static CBMFileResult *extract_file_ex_body(
                                                            true);
                                     }
                                 }
-                                if (adopt) {
+                                if (adopt && parent_found) {
                                     if (supersede_j >= 0 && supersede_j < defs_before &&
                                         superseded) {
                                         superseded[supersede_j] = 1;
@@ -4768,7 +6674,13 @@ static CBMFileResult *extract_file_ex_body(
                                             }
                                         }
                                     }
-                                    if (rescued_count < 64) {
+                                    if (member) {
+                                        d->name_start_byte = member->source_offset;
+                                        d->name_end_byte = member->source_offset + member->length;
+                                        d->name_source_origin = CBM_SOURCE_ORIGIN_RAW;
+                                        d->start_line = d->end_line = member->source_line;
+                                        d->lines = 1;
+                                    } else if (rescued_count < 64) {
                                         rescued_spans[rescued_count].start = d->start_line;
                                         rescued_spans[rescued_count].end = d->end_line;
                                         rescued_count++;
@@ -4957,12 +6869,16 @@ static CBMFileResult *extract_file_ex_body(
      * subtracted first — a region fully re-extracted as definitions is not a
      * miss, and a fully recovered file is not flagged at all. Detection aid
      * only: the absence of this flag is NOT a completeness guarantee. */
-    if (ts_node_has_error(root)) {
-        result->tree_has_error = true; /* before any region counts as recovered */
+    result->tree_has_error = ts_node_has_error(root); /* before recovery subtraction */
+    if (result->tree_has_error || language == CBM_LANG_SQL) {
         cbm_error_regions_t regs = {{0}, {0}, 0, 0};
         if (strcmp(ts_node_type(root), "ERROR") == 0) {
             cbm_error_regions_push(&regs, root); /* whole file unparseable */
-        } else {
+        } else if (ctx.c_iterator_loops && ctx.c_iterator_loops->count &&
+                   !ctx.walk_budget_exhausted) {
+            cbm_c_error_walk_t walk = {&regs, ctx.c_iterator_loops, 0};
+            cbm_walk_error_nodes(root, source, source_len, cbm_c_collect_remaining, &walk);
+        } else if (result->tree_has_error) {
             cbm_collect_error_regions(root, &regs, source, source_len);
         }
         /* Recovery subtraction runs on the RAW ranges, before the Phase 2
@@ -4972,7 +6888,13 @@ static CBMFileResult *extract_file_ex_body(
          * splitting a brace inside a recovered function looks unrecovered:
          * the refinement keeps only the discarded branch, the function starts
          * above it, and the evidence falls outside the range. */
-        cbm_subtract_recovered_regions(&regs, &result->defs, source, source_len);
+        /* A SQL definition/header does not prove its columns or body parsed. */
+        CBMDefArray recovery_defs = result->defs;
+        if (language == CBM_LANG_SQL)
+            recovery_defs.count = 0;
+        else if (plan9_assembly)
+            recovery_defs.count = parsed_def_count;
+        cbm_subtract_recovered_regions(&regs, &recovery_defs, source, source_len);
         /* Phase 2: cut what is left down to the lines the preprocessed parse
          * could not explain. */
         if (pp_line_map) {
@@ -4984,6 +6906,9 @@ static CBMFileResult *extract_file_ex_body(
          * refinement, because its evidence is per-line: a narrow range points at
          * the call itself instead of the whole blob around it. */
         cbm_subtract_macro_invocation_regions(&regs, &result->defs, source, source_len);
+        if (language == CBM_LANG_SQL) {
+            cbm_sqlite_diagnostics(root, source, source_len, cbm_collect_error_region, &regs);
+        }
         /* A file whose kept list is empty but whose cap still bound is NOT clean:
          * the ranges the cap threw away were never judged by the two rules
          * above, so nothing proves they were recovered. Flag it. */
@@ -5017,9 +6942,14 @@ static CBMFileResult *extract_file_ex_body(
      * doc-link scope: both read the complete docstrings and the tree. */
     cbm_doclinks_extract(&ctx);
 
+#if defined(__linux__) || defined(__APPLE__)
+    if (ctx.go_has_cgo_import && rel_path && cbm_go_cgo_enabled())
+        extract_go_cgo_preamble(&ctx, opts);
+#endif
+
     // Accumulate profiling counters
-    atomic_fetch_add(&total_parse_ns, t1 - t0);
-    atomic_fetch_add(&total_extract_ns, t2 - t1);
+    atomic_fetch_add(&total_parse_ns, t1 - t0 - early_pp_ns);
+    atomic_fetch_add(&total_extract_ns, t2 - t1 + early_pp_ns);
     atomic_fetch_add(&total_files, 1);
 
     // Retain tree for cross-file LSP reuse (caller frees via cbm_free_tree)

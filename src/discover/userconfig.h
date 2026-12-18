@@ -92,6 +92,28 @@ typedef enum {
 cbm_userconfig_snapshot_status_t cbm_userconfig_from_project_bytes(
     cbm_userconfig_source_state_t state, const void *bytes, size_t len, cbm_userconfig_t **out);
 
+typedef struct {
+    const char *database;
+    size_t file_count;
+    const char *paths[CBM_SQLITE_MIGRATION_MAX_FILES];
+} cbm_sqlite_migration_database_t;
+
+typedef struct cbm_sqlite_migration_manifest cbm_sqlite_migration_manifest_t;
+
+/* Parse sqlite_migrations from the retained project bytes. Each database has
+ * an ordered list of canonical, project-relative paths. Each path may occur
+ * once across the whole manifest. At most 256 paths may be declared. Success with
+ * no declarations and all errors leave *out NULL. Free a returned manifest
+ * independently of cfg. */
+cbm_userconfig_snapshot_status_t cbm_userconfig_sqlite_migrations(
+    const cbm_userconfig_t *cfg, cbm_sqlite_migration_manifest_t **out);
+
+/* The view remains valid until the manifest is freed. A NULL manifest has
+ * no databases. */
+const cbm_sqlite_migration_database_t *cbm_sqlite_migration_databases(
+    const cbm_sqlite_migration_manifest_t *manifest, size_t *count);
+void cbm_sqlite_migration_manifest_free(cbm_sqlite_migration_manifest_t *manifest);
+
 /* ── Integration hook ───────────────────────────────────────────── */
 
 /*

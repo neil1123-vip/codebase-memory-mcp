@@ -4430,6 +4430,260 @@ TEST(pylsp_module_named_lambda_keeps_exact_dunder_pair) {
     PASS();
 }
 
+TEST(pylsp_module_compound_calls_preserve_type_only_and_binding_joins) {
+    static const char source[] = "from typing import TYPE_CHECKING\n"
+                                 "def target(value):\n"
+                                 "    return value\n"
+                                 "for i in range(12):\n"
+                                 "    target(i)\n"
+                                 "    uncertain = target\n"
+                                 "uncertain(20)\n"
+                                 "if TYPE_CHECKING:\n"
+                                 "    target(30)\n"
+                                 "else:\n"
+                                 "    target(31)\n"
+                                 "if enabled:\n"
+                                 "    conditional = target\n"
+                                 "    if TYPE_CHECKING:\n"
+                                 "        target(40)\n"
+                                 "    else:\n"
+                                 "        target(41)\n"
+                                 "conditional(50)\n"
+                                 "def Caller():\n"
+                                 "    for i in range(13):\n"
+                                 "        pass\n"
+                                 "    if TYPE_CHECKING:\n"
+                                 "        target(60)\n"
+                                 "    else:\n"
+                                 "        target(61)\n";
+    CBMFileResult *r = cbm_extract_file(source, (int)strlen(source), CBM_LANG_PYTHON, "test",
+                                        "app.py", 0, NULL, NULL);
+    bool correct = r && !r->has_error && !r->parse_incomplete && !r->lsp_skipped;
+    if (correct) {
+        correct =
+            pylsp_module_site_joins(&r->calls, &r->resolved_calls, source, "range(12)",
+                                    "test.app", "builtins.range") &&
+            pylsp_module_site_joins(&r->calls, &r->resolved_calls, source, "target(i)",
+                                    "test.app", "test.app.target") &&
+            pylsp_module_site_joins(&r->calls, &r->resolved_calls, source, "target(31)",
+                                    "test.app", "test.app.target") &&
+            pylsp_module_site_joins(&r->calls, &r->resolved_calls, source, "target(41)",
+                                    "test.app", "test.app.target") &&
+            pylsp_module_site_joins(&r->calls, &r->resolved_calls, source, "range(13)",
+                                    "test.app.Caller", "builtins.range") &&
+            pylsp_module_site_joins(&r->calls, &r->resolved_calls, source, "target(60)",
+                                    "test.app.Caller", "test.app.target") &&
+            pylsp_module_site_joins(&r->calls, &r->resolved_calls, source, "target(61)",
+                                    "test.app.Caller", "test.app.target");
+        const char *rejected[] = {
+            "uncertain(20)", "target(30)", "target(40)", "conditional(50)"};
+        for (size_t i = 0; correct && i < sizeof(rejected) / sizeof(rejected[0]); i++) {
+            const char *site = strstr(source, rejected[i]);
+            uint32_t start = (uint32_t)(site - source);
+            uint32_t end = start + (uint32_t)strlen(rejected[i]);
+            for (int j = 0; j < r->resolved_calls.count; j++) {
+                const CBMResolvedCall *call = &r->resolved_calls.items[j];
+                if (call->kind == CBM_RESOLVED_INVOCATION && call->site_start_byte == start &&
+                    call->site_end_byte == end)
+                    correct = false;
+            }
+        }
+    }
+    if (r)
+        cbm_free_result(r);
+    ASSERT_TRUE(correct);
+    PASS();
+}
+
+TEST(pylsp_type_checking_pruning_requires_unshadowed_module_import) {
+    static const char source[] = "from typing import TYPE_CHECKING as TC\n"
+                                 "import typing as hints\n"
+                                 "def target(value):\n"
+                                 "    return value\n"
+                                 "if TC:\n"
+                                 "    target(70)\n"
+                                 "else:\n"
+                                 "    target(71)\n"
+                                 "if hints.TYPE_CHECKING:\n"
+                                 "    target(72)\n"
+                                 "else:\n"
+                                 "    target(73)\n"
+                                 "def parameter(TYPE_CHECKING):\n"
+                                 "    if TYPE_CHECKING:\n"
+                                 "        target(74)\n"
+                                 "    else:\n"
+                                 "        target(75)\n"
+                                 "def attribute(flags):\n"
+                                 "    if flags.TYPE_CHECKING:\n"
+                                 "        target(76)\n"
+                                 "    else:\n"
+                                 "        target(77)\n"
+                                 "TC = True\n"
+                                 "if TC:\n"
+                                 "    target(78)\n"
+                                 "else:\n"
+                                 "    target(79)\n";
+    CBMFileResult *r = cbm_extract_file(source, (int)strlen(source), CBM_LANG_PYTHON, "test",
+                                        "app.py", 0, NULL, NULL);
+    bool correct = r && !r->has_error && !r->parse_incomplete && !r->lsp_skipped;
+    const char *visible[] = {"target(71)", "target(72)", "target(73)", "target(74)",
+                             "target(75)", "target(76)", "target(77)", "target(78)",
+                             "target(79)"};
+    const char *callers[] = {"test.app", "test.app", "test.app", "test.app.parameter",
+                             "test.app.parameter", "test.app.attribute", "test.app.attribute",
+                             "test.app", "test.app"};
+    for (size_t i = 0; correct && i < sizeof(visible) / sizeof(visible[0]); i++) {
+        correct = pylsp_module_site_joins(&r->calls, &r->resolved_calls, source, visible[i],
+                                          callers[i], "test.app.target");
+    }
+    if (correct) {
+        uint32_t start = (uint32_t)(strstr(source, "target(70)") - source);
+        for (int i = 0; i < r->resolved_calls.count; i++) {
+            const CBMResolvedCall *call = &r->resolved_calls.items[i];
+            if (call->kind == CBM_RESOLVED_INVOCATION && call->site_start_byte == start &&
+                call->site_end_byte == start + strlen("target(70)"))
+                correct = false;
+        }
+    }
+    if (r)
+        cbm_free_result(r);
+    ASSERT_TRUE(correct);
+    PASS();
+}
+
+TEST(pylsp_qualified_type_checking_annotations_require_typing_import) {
+    CBMLSPDef defs[] = {
+        {.qualified_name = "models.Trainer",
+         .short_name = "Trainer",
+         .label = "Class",
+         .lang = CBM_LANG_PYTHON},
+        {.qualified_name = "models.Trainer.train",
+         .short_name = "train",
+         .label = "Method",
+         .receiver_type = "models.Trainer",
+         .lang = CBM_LANG_PYTHON},
+    };
+    const struct {
+        const char *prefix;
+        const char *module_qn;
+        bool expect_annotation;
+    } cases[] = {
+        {"import typing as hints\n", "typing", true},
+        {"import typing as hints\nhints = object()\n", "typing", false},
+        {"import flags as hints\n", "flags", false},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char source[320];
+        int len = snprintf(source, sizeof(source),
+                           "from __future__ import annotations\n"
+                           "%s"
+                           "if hints.TYPE_CHECKING:\n"
+                           "    from models import Trainer\n"
+                           "def run(trainer: Trainer):\n"
+                           "    trainer.train()\n"
+                           "def runtime():\n"
+                           "    return Trainer()\n",
+                           cases[i].prefix);
+        ASSERT_TRUE(len > 0 && (size_t)len < sizeof(source));
+        const char *import_names[] = {"hints", "Trainer"};
+        const char *import_qns[] = {cases[i].module_qn, "models.Trainer"};
+        CBMArena arena;
+        cbm_arena_init(&arena);
+        CBMResolvedCallArray out = {0};
+        bool complete = cbm_run_py_lsp_cross(&arena, source, len, "test.app", defs, 2, import_names,
+                                             import_qns, 2, NULL, &out, NULL);
+        bool annotation = find_resolved_arr(&out, "run", "models.Trainer.train") >= 0;
+        bool runtime = find_resolved_arr(&out, "runtime", "models.Trainer") >= 0;
+        cbm_arena_destroy(&arena);
+        ASSERT_TRUE(complete);
+        ASSERT_EQ(annotation, cases[i].expect_annotation);
+        ASSERT_FALSE(runtime);
+    }
+    PASS();
+}
+
+TEST(pylsp_type_checking_import_map_preserves_project_typing) {
+    CBMImport imports[] = {
+        {.local_name = "hints", .module_path = "typing"},
+        {.local_name = "TC", .module_path = "typing.TYPE_CHECKING"},
+        {.local_name = "relative", .module_path = ".typing"},
+        {.local_name = "other", .module_path = "custom.typing"},
+    };
+    CBMFileResult result = {.imports = {.items = imports, .count = 4}};
+    const char *modules[] = {NULL, "test.typing", "test.typing.__init__"};
+    const char *paths[] = {NULL, "typing.py", "typing/__init__.py"};
+    for (size_t i = 0; i < sizeof(modules) / sizeof(modules[0]); i++) {
+        cbm_gbuf_t *graph = cbm_gbuf_new("test", "/tmp/repo");
+        ASSERT_NOT_NULL(graph);
+        int64_t module_id = modules[i] ? cbm_gbuf_upsert_node(graph, "Module", "typing", modules[i],
+                                                              paths[i], 1, 1, "{}")
+                                       : 1;
+        const char **keys = NULL;
+        const char **values = NULL;
+        int count = 0;
+        int rc = cbm_pxc_build_import_map_ex(graph, "test", "app.py", CBM_LANG_PYTHON, &result, true,
+                                             &keys, &values, &count);
+        bool correct =
+            rc == 0 && count == 2 && strcmp(keys[0], "hints") == 0 && strcmp(keys[1], "TC") == 0 &&
+            strcmp(values[0], modules[i] ? "test.typing" : "typing") == 0 &&
+            strcmp(values[1], modules[i] ? "test.typing.TYPE_CHECKING" : "typing.TYPE_CHECKING") == 0;
+        cbm_pxc_free_import_map(keys, values, count);
+        cbm_gbuf_free(graph);
+        ASSERT_GT(module_id, 0);
+        ASSERT_TRUE(correct);
+    }
+    PASS();
+}
+
+TEST(pylsp_compound_rebinding_clears_legacy_dispatch_and_branch_aliases) {
+    static const char source[] = "def target(value):\n"
+                                 "    return value\n"
+                                 "def other(value):\n"
+                                 "    return value\n"
+                                 "for i in range(1):\n"
+                                 "    table = {'go': target}\n"
+                                 "    table = {}\n"
+                                 "    table['go'](81)\n"
+                                 "    fn = lambda value: target(82)\n"
+                                 "    fn = other\n"
+                                 "    fn(83)\n"
+                                 "    if enabled:\n"
+                                 "        choice = target\n"
+                                 "    else:\n"
+                                 "        choice = other\n"
+                                 "    choice(84)\n"
+                                 "    table = {'go': target}\n"
+                                 "    table['go'](85)\n"
+                                 "fn(86)\n"
+                                 "table['go'](87)\n";
+    CBMFileResult *r = cbm_extract_file(source, (int)strlen(source), CBM_LANG_PYTHON, "test",
+                                        "app.py", 0, NULL, NULL);
+    bool correct = r && !r->has_error && !r->parse_incomplete && !r->lsp_skipped &&
+                   pylsp_module_site_joins(&r->calls, &r->resolved_calls, source, "fn(83)",
+                                           "test.app", "test.app.other") &&
+                   pylsp_module_site_joins(&r->calls, &r->resolved_calls, source,
+                                           "table['go'](85)", "test.app", "test.app.target");
+    const char *rejected[] = {"table['go'](81)", "target(82)", "choice(84)", "fn(86)",
+                              "table['go'](87)"};
+    const char *rejected_callers[] = {"test.app", "test.app.<lambda>", "test.app", "test.app",
+                                      "test.app"};
+    for (size_t i = 0; correct && i < sizeof(rejected) / sizeof(rejected[0]); i++) {
+        uint32_t start = (uint32_t)(strstr(source, rejected[i]) - source);
+        uint32_t end = start + (uint32_t)strlen(rejected[i]);
+        for (int j = 0; j < r->resolved_calls.count; j++) {
+            const CBMResolvedCall *call = &r->resolved_calls.items[j];
+            if (call->kind == CBM_RESOLVED_INVOCATION && call->caller_qn &&
+                strcmp(call->caller_qn, rejected_callers[i]) == 0 &&
+                call->site_start_byte == start && call->site_end_byte == end)
+                correct = false;
+        }
+    }
+    if (r)
+        cbm_free_result(r);
+    ASSERT_TRUE(correct);
+    PASS();
+}
+
 TEST(pylsp_module_cross_callers_own_input_and_join_exact_sites) {
     static const char source[] = "from helpers import Alpha, Beta\n"
                                  "module_a = Alpha()\n"
@@ -6263,6 +6517,11 @@ SUITE(py_lsp) {
 
     RUN_TEST(pylsp_module_callers_join_exact_raw_occurrences);
     RUN_TEST(pylsp_module_named_lambda_keeps_exact_dunder_pair);
+    RUN_TEST(pylsp_module_compound_calls_preserve_type_only_and_binding_joins);
+    RUN_TEST(pylsp_type_checking_pruning_requires_unshadowed_module_import);
+    RUN_TEST(pylsp_qualified_type_checking_annotations_require_typing_import);
+    RUN_TEST(pylsp_type_checking_import_map_preserves_project_typing);
+    RUN_TEST(pylsp_compound_rebinding_clears_legacy_dispatch_and_branch_aliases);
     RUN_TEST(pylsp_module_cross_callers_own_input_and_join_exact_sites);
     RUN_TEST(pylsp_issue1527_depth_failure_reports_all_entry_points);
     RUN_TEST(pylsp_issue1527_cross_memo_failure_fallback_reports_error);

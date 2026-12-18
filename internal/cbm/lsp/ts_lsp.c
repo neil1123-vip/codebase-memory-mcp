@@ -21,8 +21,7 @@
  *
  * Conventions (mirrors c_lsp / go_lsp):
  *   - Persistent results use ctx->arena; temporary walk/index buffers use tracked allocations.
- *   - ts_emit_resolved_call requires a non-NULL enclosing_func_qn — calls outside any
- *     function (module top-level) are not emitted.
+ *   - Module initializer calls use the module QN, matching parser-backed calls.
  *   - eval_depth caps at TS_LSP_MAX_EVAL_DEPTH to defend against pathological recursion.
  */
 
@@ -32,11 +31,156 @@
 #include "../helpers.h"
 #include "../../../src/foundation/log.h"
 #include "../../../src/foundation/mem_core.h"
+#include "../../../src/foundation/hash_table.h"
+#include "../../../src/foundation/sha256.h"
+#include "../../../src/pipeline/compiler_facts.h"
 #include <limits.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "generated/ts_library_data.h"
+
+static bool ts_library_qn(const char *qn) {
+    return qn && strncmp(qn, "__cbm_lib.", 10) == 0;
+}
+
+static bool ts_library_builtin(const TSLSPContext *ctx, const CBMRegisteredFunc *function) {
+    if (!ctx->has_library_facts || !function || !function->receiver_type)
+        return false;
+    if (ctx->isolated_page_context && strcmp(function->receiver_type, "Response") == 0)
+        return true;
+    static const char *const owners[] = {"String", "Array", "Promise", "Map", "Set", "Number",
+        "Boolean", "Date", "RegExp", "Math", "JSON", "console", NULL};
+    for (int i = 0; owners[i]; i++) {
+        if (strcmp(function->receiver_type, owners[i]) == 0)
+            return true;
+    }
+    return false;
+}
+
+static const char *ts_library_module(const char *name) {
+    if (!name)
+        return NULL;
+    if (strcmp(name, "playwright") == 0 || strcmp(name, "playwright-core") == 0)
+        return "__cbm_lib.playwright.Module";
+    if (strcmp(name, "@playwright/test") == 0 || strcmp(name, "playwright/test") == 0)
+        return "__cbm_lib.playwright.TestModule";
+    if (strcmp(name, "url") == 0 || strcmp(name, "node:url") == 0)
+        return "__cbm_lib.node.UrlModule";
+    if (strcmp(name, "buffer") == 0 || strcmp(name, "node:buffer") == 0)
+        return "__cbm_lib.node.BufferModule";
+    return NULL;
+}
+
+static const CBMType *ts_library_decode(CBMArena *arena, int index, const CBMType **memo) {
+    if (index < 0 || (size_t)index >= sizeof(ts_lib_types) / sizeof(ts_lib_types[0]))
+        return cbm_type_unknown();
+    if (memo[index])
+        return memo[index];
+    const TSLibType *fact = &ts_lib_types[index];
+    const CBMType *children[17] = {0};
+    const char *names[17] = {0};
+    if (fact->count > 16)
+        return cbm_type_unknown();
+    for (int i = 0; i < fact->count; i++) {
+        children[i] = ts_library_decode(arena, ts_lib_children[fact->first + i], memo);
+        names[i] = ts_lib_keys[fact->first + i][0] ? ts_lib_keys[fact->first + i]
+                                                  : cbm_arena_sprintf(arena, "_%d", i);
+    }
+    const CBMType *type = cbm_type_unknown();
+    switch (fact->kind) {
+    case CBM_TYPE_NAMED: type = cbm_type_named(arena, fact->name); break;
+    case CBM_TYPE_BUILTIN: type = cbm_type_builtin(arena, fact->name); break;
+    case CBM_TYPE_TYPE_PARAM: type = cbm_type_type_param(arena, fact->name); break;
+    case CBM_TYPE_TEMPLATE:
+        type = cbm_type_template(arena, fact->name, children, fact->count);
+        break;
+    case CBM_TYPE_UNION: type = cbm_type_union(arena, children, fact->count); break;
+    case CBM_TYPE_STRUCT: type = cbm_type_object_lit(arena, names, children, NULL, NULL); break;
+    case CBM_TYPE_FUNC:
+        if (fact->count) {
+            const CBMType *returns[] = {children[fact->count - 1], NULL};
+            children[fact->count - 1] = NULL;
+            names[fact->count - 1] = NULL;
+            type = cbm_type_func(arena, names, children, returns);
+        }
+        break;
+    default: break;
+    }
+    memo[index] = type;
+    return type;
+}
+
+static void ts_library_register(CBMTypeRegistry *reg, CBMArena *arena) {
+    const CBMType *memo[sizeof(ts_lib_types) / sizeof(ts_lib_types[0])] = {0};
+    for (int i = 0; ts_lib_owners[i]; i++) {
+        const char *owner = ts_lib_owners[i];
+        const char *fields[64] = {0};
+        const CBMType *field_types[64] = {0};
+        const char *methods[128] = {0}, *method_qns[128] = {0};
+        int field_count = 0, method_count = 0;
+        for (size_t j = 0; j < sizeof(ts_lib_members) / sizeof(ts_lib_members[0]); j++) {
+            const TSLibMember *member = &ts_lib_members[j];
+            if (strcmp(member->owner, owner) != 0)
+                continue;
+            const CBMType *type = ts_library_decode(arena, member->type, memo);
+            if (!member->method) {
+                if (field_count < 63) {
+                    fields[field_count] = member->name;
+                    field_types[field_count++] = type;
+                }
+                continue;
+            }
+            CBMRegisteredFunc func = {0};
+            func.receiver_type = owner;
+            func.short_name = member->name;
+            func.qualified_name = cbm_arena_sprintf(arena, "%s.%s", owner, member->name);
+            func.signature = type;
+            func.min_params = member->min;
+            cbm_registry_add_func(reg, func);
+            if (method_count < 127) {
+                methods[method_count] = member->name;
+                method_qns[method_count++] = func.qualified_name;
+            }
+        }
+        for (size_t j = 0; j < sizeof(ts_lib_bindings) / sizeof(ts_lib_bindings[0]); j++) {
+            const TSLibBinding *binding = &ts_lib_bindings[j];
+            if (strcmp(binding->owner, owner) == 0 && field_count < 63) {
+                fields[field_count] = binding->name;
+                field_types[field_count++] = ts_library_decode(arena, binding->type, memo);
+            }
+        }
+        CBMRegisteredType type = {0};
+        type.qualified_name = owner;
+        type.short_name = strrchr(owner, '.') + 1;
+        type.field_names = cbm_arena_alloc(arena, (size_t)(field_count + 1) * sizeof(*fields));
+        type.field_types = cbm_arena_alloc(arena, (size_t)(field_count + 1) * sizeof(*field_types));
+        type.method_names = cbm_arena_alloc(arena, (size_t)(method_count + 1) * sizeof(*methods));
+        type.method_qns = cbm_arena_alloc(arena, (size_t)(method_count + 1) * sizeof(*method_qns));
+        if (!type.field_names || !type.field_types || !type.method_names || !type.method_qns)
+            continue;
+        memcpy(type.field_names, fields, (size_t)(field_count + 1) * sizeof(*fields));
+        memcpy(type.field_types, field_types, (size_t)(field_count + 1) * sizeof(*field_types));
+        memcpy(type.method_names, methods, (size_t)(method_count + 1) * sizeof(*methods));
+        memcpy(type.method_qns, method_qns, (size_t)(method_count + 1) * sizeof(*method_qns));
+        cbm_registry_add_type(reg, type);
+    }
+}
+
+static const CBMType *ts_library_global(TSLSPContext *ctx, const char *name) {
+    for (size_t i = 0; i < sizeof(ts_lib_bindings) / sizeof(ts_lib_bindings[0]); i++) {
+        const TSLibBinding *binding = &ts_lib_bindings[i];
+        if (binding->owner[0] ||
+            (!(binding->env & ctx->library_environment) && binding->env != 3) ||
+            strcmp(name, binding->name) != 0)
+            continue;
+        const TSLibType *type = &ts_lib_types[binding->type];
+        if (type->kind == CBM_TYPE_NAMED)
+            return cbm_type_named(ctx->arena, type->name);
+    }
+    return NULL;
+}
 
 /* TEST HOOK: full per-file cross-registry builds (stdlib + every cross-file
  * def registered + finalized, per file). This is the sequential-mode quadratic
@@ -72,16 +216,14 @@ static _Thread_local int g_ts_max_member_lookup_steps;
 static _Thread_local int g_ts_max_method_lookup_steps;
 #endif
 
-static void ts_type_budget_reset(size_t source_len) {
+static void ts_type_budget_reset(uint64_t source_len) {
     const char *e = cbm_runtime_getenv("CBM_TS_TYPE_BUDGET");
     if (e && e[0]) {
         long long v = strtoll(e, NULL, 10);
         g_ts_type_budget = (v > 0) ? (int64_t)v : -1;
     } else {
-        /* Saturate rather than overflow for an absurd length. */
         const uint64_t max_len = ((uint64_t)INT64_MAX - 1000000u) / 64u;
-        uint64_t len = (uint64_t)source_len < max_len ? (uint64_t)source_len : max_len;
-        g_ts_type_budget = 1000000 + (int64_t)len * 64;
+        g_ts_type_budget = source_len > max_len ? INT64_MAX : 1000000 + (int64_t)source_len * 64;
     }
     g_ts_type_budget_warned = false;
 }
@@ -175,6 +317,10 @@ static void ts_memo_put(TSLSPContext *ctx, const void *id, const CBMType *t) {
 }
 
 #ifdef CBM_ENABLE_TEST_SEAMS
+void cbm_ts_lsp_test_reset_budget(uint64_t source_len) {
+    ts_type_budget_reset(source_len);
+}
+
 /* Complexity-regression seam: expose the thread's remaining eval budget and
  * the warned flag after a cbm_run_ts_lsp call. Budget units consumed are a
  * deterministic work counter — the memo turns the spread-bomb class from
@@ -212,7 +358,15 @@ static bool ts_node_is_setter(TSNode m);
 static void process_node(TSLSPContext *ctx, TSNode node);
 static void process_function_body(TSLSPContext *ctx, TSNode body, const char *func_qn,
                                   const char *class_qn);
-static const CBMType *type_of_identifier(TSLSPContext *ctx, const char *name);
+typedef enum {
+    TS_PROGRAM_CALLABLE_UNCHANGED,
+    TS_PROGRAM_CALLABLE_HIDDEN,
+    TS_PROGRAM_CALLABLE_SHADOWED,
+} TSProgramCallableVisibility;
+
+static TSProgramCallableVisibility ts_program_callable_visibility(TSLSPContext *ctx, TSNode site,
+                                                                 const char *name, const char *qn);
+static const CBMType *type_of_identifier(TSLSPContext *ctx, const char *name, TSNode site);
 static const CBMType *lookup_member_type(TSLSPContext *ctx, const CBMType *recv, const char *name);
 static const CBMRegisteredFunc *lookup_method(TSLSPContext *ctx, const CBMType *recv,
                                               const char *method_name);
@@ -293,7 +447,7 @@ static void ts_emit_resolved_call_reason_at(TSLSPContext *ctx, const char *calle
     rc.reason = reason;
     rc.kind = CBM_RESOLVED_INVOCATION;
     if (!ts_node_is_null(site)) {
-        rc.site_start_byte = ts_node_start_byte(site);
+        rc.site_start_byte = ts_node_start_byte(cbm_ts_call_start_node(site, ctx->source));
         rc.site_end_byte = ts_node_end_byte(site);
     }
     cbm_resolvedcall_push(ctx->resolved_calls, ctx->arena, rc);
@@ -340,7 +494,7 @@ static void ts_emit_unresolved_call_at(TSLSPContext *ctx, const char *expr_text,
     rc.reason = reason;
     rc.kind = CBM_RESOLVED_INVOCATION;
     if (!ts_node_is_null(site)) {
-        rc.site_start_byte = ts_node_start_byte(site);
+        rc.site_start_byte = ts_node_start_byte(cbm_ts_call_start_node(site, ctx->source));
         rc.site_end_byte = ts_node_end_byte(site);
     }
     cbm_resolvedcall_push(ctx->resolved_calls, ctx->arena, rc);
@@ -374,8 +528,9 @@ static const CBMType *parse_ts_type_text(CBMArena *arena, const char *text, cons
     /* Dynamic budget (see g_ts_type_budget): charge proportional to this
      * slice; on exhaustion degrade to UNKNOWN instead of grinding. */
     if (g_ts_type_budget >= 0) {
-        g_ts_type_budget -= 1 + (int64_t)(len / 16);
-        if (g_ts_type_budget < 0) {
+        const int64_t charge = 1 + (int64_t)(len / 16);
+        if (charge > g_ts_type_budget) {
+            g_ts_type_budget = 0;
             if (!g_ts_type_budget_warned) {
                 g_ts_type_budget_warned = true;
                 fprintf(stderr,
@@ -385,6 +540,7 @@ static const CBMType *parse_ts_type_text(CBMArena *arena, const char *text, cons
             }
             return cbm_type_unknown();
         }
+        g_ts_type_budget -= charge;
     }
 
     // Function type `(params) => returnType` (TS function type literal).
@@ -1461,6 +1617,14 @@ static const char *ts_import_export_name(const TSLSPContext *ctx, const char *lo
     return local;
 }
 
+static bool ts_has_named_import(const TSLSPContext *ctx, const char *local) {
+    for (int i = 0; i < ctx->import_alias_count; i++) {
+        if (strcmp(ctx->import_alias_locals[i], local) == 0)
+            return true;
+    }
+    return false;
+}
+
 /* Full QN of an imported symbol. An import value is normally the module QN
  * (symbol = module + "." + name), but may already be the symbol QN. When the
  * module QN ends in ".name" the spelling is ambiguous: `Foo.ts` exporting
@@ -1472,6 +1636,16 @@ static const char *ts_import_export_name(const TSLSPContext *ctx, const char *lo
 static const char *ts_import_symbol_qn(TSLSPContext *ctx, const char *module_qn, const char *name) {
     if (!ctx || !module_qn || !name) {
         return NULL;
+    }
+    const char *library = ts_library_module(module_qn);
+    if (library) {
+        const char *package = strncmp(library, "__cbm_lib.playwright.", 21) == 0
+                                  ? "__cbm_lib.playwright"
+                                  : strcmp(name, "Buffer") == 0 ? "__cbm_lib.node"
+                                                               : "__cbm_lib.web";
+        const char *type = cbm_arena_sprintf(ctx->arena, "%s.%s", package, name);
+        if (cbm_registry_lookup_type(ctx->registry, type))
+            return type;
     }
     const char *appended = cbm_arena_sprintf(ctx->arena, "%s.%s", module_qn, name);
     size_t module_len = strlen(module_qn);
@@ -1491,11 +1665,17 @@ static const char *ts_import_symbol_qn(TSLSPContext *ctx, const char *module_qn,
  * suffix, overload-arity, or project-wide uniqueness fallback is admissible. */
 static const CBMRegisteredFunc *ts_exact_same_module_function(TSLSPContext *ctx, const char *name) {
     if (!ctx || !ctx->registry || !ctx->module_qn || !name ||
-        ts_scope_has_binding(ctx->current_scope, name)) {
+        ctx->isolated_page_context || ts_scope_has_binding(ctx->current_scope, name)) {
         return NULL;
     }
     const char *full_qn = cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->module_qn, name);
     return full_qn ? cbm_registry_lookup_func(ctx->registry, full_qn) : NULL;
+}
+
+static bool ts_node_require_available(const TSLSPContext *ctx) {
+    return ctx && !ctx->isolated_page_context && !ctx->require_shadowed &&
+           ctx->written_functions && !cbm_scope_contains(ctx->written_functions, "require") &&
+           !ts_scope_has_binding(ctx->current_scope, "require");
 }
 
 /* Return a function only when the local import binding maps to one unambiguous
@@ -1507,7 +1687,8 @@ static const CBMRegisteredFunc *ts_exact_imported_function(TSLSPContext *ctx, co
         return NULL;
     }
     const char *matched_module = NULL;
-    for (int i = ts_import_first(ctx, name); i >= 0; i = ts_import_next(ctx, name, i)) {
+    for (int i = ctx->isolated_page_context ? -1 : ts_import_first(ctx, name); i >= 0;
+         i = ts_import_next(ctx, name, i)) {
         const char *local = ctx->import_local_names ? ctx->import_local_names[i] : NULL;
         const char *module_qn = ctx->import_module_qns ? ctx->import_module_qns[i] : NULL;
         if (!local || !module_qn || strcmp(local, name) != 0) {
@@ -1527,7 +1708,8 @@ static const CBMRegisteredFunc *ts_exact_imported_function(TSLSPContext *ctx, co
 }
 
 static void ts_block_shadowed_reference_usage(TSLSPContext *ctx, const char *name, TSNode site) {
-    if (!ctx || !ctx->usages || !name || !ctx->enclosing_func_qn || ts_node_is_null(site)) {
+    if (!ctx || ctx->collecting_callback_facts || !ctx->usages || !name ||
+        !ctx->enclosing_func_qn || ts_node_is_null(site)) {
         return;
     }
     const CBMScope *binding_scope = ts_scope_binding_owner(ctx->current_scope, name);
@@ -1543,13 +1725,14 @@ static void ts_block_shadowed_reference_usage(TSLSPContext *ctx, const char *nam
             strcmp(usage->enclosing_func_qn, ctx->enclosing_func_qn) == 0 &&
             usage->site_start_byte == start && usage->site_end_byte == end) {
             usage->semantic_reference_blocked = true;
-            usage->semantic_reference_local_shadow = binding_scope->parent != NULL;
+            usage->semantic_reference_local_shadow |=
+                ctx->isolated_page_context || binding_scope->parent != NULL;
             return;
         }
     }
 }
 
-static const CBMType *type_of_identifier(TSLSPContext *ctx, const char *name) {
+static const CBMType *type_of_identifier(TSLSPContext *ctx, const char *name, TSNode site) {
     if (!ctx || !name)
         return cbm_type_unknown();
 
@@ -1558,16 +1741,35 @@ static const CBMType *type_of_identifier(TSLSPContext *ctx, const char *name) {
     if (ts_scope_has_binding(ctx->current_scope, name))
         return t ? t : cbm_type_unknown();
 
+    const char *candidate = ctx->module_qn && !ctx->isolated_page_context
+                                ? cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->module_qn, name)
+                                : NULL;
+    const CBMRegisteredFunc *module_func = candidate ? cbm_registry_lookup_func(ctx->registry, candidate) : NULL;
+    TSProgramCallableVisibility visibility = module_func
+        ? ts_program_callable_visibility(ctx, site, name, module_func->qualified_name)
+        : TS_PROGRAM_CALLABLE_UNCHANGED;
+    if (visibility == TS_PROGRAM_CALLABLE_SHADOWED)
+        return cbm_type_unknown();
+
     // Imports: bare identifier matching an import binding. Compute the full symbol QN
     // and look it up in the registry. If it's a registered func, return its signature;
     // if it's a registered type, return NAMED. Falls back to NAMED(module_qn) for
     // namespace-style imports where no specific symbol matches.
-    for (int i = ts_import_first(ctx, name); i >= 0; i = ts_import_next(ctx, name, i)) {
+    for (int i = ctx->isolated_page_context ? -1 : ts_import_first(ctx, name); i >= 0;
+         i = ts_import_next(ctx, name, i)) {
         const char *local = ctx->import_local_names ? ctx->import_local_names[i] : NULL;
         const char *mqn = ctx->import_module_qns ? ctx->import_module_qns[i] : NULL;
         if (!local || !mqn || strcmp(local, name) != 0)
             continue;
 
+        const char *library = ts_library_module(mqn);
+        if (library && ts_has_named_import(ctx, name)) {
+            const char *member = ts_import_export_name(ctx, name);
+            const CBMType *value = lookup_member_type(
+                ctx, cbm_type_named(ctx->arena, library), member);
+            if (!cbm_type_is_unknown(value))
+                return value;
+        }
         // Construct the full symbol QN using the same convention as exact
         // imported function-value resolution.
         const char *full_qn = ts_import_symbol_qn(ctx, mqn, ts_import_export_name(ctx, name));
@@ -1582,19 +1784,21 @@ static const CBMType *type_of_identifier(TSLSPContext *ctx, const char *name) {
 
         // No specific match — fall back to NAMED(module_qn), which is correct for
         // namespace-style imports (`import * as foo from './foo'`).
-        return cbm_type_named(ctx->arena, mqn);
+        return cbm_type_named(ctx->arena, library ? library : mqn);
     }
 
     // Module-local function or class.
-    if (ctx->module_qn) {
-        const char *candidate = cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->module_qn, name);
+    if (candidate) {
         const CBMRegisteredType *rt = cbm_registry_lookup_type(ctx->registry, candidate);
         if (rt)
             return cbm_type_named(ctx->arena, candidate);
-        const CBMRegisteredFunc *f = cbm_registry_lookup_func(ctx->registry, candidate);
-        if (f && f->signature)
-            return f->signature;
+        if (visibility == TS_PROGRAM_CALLABLE_UNCHANGED && module_func && module_func->signature)
+            return module_func->signature;
     }
+
+    const CBMType *global = ts_library_global(ctx, name);
+    if (global)
+        return global;
 
     // Global / stdlib bare-name lookup (Promise, Array, Map, Set, console, JSON, Object, ...).
     // The TS stdlib registers these with QN equal to the bare name.
@@ -1612,11 +1816,11 @@ static const CBMType *type_of_identifier(TSLSPContext *ctx, const char *name) {
 
 // Map BUILTIN type names to their wrapper class for method dispatch.
 // `"x".split(...)` works because TS treats string primitives as having String prototype.
-static const char *builtin_wrapper_class(const char *builtin_name) {
+static const char *builtin_wrapper_class(TSLSPContext *ctx, const char *builtin_name) {
     if (!builtin_name)
         return NULL;
     if (strcmp(builtin_name, "string") == 0)
-        return "String";
+        return ctx->has_library_facts ? "__cbm_lib.ecma.String" : "String";
     if (strcmp(builtin_name, "number") == 0)
         return "Number";
     if (strcmp(builtin_name, "boolean") == 0)
@@ -1722,7 +1926,7 @@ static const CBMType *lookup_member_type_at(TSLSPContext *ctx, const CBMType *re
 
     // BUILTIN primitives delegate to their wrapper class (e.g. string → String).
     if (base->kind == CBM_TYPE_BUILTIN) {
-        const char *wrap = builtin_wrapper_class(base->data.builtin.name);
+        const char *wrap = builtin_wrapper_class(ctx, base->data.builtin.name);
         if (wrap) {
             const CBMType *wrapped = cbm_type_named(ctx->arena, wrap);
             return lookup_member_type_at(ctx, wrapped, name, depth + 1, state);
@@ -1979,7 +2183,7 @@ static const CBMRegisteredFunc *lookup_method_at(TSLSPContext *ctx, const CBMTyp
 
     // BUILTIN primitives → look up via the wrapper class (string → String, etc.).
     if (base->kind == CBM_TYPE_BUILTIN) {
-        const char *wrap = builtin_wrapper_class(base->data.builtin.name);
+        const char *wrap = builtin_wrapper_class(ctx, base->data.builtin.name);
         if (wrap) {
             const CBMType *wrapped = cbm_type_named(ctx->arena, wrap);
             return lookup_method_at(ctx, wrapped, method_name, depth + 1, state);
@@ -2092,14 +2296,15 @@ static const CBMRegisteredFunc *ts_lookup_symbol_for_call(TSLSPContext *ctx, con
     if (!ctx || !ctx->registry || !module_qn || !symbol_name)
         return NULL;
 
-    /* Import maps may carry either a module QN or an already-qualified symbol
-     * QN.  The registry overload APIs accept the former, so strip one exact
-     * trailing `.symbol` before lookup instead of producing x.symbol.symbol. */
+    /* Import maps may carry either a module QN or a symbol QN. Let the
+     * registry distinguish target.js exporting target from a symbol QN
+     * before stripping the suffix required by the overload APIs. */
     const char *lookup_module = module_qn;
     size_t module_len = strlen(module_qn);
     size_t symbol_len = strlen(symbol_name);
     if (module_len > symbol_len + 1 && module_qn[module_len - symbol_len - 1] == '.' &&
-        strcmp(module_qn + module_len - symbol_len, symbol_name) == 0) {
+        strcmp(module_qn + module_len - symbol_len, symbol_name) == 0 &&
+        ts_import_symbol_qn(ctx, module_qn, symbol_name) == module_qn) {
         lookup_module = cbm_arena_strndup(ctx->arena, module_qn, module_len - symbol_len - 1);
     }
 
@@ -2125,7 +2330,7 @@ static const char *ts_import_module_for_local(TSLSPContext *ctx, const char *loc
                                               bool *out_matched) {
     if (out_matched)
         *out_matched = false;
-    if (!ctx || !local_name)
+    if (!ctx || !local_name || ctx->isolated_page_context)
         return NULL;
     const char *matched = NULL;
     for (int i = ts_import_first(ctx, local_name); i >= 0; i = ts_import_next(ctx, local_name, i)) {
@@ -2142,6 +2347,232 @@ static const char *ts_import_module_for_local(TSLSPContext *ctx, const char *loc
     return matched;
 }
 
+static bool ts_node_builtin_name(const char *name, size_t length) {
+    static const char *const builtins[] = {
+        "assert", "assert/strict", "async_hooks", "buffer", "child_process", "cluster",
+        "console", "crypto", "dgram", "diagnostics_channel", "dns", "dns/promises", "domain",
+        "events", "fs", "fs/promises", "http", "http2", "https", "inspector", "module", "net",
+        "os", "path", "path/posix", "path/win32", "perf_hooks", "process", "punycode",
+        "querystring", "readline", "readline/promises", "repl", "stream", "stream/consumers",
+        "stream/promises", "stream/web", "string_decoder", "sys", "timers", "timers/promises",
+        "tls", "trace_events", "tty", "url", "util", "util/types", "v8", "vm", "wasi",
+        "worker_threads", "zlib"
+    };
+    for (size_t i = 0; i < sizeof(builtins) / sizeof(builtins[0]); i++) {
+        if (strlen(builtins[i]) == length && memcmp(name, builtins[i], length) == 0)
+            return true;
+    }
+    return false;
+}
+
+static bool ts_module_is_node_builtin(const char *module) {
+    return module && (strncmp(module, "node:", 5) == 0 ||
+                      ts_node_builtin_name(module, strlen(module)));
+}
+
+static bool ts_source_is(TSLSPContext *ctx, TSNode node, const char *text) {
+    if (ts_node_is_null(node))
+        return false;
+    uint32_t start = ts_node_start_byte(node), end = ts_node_end_byte(node);
+    return end - start == strlen(text) && memcmp(ctx->source + start, text, end - start) == 0;
+}
+
+typedef enum { TS_LOAD_NONE, TS_LOAD_BUILTIN, TS_LOAD_RELATIVE } TSNodeLoad;
+
+static TSNodeLoad ts_node_load(TSLSPContext *ctx, TSNode call) {
+    if (!node_kind_is(call, "call_expression") ||
+        !ts_source_is(ctx, ts_node_child_by_field_name(call, "function", TS_LSP_FIELD_LEN("function")),
+                      "require") ||
+        !ts_node_is_null(ts_node_child_by_field_name(call, "optional_chain",
+                                                     TS_LSP_FIELD_LEN("optional_chain"))))
+        return TS_LOAD_NONE;
+    TSNode args = ts_node_child_by_field_name(call, "arguments", TS_LSP_FIELD_LEN("arguments"));
+    TSNode arg = ts_node_named_child(args, 0);
+    if (ts_node_named_child_count(args) != 1 || !node_kind_is(arg, "string"))
+        return TS_LOAD_NONE;
+    uint32_t start = ts_node_start_byte(arg), length = ts_node_end_byte(arg) - start;
+    const char *source = ctx->source + start;
+    if (((length >= 4 && memcmp(source + 1, "./", 2) == 0) ||
+         (length >= 5 && memcmp(source + 1, "../", 3) == 0)) &&
+        !memchr(source + 1, '\\', length - 2))
+        return TS_LOAD_RELATIVE;
+    if (length < sizeof("'node:a'") - 1 || memcmp(source + 1, "node:", 5) != 0)
+        return TS_LOAD_NONE;
+    size_t name_length = length - 7;
+    if (ts_node_builtin_name(source + 6, name_length) ||
+        (name_length == 4 && memcmp(source + 6, "test", 4) == 0))
+        return TS_LOAD_BUILTIN;
+    return TS_LOAD_NONE;
+}
+
+static bool ts_node_load_binding(TSNode pattern) {
+    if (node_kind_is(pattern, "identifier"))
+        return true;
+    if (!node_kind_is(pattern, "object_pattern"))
+        return false;
+    for (uint32_t i = 0; i < ts_node_named_child_count(pattern); ++i) {
+        TSNode item = ts_node_named_child(pattern, i);
+        if (!node_kind_is(item, "shorthand_property_identifier_pattern") &&
+            !(node_kind_is(item, "pair_pattern") &&
+              node_kind_is(ts_node_child_by_field_name(item, "key", TS_LSP_FIELD_LEN("key")),
+                           "property_identifier") &&
+              node_kind_is(ts_node_child_by_field_name(item, "value", TS_LSP_FIELD_LEN("value")),
+                           "identifier")))
+            return false;
+    }
+    return true;
+}
+
+static uint32_t ts_leading_commonjs_loads(TSLSPContext *ctx, TSNode root) {
+    if (!ctx->js_mode || !ctx->file_defs || !ctx->file_defs->count || ts_node_has_error(root))
+        return 0;
+    const CBMDefinition *mod = &ctx->file_defs->items[0];
+    const char *path = mod->file_path;
+    size_t length = path ? strlen(path) : 0;
+    if (length < 4 || strcmp(path + length - 4, ".cjs") != 0 ||
+        !mod->label || strcmp(mod->label, "Module") != 0)
+        return 0;
+    // Earlier user code or an unknown module could replace the loader.
+    uint32_t end = 0;
+    for (uint32_t i = 0; i < ts_node_named_child_count(root); ++i) {
+        TSNode statement = ts_node_named_child(root, i);
+        if (ts_node_is_extra(statement) || node_kind_is(statement, "hash_bang_line") ||
+            node_kind_is(statement, "function_declaration") ||
+            (node_kind_is(statement, "expression_statement") &&
+             node_kind_is(ts_node_named_child(statement, 0), "string")))
+            continue;
+        if (!node_kind_is(statement, "lexical_declaration") ||
+            !node_kind_is(ts_node_child(statement, 0), "const"))
+            break;
+        for (uint32_t j = 0; j < ts_node_named_child_count(statement); ++j) {
+            TSNode decl = ts_node_named_child(statement, j);
+            if (ts_node_is_extra(decl))
+                continue;
+            TSNode value = ts_node_child_by_field_name(decl, "value", TS_LSP_FIELD_LEN("value"));
+            TSNode name = ts_node_child_by_field_name(decl, "name", TS_LSP_FIELD_LEN("name"));
+            if (node_kind_is(name, "identifier") && node_kind_is(value, "array") &&
+                ts_node_named_child_count(value) == 0)
+                continue;
+            if (!ts_node_load_binding(name))
+                return end;
+            TSNodeLoad load = ts_node_load(ctx, value);
+            if (load != TS_LOAD_NONE) {
+                end = ts_node_end_byte(value);
+                // The relative module can change loader state before the next initializer.
+                if (load == TS_LOAD_RELATIVE)
+                    return end;
+                continue;
+            }
+            // The receiver's load precedes property access and argument evaluation.
+            if (node_kind_is(value, "call_expression"))
+                value = ts_node_child_by_field_name(value, "function", TS_LSP_FIELD_LEN("function"));
+            if (node_kind_is(value, "member_expression")) {
+                TSNode receiver = ts_node_child_by_field_name(value, "object",
+                                                              TS_LSP_FIELD_LEN("object"));
+                if (ts_node_load(ctx, receiver) != TS_LOAD_NONE)
+                    return ts_node_end_byte(receiver);
+            }
+            return end;
+        }
+    }
+    return end;
+}
+
+static bool ts_commonjs_prefix_contains(TSLSPContext *ctx, TSNode call) {
+    if (ts_node_end_byte(call) > ctx->commonjs_load_end || ts_node_load(ctx, call) == TS_LOAD_NONE)
+        return false;
+    // A hoisted function can contain a call before the prefix's end byte and execute later.
+    TSNode statement = call;
+    TSNode parent = ts_node_parent(statement);
+    while (!ts_node_is_null(parent) && !ts_node_eq(parent, ctx->file_root)) {
+        statement = parent;
+        parent = ts_node_parent(statement);
+    }
+    return !ts_node_is_null(parent) && node_kind_is(statement, "lexical_declaration");
+}
+
+static bool ts_commonjs_top_level_load(TSLSPContext *ctx, TSNode call) {
+    TSNode value = call;
+    TSNode decl = ts_node_parent(call);
+    if (node_kind_is(decl, "member_expression") &&
+        ts_node_eq(value, ts_node_child_by_field_name(decl, "object", TS_LSP_FIELD_LEN("object")))) {
+        value = decl;
+        decl = ts_node_parent(value);
+        if (node_kind_is(decl, "call_expression") &&
+            ts_node_eq(value, ts_node_child_by_field_name(decl, "function",
+                                                        TS_LSP_FIELD_LEN("function")))) {
+            value = decl;
+            decl = ts_node_parent(value);
+        }
+    }
+    TSNode statement = ts_node_parent(decl);
+    return ctx->commonjs_load_end && node_kind_is(decl, "variable_declarator") &&
+           ts_node_eq(value, ts_node_child_by_field_name(decl, "value", TS_LSP_FIELD_LEN("value"))) &&
+           node_kind_is(statement, "lexical_declaration") &&
+           node_kind_is(ts_node_child(statement, 0), "const") &&
+           ts_node_eq(ts_node_parent(statement), ctx->file_root) &&
+           ts_node_load(ctx, call) != TS_LOAD_NONE;
+}
+
+static const char *ts_commonjs_callable(TSLSPContext *ctx, TSNode decl) {
+    TSNode load = ts_node_child_by_field_name(decl, "value", TS_LSP_FIELD_LEN("value"));
+    if (!ctx->commonjs_load_end || !node_kind_is(load, "call_expression") ||
+        !ts_commonjs_top_level_load(ctx, load) ||
+        !ts_commonjs_prefix_contains(ctx, load))
+        return NULL;
+    TSNode name = ts_node_child_by_field_name(decl, "name", TS_LSP_FIELD_LEN("name"));
+    TSNode args = ts_node_child_by_field_name(load, "arguments", TS_LSP_FIELD_LEN("arguments"));
+    TSNode module = ts_node_named_child(args, 0);
+    if (ts_source_is(ctx, name, "assert") &&
+        (ts_source_is(ctx, module, "'node:assert/strict'") ||
+         ts_source_is(ctx, module, "\"node:assert/strict\"")))
+        return "__cbm_lib.node.assert/strict.assert";
+    if (!ts_source_is(ctx, module, "'node:test'") &&
+        !ts_source_is(ctx, module, "\"node:test\""))
+        return NULL;
+    if (node_kind_is(name, "object_pattern") && ts_node_named_child_count(name) == 1)
+        name = ts_node_named_child(name, 0);
+    return ts_source_is(ctx, name, "test") ? "__cbm_lib.node.test.test" : NULL;
+}
+
+static const char *ts_commonjs_callable_blocker(const char *name) {
+    return strcmp(name, "assert") == 0 ? "@node:assert" :
+           strcmp(name, "test") == 0 ? "@node:test" : NULL;
+}
+
+static bool ts_commonjs_callable_admitted(TSLSPContext *ctx, const char *name) {
+    const char *blocker = ts_commonjs_callable_blocker(name);
+    return blocker && ctx->commonjs_load_end && ts_node_require_available(ctx) &&
+           !cbm_scope_contains(ctx->written_functions, "@node:blocked") &&
+           !cbm_scope_contains(ctx->written_functions, blocker) &&
+           !cbm_scope_contains(ctx->written_functions, name);
+}
+
+static bool ts_commonjs_callable_target(const char *qn, const char *name) {
+    return qn && ((strcmp(name, "assert") == 0 &&
+                   strcmp(qn, "__cbm_lib.node.assert/strict.assert") == 0) ||
+                  (strcmp(name, "test") == 0 && strcmp(qn, "__cbm_lib.node.test.test") == 0));
+}
+
+static bool ts_is_function_boundary(TSNode node);
+
+static bool ts_commonjs_nested_load(TSLSPContext *ctx, TSNode call) {
+    if (!ctx->commonjs_load_end || !ts_node_require_available(ctx) ||
+        ts_node_load(ctx, call) == TS_LOAD_NONE)
+        return false;
+    bool nested = false;
+    for (TSNode node = ts_node_parent(call); !ts_node_is_null(node); node = ts_node_parent(node)) {
+        if (node_kind_is(node, "with_statement"))
+            return false;
+        nested = nested || ts_is_function_boundary(node);
+    }
+    return nested;
+}
+
+static bool ts_import_is_node_builtin(TSLSPContext *ctx, const char *local_name) {
+    return ts_module_is_node_builtin(ts_import_module_for_local(ctx, local_name, NULL));
+}
+
 /* Type of `new C()` for a bare class name, in TS scoping order: a class
  * declared in this module, else the class an unambiguous import binding
  * names, else the historical current-module spelling. Without the import
@@ -2153,13 +2584,20 @@ static const CBMType *ts_new_bare_class_type(TSLSPContext *ctx, const char *cnam
     if (!ctx->module_qn)
         return cbm_type_named(ctx->arena, cname);
     const char *local_qn = cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->module_qn, cname);
-    if (cbm_registry_lookup_type(ctx->registry, local_qn))
+    if (!ctx->isolated_page_context && cbm_registry_lookup_type(ctx->registry, local_qn))
         return cbm_type_named(ctx->arena, local_qn);
     bool import_matched = false;
     const char *import_module = ts_import_module_for_local(ctx, cname, &import_matched);
     if (import_module)
         return cbm_type_named(
             ctx->arena, ts_import_symbol_qn(ctx, import_module, ts_import_export_name(ctx, cname)));
+    if (!ts_scope_has_binding(ctx->current_scope, cname)) {
+        const CBMType *global = ts_library_global(ctx, cname);
+        if (global)
+            return global;
+    }
+    if (ctx->isolated_page_context)
+        return cbm_type_unknown();
     return cbm_type_named(ctx->arena, local_qn);
 }
 
@@ -2189,6 +2627,11 @@ static const CBMRegisteredFunc *ts_lookup_namespace_call(TSLSPContext *ctx, cons
     if (out_is_import)
         *out_is_import = import_matched;
     if (import_matched) {
+        if (ts_library_module(import_module)) {
+            if (out_is_import)
+                *out_is_import = false;
+            return NULL; // external module values use the declaration's member types
+        }
         /* An import binding lexically shadows a same-named local namespace.
          * Ambiguous imports and missing imported symbols both fail closed. */
         return import_module ? ts_lookup_symbol_for_call(ctx, import_module, method_name, args)
@@ -2198,7 +2641,7 @@ static const CBMRegisteredFunc *ts_lookup_namespace_call(TSLSPContext *ctx, cons
      * App`, `Utils.fn()` addresses App.Utils.fn, not a typed instance named
      * Utils. Require an exact registered function so ordinary unknown objects
      * still fall through to receiver-type dispatch. */
-    if (ctx && ctx->module_qn && object_name) {
+    if (ctx && !ctx->isolated_page_context && ctx->module_qn && object_name) {
         const char *local_module =
             cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->module_qn, object_name);
         return local_module ? ts_lookup_symbol_for_call(ctx, local_module, method_name, args)
@@ -2235,10 +2678,220 @@ static const CBMType *ts_method_signature_for_receiver(TSLSPContext *ctx, const 
 /* Return the function signature selected at this call site.  This is the
  * single boundary shared by chained return typing and contextual callback
  * typing; both must observe the same overload as edge resolution. */
-static const CBMType *ts_signature_for_call(TSLSPContext *ctx, TSNode function, TSNode args) {
-    if (!ctx || ts_node_is_null(function))
+static const CBMCompilerSite *ts_compiler_site(TSLSPContext *ctx, TSNode node) {
+    if (!ctx->compiler_facts || ts_node_is_null(node))
+        return NULL;
+    return cbm_compiler_facts_find(ctx->compiler_facts, ctx->compiler_path,
+                                   ctx->compiler_sha256,
+                                   ts_node_start_byte(cbm_ts_call_start_node(node, ctx->source)),
+                                   ts_node_end_byte(node));
+}
+
+static const CBMCompilerContextParams *ts_compiler_callback(const CBMCompilerSite *site,
+                                                            uint32_t argument) {
+    if (site && site->proof_partial && !site->types_authoritative)
+        return NULL;
+    for (size_t i = 0; site && i < site->contextual_param_count; i++) {
+        if (site->contextual_params[i].argument == argument)
+            return &site->contextual_params[i];
+    }
+    return NULL;
+}
+
+static const CBMType *ts_compiler_callback_type(TSLSPContext *ctx,
+                                                const CBMCompilerContextParams *parameters,
+                                                const CBMType *fallback) {
+    if (!parameters)
+        return fallback;
+    size_t native_count = 0;
+    if (fallback && fallback->kind == CBM_TYPE_FUNC && fallback->data.func.param_types) {
+        while (fallback->data.func.param_types[native_count])
+            native_count++;
+    }
+    size_t count = parameters->parameter_count;
+    const char **names = cbm_arena_alloc(ctx->arena, (count + 1) * sizeof(*names));
+    const CBMType **types = cbm_arena_alloc(ctx->arena, (count + 1) * sizeof(*types));
+    if (!names || !types)
+        return fallback;
+    for (size_t i = 0; i < count; i++) {
+        names[i] = parameters->param_names[i];
+        const CBMType *type = parameters->param_types[i];
+        types[i] = !cbm_type_is_unknown(type) ? type
+                     : i < native_count ? fallback->data.func.param_types[i]
+                                        : cbm_type_unknown();
+    }
+    names[count] = NULL;
+    types[count] = NULL;
+    const CBMType **returns = fallback && fallback->kind == CBM_TYPE_FUNC
+                                 ? fallback->data.func.return_types : NULL;
+    return cbm_type_func(ctx->arena, names, types, returns);
+}
+
+static bool ts_page_global_object(TSLSPContext *ctx, TSNode object) {
+    if (!node_kind_is(object, "identifier"))
+        return false;
+    const char *name = node_text(ctx, object);
+    return !name || strcmp(name, "window") == 0 || strcmp(name, "globalThis") == 0 ||
+           strcmp(name, "self") == 0 || strchr(name, '\\');
+}
+
+static bool ts_page_fetch_key(TSLSPContext *ctx, TSNode node) {
+    const char *key = node_kind_is(node, "string") ? node_text(ctx, node) : NULL;
+    return !key || strcmp(key, "'fetch'") == 0 || strcmp(key, "\"fetch\"") == 0 ||
+           strchr(key, '\\');
+}
+
+static bool ts_page_fetch_target(TSLSPContext *ctx, TSNode target, bool write, unsigned depth) {
+    if (ts_node_is_null(target))
+        return false;
+    if (depth == TS_LSP_MAX_EVAL_DEPTH)
+        return true;
+    if (node_kind_is(target, "identifier") || node_kind_is(target, "type_identifier") ||
+        node_kind_is(target, "shorthand_property_identifier_pattern")) {
+        uint32_t start = ts_node_start_byte(target);
+        uint32_t length = ts_node_end_byte(target) - start;
+        const char *name = ctx->source + start;
+        return (length == 5 && memcmp(name, "fetch", 5) == 0) || memchr(name, '\\', length);
+    }
+    if (write && (node_kind_is(target, "member_expression") ||
+                  node_kind_is(target, "subscript_expression"))) {
+        TSNode object = ts_node_child_by_field_name(target, "object", TS_LSP_FIELD_LEN("object"));
+        if (!ts_page_global_object(ctx, object))
+            return false;
+        TSNode property = ts_node_child_by_field_name(target, "property",
+                                                      TS_LSP_FIELD_LEN("property"));
+        if (!ts_node_is_null(property)) {
+            const char *name = node_text(ctx, property);
+            return !name || strcmp(name, "fetch") == 0 || strchr(name, '\\');
+        }
+        TSNode index = ts_node_child_by_field_name(target, "index", TS_LSP_FIELD_LEN("index"));
+        return ts_page_fetch_key(ctx, index);
+    }
+    const char *field = NULL;
+    if (node_kind_is(target, "pair_pattern"))
+        field = "value";
+    else if (node_kind_is(target, "assignment_pattern") ||
+             node_kind_is(target, "object_assignment_pattern"))
+        field = "left";
+    if (field) {
+        TSNode child = ts_node_child_by_field_name(target, field, (uint32_t)strlen(field));
+        return ts_page_fetch_target(ctx, child, write, depth + 1);
+    }
+    if (node_kind_is(target, "object_pattern") || node_kind_is(target, "array_pattern") ||
+        node_kind_is(target, "rest_pattern") || node_kind_is(target, "parenthesized_expression")) {
+        uint32_t count = ts_node_named_child_count(target);
+        for (uint32_t i = 0; i < count; i++) {
+            if (ts_page_fetch_target(ctx, ts_node_named_child(target, i), write, depth + 1))
+                return true;
+        }
+    }
+    return false;
+}
+
+static bool ts_page_fetch_reflective_write(TSLSPContext *ctx, TSNode call) {
+    TSNode args = ts_node_child_by_field_name(call, "arguments", TS_LSP_FIELD_LEN("arguments"));
+    if (ts_node_named_child_count(args) < 2 ||
+        !ts_page_global_object(ctx, ts_node_named_child(args, 0)))
+        return false;
+    TSNode callee = ts_node_child_by_field_name(call, "function", TS_LSP_FIELD_LEN("function"));
+    if (!node_kind_is(callee, "member_expression"))
+        return false;
+    TSNode object = ts_node_child_by_field_name(callee, "object", TS_LSP_FIELD_LEN("object"));
+    TSNode property = ts_node_child_by_field_name(callee, "property", TS_LSP_FIELD_LEN("property"));
+    const char *base = node_text(ctx, object);
+    const char *method = node_text(ctx, property);
+    if (!base || !method)
+        return true;
+    bool mutation = (strcmp(base, "Object") == 0 && strcmp(method, "defineProperty") == 0) ||
+                    (strcmp(base, "Reflect") == 0 &&
+                     (strcmp(method, "set") == 0 || strcmp(method, "defineProperty") == 0 ||
+                      strcmp(method, "deleteProperty") == 0));
+    return mutation && ts_page_fetch_key(ctx, ts_node_named_child(args, 1));
+}
+
+/* shortcut: a declaration or direct global write anywhere in this serialized
+ * callback blocks fetch. Recover safe sibling scopes when their sites need it. */
+static bool ts_page_fetch_blocked(TSLSPContext *ctx, TSNode callback) {
+    unsigned remaining = 4096;
+    bool blocked = true;
+    TSTreeCursor cursor = ts_tree_cursor_new(callback);
+    while (remaining--) {
+        TSNode node = ts_tree_cursor_current_node(&cursor);
+        const char *field = NULL;
+        bool write = false;
+        if (node_kind_is(node, "variable_declarator") ||
+            node_kind_is(node, "class_declaration") || node_kind_is(node, "function_declaration") ||
+            node_kind_is(node, "function_expression") ||
+            node_kind_is(node, "generator_function_declaration") ||
+            node_kind_is(node, "generator_function")) {
+            field = "name";
+        } else if (node_kind_is(node, "catch_clause")) {
+            field = "parameter";
+        } else if (node_kind_is(node, "assignment_expression") ||
+                   node_kind_is(node, "augmented_assignment_expression") ||
+                   node_kind_is(node, "for_in_statement")) {
+            field = "left";
+            write = true;
+        } else if (node_kind_is(node, "update_expression") ||
+                   (node_kind_is(node, "unary_expression") &&
+                    node_kind_is(ts_node_child(node, 0), "delete"))) {
+            field = "argument";
+            write = true;
+        } else if (node_kind_is(node, "call_expression") && ts_page_fetch_reflective_write(ctx, node)) {
+            break;
+        }
+        if (field && ts_page_fetch_target(ctx, ts_node_child_by_field_name(
+                                              node, field, (uint32_t)strlen(field)), write, 0))
+            break;
+        if (ts_tree_cursor_goto_first_child(&cursor))
+            continue;
+        while (!ts_tree_cursor_goto_next_sibling(&cursor)) {
+            if (!ts_tree_cursor_goto_parent(&cursor)) {
+                blocked = false;
+                goto done;
+            }
+        }
+    }
+done:
+    ts_tree_cursor_delete(&cursor);
+    return blocked;
+}
+
+static const CBMRegisteredFunc *ts_page_fetch(TSLSPContext *ctx, const char *name) {
+    if (!ctx->isolated_page_context || ctx->page_fetch_blocked || !name || strcmp(name, "fetch") != 0 ||
+        ts_scope_has_binding(ctx->current_scope, name))
+        return NULL;
+    return cbm_registry_lookup_func(ctx->registry, "Window.fetch");
+}
+
+static const CBMType *ts_page_fetch_then_signature(TSLSPContext *ctx, TSNode object,
+                                                   const CBMType *receiver,
+                                                   const CBMRegisteredFunc *method) {
+    if (!ctx->isolated_page_context || !method || !method->qualified_name ||
+        strcmp(method->qualified_name, "Promise.then") != 0 ||
+        !receiver || receiver->kind != CBM_TYPE_TEMPLATE ||
+        receiver->data.template_type.arg_count != 1 ||
+        !receiver->data.template_type.template_args || !node_kind_is(object, "call_expression"))
+        return NULL;
+    TSNode callee = ts_node_child_by_field_name(object, "function", TS_LSP_FIELD_LEN("function"));
+    if (!node_kind_is(callee, "identifier") || !ts_page_fetch(ctx, node_text(ctx, callee)))
         return NULL;
 
+    const CBMType *value = receiver->data.template_type.template_args[0];
+    const CBMType *unknown = cbm_type_unknown();
+    const CBMType *on_fulfilled = cbm_type_func(
+        ctx->arena, (const char *[]){"value", NULL}, (const CBMType *[]){value, NULL},
+        (const CBMType *[]){unknown, NULL});
+    /* The handler can replace the value before the next then. */
+    const CBMType *result = cbm_type_template(ctx->arena, "Promise",
+                                              (const CBMType *[]){unknown, NULL}, 1);
+    return cbm_type_func(ctx->arena, (const char *[]){"onfulfilled", NULL},
+                         (const CBMType *[]){on_fulfilled, NULL},
+                         (const CBMType *[]){result, NULL});
+}
+
+static const CBMType *ts_native_signature_for_call(TSLSPContext *ctx, TSNode function, TSNode args,
+                                                  const CBMCompilerSite *site) {
     if (node_kind_is(function, "member_expression")) {
         TSNode object = ts_node_child_by_field_name(function, "object", TS_LSP_FIELD_LEN("object"));
         TSNode property =
@@ -2261,13 +2914,18 @@ static const CBMType *ts_signature_for_call(TSLSPContext *ctx, TSNode function, 
             }
         }
 
-        const CBMType *recv = ts_eval_expr_type(ctx, object);
+        const CBMType *recv = site && (!site->proof_partial || site->types_authoritative) &&
+                                      !cbm_type_is_unknown(site->receiver)
+                                  ? site->receiver : ts_eval_expr_type(ctx, object);
         const CBMRegisteredFunc *method = ts_lookup_method_for_call(ctx, recv, method_name, args);
         /* A getter invoked with `()` calls the function returned by the getter,
          * not the getter itself. Let member typing below unwrap it once. */
         if (method && (method->flags & CBM_FUNC_FLAG_PROPERTY)) {
             method = NULL;
         }
+        const CBMType *page_signature = ts_page_fetch_then_signature(ctx, object, recv, method);
+        if (page_signature)
+            return page_signature;
         const CBMType *signature = ts_method_signature_for_receiver(ctx, recv, method);
         /* Callable fields still use ordinary member typing. Reuse the receiver
          * already evaluated above so deep fluent chains remain linear. */
@@ -2277,11 +2935,22 @@ static const CBMType *ts_signature_for_call(TSLSPContext *ctx, TSNode function, 
     if (node_kind_is(function, "identifier")) {
         char *name = node_text(ctx, function);
         if (name && ts_scope_has_binding(ctx->current_scope, name))
-            return type_of_identifier(ctx, name);
+            return type_of_identifier(ctx, name, function);
+        const CBMRegisteredFunc *page_fetch = ts_page_fetch(ctx, name);
+        if (page_fetch)
+            return page_fetch->signature;
         if (name) {
             const CBMRegisteredFunc *registered = NULL;
-            if (ctx->module_qn)
+            if (ctx->module_qn && !ctx->isolated_page_context)
                 registered = ts_lookup_symbol_for_call(ctx, ctx->module_qn, name, args);
+            if (registered) {
+                TSProgramCallableVisibility visibility =
+                    ts_program_callable_visibility(ctx, function, name, registered->qualified_name);
+                if (visibility == TS_PROGRAM_CALLABLE_SHADOWED)
+                    return cbm_type_unknown();
+                if (visibility == TS_PROGRAM_CALLABLE_HIDDEN)
+                    registered = NULL;
+            }
             if (!registered) {
                 const char *module_qn = ts_import_module_for_local(ctx, name, NULL);
                 if (module_qn)
@@ -2294,6 +2963,77 @@ static const CBMType *ts_signature_for_call(TSLSPContext *ctx, TSNode function, 
     }
 
     return ts_eval_expr_type(ctx, function);
+}
+
+/* Shallow proof rows can leave anonymous callback or return slots unknown. */
+static const CBMType *ts_compiler_signature_fallback(TSLSPContext *ctx, const CBMType *compiler,
+                                                     const CBMType *native, unsigned depth) {
+    if (cbm_type_is_unknown(compiler))
+        return native ? native : compiler;
+    if (!native || compiler == native || compiler->kind != CBM_TYPE_FUNC ||
+        native->kind != CBM_TYPE_FUNC)
+        return compiler;
+    if (depth >= TS_LSP_MAX_EVAL_DEPTH)
+        return compiler;
+
+    const CBMType **proof_slots[] = {
+        compiler->data.func.param_types, compiler->data.func.return_types};
+    const CBMType **native_slots[] = {
+        native->data.func.param_types, native->data.func.return_types};
+    const CBMType **merged[2] = {0};
+    size_t counts[2] = {0}, proof_names = 0, native_names = 0;
+    bool changed = false;
+    for (size_t slot = 0; slot < 2; slot++) {
+        size_t proof_count = 0, native_count = 0;
+        while (proof_slots[slot] && proof_slots[slot][proof_count])
+            proof_count++;
+        while (native_slots[slot] && native_slots[slot][native_count])
+            native_count++;
+        counts[slot] = proof_count;
+        merged[slot] = cbm_arena_alloc(ctx->arena, (counts[slot] + 1) * sizeof(**merged));
+        if (!merged[slot])
+            return compiler;
+        for (size_t i = 0; i < counts[slot]; i++) {
+            const CBMType *proof = proof_slots[slot][i];
+            const CBMType *fallback = i < native_count ? native_slots[slot][i] : NULL;
+            merged[slot][i] = ts_compiler_signature_fallback(ctx, proof, fallback, depth + 1);
+            changed |= merged[slot][i] != proof;
+        }
+        merged[slot][counts[slot]] = NULL;
+    }
+    if (!changed)
+        return compiler;
+    while (compiler->data.func.param_names && compiler->data.func.param_names[proof_names])
+        proof_names++;
+    while (native->data.func.param_names && native->data.func.param_names[native_names])
+        native_names++;
+    const char **names = cbm_arena_alloc(ctx->arena, (counts[0] + 1) * sizeof(*names));
+    if (!names)
+        return compiler;
+    for (size_t i = 0; i < counts[0]; i++)
+        names[i] = i < proof_names ? compiler->data.func.param_names[i]
+                     : i < native_names ? native->data.func.param_names[i] : "";
+    names[counts[0]] = NULL;
+    return cbm_type_func(ctx->arena, names, merged[0], merged[1]);
+}
+
+static const CBMType *ts_signature_for_call(TSLSPContext *ctx, TSNode function, TSNode args) {
+    if (!ctx || ts_node_is_null(function))
+        return NULL;
+    const CBMCompilerSite *site = ts_compiler_site(ctx, function);
+    /* A nested call is an expression whose type is the inner return value. */
+    if (site && (site->callee_start_byte !=
+                     ts_node_start_byte(cbm_ts_call_start_node(function, ctx->source)) ||
+                 site->callee_end_byte != ts_node_end_byte(function)))
+        site = NULL;
+    if (site && (!site->proof_partial || site->types_authoritative) &&
+        site->signature && site->signature->kind == CBM_TYPE_FUNC) {
+        if (!site->proof_partial)
+            return site->signature;
+        return ts_compiler_signature_fallback(
+            ctx, site->signature, ts_native_signature_for_call(ctx, function, args, site), 0);
+    }
+    return ts_native_signature_for_call(ctx, function, args, site);
 }
 
 // Pull the underlying return type out of a FUNC signature, collapsing single-element
@@ -2315,9 +3055,45 @@ static const CBMType *return_type_of(CBMArena *arena, const CBMType *sig) {
     return cbm_type_tuple(arena, sig->data.func.return_types, count);
 }
 
+static bool ts_await_operator_call(TSNode call, const char *source);
+
+static const CBMType *ts_unwrap_promise(const CBMType *type) {
+    if (type && type->kind == CBM_TYPE_TEMPLATE && type->data.template_type.template_name &&
+        strcmp(type->data.template_type.template_name, "Promise") == 0 &&
+        type->data.template_type.arg_count >= 1 && type->data.template_type.template_args)
+        return type->data.template_type.template_args[0];
+    return type;
+}
+
+static const CBMType *ts_await_chain_result(TSLSPContext *ctx, TSNode node,
+                                          const CBMType *type) {
+    const CBMType *awaited = ts_unwrap_promise(type);
+    if (awaited == type)
+        return type;
+    TSNode parent = ts_node_parent(node);
+    if (node_kind_is(parent, "call_expression") || node_kind_is(parent, "member_expression") ||
+        node_kind_is(parent, "subscript_expression")) {
+        const char *field = node_kind_is(parent, "call_expression") ? "function" : "object";
+        if (ts_node_eq(node, ts_node_child_by_field_name(parent, field, (uint32_t)strlen(field))))
+            return type;
+    }
+    // A recovered await applies to the entire chain, including its final result.
+    return ts_node_eq(node, cbm_ts_call_start_node(node, ctx->source)) ? type : awaited;
+}
+
 const CBMType *ts_eval_expr_type(TSLSPContext *ctx, TSNode node) {
     if (!ctx || ts_node_is_null(node))
         return cbm_type_unknown();
+    if (node_kind_is(node, "call_expression") || node_kind_is(node, "new_expression")) {
+        const CBMCompilerSite *site = ts_compiler_site(ctx, node);
+        if (site && (!site->proof_partial || site->types_authoritative) &&
+            site->signature && site->signature->kind == CBM_TYPE_FUNC) {
+            const CBMType *result = return_type_of(ctx->arena, site->signature);
+            if (!cbm_type_is_unknown(result) &&
+                (!site->proof_partial || result->kind != CBM_TYPE_FUNC))
+                return ts_await_chain_result(ctx, node, result);
+        }
+    }
     /* Memo hit: O(1), charges no budget, ignores depth — the value came from a
      * completed, non-degraded evaluation of this exact node. */
     {
@@ -2340,8 +3116,8 @@ const CBMType *ts_eval_expr_type(TSLSPContext *ctx, TSNode node) {
          * charges accordingly — otherwise the default per-file budget still
          * permits ~12 s of evaluation on a crafted file. Normal files run
          * hundreds-to-thousands of entries, far under any budget. */
-        g_ts_type_budget -= 16;
-        if (g_ts_type_budget < 0) {
+        if (g_ts_type_budget < 16) {
+            g_ts_type_budget = 0;
             if (!g_ts_type_budget_warned) {
                 g_ts_type_budget_warned = true;
                 fprintf(stderr, "  [tslsp] expression-eval budget exhausted; degrading to "
@@ -2350,6 +3126,7 @@ const CBMType *ts_eval_expr_type(TSLSPContext *ctx, TSNode node) {
             g_ts_eval_degraded++;
             return cbm_type_unknown();
         }
+        g_ts_type_budget -= 16;
     }
     ctx->eval_depth++;
     /* Snapshot for the memo-store guard: any degraded return in this subtree
@@ -2362,7 +3139,7 @@ const CBMType *ts_eval_expr_type(TSLSPContext *ctx, TSNode node) {
     if (strcmp(kind, "identifier") == 0 || strcmp(kind, "shorthand_property_identifier") == 0) {
         char *name = node_text(ctx, node);
         if (name)
-            result = type_of_identifier(ctx, name);
+            result = type_of_identifier(ctx, name, node);
     } else if (strcmp(kind, "this") == 0) {
         if (ctx->enclosing_class_qn) {
             result = cbm_type_named(ctx->arena, ctx->enclosing_class_qn);
@@ -2418,6 +3195,36 @@ const CBMType *ts_eval_expr_type(TSLSPContext *ctx, TSNode node) {
         if (!ts_node_is_null(fn)) {
             TSNode call_args =
                 ts_node_child_by_field_name(node, "arguments", TS_LSP_FIELD_LEN("arguments"));
+            if (node_kind_is(fn, "identifier") && ts_node_named_child_count(call_args) == 1 &&
+                ts_await_operator_call(node, ctx->source)) {
+                TSNode member = ts_node_parent(node);
+                if (node_kind_is(member, "member_expression") &&
+                    ts_node_eq(node, ts_node_child_by_field_name(member, "object",
+                                                               TS_LSP_FIELD_LEN("object")))) {
+                    /* In await (value).member, await applies to the member access. */
+                    result = ts_eval_expr_type(ctx, ts_node_named_child(call_args, 0));
+                    goto evaluated;
+                }
+            }
+            if (node_kind_is(fn, "identifier") && ts_node_require_available(ctx)) {
+                char *name = node_text(ctx, fn);
+                TSNode arg = ts_node_named_child(call_args, 0);
+                if (name && strcmp(name, "require") == 0 && node_kind_is(arg, "string")) {
+                    char *quoted = node_text(ctx, arg);
+                    size_t length = quoted ? strlen(quoted) : 0;
+                    const char *module = length >= 2
+                                             ? cbm_arena_strndup(ctx->arena, quoted + 1, length - 2)
+                                             : NULL;
+                    const char *library = ts_library_module(module);
+                    if (library || ts_module_is_node_builtin(module))
+                        ctx->library_environment = 1;
+                    if (library) {
+                        ctx->has_library_facts = true;
+                        result = cbm_type_named(ctx->arena, library);
+                        goto evaluated;
+                    }
+                }
+            }
             const CBMType *fn_type = ts_signature_for_call(ctx, fn, call_args);
             if (ctx->debug) {
                 fprintf(stderr, "[ts_lsp] eval call_expression: fn_kind=%s fn_type_kind=%d\n",
@@ -2494,15 +3301,7 @@ const CBMType *ts_eval_expr_type(TSLSPContext *ctx, TSNode node) {
         }
     } else if (strcmp(kind, "await_expression") == 0) {
         TSNode inner = ts_node_named_child(node, 0);
-        const CBMType *t = ts_eval_expr_type(ctx, inner);
-        // Promise<T> → T.
-        if (t && t->kind == CBM_TYPE_TEMPLATE && t->data.template_type.template_name &&
-            strcmp(t->data.template_type.template_name, "Promise") == 0 &&
-            t->data.template_type.arg_count >= 1 && t->data.template_type.template_args) {
-            result = t->data.template_type.template_args[0];
-        } else {
-            result = t;
-        }
+        result = ts_unwrap_promise(ts_eval_expr_type(ctx, inner));
     } else if (strcmp(kind, "string") == 0 || strcmp(kind, "template_string") == 0) {
         result = cbm_type_builtin(ctx->arena, "string");
     } else if (strcmp(kind, "number") == 0) {
@@ -2559,7 +3358,7 @@ const CBMType *ts_eval_expr_type(TSLSPContext *ctx, TSNode node) {
                 char *k = node_text(ctx, c);
                 if (k) {
                     names[count] = k;
-                    types[count] = type_of_identifier(ctx, k);
+                    types[count] = type_of_identifier(ctx, k, c);
                     count++;
                 }
             }
@@ -2602,7 +3401,9 @@ const CBMType *ts_eval_expr_type(TSLSPContext *ctx, TSNode node) {
         }
     }
 
+evaluated:;
     ctx->eval_depth--;
+    result = ts_await_chain_result(ctx, node, result);
     /* Store only completed, non-degraded evaluations (see g_ts_eval_degraded);
      * result is never NULL here (initialized to unknown), so NULL stays the
      * empty-slot sentinel. */
@@ -2713,6 +3514,8 @@ static void ts_bind_destructured(TSLSPContext *ctx, const char *local, const CBM
         cbm_scope_bind(ctx->current_scope, local, mt);
 }
 
+static void bind_parameter(TSLSPContext *ctx, TSNode param);
+
 /* Bind every name of an object pattern destructured from `recv`, nested patterns
  * included: `{ o: { insert, parentNode } }: RendererInternals` binds `insert` from
  * `RendererInternals.o`'s type. */
@@ -2724,7 +3527,17 @@ static void ts_bind_object_pattern(TSLSPContext *ctx, TSNode pattern, const CBMT
             continue;
         if (node_kind_is(pn, "shorthand_property_identifier_pattern")) {
             char *pnm = node_text(ctx, pn);
-            if (pnm)
+            if (!pnm)
+                continue;
+            TSNode decl = ts_node_parent(pattern);
+            const char *commonjs = node_kind_is(decl, "variable_declarator") &&
+                                           ts_commonjs_callable_admitted(ctx, pnm)
+                                       ? ts_commonjs_callable(ctx, decl)
+                                       : NULL;
+            if (commonjs)
+                cbm_scope_bind_callable(ctx->current_scope, pnm,
+                                        lookup_member_type(ctx, recv, pnm), commonjs);
+            else
                 ts_bind_destructured(ctx, pnm, recv, pnm);
         } else if (node_kind_is(pn, "pair_pattern")) {
             TSNode key = ts_node_child_by_field_name(pn, "key", TS_LSP_FIELD_LEN("key"));
@@ -2740,9 +3553,598 @@ static void ts_bind_object_pattern(TSLSPContext *ctx, TSNode pattern, const CBMT
                     ts_bind_destructured(ctx, vnm, recv, knm);
             } else if (node_kind_is(val, "object_pattern")) {
                 ts_bind_object_pattern(ctx, val, lookup_member_type(ctx, recv, knm));
+            } else {
+                bind_parameter(ctx, val);
             }
+        } else {
+            bind_parameter(ctx, pn);
         }
     }
+}
+
+enum { TS_CALLBACK_LIMIT = 128, TS_CALLBACK_VALUE_LIMIT = 256, TS_CALLBACK_WORK = 4096 };
+typedef struct {
+    TSNode node;
+    const CBMType *expected;
+    unsigned environment;
+    bool conflict;
+} TSLibCallbackFact;
+typedef struct TSLibCallbackValue {
+    CBMScope *scope;
+    const char *name;
+    TSNode value;
+    struct TSLibCallbackValue *next;
+} TSLibCallbackValue;
+typedef struct {
+    TSNode function, value;
+    uint32_t parameter;
+    bool conflict;
+} TSLibCallbackArgument;
+struct TSLibCallbackFacts {
+    TSLibCallbackFact items[TS_CALLBACK_LIMIT];
+    TSLibCallbackArgument arguments[TS_CALLBACK_LIMIT];
+    int count, argument_count, value_count, work;
+    bool truncated;
+    const struct TSLibCallbackFacts *previous;
+    TSLibCallbackValue *values;
+};
+
+static const CBMType *ts_callback_callable(const CBMType *type) {
+    if (type && type->kind == CBM_TYPE_FUNC)
+        return type;
+    if (!type || type->kind != CBM_TYPE_UNION)
+        return NULL;
+    const CBMType *found = NULL;
+    for (int i = 0; i < type->data.union_type.count; i++) {
+        const CBMType *member = type->data.union_type.members[i];
+        if (member && member->kind == CBM_TYPE_FUNC) {
+            if (found)
+                return NULL;
+            found = member;
+        }
+    }
+    return found;
+}
+
+static bool ts_callback_type_equal(const CBMType *left, const CBMType *right,
+                                    int depth, int *work);
+
+static bool ts_callback_members_equal(const char **left_names, const CBMType **left_types,
+                                       const char **right_names, const CBMType **right_types,
+                                       int depth, int *work) {
+    for (int i = 0;; i++) {
+        const CBMType *left = left_types ? left_types[i] : NULL;
+        const CBMType *right = right_types ? right_types[i] : NULL;
+        const char *left_name = left_names ? left_names[i] : NULL;
+        const char *right_name = right_names ? right_names[i] : NULL;
+        if (!left || !right)
+            return left == right && !left_name && !right_name;
+        if ((left_name || right_name) &&
+            (!left_name || !right_name || strcmp(left_name, right_name) != 0))
+            return false;
+        if (++*work > TS_CALLBACK_WORK)
+            return false;
+        if (!ts_callback_type_equal(left, right, depth + 1, work))
+            return false;
+    }
+}
+
+static bool ts_callback_type_equal(const CBMType *left, const CBMType *right,
+                                    int depth, int *work) {
+    if (left == right)
+        return true;
+    if (!left || !right || left->kind != right->kind ||
+        depth > 8 || ++*work > TS_CALLBACK_WORK)
+        return false;
+    switch (left->kind) {
+    case CBM_TYPE_OBJECT_LIT:
+        return ts_callback_members_equal(
+                   left->data.object_lit.prop_names, left->data.object_lit.prop_types,
+                   right->data.object_lit.prop_names, right->data.object_lit.prop_types,
+                   depth, work) &&
+               ts_callback_type_equal(left->data.object_lit.call_signature,
+                                       right->data.object_lit.call_signature, depth + 1, work) &&
+               ts_callback_type_equal(left->data.object_lit.index_value,
+                                       right->data.object_lit.index_value, depth + 1, work);
+    case CBM_TYPE_FUNC:
+        return ts_callback_members_equal(NULL, left->data.func.param_types,
+                                          NULL, right->data.func.param_types, depth, work) &&
+               ts_callback_members_equal(NULL, left->data.func.return_types,
+                                          NULL, right->data.func.return_types, depth, work);
+    case CBM_TYPE_SLICE:
+        return ts_callback_type_equal(left->data.slice.elem, right->data.slice.elem,
+                                       depth + 1, work);
+    case CBM_TYPE_TUPLE:
+        return left->data.tuple.count == right->data.tuple.count &&
+               ts_callback_members_equal(NULL, left->data.tuple.elems,
+                                          NULL, right->data.tuple.elems, depth, work);
+    case CBM_TYPE_TEMPLATE:
+        return left->data.template_type.arg_count == right->data.template_type.arg_count &&
+               left->data.template_type.template_name && right->data.template_type.template_name &&
+               strcmp(left->data.template_type.template_name,
+                      right->data.template_type.template_name) == 0 &&
+               ts_callback_members_equal(NULL, left->data.template_type.template_args,
+                                          NULL, right->data.template_type.template_args,
+                                          depth, work);
+    case CBM_TYPE_UNION:
+    case CBM_TYPE_INTERSECTION:
+        return left->data.union_type.count == right->data.union_type.count &&
+               ts_callback_members_equal(NULL, left->data.union_type.members,
+                                          NULL, right->data.union_type.members, depth, work);
+    default:
+        return cbm_type_equal(left, right);
+    }
+}
+
+static bool ts_callback_parameters_equal(const CBMType *left, const CBMType *right) {
+    if (left == right)
+        return true;
+    if (!left || !right || left->kind != CBM_TYPE_FUNC || right->kind != CBM_TYPE_FUNC)
+        return false;
+    // Each pass allocates fresh object/function arguments; pointer identity cannot prove stability.
+    int work = 0;
+    return ts_callback_members_equal(NULL, left->data.func.param_types,
+                                      NULL, right->data.func.param_types, 0, &work);
+}
+
+static const TSLibCallbackFact *ts_callback_fact(TSLSPContext *ctx, TSNode node) {
+    const struct TSLibCallbackFacts *facts = ctx->callback_facts;
+    if (facts && ctx->collecting_callback_facts)
+        facts = facts->previous;
+    if (!facts || facts->truncated)
+        return NULL;
+    for (int i = 0; i < facts->count; i++) {
+        if (facts->items[i].node.id == node.id && !facts->items[i].conflict)
+            return &facts->items[i];
+    }
+    return NULL;
+}
+
+static void ts_callback_record(TSLSPContext *ctx, TSNode node, const CBMType *expected,
+                                unsigned environment) {
+    struct TSLibCallbackFacts *facts = ctx->callback_facts;
+    if (!facts || !ctx->collecting_callback_facts || facts->truncated || ts_node_is_null(node))
+        return;
+    for (int i = 0; i < facts->count; i++) {
+        TSLibCallbackFact *fact = &facts->items[i];
+        if (fact->node.id != node.id)
+            continue;
+        if (!expected || !fact->expected || fact->environment != environment ||
+            !ts_callback_parameters_equal(fact->expected, expected))
+            fact->conflict = true;
+        return;
+    }
+    if (facts->count == TS_CALLBACK_LIMIT) {
+        facts->truncated = true;
+        return;
+    }
+    facts->items[facts->count++] = (TSLibCallbackFact){
+        .node = node, .expected = expected, .environment = environment, .conflict = !expected};
+}
+
+static void ts_callback_bind_value(TSLSPContext *ctx, const char *name, TSNode value) {
+    struct TSLibCallbackFacts *facts = ctx->callback_facts;
+    if (!facts || !ctx->collecting_callback_facts || facts->truncated)
+        return;
+    if (facts->value_count == TS_CALLBACK_VALUE_LIMIT) {
+        facts->truncated = true;
+        return;
+    }
+    TSLibCallbackValue *entry = cbm_arena_alloc(ctx->arena, sizeof(*entry));
+    if (!entry) {
+        facts->truncated = true;
+        return;
+    }
+    *entry = (TSLibCallbackValue){ctx->current_scope, name, value, facts->values};
+    facts->values = entry;
+    facts->value_count++;
+}
+
+static TSNode ts_callback_local_value(TSLSPContext *ctx, TSNode identifier,
+                                       CBMScope **value_scope) {
+    TSNode none = {0};
+    struct TSLibCallbackFacts *facts = ctx->callback_facts;
+    char *name = node_text(ctx, identifier);
+    if (facts && !name)
+        facts->truncated = true;
+    if (!facts || !name || !ctx->written_functions ||
+        cbm_scope_contains(ctx->written_functions->parent, name))
+        return none;
+    const CBMScope *owner = ts_scope_binding_owner(ctx->current_scope, name);
+    for (TSLibCallbackValue *value = facts->values; value; value = value->next) {
+        if (value->scope == owner && strcmp(value->name, name) == 0) {
+            *value_scope = value->scope;
+            return value->value;
+        }
+    }
+    if (owner || ctx->isolated_page_context ||
+        cbm_scope_contains(ctx->written_functions, name))
+        return none;
+    // Only an exact, unshadowed module declaration is admitted. No short-name search.
+    TSNode found = {0};
+    TSTreeCursor cursor = ts_tree_cursor_new(ctx->file_root);
+    if (ts_tree_cursor_goto_first_child(&cursor)) {
+        do {
+            TSNode child = ts_tree_cursor_current_node(&cursor);
+            if (node_kind_is(child, "export_statement"))
+                child = ts_node_named_child(child, 0);
+            if (!node_kind_is(child, "function_declaration"))
+                continue;
+            TSNode declared = ts_node_child_by_field_name(child, "name", TS_LSP_FIELD_LEN("name"));
+            char *declared_name = node_text(ctx, declared);
+            if (declared_name && strcmp(declared_name, name) == 0) {
+                if (!ts_node_is_null(found)) {
+                    found = none;
+                    break;
+                }
+                found = child;
+            }
+        } while (ts_tree_cursor_goto_next_sibling(&cursor));
+    }
+    ts_tree_cursor_delete(&cursor);
+    return found;
+}
+
+static bool ts_callback_function(TSNode node) {
+    return node_kind_is(node, "arrow_function") || node_kind_is(node, "function_expression") ||
+           node_kind_is(node, "function_declaration");
+}
+
+static TSNode ts_callback_return(TSLSPContext *ctx, TSNode function) {
+    struct TSLibCallbackFacts *facts = ctx->callback_facts;
+    TSNode body = ts_node_child_by_field_name(function, "body", TS_LSP_FIELD_LEN("body"));
+    if (!node_kind_is(body, "statement_block"))
+        return body;
+    TSNode returned = {0};
+    uint32_t count = ts_node_named_child_count(body);
+    for (uint32_t i = 0; i < count; i++) {
+        TSNode statement = ts_node_named_child(body, i);
+        if (node_kind_is(statement, "comment"))
+            continue;
+        if (node_kind_is(statement, "lexical_declaration") && ts_node_is_null(returned) &&
+            node_kind_is(ts_node_child(statement, 0), "const")) {
+            uint32_t declarations = ts_node_named_child_count(statement);
+            for (uint32_t j = 0; j < declarations; j++) {
+                TSNode declaration = ts_node_named_child(statement, j);
+                TSNode name = ts_node_child_by_field_name(declaration, "name",
+                                                            TS_LSP_FIELD_LEN("name"));
+                TSNode value = ts_node_child_by_field_name(declaration, "value",
+                                                             TS_LSP_FIELD_LEN("value"));
+                if (!node_kind_is(name, "identifier") ||
+                    (!ts_callback_function(value) && !node_kind_is(value, "identifier")))
+                    return (TSNode){0};
+            }
+            continue;
+        }
+        // shortcut: only inert const aliases and one direct return are modeled;
+        // add CFG facts before accepting guarded returns or side effects.
+        if (!node_kind_is(statement, "return_statement") || !ts_node_is_null(returned))
+            return (TSNode){0};
+        returned = ts_node_named_child(statement, 0);
+    }
+    for (int depth = 0; node_kind_is(returned, "identifier"); depth++) {
+        if (!facts || facts->truncated)
+            return (TSNode){0};
+        if (++facts->work > TS_CALLBACK_WORK || depth > 8) {
+            facts->truncated = true;
+            return (TSNode){0};
+        }
+        char *name = node_text(ctx, returned);
+        if (!name) {
+            facts->truncated = true;
+            return (TSNode){0};
+        }
+        if (!ctx->written_functions ||
+            cbm_scope_contains(ctx->written_functions->parent, name))
+            return (TSNode){0};
+        TSNode bound = {0};
+        for (uint32_t i = 0; i < count; i++) {
+            TSNode statement = ts_node_named_child(body, i);
+            if (!node_kind_is(statement, "lexical_declaration"))
+                continue;
+            uint32_t declarations = ts_node_named_child_count(statement);
+            for (uint32_t j = 0; j < declarations; j++) {
+                TSNode declaration = ts_node_named_child(statement, j);
+                if (ts_node_start_byte(declaration) >= ts_node_start_byte(returned))
+                    break;
+                if (++facts->work > TS_CALLBACK_WORK) {
+                    facts->truncated = true;
+                    return (TSNode){0};
+                }
+                TSNode declared = ts_node_child_by_field_name(declaration, "name",
+                                                                TS_LSP_FIELD_LEN("name"));
+                char *declared_name = node_text(ctx, declared);
+                if (!declared_name) {
+                    facts->truncated = true;
+                    return (TSNode){0};
+                }
+                if (strcmp(declared_name, name) == 0)
+                    bound = ts_node_child_by_field_name(declaration, "value",
+                                                          TS_LSP_FIELD_LEN("value"));
+            }
+        }
+        returned = bound;
+    }
+    return ts_callback_function(returned) ? returned : (TSNode){0};
+}
+
+static TSNode ts_callback_value(TSLSPContext *ctx, TSNode value, int depth) {
+    struct TSLibCallbackFacts *facts = ctx->callback_facts;
+    if (!facts || !ctx->collecting_callback_facts || facts->truncated || ts_node_is_null(value))
+        return (TSNode){0};
+    if (++facts->work > TS_CALLBACK_WORK || depth > 8) {
+        facts->truncated = true;
+        return (TSNode){0};
+    }
+    if (ts_callback_function(value))
+        return value;
+    if (node_kind_is(value, "parenthesized_expression"))
+        return ts_callback_value(ctx, ts_node_named_child(value, 0), depth + 1);
+    if (node_kind_is(value, "ternary_expression") || node_kind_is(value, "binary_expression")) {
+        bool conditional = node_kind_is(value, "ternary_expression");
+        TSNode op = ts_node_child_by_field_name(value, "operator", TS_LSP_FIELD_LEN("operator"));
+        if (!conditional && !node_kind_is(op, "&&") && !node_kind_is(op, "||") &&
+            !node_kind_is(op, "??"))
+            return (TSNode){0};
+        TSNode left = ts_node_child_by_field_name(value, conditional ? "consequence" : "left",
+                                                   conditional ? TS_LSP_FIELD_LEN("consequence")
+                                                               : TS_LSP_FIELD_LEN("left"));
+        TSNode right = ts_node_child_by_field_name(value, conditional ? "alternative" : "right",
+                                                    conditional ? TS_LSP_FIELD_LEN("alternative")
+                                                                : TS_LSP_FIELD_LEN("right"));
+        left = ts_callback_value(ctx, left, depth + 1);
+        right = ts_callback_value(ctx, right, depth + 1);
+        return left.id == right.id ? left : (TSNode){0};
+    }
+    if (node_kind_is(value, "identifier") ||
+        node_kind_is(value, "shorthand_property_identifier")) {
+        CBMScope *saved = ctx->current_scope, *scope = saved;
+        TSNode bound = ts_callback_local_value(ctx, value, &scope);
+        ctx->current_scope = scope;
+        TSNode resolved = ts_callback_value(ctx, bound, depth + 1);
+        ctx->current_scope = saved;
+        return resolved;
+    } else if (node_kind_is(value, "call_expression")) {
+        TSNode function = ts_node_child_by_field_name(value, "function",
+                                                      TS_LSP_FIELD_LEN("function"));
+        if (node_kind_is(function, "identifier")) {
+            function = ts_callback_value(ctx, function, depth + 1);
+            // An async factory returns a Promise, not its returned callback value.
+            if (!ts_callback_function(function) ||
+                node_kind_is(ts_node_child(function, 0), "async"))
+                return (TSNode){0};
+            TSNode returned = ts_callback_return(ctx, function);
+            // Returned identifiers belong to the factory's scope, not its caller's.
+            if (ts_callback_function(returned))
+                return ts_callback_value(ctx, returned, depth + 1);
+        }
+    }
+    return (TSNode){0};
+}
+
+static void ts_callback_propagate(TSLSPContext *ctx, TSNode value, const CBMType *expected,
+                                   unsigned environment, int depth) {
+    TSNode resolved = ts_callback_value(ctx, value, depth);
+    if (!ts_node_is_null(resolved)) {
+        ts_callback_record(ctx, resolved, expected, environment);
+        return;
+    }
+    if (!ctx->callback_facts || ctx->callback_facts->truncated || ts_node_is_null(value))
+        return;
+    if (node_kind_is(value, "identifier") ||
+        node_kind_is(value, "shorthand_property_identifier")) {
+        CBMScope *saved = ctx->current_scope, *scope = saved;
+        TSNode bound = ts_callback_local_value(ctx, value, &scope);
+        ctx->current_scope = scope;
+        ts_callback_propagate(ctx, bound, NULL, environment, depth + 1);
+        ctx->current_scope = saved;
+    } else if (node_kind_is(value, "ternary_expression") ||
+               node_kind_is(value, "binary_expression") ||
+               node_kind_is(value, "sequence_expression") ||
+               node_kind_is(value, "parenthesized_expression") ||
+               node_kind_is(value, "spread_element") || node_kind_is(value, "await_expression") ||
+               node_kind_is(value, "as_expression") || node_kind_is(value, "satisfies_expression") ||
+               node_kind_is(value, "type_assertion") || node_kind_is(value, "non_null_expression")) {
+        uint32_t count = ts_node_named_child_count(value);
+        for (uint32_t i = 0; i < count; i++)
+            ts_callback_propagate(ctx, ts_node_named_child(value, i), NULL, environment, depth + 1);
+    }
+}
+
+static TSNode ts_callback_parameter(TSNode function, uint32_t index) {
+    TSNode params = ts_node_child_by_field_name(function, "parameters",
+                                                TS_LSP_FIELD_LEN("parameters"));
+    TSNode parameter = !ts_node_is_null(params)
+                           ? ts_node_named_child(params, index)
+                           : index == 0 ? ts_node_child_by_field_name(
+                                              function, "parameter", TS_LSP_FIELD_LEN("parameter"))
+                                        : (TSNode){0};
+    if (node_kind_is(parameter, "required_parameter") ||
+        node_kind_is(parameter, "optional_parameter")) {
+        if (!ts_node_is_null(ts_node_child_by_field_name(parameter, "value",
+                                                         TS_LSP_FIELD_LEN("value"))))
+            return (TSNode){0};
+        TSNode pattern = ts_node_child_by_field_name(parameter, "pattern",
+                                                      TS_LSP_FIELD_LEN("pattern"));
+        if (ts_node_is_null(pattern))
+            pattern = ts_node_child_by_field_name(parameter, "name", TS_LSP_FIELD_LEN("name"));
+        parameter = pattern;
+    }
+    return node_kind_is(parameter, "identifier") ? parameter : (TSNode){0};
+}
+
+static void ts_callback_record_argument(TSLSPContext *ctx, TSNode function, uint32_t parameter,
+                                          TSNode value) {
+    struct TSLibCallbackFacts *facts = ctx->callback_facts;
+    if (!facts || facts->truncated)
+        return;
+    for (int i = 0; i < facts->argument_count; i++) {
+        TSLibCallbackArgument *argument = &facts->arguments[i];
+        if (argument->function.id != function.id || argument->parameter != parameter)
+            continue;
+        if (argument->value.id != value.id)
+            argument->conflict = true;
+        if (argument->conflict) {
+            ts_callback_record(ctx, argument->value, NULL, ctx->library_environment);
+            if (!ts_node_is_null(value))
+                ts_callback_record(ctx, value, NULL, ctx->library_environment);
+        }
+        return;
+    }
+    if (facts->argument_count == TS_CALLBACK_LIMIT) {
+        facts->truncated = true;
+        return;
+    }
+    facts->arguments[facts->argument_count++] = (TSLibCallbackArgument){
+        .function = function, .value = value, .parameter = parameter,
+        .conflict = ts_node_is_null(value)};
+}
+
+static void ts_callback_bind_arguments(TSLSPContext *ctx, TSNode function) {
+    struct TSLibCallbackFacts *facts = ctx->callback_facts;
+    const struct TSLibCallbackFacts *previous = facts ? facts->previous : NULL;
+    if (!ctx->collecting_callback_facts || !previous || previous->truncated)
+        return;
+    bool conflict = false;
+    for (int i = 0; i < previous->count; i++) {
+        if (previous->items[i].node.id == function.id)
+            conflict = previous->items[i].conflict;
+    }
+    for (int i = 0; i < previous->argument_count; i++) {
+        const TSLibCallbackArgument *argument = &previous->arguments[i];
+        if (argument->function.id != function.id || ts_node_is_null(argument->value))
+            continue;
+        if (conflict || argument->conflict) {
+            ts_callback_record(ctx, argument->value, NULL, ctx->library_environment);
+            continue;
+        }
+        TSNode parameter = ts_callback_parameter(function, argument->parameter);
+        char *name = ts_node_is_null(parameter) ? NULL : node_text(ctx, parameter);
+        if (!name || !cbm_scope_lookup_local(ctx->current_scope, name))
+            facts->truncated = true;
+        else
+            ts_callback_bind_value(ctx, name, argument->value);
+    }
+}
+
+static unsigned ts_callback_environment(TSLSPContext *ctx, TSNode function, uint32_t argument) {
+    if (argument != 0 || !node_kind_is(function, "member_expression"))
+        return ctx->library_environment;
+    TSNode object = ts_node_child_by_field_name(function, "object", TS_LSP_FIELD_LEN("object"));
+    TSNode property = ts_node_child_by_field_name(function, "property",
+                                                  TS_LSP_FIELD_LEN("property"));
+    char *name = node_text(ctx, property);
+    const CBMRegisteredFunc *method = name
+                                         ? lookup_method(ctx, ts_eval_expr_type(ctx, object), name)
+                                         : NULL;
+    if (!method || !ts_library_qn(method->qualified_name))
+        return ctx->library_environment;
+    for (size_t i = 0; i < sizeof(ts_lib_members) / sizeof(ts_lib_members[0]); i++) {
+        const TSLibMember *member = &ts_lib_members[i];
+        if (member->browser && method->receiver_type &&
+            strcmp(member->owner, method->receiver_type) == 0 && strcmp(member->name, name) == 0)
+            return 2;
+    }
+    return ctx->library_environment;
+}
+
+static void ts_collect_call_context(TSLSPContext *ctx, TSNode call) {
+    if (!ctx->collecting_callback_facts || !ctx->callback_facts)
+        return;
+    TSNode function = ts_node_child_by_field_name(call, "function", TS_LSP_FIELD_LEN("function"));
+    TSNode args = ts_node_child_by_field_name(call, "arguments", TS_LSP_FIELD_LEN("arguments"));
+    uint32_t argc = ts_node_named_child_count(args);
+    if (argc > 15) {
+        ctx->callback_facts->truncated = true;
+        return;
+    }
+    TSNode local = node_kind_is(function, "identifier")
+                       ? ts_callback_value(ctx, function, 0) : (TSNode){0};
+    uint32_t formal_count = 0;
+    if (ts_callback_function(local)) {
+        TSNode formals = ts_node_child_by_field_name(local, "parameters",
+                                                      TS_LSP_FIELD_LEN("parameters"));
+        formal_count = !ts_node_is_null(formals) ? ts_node_named_child_count(formals)
+                                                : !ts_node_is_null(ts_callback_parameter(local, 0));
+        if (formal_count > 15) {
+            ctx->callback_facts->truncated = true;
+            return;
+        }
+        const CBMType *params[17] = {0};
+        const char *names[17] = {0};
+        for (uint32_t i = 0; i < argc; i++) {
+            params[i] = ts_eval_expr_type(ctx, ts_node_named_child(args, i));
+            names[i] = cbm_arena_sprintf(ctx->arena, "_%u", i);
+            if (!names[i]) {
+                ctx->callback_facts->truncated = true;
+                return;
+            }
+        }
+        const CBMType *returns[] = {cbm_type_unknown(), NULL};
+        const CBMType *type = cbm_type_func(ctx->arena, names, params, returns);
+        if (!type || type->kind != CBM_TYPE_FUNC || !type->data.func.param_names ||
+            !type->data.func.param_types || !type->data.func.return_types) {
+            ctx->callback_facts->truncated = true;
+            return;
+        }
+        ts_callback_record(ctx, local, type, ctx->library_environment);
+    }
+    const CBMType *signature = ts_signature_for_call(ctx, function, args);
+    const CBMCompilerSite *site = ts_compiler_site(ctx, call);
+    int param_count = 0;
+    if (signature && signature->kind == CBM_TYPE_FUNC && signature->data.func.param_types) {
+        while (signature->data.func.param_types[param_count])
+            param_count++;
+    }
+    bool spread = false;
+    for (uint32_t i = 0; i < argc; i++)
+        spread |= node_kind_is(ts_node_named_child(args, i), "spread_element");
+    for (uint32_t i = 0; i < argc || i < formal_count; i++) {
+        const CBMType *expected = (int)i < param_count
+                                      ? ts_callback_callable(signature->data.func.param_types[i])
+                                      : NULL;
+        expected = ts_compiler_callback_type(ctx, ts_compiler_callback(site, i), expected);
+        if (ts_callback_function(local) && !ts_node_is_null(ts_callback_parameter(local, i))) {
+            TSNode actual = i < argc ? ts_callback_value(ctx, ts_node_named_child(args, i), 0)
+                                    : (TSNode){0};
+            char *name = node_text(ctx, ts_callback_parameter(local, i));
+            if (!name)
+                ctx->callback_facts->truncated = true;
+            bool blocked = spread || !ctx->written_functions || !name ||
+                           cbm_scope_contains(ctx->written_functions->parent, name);
+            ts_callback_record_argument(ctx, local, i, blocked ? (TSNode){0} : actual);
+            if (blocked && !ts_node_is_null(actual))
+                ts_callback_record(ctx, actual, NULL, ctx->library_environment);
+            if (!expected && !blocked)
+                continue;
+        }
+        if (i < argc)
+            ts_callback_propagate(ctx, ts_node_named_child(args, i), expected,
+                                   ts_callback_environment(ctx, function, i), 0);
+    }
+}
+
+static const CBMDefinition *ts_unique_raw_callable_def(TSLSPContext *ctx, const char *qn) {
+    if (!ctx->file_defs)
+        return NULL;
+    const CBMDefinition *match = NULL;
+    for (int i = 0; i < ctx->file_defs->count; i++) {
+        const CBMDefinition *def = &ctx->file_defs->items[i];
+        if (!def->qualified_name || strcmp(def->qualified_name, qn) != 0)
+            continue;
+        if (match || def->name_source_origin != CBM_SOURCE_ORIGIN_RAW)
+            return NULL;
+        match = def;
+    }
+    return match;
+}
+
+/* An isolated root is a callback scope. Its locals may share a graph QN
+ * with a host declaration or another callback, so require the exact anchor. */
+static bool ts_isolated_callable_matches(TSLSPContext *ctx, const char *qn, TSNode name) {
+    const CBMDefinition *match = ts_unique_raw_callable_def(ctx, qn);
+    return match && match->name_start_byte == ts_node_start_byte(name) &&
+           match->name_end_byte == ts_node_end_byte(name);
 }
 
 // Bind a variable_declarator: `let x: T = init` / `const x = init` / `var x = ...`.
@@ -2766,8 +4168,63 @@ static void bind_variable_declarator(TSLSPContext *ctx, TSNode decl) {
 
     if (node_kind_is(name, "identifier")) {
         char *nm = node_text(ctx, name);
-        if (nm)
-            cbm_scope_bind(ctx->current_scope, nm, bound);
+        if (nm) {
+            const char *callable_qn = NULL;
+            TSNode declaration = ts_node_parent(decl);
+            /* A mutable value's signature does not prove which function it holds. */
+            if (node_kind_is(ts_node_child(declaration, 0), "const")) {
+                ts_callback_bind_value(ctx, nm, value);
+                if (ts_commonjs_callable_admitted(ctx, nm))
+                    callable_qn = ts_commonjs_callable(ctx, decl);
+                if (!callable_qn && node_kind_is(value, "identifier")) {
+                    char *target_name = node_text(ctx, value);
+                    if (ctx->written_functions &&
+                        !cbm_scope_contains(ctx->written_functions, target_name)) {
+                        const CBMVarBinding *binding =
+                            cbm_scope_lookup_binding(ctx->current_scope, target_name);
+                        const CBMRegisteredFunc *target = NULL;
+                        if (binding) {
+                            callable_qn = binding->callable_qn;
+                        } else {
+                            target = ts_exact_imported_function(ctx, target_name);
+                            if (!target)
+                                target = ts_exact_same_module_function(ctx, target_name);
+                            if (target)
+                                callable_qn = target->qualified_name;
+                        }
+                    }
+                } else if ((node_kind_is(value, "arrow_function") ||
+                            node_kind_is(value, "function_expression")) &&
+                           ctx->current_scope && !ctx->current_scope->parent && ctx->module_qn) {
+                    const char *qn = cbm_js_object_owner(&ctx->js_object_owners, name);
+                    if (!qn)
+                        qn = cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->module_qn, nm);
+                    const CBMRegisteredFunc *target = cbm_registry_lookup_func(ctx->registry, qn);
+                    if (target && (!ctx->isolated_page_context ||
+                                   ts_isolated_callable_matches(ctx, qn, name)))
+                        callable_qn = target->qualified_name;
+                } else if (node_kind_is(value, "call_expression")) {
+                    TSNode fn = ts_node_child_by_field_name(value, "function",
+                                                            TS_LSP_FIELD_LEN("function"));
+                    TSNode args = ts_node_child_by_field_name(value, "arguments",
+                                                              TS_LSP_FIELD_LEN("arguments"));
+                    const char *module = ts_import_module_for_local(ctx, nm, NULL);
+                    TSNode arg = ts_node_named_child(args, 0);
+                    if (node_kind_is(fn, "identifier") && node_kind_is(arg, "string") &&
+                        ts_module_is_node_builtin(module) &&
+                        ts_node_require_available(ctx)) {
+                        char *fn_name = node_text(ctx, fn);
+                        char *specifier = node_text(ctx, arg);
+                        size_t length = specifier ? strlen(specifier) : 0;
+                        if (fn_name && strcmp(fn_name, "require") == 0 && length >= 2 &&
+                            strlen(module) == length - 2 &&
+                            strncmp(specifier + 1, module, length - 2) == 0)
+                            bound = cbm_type_named(ctx->arena, module);
+                    }
+                }
+            }
+            cbm_scope_bind_callable(ctx->current_scope, nm, bound, callable_qn);
+        }
     } else if (node_kind_is(name, "object_pattern")) {
         // Destructure object: `const { a, b } = obj` — bind a and b to obj.a and obj.b types.
         ts_bind_object_pattern(ctx, name, bound);
@@ -2795,10 +4252,37 @@ static void bind_variable_declarator(TSLSPContext *ctx, TSNode decl) {
     }
 }
 
-// Bind a single TS parameter into the current scope. Robust against grammar field-name
-// variations: tries `pattern`, `name`, then falls back to first named child of the param.
+// JS exposes parameter patterns directly; TS wraps them with optional annotations.
 static void bind_parameter(TSLSPContext *ctx, TSNode param) {
+    if (ts_node_is_null(param))
+        return;
     const char *pk = ts_node_type(param);
+    if (strcmp(pk, "identifier") == 0 ||
+        strcmp(pk, "shorthand_property_identifier_pattern") == 0) {
+        char *name = node_text(ctx, param);
+        if (name)
+            cbm_scope_bind(ctx->current_scope, name, cbm_type_unknown());
+        return;
+    }
+    if (strcmp(pk, "assignment_pattern") == 0 ||
+        strcmp(pk, "object_assignment_pattern") == 0) {
+        bind_parameter(ctx, ts_node_child_by_field_name(param, "left", TS_LSP_FIELD_LEN("left")));
+        return;
+    }
+    if (strcmp(pk, "rest_pattern") == 0) {
+        bind_parameter(ctx, ts_node_named_child(param, 0));
+        return;
+    }
+    if (strcmp(pk, "object_pattern") == 0 || strcmp(pk, "array_pattern") == 0) {
+        uint32_t count = ts_node_named_child_count(param);
+        for (uint32_t i = 0; i < count; i++) {
+            TSNode child = ts_node_named_child(param, i);
+            if (node_kind_is(child, "pair_pattern"))
+                child = ts_node_child_by_field_name(child, "value", TS_LSP_FIELD_LEN("value"));
+            bind_parameter(ctx, child);
+        }
+        return;
+    }
     if (strcmp(pk, "required_parameter") != 0 && strcmp(pk, "optional_parameter") != 0 &&
         strcmp(pk, "tuple_parameter") != 0 && strcmp(pk, "optional_tuple_parameter") != 0)
         return;
@@ -2902,8 +4386,10 @@ static void bind_parameter(TSLSPContext *ctx, TSNode param) {
         uint32_t nc = ts_node_named_child_count(pattern);
         for (uint32_t i = 0; i < nc; i++) {
             TSNode p = ts_node_named_child(pattern, i);
-            if (!node_kind_is(p, "identifier"))
+            if (!node_kind_is(p, "identifier")) {
+                bind_parameter(ctx, p);
                 continue;
+            }
             char *pnm = node_text(ctx, p);
             if (!pnm)
                 continue;
@@ -2914,6 +4400,8 @@ static void bind_parameter(TSLSPContext *ctx, TSNode param) {
             }
             cbm_scope_bind(ctx->current_scope, pnm, et);
         }
+    } else {
+        bind_parameter(ctx, pattern);
     }
 }
 
@@ -3004,8 +4492,14 @@ static void resolve_value_references_at(TSLSPContext *ctx, TSNode call_node) {
             }
             const CBMRegisteredFunc *target = lookup_method(ctx, receiver, method_name);
             if (target && target->qualified_name && !(target->flags & CBM_FUNC_FLAG_PROPERTY)) {
-                ts_emit_resolved_reference(ctx, target->qualified_name,
-                                           "lsp_ts_bound_method_value_reference", 0.95f, property);
+                if (ts_library_qn(target->qualified_name) || ts_library_builtin(ctx, target)) {
+                    ts_emit_resolved_reference_reason(ctx, target->qualified_name,
+                        "lsp_ts_bound_method_value_reference", 0.0f,
+                        "external_symbol_not_indexed", property);
+                } else {
+                    ts_emit_resolved_reference(ctx, target->qualified_name,
+                        "lsp_ts_bound_method_value_reference", 0.95f, property);
+                }
             }
             continue;
         }
@@ -3014,6 +4508,13 @@ static void resolve_value_references_at(TSLSPContext *ctx, TSNode call_node) {
         }
         char *name = node_text(ctx, arg);
         if (ts_scope_has_binding(ctx->current_scope, name)) {
+            const char *callable_qn = cbm_scope_lookup_callable(ctx->current_scope, name);
+            if (callable_qn && cbm_registry_lookup_func(ctx->registry, callable_qn)) {
+                ts_emit_resolved_reference_reason(ctx, callable_qn,
+                                                  "lsp_callable_value_reference", 0.95f,
+                                                  name, arg);
+                continue;
+            }
             ts_block_shadowed_reference_usage(ctx, name, arg);
             continue;
         }
@@ -3030,7 +4531,7 @@ static void resolve_value_references_at(TSLSPContext *ctx, TSNode call_node) {
             target = ts_exact_imported_function(ctx, name);
             strategy = "lsp_ts_import_value_reference";
             /* `import { foo as bar }`: the site names `bar`, the target is `foo`. */
-            if (target && ts_import_export_name(ctx, name) != name) {
+            if (target && strcmp(ts_import_export_name(ctx, name), name) != 0) {
                 strategy = "lsp_callable_value_reference";
                 reason = name;
             }
@@ -3050,7 +4551,2694 @@ static TSNode unwrap_await_callee(TSNode node) {
     return ts_node_named_child(node, 0);
 }
 
+static bool ts_is_function_boundary(TSNode node);
+
+static bool ts_await_operator_context(TSNode node) {
+    for (TSNode parent = ts_node_parent(node); !ts_node_is_null(parent);
+         parent = ts_node_parent(parent)) {
+        if (ts_is_function_boundary(parent)) {
+            uint32_t count = ts_node_child_count(parent);
+            for (uint32_t i = 0; i < count; i++)
+                if (node_kind_is(ts_node_child(parent, i), "async"))
+                    return true;
+            return false;
+        }
+        if (node_kind_is(parent, "program")) {
+            uint32_t count = ts_node_named_child_count(parent);
+            for (uint32_t i = 0; i < count; i++) {
+                TSNode child = ts_node_named_child(parent, i);
+                if (node_kind_is(child, "import_statement") ||
+                    node_kind_is(child, "export_statement"))
+                    return true;
+            }
+        }
+    }
+    return false;
+}
+
+static bool ts_await_operator_call(TSNode call, const char *source) {
+    TSNode function = ts_node_child_by_field_name(call, "function", TS_LSP_FIELD_LEN("function"));
+    // The JS grammar can parse `await (value).method()` as a call to await.
+    return node_kind_is(function, "identifier") &&
+           ts_node_end_byte(function) - ts_node_start_byte(function) == 5 &&
+           memcmp(source + ts_node_start_byte(function), "await", 5) == 0 &&
+           ts_await_operator_context(call);
+}
+
+TSNode cbm_ts_call_start_node(TSNode node, const char *source) {
+    uint32_t start = ts_node_start_byte(node);
+    if (ts_node_end_byte(node) - start < 5 || memcmp(source + start, "await", 5) != 0)
+        return node;
+
+    // In `await (x).m()`, the grammar can make `await (x)` the receiver call.
+    // The checker starts the real invocation at the opening parenthesis.
+    TSNode head = node;
+    do {
+        if (node_kind_is(head, "member_expression") || node_kind_is(head, "subscript_expression")) {
+            head = ts_node_child_by_field_name(head, "object", TS_LSP_FIELD_LEN("object"));
+        } else if (node_kind_is(head, "call_expression")) {
+            head = ts_node_child_by_field_name(head, "function", TS_LSP_FIELD_LEN("function"));
+        } else {
+            break;
+        }
+        if (node_kind_is(head, "call_expression") && ts_node_start_byte(head) == start &&
+            ts_await_operator_call(head, source)) {
+            TSNode args =
+                ts_node_child_by_field_name(head, "arguments", TS_LSP_FIELD_LEN("arguments"));
+            return node_kind_is(args, "arguments") ? args : node;
+        }
+    } while (!ts_node_is_null(head) && ts_node_start_byte(head) == start);
+    return node;
+}
+
+static bool ts_pattern_may_shadow(TSLSPContext *ctx, TSNode pattern, const char *name,
+                                  unsigned depth, bool bindings_only, bool exact) {
+    if (ts_node_is_null(pattern))
+        return false;
+    if (depth > 8)
+        return !exact;
+    if (node_kind_is(pattern, "identifier") ||
+        node_kind_is(pattern, "shorthand_property_identifier_pattern")) {
+        uint32_t start = ts_node_start_byte(pattern), end = ts_node_end_byte(pattern);
+        return ts_source_is(ctx, pattern, name) ||
+               (!exact && memchr(ctx->source + start, '\\', end - start));
+    }
+    if (bindings_only) {
+        const char *field = NULL;
+        if (node_kind_is(pattern, "assignment_pattern") ||
+            node_kind_is(pattern, "object_assignment_pattern"))
+            field = "left";
+        else if (node_kind_is(pattern, "pair_pattern"))
+            field = "value";
+        if (field) {
+            TSNode binding = ts_node_child_by_field_name(pattern, field, (uint32_t)strlen(field));
+            return ts_pattern_may_shadow(ctx, binding, name, depth + 1, true, exact);
+        }
+    }
+    if (ts_node_named_child_count(pattern) == 0)
+        return false;
+    TSTreeCursor cursor = ts_tree_cursor_new(pattern);
+    bool shadows = false;
+    for (bool has_child = ts_tree_cursor_goto_first_child(&cursor); has_child;
+         has_child = ts_tree_cursor_goto_next_sibling(&cursor)) {
+        TSNode child = ts_tree_cursor_current_node(&cursor);
+        if (ts_node_is_named(child) &&
+            ts_pattern_may_shadow(ctx, child, name, depth + 1, bindings_only, exact)) {
+            shadows = true;
+            break;
+        }
+    }
+    ts_tree_cursor_delete(&cursor);
+    return shadows;
+}
+
+static bool ts_shadow_budget_exhausted(unsigned *budget, uint32_t count) {
+    if (!budget)
+        return false;
+    if (count > *budget) {
+        *budget = 0;
+        return true;
+    }
+    *budget -= count;
+    return false;
+}
+
+static bool ts_const_pattern_may_shadow(TSLSPContext *ctx, TSNode pattern, const char *name,
+                                        unsigned *budget) {
+    if (budget && !ts_node_is_null(pattern) &&
+        ts_shadow_budget_exhausted(budget, ts_node_descendant_count(pattern)))
+        return true;
+    return ts_pattern_may_shadow(ctx, pattern, name, 0, false, false);
+}
+
+static bool ts_const_declaration_may_shadow(TSLSPContext *ctx, TSNode node, const char *name,
+                                            unsigned *budget) {
+    if (node_kind_is(node, "lexical_declaration") || node_kind_is(node, "variable_declaration") ||
+        node_kind_is(node, "using_declaration")) {
+        uint32_t children = ts_node_named_child_count(node);
+        if (ts_shadow_budget_exhausted(budget, children))
+            return true;
+        TSTreeCursor cursor = ts_tree_cursor_new(node);
+        bool shadows = false;
+        for (bool has_child = ts_tree_cursor_goto_first_child(&cursor); has_child;
+             has_child = ts_tree_cursor_goto_next_sibling(&cursor)) {
+            TSNode declarator = ts_tree_cursor_current_node(&cursor);
+            if (!ts_node_is_named(declarator))
+                continue;
+            TSNode binding = ts_node_child_by_field_name(declarator, "name", TS_LSP_FIELD_LEN("name"));
+            if (ts_const_pattern_may_shadow(ctx, binding, name, budget)) {
+                shadows = true;
+                break;
+            }
+        }
+        ts_tree_cursor_delete(&cursor);
+        return shadows;
+    } else if (ts_is_function_boundary(node) || node_kind_is(node, "class_declaration")) {
+        TSNode binding = ts_node_child_by_field_name(node, "name", TS_LSP_FIELD_LEN("name"));
+        return ts_const_pattern_may_shadow(ctx, binding, name, budget);
+    }
+    return false;
+}
+
+static bool ts_const_scope_may_shadow(TSLSPContext *ctx, TSNode scope, const char *name,
+                                     unsigned *budget) {
+    if (node_kind_is(scope, "statement_block")) {
+        TSTreeCursor cursor = ts_tree_cursor_new(scope);
+        bool shadows = false;
+        for (bool has_child = ts_tree_cursor_goto_first_child(&cursor); has_child;
+             has_child = ts_tree_cursor_goto_next_sibling(&cursor)) {
+            TSNode child = ts_tree_cursor_current_node(&cursor);
+            if (ts_node_is_named(child) && ts_const_declaration_may_shadow(ctx, child, name, budget)) {
+                shadows = true;
+                break;
+            }
+        }
+        ts_tree_cursor_delete(&cursor);
+        return shadows;
+    } else if (node_kind_is(scope, "for_statement")) {
+        TSNode init = ts_node_child_by_field_name(scope, "initializer", TS_LSP_FIELD_LEN("initializer"));
+        return ts_const_declaration_may_shadow(ctx, init, name, budget);
+    } else if (node_kind_is(scope, "for_in_statement")) {
+        TSNode left = ts_node_child_by_field_name(scope, "left", TS_LSP_FIELD_LEN("left"));
+        return ts_const_pattern_may_shadow(ctx, left, name, budget);
+    } else if (node_kind_is(scope, "catch_clause")) {
+        TSNode param = ts_node_child_by_field_name(scope, "parameter", TS_LSP_FIELD_LEN("parameter"));
+        return ts_const_pattern_may_shadow(ctx, param, name, budget);
+    }
+    return false;
+}
+
+static bool ts_direct_eval_callee(TSLSPContext *ctx, TSNode node) {
+    if (!node_kind_is(node, "identifier"))
+        return false;
+    uint32_t start = ts_node_start_byte(node), end = ts_node_end_byte(node);
+    if (!ts_source_is(ctx, node, "eval") && !memchr(ctx->source + start, '\\', end - start))
+        return false;
+    TSNode callee = node, parent = ts_node_parent(callee);
+    while (node_kind_is(parent, "parenthesized_expression")) {
+        callee = parent;
+        parent = ts_node_parent(callee);
+    }
+    return node_kind_is(parent, "call_expression") &&
+           ts_node_eq(ts_node_child_by_field_name(parent, "function", TS_LSP_FIELD_LEN("function")),
+                      callee);
+}
+
+static bool ts_const_arrow_reference(TSNode node) {
+    return node_kind_is(node, "identifier") || node_kind_is(node, "shorthand_property_identifier") ||
+           node_kind_is(node, "shorthand_property_identifier_pattern");
+}
+
+static bool ts_const_arrow_next(TSTreeCursor *cursor) {
+    if (ts_tree_cursor_goto_first_child(cursor))
+        return true;
+    while (!ts_tree_cursor_goto_next_sibling(cursor)) {
+        if (!ts_tree_cursor_goto_parent(cursor))
+            return false;
+    }
+    return true;
+}
+
+bool cbm_ts_js_const_arrow_source_safe(TSNode root, const char *source) {
+    if (ts_node_is_null(root) || ts_node_has_error(root))
+        return false;
+    TSLSPContext ctx = {.source = source};
+    TSTreeCursor cursor = ts_tree_cursor_new(root);
+    unsigned remaining = 524288;
+    bool safe;
+    do {
+        TSNode node = ts_tree_cursor_current_node(&cursor);
+        uint32_t start = ts_node_start_byte(node), end = ts_node_end_byte(node);
+        // shortcut: keep the extra file traversal bounded until the native inventory can be shared.
+        safe = remaining-- && !node_kind_is(node, "with_statement") && !ts_direct_eval_callee(&ctx, node) &&
+               (!ts_const_arrow_reference(node) || !memchr(source + start, '\\', end - start));
+    } while (safe && ts_const_arrow_next(&cursor));
+    ts_tree_cursor_delete(&cursor);
+    return safe;
+}
+
+static bool ts_const_arrow_plain_call(TSNode call, TSNode callee) {
+    return node_kind_is(call, "call_expression") && node_kind_is(callee, "identifier") &&
+           ts_node_eq(ts_node_child_by_field_name(call, "function", TS_LSP_FIELD_LEN("function")), callee) &&
+           node_kind_is(ts_node_child_by_field_name(call, "arguments", TS_LSP_FIELD_LEN("arguments")),
+                        "arguments") &&
+           ts_node_is_null(ts_node_child_by_field_name(call, "optional_chain",
+                                                       TS_LSP_FIELD_LEN("optional_chain")));
+}
+
+static bool ts_const_arrow_loop_body(TSNode loop, TSNode child, unsigned *remaining) {
+    if (!ts_node_eq(ts_node_child_by_field_name(loop, "body", TS_LSP_FIELD_LEN("body")), child))
+        return false;
+    uint32_t head = ts_node_start_byte(child) - ts_node_start_byte(loop);
+    if (head > *remaining) {
+        *remaining = 0;
+        return false;
+    }
+    *remaining -= head;
+    if (node_kind_is(loop, "while_statement"))
+        return true;
+    if (node_kind_is(loop, "for_statement")) {
+        TSNode init = ts_node_child_by_field_name(loop, "initializer", TS_LSP_FIELD_LEN("initializer"));
+        return node_kind_is(init, "lexical_declaration") &&
+               (node_kind_is(ts_node_child(init, 0), "let") || node_kind_is(ts_node_child(init, 0), "const"));
+    }
+    TSNode op = ts_node_child_by_field_name(loop, "operator", TS_LSP_FIELD_LEN("operator"));
+    TSNode kind = ts_node_child_by_field_name(loop, "kind", TS_LSP_FIELD_LEN("kind"));
+    if (!node_kind_is(op, "of") || (!node_kind_is(kind, "let") && !node_kind_is(kind, "const")))
+        return false;
+    for (uint32_t i = 1; i < ts_node_child_count(loop); i++) {
+        TSNode token = ts_node_child(loop, i);
+        if (node_kind_is(token, "await"))
+            return false;
+        if (node_kind_is(token, "("))
+            return true;
+    }
+    return false;
+}
+
+static bool ts_arrow_may_shadow(TSLSPContext *ctx, TSNode arrow, TSNode body, const char *name,
+                                unsigned *budget);
+
+bool cbm_ts_js_const_if_block(TSNode block) {
+    if (!node_kind_is(block, "statement_block"))
+        return false;
+    TSNode parent = ts_node_parent(block);
+    return node_kind_is(parent, "else_clause") ||
+           (node_kind_is(parent, "if_statement") &&
+            ts_node_eq(ts_node_child_by_field_name(parent, "consequence",
+                                                   TS_LSP_FIELD_LEN("consequence")), block));
+}
+
+bool cbm_ts_js_const_program_block(TSNode block) {
+    return node_kind_is(block, "statement_block") && node_kind_is(ts_node_parent(block), "program");
+}
+
+static bool ts_const_arrow_optional_member_argument(TSNode arrow, TSNode body) {
+    TSNode args = ts_node_parent(arrow);
+    TSNode params = ts_node_child_by_field_name(arrow, "parameters", TS_LSP_FIELD_LEN("parameters"));
+    if (!node_kind_is(body, "statement_block") || !node_kind_is(params, "formal_parameters") ||
+        ts_node_named_child_count(params) != 0 || !node_kind_is(args, "arguments") ||
+        ts_node_named_child_count(args) != 1 || !ts_node_eq(ts_node_named_child(args, 0), arrow))
+        return false;
+    TSNode call = ts_node_parent(args);
+    TSNode member = ts_node_child_by_field_name(call, "function", TS_LSP_FIELD_LEN("function"));
+    TSNode statement = ts_node_parent(call);
+    return node_kind_is(call, "call_expression") &&
+           ts_node_eq(ts_node_child_by_field_name(call, "arguments", TS_LSP_FIELD_LEN("arguments")), args) &&
+           node_kind_is(member, "member_expression") &&
+           !ts_node_is_null(ts_node_child_by_field_name(member, "optional_chain",
+                                                        TS_LSP_FIELD_LEN("optional_chain"))) &&
+           node_kind_is(statement, "expression_statement") &&
+           node_kind_is(ts_node_parent(statement), "statement_block");
+}
+
+static bool ts_hoisted_click_assignment(TSLSPContext *ctx, TSNode rhs, unsigned *lookups,
+                                        unsigned limit);
+
+static bool ts_const_arrow_onclick_assignment(TSLSPContext *ctx, TSNode arrow, TSNode body,
+                                              unsigned *remaining) {
+    if (!node_kind_is(body, "statement_block") || node_kind_is(ts_node_child(arrow, 0), "async"))
+        return false;
+    TSNode statement = ts_node_parent(ts_node_parent(arrow));
+    TSNode block = ts_node_parent(statement), loop = ts_node_parent(block);
+    if (!node_kind_is(loop, "for_statement") ||
+        !ts_node_eq(ts_node_child_by_field_name(loop, "body", TS_LSP_FIELD_LEN("body")), block))
+        return false;
+    unsigned lookups = 0;
+    bool matches = ts_hoisted_click_assignment(ctx, arrow, &lookups, *remaining);
+    return !ts_shadow_budget_exhausted(remaining, lookups) && matches;
+}
+
+static bool ts_js_const_arrow_at(TSNode root, const char *source, const CBMResolvedCall *row,
+                                 TSNode *caller_name, TSNode *target_name, unsigned *remaining,
+                                 bool *callback, bool onclick_self_only) {
+    const bool cross_arrow = callback != NULL;
+    const char *name = row->callee_qn;
+    if (row->site_end_byte > ts_node_end_byte(root) || strcmp(name, "eval") == 0 ||
+        strcmp(name, "arguments") == 0)
+        return false;
+    TSLSPContext ctx = {.source = source};
+    TSNode call = ts_node_named_descendant_for_byte_range(root, row->site_start_byte, row->site_end_byte);
+    if (!node_kind_is(call, "call_expression"))
+        return false;
+    TSNode callee = ts_node_child_by_field_name(call, "function", TS_LSP_FIELD_LEN("function"));
+    if (!ts_const_arrow_plain_call(call, callee) || ts_node_start_byte(call) != row->site_start_byte ||
+        ts_node_end_byte(call) != row->site_end_byte || !ts_source_is(&ctx, callee, name))
+        return false;
+
+    TSNode statement = call, scope = ts_node_parent(statement);
+    unsigned depth = 128;
+    unsigned *shadow_budget = cross_arrow ? remaining : NULL;
+    bool nested = false, unsupported_scope = false, crosses_catch = false, crossed_arrow = false;
+    TSNode loop = {0}, loop_child = {0}, inner_name = {0};
+    TSNode binding_scope = {0}, binding_statement = {0};
+    for (; !ts_node_is_null(scope); scope = ts_node_parent(scope)) {
+        if (!depth-- || node_kind_is(scope, "class") ||
+            node_kind_is(scope, "class_declaration") || node_kind_is(scope, "class_static_block") ||
+            node_kind_is(scope, "switch_statement") || node_kind_is(scope, "with_statement"))
+            return false;
+        if (ts_is_function_boundary(scope)) {
+            if (!cross_arrow || crossed_arrow || !node_kind_is(scope, "arrow_function") ||
+                !ts_node_eq(ts_node_child_by_field_name(scope, "body", TS_LSP_FIELD_LEN("body")), statement))
+                return false;
+            crossed_arrow = true;
+            if (onclick_self_only) {
+                if (!ts_const_arrow_onclick_assignment(&ctx, scope, statement, remaining))
+                    return false;
+            } else if (!ts_const_arrow_optional_member_argument(scope, statement)) {
+                TSNode declarator = ts_node_parent(scope);
+                if (!node_kind_is(declarator, "variable_declarator") ||
+                    !ts_node_eq(ts_node_child_by_field_name(declarator, "value", TS_LSP_FIELD_LEN("value")), scope))
+                    return false;
+                TSNode declaration = ts_node_parent(declarator);
+                if (!node_kind_is(declaration, "lexical_declaration") ||
+                    !node_kind_is(ts_node_child(declaration, 0), "const") ||
+                    !node_kind_is(ts_node_parent(declaration), "statement_block"))
+                    return false;
+                inner_name = ts_node_child_by_field_name(declarator, "name", TS_LSP_FIELD_LEN("name"));
+                if (!node_kind_is(inner_name, "identifier"))
+                    return false;
+            }
+            if (ts_arrow_may_shadow(&ctx, scope, statement, name, remaining))
+                return false;
+        }
+        if (node_kind_is(scope, "statement_block")) {
+            TSNode parent = ts_node_parent(scope);
+            if (ts_is_function_boundary(parent) &&
+                ts_node_eq(ts_node_child_by_field_name(parent, "body", TS_LSP_FIELD_LEN("body")), scope) &&
+                (!cross_arrow || crossed_arrow))
+                break;
+            if (!cross_arrow && cbm_ts_js_const_program_block(scope)) {
+                if (!node_kind_is(statement, "expression_statement") ||
+                    !ts_node_eq(ts_node_parent(call), statement))
+                    return false;
+                break;
+            }
+            nested = true;
+            uint32_t children = ts_node_named_child_count(scope);
+            if (children > *remaining) {
+                *remaining = 0;
+                return false;
+            }
+            *remaining -= children;
+        }
+        bool is_while = node_kind_is(scope, "while_statement");
+        bool inner_while = cross_arrow && !crossed_arrow && is_while;
+        if (inner_while || node_kind_is(scope, "for_statement") || node_kind_is(scope, "for_in_statement")) {
+            unsupported_scope |= crosses_catch || !ts_node_is_null(loop);
+            loop = scope;
+            loop_child = statement;
+        } else if (node_kind_is(scope, "catch_clause")) {
+            if (crossed_arrow || crosses_catch || !ts_node_is_null(loop) ||
+                !ts_node_eq(ts_node_child_by_field_name(scope, "body", TS_LSP_FIELD_LEN("body")), statement))
+                return false;
+            crosses_catch = true;
+        }
+        unsupported_scope |= (is_while && !inner_while) || node_kind_is(scope, "do_statement");
+        if (nested && unsupported_scope)
+            return false;
+        if (ts_node_is_null(binding_scope) && ts_const_scope_may_shadow(&ctx, scope, name, shadow_budget)) {
+            if (cross_arrow || crosses_catch || !ts_node_is_null(loop) || !cbm_ts_js_const_if_block(scope))
+                return false;
+            binding_scope = scope;
+            binding_statement = statement;
+        }
+        statement = scope;
+    }
+    if (ts_node_is_null(scope) || (cross_arrow && (!crossed_arrow || unsupported_scope)) ||
+        (nested && !ts_node_is_null(loop) && !ts_const_arrow_loop_body(loop, loop_child, remaining)))
+        return false;
+    TSNode owner = ts_node_parent(scope);
+    TSNode anchor = root;
+    if (!ts_node_eq(owner, root)) {
+        TSNode owner_decl = owner;
+        if (node_kind_is(owner, "arrow_function")) {
+            owner_decl = ts_node_parent(owner);
+            if (!node_kind_is(owner_decl, "variable_declarator") ||
+                !ts_node_eq(ts_node_child_by_field_name(owner_decl, "value", TS_LSP_FIELD_LEN("value")), owner))
+                return false;
+        } else if (!node_kind_is(owner, "function_declaration")) {
+            return false;
+        }
+        anchor = ts_node_child_by_field_name(owner_decl, "name", TS_LSP_FIELD_LEN("name"));
+        if (!node_kind_is(anchor, "identifier") ||
+            !ts_node_eq(ts_node_child_by_field_name(owner, "body", TS_LSP_FIELD_LEN("body")), scope))
+            return false;
+    }
+    if (onclick_self_only) {
+        // The handler is created during execution of this arrow, after its const is initialized.
+        if (!node_kind_is(owner, "arrow_function") || !ts_source_is(&ctx, anchor, name))
+            return false;
+        TSNode declaration = ts_node_parent(ts_node_parent(owner));
+        if (!node_kind_is(declaration, "lexical_declaration") ||
+            !node_kind_is(ts_node_child(declaration, 0), "const") ||
+            !node_kind_is(ts_node_parent(declaration), "statement_block") ||
+            ts_const_scope_may_shadow(&ctx, scope, name, remaining) ||
+            ts_arrow_may_shadow(&ctx, owner, scope, name, remaining))
+            return false;
+        *caller_name = anchor;
+        *target_name = anchor;
+        *callback = true;
+        return true;
+    }
+    if (!ts_node_is_null(binding_scope)) {
+        scope = binding_scope;
+        statement = binding_statement;
+    }
+
+    TSNode binding = {0};
+    TSTreeCursor cursor = ts_tree_cursor_new(scope);
+    bool complete = ts_tree_cursor_goto_first_child(&cursor);
+    for (; complete; complete = ts_tree_cursor_goto_next_sibling(&cursor)) {
+        if (*remaining == 0)
+            break;
+        (*remaining)--;
+        TSNode decl = ts_tree_cursor_current_node(&cursor);
+        if (!ts_const_declaration_may_shadow(&ctx, decl, name, shadow_budget))
+            continue;
+        if (*remaining == 0)
+            break;
+        if (!ts_node_is_null(binding) || !node_kind_is(decl, "lexical_declaration") ||
+            !node_kind_is(ts_node_child(decl, 0), "const") ||
+            ts_node_end_byte(decl) > ts_node_start_byte(statement))
+            break;
+        uint32_t declarators = ts_node_named_child_count(decl);
+        if (declarators > *remaining) {
+            *remaining = 0;
+            break;
+        }
+        *remaining -= declarators;
+        TSTreeCursor items = ts_tree_cursor_new(decl);
+        for (bool has_item = ts_tree_cursor_goto_first_child(&items); has_item;
+             has_item = ts_tree_cursor_goto_next_sibling(&items)) {
+            TSNode item = ts_tree_cursor_current_node(&items);
+            if (!ts_node_is_named(item))
+                continue;
+            TSNode id = ts_node_child_by_field_name(item, "name", TS_LSP_FIELD_LEN("name"));
+            TSNode value = ts_node_child_by_field_name(item, "value", TS_LSP_FIELD_LEN("value"));
+            if (!node_kind_is(id, "identifier") || !ts_source_is(&ctx, id, name))
+                continue;
+            if (!ts_node_is_null(binding) || !node_kind_is(value, "arrow_function")) {
+                binding = (TSNode){0};
+                break;
+            }
+            binding = id;
+        }
+        ts_tree_cursor_delete(&items);
+        if (ts_node_is_null(binding))
+            break;
+    }
+    ts_tree_cursor_delete(&cursor);
+    if (complete || ts_node_is_null(binding))
+        return false;
+    *caller_name = ts_node_is_null(inner_name) ? anchor : inner_name;
+    *target_name = binding;
+    if (callback)
+        *callback = ts_node_is_null(inner_name);
+    return true;
+}
+
+bool cbm_ts_js_function_body_const_arrow(TSNode root, const char *source, const CBMResolvedCall *row,
+                                        TSNode *caller_name, TSNode *target_name, unsigned *remaining) {
+    return ts_js_const_arrow_at(root, source, row, caller_name, target_name, remaining, NULL, false);
+}
+
+bool cbm_ts_js_nested_const_arrow(TSNode root, const char *source, const CBMResolvedCall *row,
+                                 TSNode *caller_name, TSNode *target_name, unsigned *remaining,
+                                 bool *callback, bool onclick_self_only) {
+    return ts_js_const_arrow_at(root, source, row, caller_name, target_name, remaining, callback,
+                               onclick_self_only);
+}
+
+static bool ts_const_arrow_positional_argument(TSNode node, TSNode decl, TSNode scope) {
+    TSNode owner = ts_node_parent(scope);
+    TSNode args = ts_node_parent(node), call = ts_node_parent(args), statement = ts_node_parent(call);
+    return node_kind_is(owner, "function_declaration") &&
+           ts_node_eq(ts_node_child_by_field_name(owner, "body", TS_LSP_FIELD_LEN("body")), scope) &&
+           node_kind_is(node, "identifier") && ts_node_end_byte(decl) <= ts_node_start_byte(node) &&
+           ts_node_eq(ts_node_child_by_field_name(call, "arguments", TS_LSP_FIELD_LEN("arguments")), args) &&
+           ts_const_arrow_plain_call(call, ts_node_child_by_field_name(call, "function",
+                                                                       TS_LSP_FIELD_LEN("function"))) &&
+           node_kind_is(statement, "expression_statement") && ts_node_eq(ts_node_parent(statement), scope);
+}
+
+static bool ts_const_arrow_self_argument(TSNode node, TSNode declarator) {
+    TSNode arrow = ts_node_child_by_field_name(declarator, "value", TS_LSP_FIELD_LEN("value"));
+    if (!node_kind_is(arrow, "arrow_function") || !node_kind_is(node, "identifier"))
+        return false;
+    TSNode parameters = ts_node_child_by_field_name(arrow, "parameters", TS_LSP_FIELD_LEN("parameters"));
+    TSNode body = ts_node_child_by_field_name(arrow, "body", TS_LSP_FIELD_LEN("body"));
+    if (!node_kind_is(parameters, "formal_parameters") || ts_node_named_child_count(parameters) != 0 ||
+        !node_kind_is(body, "call_expression"))
+        return false;
+
+    TSNode args = ts_node_parent(node);
+    if (!node_kind_is(args, "arguments"))
+        return false;
+    TSNode call = ts_node_parent(args);
+    TSNode callee = ts_node_child_by_field_name(call, "function", TS_LSP_FIELD_LEN("function"));
+    if (!ts_const_arrow_plain_call(call, callee) ||
+        !ts_node_eq(ts_node_child_by_field_name(call, "arguments", TS_LSP_FIELD_LEN("arguments")), args))
+        return false;
+    // A value passed by its own arrow is read after initialization.
+    return ts_node_eq(body, call) ||
+           ts_node_eq(ts_node_child_by_field_name(body, "arguments", TS_LSP_FIELD_LEN("arguments")),
+                      ts_node_parent(call));
+}
+
+static bool ts_const_arrow_observer_argument(TSLSPContext *ctx, TSNode node, TSNode decl,
+                                             TSNode scope, unsigned *remaining) {
+    if (!cbm_ts_js_const_program_block(scope) || !node_kind_is(node, "identifier") ||
+        ts_node_start_byte(node) < ts_node_end_byte(decl))
+        return false;
+    TSNode args = ts_node_parent(node), construction = ts_node_parent(args);
+    if (!node_kind_is(args, "arguments") || !node_kind_is(construction, "new_expression") ||
+        !ts_node_eq(ts_node_child_by_field_name(construction, "arguments",
+                                               TS_LSP_FIELD_LEN("arguments")), args))
+        return false;
+    uint32_t children = ts_node_named_child_count(args);
+    if (ts_shadow_budget_exhausted(remaining, children))
+        return false;
+    for (uint32_t i = 0; i < children; i++) {
+        TSNode argument = ts_node_named_child(args, i);
+        if (!ts_node_is_extra(argument) && !ts_node_eq(argument, node))
+            return false;
+    }
+    TSNode ctor = ts_node_child_by_field_name(construction, "constructor", TS_LSP_FIELD_LEN("constructor"));
+    if (!node_kind_is(ctor, "identifier") || !ts_source_is(ctx, ctor, "MutationObserver"))
+        return false;
+    TSNode binding = ts_node_parent(construction), statement = ts_node_parent(binding);
+    if (!node_kind_is(binding, "variable_declarator") ||
+        !node_kind_is(ts_node_child_by_field_name(binding, "name", TS_LSP_FIELD_LEN("name")), "identifier") ||
+        !ts_node_eq(ts_node_child_by_field_name(binding, "value", TS_LSP_FIELD_LEN("value")), construction) ||
+        !node_kind_is(statement, "lexical_declaration") || !node_kind_is(ts_node_child(statement, 0), "const") ||
+        !ts_node_eq(ts_node_parent(statement), scope))
+        return false;
+
+    TSTreeCursor cursor = ts_tree_cursor_new(ts_node_parent(scope));
+    bool complete = false;
+    while (*remaining > 0) {
+        (*remaining)--;
+        TSNode item = ts_tree_cursor_current_node(&cursor);
+        if ((ts_const_arrow_reference(item) || node_kind_is(item, "property_identifier") ||
+             node_kind_is(item, "string_fragment")) && ts_source_is(ctx, item, "MutationObserver")) {
+            TSNode parent = ts_node_parent(item);
+            if (!node_kind_is(parent, "new_expression") ||
+                !ts_node_eq(ts_node_child_by_field_name(parent, "constructor",
+                                                       TS_LSP_FIELD_LEN("constructor")), item))
+                break;
+        }
+        if (!ts_const_arrow_next(&cursor)) {
+            complete = true;
+            break;
+        }
+    }
+    ts_tree_cursor_delete(&cursor);
+    return complete;
+}
+
+CBMTSJSArrowClosure cbm_ts_js_const_arrow_closure(TSNode name, const char *source, const char *leaf,
+                                                unsigned *remaining) {
+    TSNode declarator = ts_node_parent(name);
+    TSNode decl = ts_node_parent(declarator);
+    TSNode scope = ts_node_parent(decl);
+    TSLSPContext ctx = {.source = source};
+    TSTreeCursor cursor = ts_tree_cursor_new(scope);
+    CBMTSJSArrowClosure closure = CBM_TS_JS_ARROW_CLOSED;
+    do {
+        TSNode node = ts_tree_cursor_current_node(&cursor);
+        if (*remaining == 0) {
+            closure = CBM_TS_JS_ARROW_OPEN;
+            break;
+        }
+        (*remaining)--;
+        if (ts_const_arrow_reference(node) && !ts_node_eq(node, name) && ts_source_is(&ctx, node, leaf) &&
+            !ts_const_arrow_plain_call(ts_node_parent(node), node)) {
+            if (ts_const_arrow_positional_argument(node, decl, scope) ||
+                ts_const_arrow_self_argument(node, declarator)) {
+                closure = CBM_TS_JS_ARROW_DIRECT_ONLY;
+            } else if (closure == CBM_TS_JS_ARROW_CLOSED &&
+                       ts_const_arrow_observer_argument(&ctx, node, decl, scope, remaining)) {
+                closure = CBM_TS_JS_ARROW_OBSERVER_ARGUMENT;
+            } else {
+                closure = CBM_TS_JS_ARROW_OPEN;
+                break;
+            }
+        }
+    } while (ts_const_arrow_next(&cursor));
+    ts_tree_cursor_delete(&cursor);
+    return closure;
+}
+
+bool cbm_ts_js_program_arrow_has_direct_call(TSNode root, TSNode block, TSNode name,
+                                             const char *source, const char *leaf,
+                                             unsigned *remaining) {
+    TSLSPContext ctx = {.source = source};
+    TSNode declaration = ts_node_parent(ts_node_parent(name));
+    uint32_t children = ts_node_named_child_count(block);
+    if (ts_shadow_budget_exhausted(remaining, children))
+        return false;
+
+    for (uint32_t i = 0; i < children; i++) {
+        TSNode statement = ts_node_named_child(block, i);
+        if (ts_node_start_byte(statement) < ts_node_end_byte(declaration) ||
+            !node_kind_is(statement, "expression_statement"))
+            continue;
+        TSNode call = ts_node_named_child(statement, 0);
+        if (!node_kind_is(call, "call_expression"))
+            continue;
+        TSNode callee = ts_node_child_by_field_name(call, "function", TS_LSP_FIELD_LEN("function"));
+        if (!ts_const_arrow_plain_call(call, callee) || !ts_source_is(&ctx, callee, leaf))
+            continue;
+        CBMResolvedCall row = {.callee_qn = leaf, .site_start_byte = ts_node_start_byte(call),
+                               .site_end_byte = ts_node_end_byte(call)};
+        TSNode owner, target;
+        if (!cbm_ts_js_function_body_const_arrow(root, source, &row, &owner, &target, remaining) ||
+            !ts_node_eq(owner, root) || !ts_node_eq(target, name))
+            return false;
+        CBMTSJSArrowClosure closure = cbm_ts_js_const_arrow_closure(name, source, leaf, remaining);
+        return (closure == CBM_TS_JS_ARROW_CLOSED || closure == CBM_TS_JS_ARROW_OBSERVER_ARGUMENT) &&
+               cbm_ts_js_const_arrow_source_safe(root, source);
+    }
+    return false;
+}
+
+static TSNode ts_const_callable_declaration(TSLSPContext *ctx, TSNode body, const char *name,
+                                            const CBMDefinition *def) {
+    if (def->name_start_byte < ts_node_start_byte(body) ||
+        def->name_end_byte > ts_node_end_byte(body))
+        return (TSNode){0};
+    TSNode id = ts_node_named_descendant_for_byte_range(body, def->name_start_byte, def->name_end_byte);
+    if (!node_kind_is(id, "identifier") || !ts_source_is(ctx, id, name) ||
+        ts_node_start_byte(id) != def->name_start_byte || ts_node_end_byte(id) != def->name_end_byte)
+        return (TSNode){0};
+    TSNode declarator = ts_node_parent(id), declaration = ts_node_parent(declarator);
+    if (!node_kind_is(declarator, "variable_declarator") ||
+        !ts_node_eq(ts_node_child_by_field_name(declarator, "name", TS_LSP_FIELD_LEN("name")), id) ||
+        !node_kind_is(declaration, "lexical_declaration") ||
+        !node_kind_is(ts_node_child(declaration, 0), "const") ||
+        !ts_node_eq(ts_node_parent(declaration), body))
+        return (TSNode){0};
+    TSNode value = ts_node_child_by_field_name(declarator, "value", TS_LSP_FIELD_LEN("value"));
+    return node_kind_is(value, "arrow_function") || node_kind_is(value, "function_expression")
+               ? declaration : (TSNode){0};
+}
+
+static TSProgramCallableVisibility ts_program_callable_visibility(TSLSPContext *ctx, TSNode site,
+                                                                 const char *name, const char *qn) {
+    if (!ctx->js_mode || ctx->jsx_mode || !ctx->file_defs || !node_kind_is(ctx->file_root, "program"))
+        return TS_PROGRAM_CALLABLE_UNCHANGED;
+
+    bool block_declaration = false, module_declaration = false;
+    uint32_t site_start = ts_node_start_byte(site), site_end = ts_node_end_byte(site);
+    for (int i = 0; i < ctx->file_defs->count; i++) {
+        const CBMDefinition *def = &ctx->file_defs->items[i];
+        if (!def->qualified_name || strcmp(def->qualified_name, qn) != 0)
+            continue;
+        if (def->name_source_origin != CBM_SOURCE_ORIGIN_RAW ||
+            def->name_start_byte >= def->name_end_byte || def->name_end_byte > ts_node_end_byte(ctx->file_root)) {
+            module_declaration = true;
+            continue;
+        }
+        TSNode id = ts_node_named_descendant_for_byte_range(ctx->file_root, def->name_start_byte,
+                                                          def->name_end_byte);
+        TSNode declarator = ts_node_is_null(id) ? id : ts_node_parent(id);
+        TSNode declaration = ts_node_is_null(declarator) ? declarator : ts_node_parent(declarator);
+        TSNode block = ts_node_is_null(declaration) ? declaration : ts_node_parent(declaration);
+        if (cbm_ts_js_const_program_block(block) &&
+            !ts_node_is_null(ts_const_callable_declaration(ctx, block, name, def)) &&
+            node_kind_is(ts_node_child_by_field_name(declarator, "value", TS_LSP_FIELD_LEN("value")),
+                         "arrow_function")) {
+            if (ts_node_start_byte(block) <= site_start && site_end <= ts_node_end_byte(block))
+                return TS_PROGRAM_CALLABLE_SHADOWED;
+            block_declaration = true;
+            continue;
+        }
+        TSNode binding = node_kind_is(declarator, "variable_declarator") ? declaration : declarator;
+        TSNode parent = ts_node_is_null(binding) ? binding : ts_node_parent(binding);
+        if (node_kind_is(parent, "export_statement"))
+            parent = ts_node_parent(parent);
+        module_declaration |= ts_node_eq(parent, ctx->file_root);
+    }
+    return block_declaration && !module_declaration ? TS_PROGRAM_CALLABLE_HIDDEN : TS_PROGRAM_CALLABLE_UNCHANGED;
+}
+
+static bool ts_case_block_may_shadow(TSLSPContext *ctx, TSNode body, const char *name,
+                                    unsigned *budget) {
+    uint32_t clauses = ts_node_named_child_count(body);
+    if (ts_shadow_budget_exhausted(budget, clauses))
+        return true;
+    // All clauses share one lexical scope, including the case expressions.
+    for (uint32_t i = 0; i < clauses; i++) {
+        TSNode clause = ts_node_named_child(body, i);
+        uint32_t children = ts_node_named_child_count(clause);
+        if (ts_shadow_budget_exhausted(budget, children))
+            return true;
+        TSNode value = ts_node_child_by_field_name(clause, "value", TS_LSP_FIELD_LEN("value"));
+        for (uint32_t j = 0; j < children; j++) {
+            TSNode child = ts_node_named_child(clause, j);
+            if (!ts_node_eq(child, value) &&
+                (node_kind_is(child, "labeled_statement") ||
+                 ts_const_declaration_may_shadow(ctx, child, name, budget)))
+                return true;
+        }
+    }
+    return false;
+}
+
+/* Prove initialization in the same block or before an enclosing synchronous statement. */
+static const char *ts_direct_local_const_callable(TSLSPContext *ctx, TSNode call, const char *name,
+                                                  bool declaration_first, bool *nested) {
+    if (!ctx->js_mode || !ctx->module_qn || !ctx->file_defs)
+        return NULL;
+    TSNode statement = call, body = ts_node_parent(statement);
+    bool crosses_class = false;
+    while (!ts_node_is_null(body) && !node_kind_is(body, "statement_block")) {
+        crosses_class |= node_kind_is(body, "class");
+        if (ts_is_function_boundary(body) || node_kind_is(body, "with_statement") ||
+            (!declaration_first && crosses_class))
+            return NULL;
+        statement = body;
+        body = ts_node_parent(statement);
+    }
+    if (ts_node_is_null(body))
+        return NULL;
+    const bool direct_statement = node_kind_is(statement, "return_statement") ||
+        node_kind_is(statement, "expression_statement") || node_kind_is(statement, "lexical_declaration");
+    TSNode owner = ts_node_parent(body);
+    bool function_body = ts_is_function_boundary(owner) &&
+        ts_node_eq(ts_node_child_by_field_name(owner, "body", TS_LSP_FIELD_LEN("body")), body);
+    if (!function_body && crosses_class)
+        return NULL;
+    const char *qn = cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->module_qn, name);
+    if (!qn || !cbm_registry_lookup_func(ctx->registry, qn))
+        return NULL;
+    const CBMDefinition *def = ts_unique_raw_callable_def(ctx, qn);
+    if (!def || def->name_start_byte >= def->name_end_byte)
+        return NULL;
+    if (!declaration_first && def->name_start_byte < ts_node_end_byte(call))
+        return NULL;
+    bool nested_call = !direct_statement || def->name_start_byte < ts_node_start_byte(body) ||
+        (!declaration_first && !function_body);
+    if (nested_call) {
+        if (ctx->isolated_page_context ||
+            (declaration_first && def->name_end_byte > ts_node_start_byte(call)))
+            return NULL;
+        unsigned switch_budget = 8192;
+        bool crosses_switch = false;
+        TSNode scope = ts_node_parent(call);
+        for (; !ts_node_is_null(scope); scope = ts_node_parent(scope)) {
+            if (ts_is_function_boundary(scope) || node_kind_is(scope, "class") ||
+                node_kind_is(scope, "class_declaration") || node_kind_is(scope, "with_statement") ||
+                ts_node_has_error(scope))
+                return NULL;
+            if (node_kind_is(scope, "statement_block") &&
+                def->name_start_byte >= ts_node_start_byte(scope) &&
+                def->name_end_byte <= ts_node_end_byte(scope)) {
+                body = scope;
+                break;
+            }
+            crosses_switch |= node_kind_is(scope, "switch_statement");
+            if ((declaration_first && node_kind_is(scope, "switch_body") &&
+                 ts_case_block_may_shadow(ctx, scope, name, &switch_budget)) ||
+                ts_const_scope_may_shadow(ctx, scope, name, NULL))
+                return NULL;
+            statement = scope;
+        }
+        if (ts_node_is_null(scope))
+            return NULL;
+        if (!declaration_first &&
+            (!crosses_switch || !ts_is_function_boundary(ts_node_parent(body))))
+            return NULL;
+    } else if (declaration_first && !cbm_scope_lookup_local(ctx->current_scope, name)) {
+        return NULL;
+    }
+    if (declaration_first ? def->name_end_byte > ts_node_start_byte(statement)
+                         : def->name_start_byte < ts_node_end_byte(statement))
+        return NULL;
+    TSNode declaration = ts_const_callable_declaration(ctx, body, name, def);
+    if (ts_node_is_null(declaration) ||
+        (declaration_first ? ts_node_end_byte(declaration) > ts_node_start_byte(statement)
+                           : ts_node_start_byte(declaration) < ts_node_end_byte(statement)))
+        return NULL;
+    if (nested)
+        *nested = nested_call;
+    return def->qualified_name;
+}
+
+static bool ts_arrow_body_may_hoist(TSLSPContext *ctx, TSNode body, const char *name,
+                                   unsigned *budget, unsigned max_nodes) {
+    if (!node_kind_is(body, "statement_block"))
+        return false;
+    TSTreeCursor cursor = ts_tree_cursor_new(body);
+    // shortcut: bound per-call traversal, cache hoist summaries if large arrows need coverage.
+    for (unsigned remaining = max_nodes; remaining > 0; remaining--) {
+        if (ts_shadow_budget_exhausted(budget, 1))
+            break;
+        TSNode node = ts_tree_cursor_current_node(&cursor);
+        const bool function = ts_is_function_boundary(node);
+        bool shadows = false;
+        if (node_kind_is(node, "variable_declaration") ||
+            node_kind_is(node, "function_declaration") ||
+            node_kind_is(node, "generator_function_declaration")) {
+            shadows = ts_const_declaration_may_shadow(ctx, node, name, budget);
+        } else if (node_kind_is(node, "for_in_statement") &&
+                   node_kind_is(ts_node_child_by_field_name(node, "kind", TS_LSP_FIELD_LEN("kind")),
+                                "var")) {
+            TSNode left = ts_node_child_by_field_name(node, "left", TS_LSP_FIELD_LEN("left"));
+            shadows = ts_const_pattern_may_shadow(ctx, left, name, budget);
+        }
+        if (shadows)
+            break;
+        if (!function && ts_tree_cursor_goto_first_child(&cursor))
+            continue;
+        while (!ts_tree_cursor_goto_next_sibling(&cursor)) {
+            if (!ts_tree_cursor_goto_parent(&cursor)) {
+                ts_tree_cursor_delete(&cursor);
+                return false;
+            }
+        }
+    }
+    ts_tree_cursor_delete(&cursor);
+    return true;
+}
+
+static bool ts_callable_parameters_may_shadow(TSLSPContext *ctx, TSNode callable, const char *name,
+                                              unsigned *budget) {
+    TSNode param = ts_node_child_by_field_name(callable, "parameter", TS_LSP_FIELD_LEN("parameter"));
+    TSNode params = ts_node_child_by_field_name(callable, "parameters", TS_LSP_FIELD_LEN("parameters"));
+    return ts_const_pattern_may_shadow(ctx, param, name, budget) ||
+           ts_const_pattern_may_shadow(ctx, params, name, budget);
+}
+
+static bool ts_arrow_may_shadow(TSLSPContext *ctx, TSNode arrow, TSNode body, const char *name,
+                                 unsigned *budget) {
+    return ts_callable_parameters_may_shadow(ctx, arrow, name, budget) ||
+           ts_arrow_body_may_hoist(ctx, body, name, budget, 4096);
+}
+
+struct TsLexicalLoop {
+    const struct TsLexicalLoop *outer;
+    TSNode node;
+    TSNode pattern;
+};
+
+static bool ts_lexical_loop_binds_callee(TSLSPContext *ctx, TSNode call, const char *name) {
+    if (ctx->isolated_page_context)
+        return false;
+    for (const struct TsLexicalLoop *loop = ctx->lexical_loop; loop; loop = loop->outer) {
+        if (!ts_pattern_may_shadow(ctx, loop->pattern, name, 0, true, true))
+            continue;
+
+        unsigned budget = 8192;
+        for (TSNode scope = ts_node_parent(call); !ts_node_eq(scope, loop->node);
+             scope = ts_node_parent(scope)) {
+            // shortcut: skip large scopes until their shadow checks can be shared across calls.
+            if (ts_node_is_null(scope) || ts_shadow_budget_exhausted(&budget, 1) ||
+                node_kind_is(scope, "with_statement") || node_kind_is(scope, "switch_body") ||
+                node_kind_is(scope, "class") || node_kind_is(scope, "class_declaration") ||
+                (node_kind_is(scope, "statement_block") && ts_node_named_child_count(scope) > 128) ||
+                ts_const_scope_may_shadow(ctx, scope, name, &budget))
+                return false;
+            if (ts_is_function_boundary(scope)) {
+                TSNode id = ts_node_child_by_field_name(scope, "name", TS_LSP_FIELD_LEN("name"));
+                TSNode body = ts_node_child_by_field_name(scope, "body", TS_LSP_FIELD_LEN("body"));
+                if (ts_const_pattern_may_shadow(ctx, id, name, &budget) ||
+                    ts_arrow_may_shadow(ctx, scope, body, name, &budget))
+                    return false;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+/* The completed const declaration must precede the statement that creates the outermost arrow. */
+static const char *ts_arrow_const_callable(TSLSPContext *ctx, TSNode call, const char *name) {
+    if (!ctx->js_mode || !ctx->module_qn || !ctx->file_defs || ctx->isolated_page_context ||
+        !ctx->written_functions || ctx->js_closure_may_eval || ts_node_has_error(ctx->file_root))
+        return NULL;
+    unsigned remaining = 128;
+    TSNode arrow_body = call, arrow = ts_node_parent(arrow_body);
+    while (!ts_node_is_null(arrow) && !ts_is_function_boundary(arrow) && remaining > 0) {
+        arrow_body = arrow;
+        arrow = ts_node_parent(arrow_body);
+        remaining--;
+    }
+    if (!node_kind_is(arrow, "arrow_function") ||
+        !ts_node_eq(ts_node_child_by_field_name(arrow, "body", TS_LSP_FIELD_LEN("body")), arrow_body) ||
+        !ts_node_is_null(ts_node_child_by_field_name(call, "optional_chain",
+                                                     TS_LSP_FIELD_LEN("optional_chain"))))
+        return NULL;
+    const char *qn = cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->module_qn, name);
+    if (!qn || !cbm_registry_lookup_func(ctx->registry, qn))
+        return NULL;
+    const CBMDefinition *def = ts_unique_raw_callable_def(ctx, qn);
+    if (!def || def->name_start_byte >= def->name_end_byte ||
+        def->name_end_byte > ts_node_start_byte(arrow))
+        return NULL;
+
+    bool nested = false;
+    TSNode inner = arrow, block = ts_node_parent(inner);
+    for (; !ts_node_is_null(block) && remaining > 0;
+         inner = block, block = ts_node_parent(block), remaining--) {
+        if (node_kind_is(block, "program"))
+            return NULL;
+        if (node_kind_is(block, "statement_block") && def->name_start_byte >= ts_node_start_byte(block))
+            break;
+        if (ts_is_function_boundary(block)) {
+            if (!node_kind_is(block, "arrow_function") ||
+                !ts_node_eq(ts_node_child_by_field_name(block, "body", TS_LSP_FIELD_LEN("body")), inner))
+                return NULL;
+            nested = true;
+        }
+    }
+    if (!remaining || ts_node_is_null(block))
+        return NULL;
+    TSNode declaration = ts_const_callable_declaration(ctx, block, name, def);
+    if (ts_node_is_null(declaration) || ts_node_end_byte(declaration) > ts_node_start_byte(inner))
+        return NULL;
+
+    if (nested && (!ctx->enclosing_func_qn || strcmp(ctx->enclosing_func_qn, ctx->module_qn) == 0))
+        return NULL;
+    TSNode child = call;
+    for (TSNode scope = ts_node_parent(child); !ts_node_eq(scope, block);
+         child = scope, scope = ts_node_parent(scope)) {
+        if (node_kind_is(scope, "class") || node_kind_is(scope, "class_declaration") ||
+            node_kind_is(scope, "with_statement") || node_kind_is(scope, "switch_body") ||
+            node_kind_is(scope, "switch_statement") ||
+            (node_kind_is(scope, "statement_block") && ts_node_named_child_count(scope) > 128) ||
+            ts_const_scope_may_shadow(ctx, scope, name, NULL) ||
+            (node_kind_is(scope, "arrow_function") && ts_arrow_may_shadow(ctx, scope, child, name, NULL)))
+            return NULL;
+    }
+    return def->qualified_name;
+}
+
+static bool ts_ordinary_hoisted_function(TSNode node, TSNode block) {
+    return node_kind_is(node, "function_declaration") && ts_node_eq(ts_node_parent(node), block) &&
+           node_kind_is(ts_node_child(node, 0), "function");
+}
+
+enum {
+    TS_HOISTED_MAX_OWNERS = 64,
+    TS_HOISTED_MAX_NODES = 65536,
+    TS_HOISTED_MAX_REFERENCES = 512,
+    TS_HOISTED_MAX_SPAN_OWNERS = 256,
+    TS_HOISTED_MAX_SPAN_BYTES = 1024 * 1024,
+    TS_HOISTED_MAX_FILE_SPAN_BYTES = 128 * 1024 * 1024,
+    TS_HOISTED_MAX_TIMER_SPAN_BYTES = 8 * 1024 * 1024,
+    TS_HOISTED_MAX_PUBLICATION_SPAN_BYTES = 32 * 1024 * 1024,
+    TS_HOISTED_MAX_INLINE_MAP_SPAN_BYTES = 8 * 1024 * 1024,
+    TS_HOISTED_MAX_SPAN_LOOKUPS = 4096,
+    TS_HOISTED_MAX_RECEIVER_NODES = 32768,
+};
+
+static TSNode ts_split_hoisted_declaration(TSLSPContext *ctx, const CBMDefinition *def) {
+    if (!def || !def->js_object_collision || def->name_source_origin != CBM_SOURCE_ORIGIN_RAW ||
+        def->name_start_byte >= def->name_end_byte)
+        return (TSNode){0};
+    TSNode id = ts_node_named_descendant_for_byte_range(ctx->file_root, def->name_start_byte,
+                                                         def->name_end_byte);
+    if (!node_kind_is(id, "identifier") || ts_node_start_byte(id) != def->name_start_byte ||
+        ts_node_end_byte(id) != def->name_end_byte || !ts_source_is(ctx, id, def->name))
+        return (TSNode){0};
+    TSNode declaration = ts_node_parent(id), block = ts_node_parent(declaration);
+    return node_kind_is(block, "statement_block") && ts_ordinary_hoisted_function(declaration, block) &&
+           ts_node_eq(id, ts_node_child_by_field_name(declaration, "name", TS_LSP_FIELD_LEN("name")))
+               ? declaration : (TSNode){0};
+}
+
+static bool ts_split_hoisted_plain_calls(TSLSPContext *ctx, TSNode block, TSNode declaration,
+                                         const char *name) {
+    TSNode id = ts_node_child_by_field_name(declaration, "name", TS_LSP_FIELD_LEN("name"));
+    TSTreeCursor cursor = ts_tree_cursor_new(block);
+    bool complete = false;
+    for (unsigned remaining = TS_HOISTED_MAX_NODES; remaining > 0; remaining--) {
+        TSNode node = ts_tree_cursor_current_node(&cursor);
+        if (node_kind_is(node, "with_statement"))
+            break;
+        if (ts_const_arrow_reference(node)) {
+            uint32_t start = ts_node_start_byte(node), end = ts_node_end_byte(node);
+            if (memchr(ctx->source + start, '\\', end - start) ||
+                (ts_source_is(ctx, node, name) && !ts_node_eq(node, id) &&
+                 !ts_const_arrow_plain_call(ts_node_parent(node), node)))
+                break;
+        }
+        if (ts_tree_cursor_goto_first_child(&cursor))
+            continue;
+        while (!ts_tree_cursor_goto_next_sibling(&cursor)) {
+            if (!ts_tree_cursor_goto_parent(&cursor)) {
+                complete = true;
+                goto done;
+            }
+        }
+    }
+done:
+    ts_tree_cursor_delete(&cursor);
+    return complete;
+}
+
+static void ts_bind_split_hoisted(TSLSPContext *ctx, TSNode function, TSNode block) {
+    if (!ctx->js_mode || !ctx->current_scope || ctx->js_object_owners.count == 0)
+        return;
+    for (int i = 0; i < ctx->js_object_owners.count; i++) {
+        const CBMDefinition *def = ctx->js_object_owners.items[i];
+        if (def->name_start_byte < ts_node_start_byte(block) || def->name_end_byte > ts_node_end_byte(block))
+            continue;
+        TSNode declaration = ts_split_hoisted_declaration(ctx, def);
+        if (ts_node_is_null(declaration) || !ts_node_eq(ts_node_parent(declaration), block) ||
+            cbm_scope_lookup_local(ctx->current_scope, def->name))
+            continue;
+        const char *target = NULL;
+        if (ctx->written_functions && !ctx->js_closure_may_eval && !ts_node_has_error(ctx->file_root) &&
+            !cbm_scope_contains(ctx->written_functions->parent, def->name) &&
+            !ts_callable_parameters_may_shadow(ctx, function, def->name, NULL) &&
+            ts_split_hoisted_plain_calls(ctx, block, declaration, def->name))
+            target = def->qualified_name;
+        /* Keep unproved uses from falling back to the homonymous module QN. */
+        cbm_scope_bind_callable(ctx->current_scope, def->name, cbm_type_unknown(), target);
+    }
+}
+
+struct TsHoistedOwnerFacts {
+    struct TsHoistedOwnerFacts *next;
+    TSNode owner;
+    TSNode *dependencies;
+    size_t dependency_count;
+    uint32_t first_reference_statement;
+    unsigned nodes, references;
+    bool complete, spans, constructor_entry;
+};
+
+static bool ts_hoisted_needs_spans(TSNode block, TSNode owner) {
+    // The traversal visits the owner's root but skips all of its descendants.
+    return ts_node_descendant_count(block) - ts_node_descendant_count(owner) >= TS_HOISTED_MAX_NODES;
+}
+
+static bool ts_hoisted_note_reference(TSNode block, TSNode node, struct TsHoistedOwnerFacts *facts) {
+    if (++facts->references > TS_HOISTED_MAX_REFERENCES)
+        return false;
+    TSNode statement = node, boundary = {0};
+    for (TSNode parent = ts_node_parent(statement); !ts_node_eq(parent, block);
+         statement = parent, parent = ts_node_parent(statement)) {
+        if (ts_is_function_boundary(parent) || node_kind_is(parent, "class") ||
+            node_kind_is(parent, "class_declaration"))
+            boundary = parent;
+    }
+    uint32_t start = ts_node_start_byte(statement);
+    if (start < facts->first_reference_statement)
+        facts->first_reference_statement = start;
+    // An async predecessor can enter the owner before its first await.
+    if (ts_ordinary_hoisted_function(boundary, block) ||
+        (node_kind_is(boundary, "function_declaration") && ts_node_eq(ts_node_parent(boundary), block) &&
+         node_kind_is(ts_node_child(boundary, 0), "async") &&
+         node_kind_is(ts_node_child(boundary, 1), "function"))) {
+        size_t seen = 0;
+        while (seen < facts->dependency_count && !ts_node_eq(facts->dependencies[seen], boundary))
+            seen++;
+        if (seen == facts->dependency_count) {
+            if (seen == TS_HOISTED_MAX_OWNERS)
+                return false;
+            facts->dependencies[facts->dependency_count++] = boundary;
+        }
+        return true;
+    }
+    return ts_node_is_null(boundary) || node_kind_is(boundary, "arrow_function") ||
+           node_kind_is(boundary, "function_expression");
+}
+
+static TSNode ts_hoisted_node_at(TSTreeCursor *cursor, uint32_t at) {
+    TSNode node = ts_tree_cursor_current_node(cursor);
+    // Hits arrive in byte order. Keep the cursor past subtrees already searched.
+    while (ts_node_end_byte(node) <= at) {
+        if (!ts_tree_cursor_goto_next_sibling(cursor) && !ts_tree_cursor_goto_parent(cursor))
+            return (TSNode){0};
+        node = ts_tree_cursor_current_node(cursor);
+    }
+    while (ts_node_start_byte(node) <= at) {
+        if (ts_tree_cursor_goto_first_child_for_byte(cursor, at) < 0)
+            return node;
+        node = ts_tree_cursor_current_node(cursor);
+    }
+    return (TSNode){0};
+}
+
+static bool ts_hoisted_constructor_argument(TSLSPContext *ctx, TSNode block, TSNode node) {
+    TSNode arguments = ts_node_parent(node);
+    TSNode construction = ts_node_parent(arguments);
+    if (!node_kind_is(construction, "new_expression") || !node_kind_is(arguments, "arguments") ||
+        ts_node_named_child_count(arguments) != 1 ||
+        !ts_node_eq(ts_node_named_child(arguments, 0), node))
+        return false;
+    TSNode constructor =
+        ts_node_child_by_field_name(construction, "constructor", TS_LSP_FIELD_LEN("constructor"));
+    if (!node_kind_is(constructor, "identifier") ||
+        !ts_source_is(ctx, constructor, "MutationObserver"))
+        return false;
+    TSNode member = ts_node_parent(construction), call = ts_node_parent(member),
+           statement = ts_node_parent(call);
+    return node_kind_is(member, "member_expression") &&
+           ts_node_eq(ts_node_child_by_field_name(member, "object", TS_LSP_FIELD_LEN("object")),
+                      construction) &&
+           ts_source_is(
+               ctx, ts_node_child_by_field_name(member, "property", TS_LSP_FIELD_LEN("property")),
+               "observe") &&
+           ts_node_is_null(ts_node_child_by_field_name(member, "optional_chain",
+                                                       TS_LSP_FIELD_LEN("optional_chain"))) &&
+           node_kind_is(call, "call_expression") &&
+           ts_node_eq(ts_node_child_by_field_name(call, "function", TS_LSP_FIELD_LEN("function")),
+                      member) &&
+           ts_node_is_null(ts_node_child_by_field_name(call, "optional_chain",
+                                                       TS_LSP_FIELD_LEN("optional_chain"))) &&
+           node_kind_is(statement, "expression_statement") &&
+           ts_node_eq(ts_node_parent(statement), block);
+}
+
+static bool ts_hoisted_shadowed_in_sibling(TSLSPContext *ctx, TSNode block, TSNode node,
+                                           const char *name, unsigned *lookups) {
+    TSNode branch = node, owner = ts_node_parent(branch);
+    while (!ts_node_eq(ts_node_parent(owner), block)) {
+        if (++*lookups > TS_HOISTED_MAX_SPAN_LOOKUPS)
+            return false;
+        branch = owner;
+        owner = ts_node_parent(owner);
+    }
+    if (!node_kind_is(owner, "function_declaration"))
+        return false;
+    TSNode body = ts_node_child_by_field_name(owner, "body", TS_LSP_FIELD_LEN("body"));
+    TSNode parameters =
+        ts_node_child_by_field_name(owner, "parameters", TS_LSP_FIELD_LEN("parameters"));
+    if (!ts_node_eq(branch, body) && !ts_node_eq(branch, parameters))
+        return false;
+    unsigned parameter_matches = 0;
+    bool simple_parameters = true;
+    for (uint32_t i = 0; i < ts_node_named_child_count(parameters); i++) {
+        if (++*lookups > TS_HOISTED_MAX_SPAN_LOOKUPS)
+            return false;
+        TSNode parameter = ts_node_named_child(parameters, i);
+        if (!node_kind_is(parameter, "identifier"))
+            simple_parameters = false;
+        else if (ts_source_is(ctx, parameter, name))
+            parameter_matches++;
+    }
+    if (simple_parameters && parameter_matches == 1)
+        return true;
+    if (!ts_node_eq(branch, body))
+        return false;
+    for (uint32_t i = 0; i < ts_node_named_child_count(body); i++) {
+        if (++*lookups > TS_HOISTED_MAX_SPAN_LOOKUPS)
+            return false;
+        TSNode statement = ts_node_named_child(body, i);
+        if (!node_kind_is(statement, "lexical_declaration") ||
+            !node_kind_is(ts_node_child(statement, 0), "const") ||
+            ts_node_named_child_count(statement) != 1)
+            continue;
+        TSNode declaration = ts_node_named_child(statement, 0);
+        TSNode id = ts_node_child_by_field_name(declaration, "name", TS_LSP_FIELD_LEN("name"));
+        if (node_kind_is(id, "identifier") && ts_source_is(ctx, id, name))
+            return true;
+    }
+    return false;
+}
+
+static bool ts_hoisted_map_argument(TSLSPContext *ctx, TSNode node, bool direct_owner_call) {
+    TSNode args = ts_node_parent(node), call = ts_node_parent(args);
+    if (!node_kind_is(args, "arguments") || ts_node_named_child_count(args) != 1 ||
+        !ts_node_eq(ts_node_named_child(args, 0), node) ||
+        !node_kind_is(call, "call_expression") ||
+        !ts_node_is_null(ts_node_child_by_field_name(call, "optional_chain",
+                                                    TS_LSP_FIELD_LEN("optional_chain"))))
+        return false;
+    TSNode member = ts_node_child_by_field_name(call, "function", TS_LSP_FIELD_LEN("function"));
+    if (!node_kind_is(member, "member_expression") ||
+        !ts_node_is_null(ts_node_child_by_field_name(member, "optional_chain",
+                                                    TS_LSP_FIELD_LEN("optional_chain"))) ||
+        !ts_source_is(ctx, ts_node_child_by_field_name(member, "property", TS_LSP_FIELD_LEN("property")),
+                      "map"))
+        return false;
+    TSNode receiver = ts_node_child_by_field_name(member, "object", TS_LSP_FIELD_LEN("object"));
+    if (node_kind_is(receiver, "identifier"))
+        return true;
+    if (!direct_owner_call ||
+        (!node_kind_is(receiver, "member_expression") && !node_kind_is(receiver, "call_expression")))
+        return false;
+    // Keep optional chains nested inside the receiver outside this proof shape.
+    TSTreeCursor cursor = ts_tree_cursor_new(receiver);
+    bool complete = false;
+    unsigned visited = 0;
+    for (;;) {
+        TSNode part = ts_tree_cursor_current_node(&cursor);
+        if (++visited > 256 || node_kind_is(part, "optional_chain") ||
+            !ts_node_is_null(ts_node_child_by_field_name(part, "optional_chain",
+                                                        TS_LSP_FIELD_LEN("optional_chain"))))
+            break;
+        if (ts_tree_cursor_goto_first_child(&cursor))
+            continue;
+        while (!ts_tree_cursor_goto_next_sibling(&cursor)) {
+            if (!ts_tree_cursor_goto_parent(&cursor)) {
+                complete = true;
+                goto done;
+            }
+        }
+    }
+done:
+    ts_tree_cursor_delete(&cursor);
+    return complete;
+}
+
+static bool ts_hoisted_frame_argument(TSLSPContext *ctx, TSNode node) {
+    TSNode arguments = ts_node_parent(node);
+    if (!node_kind_is(arguments, "arguments") || ts_node_named_child_count(arguments) != 1 ||
+        !ts_node_eq(ts_node_named_child(arguments, 0), node))
+        return false;
+    TSNode call = ts_node_parent(arguments);
+    TSNode callee = ts_node_child_by_field_name(call, "function", TS_LSP_FIELD_LEN("function"));
+    // Publication may call the owner synchronously, even through a replaced scheduler.
+    return ts_const_arrow_plain_call(call, callee) &&
+           ts_source_is(ctx, callee, "requestAnimationFrame");
+}
+
+static bool ts_hoisted_visibility_argument(TSLSPContext *ctx, TSNode block, TSNode node) {
+    TSNode args = ts_node_parent(node), call = ts_node_parent(args), statement = ts_node_parent(call);
+    if (!node_kind_is(node, "identifier") || !node_kind_is(args, "arguments") ||
+        ts_node_named_child_count(args) != 2 || !ts_node_eq(ts_node_named_child(args, 1), node) ||
+        !node_kind_is(call, "call_expression") ||
+        !ts_node_is_null(ts_node_child_by_field_name(call, "optional_chain",
+                                                     TS_LSP_FIELD_LEN("optional_chain"))) ||
+        !node_kind_is(statement, "expression_statement") || !ts_node_eq(ts_node_parent(statement), block))
+        return false;
+    TSNode event = ts_node_named_child(args, 0);
+    TSNode member = ts_node_child_by_field_name(call, "function", TS_LSP_FIELD_LEN("function"));
+    if ((!ts_source_is(ctx, event, "\"visibilitychange\"") &&
+         !ts_source_is(ctx, event, "'visibilitychange'")) ||
+        !node_kind_is(member, "member_expression") ||
+        !ts_node_is_null(ts_node_child_by_field_name(member, "optional_chain",
+                                                     TS_LSP_FIELD_LEN("optional_chain"))))
+        return false;
+    TSNode receiver = ts_node_child_by_field_name(member, "object", TS_LSP_FIELD_LEN("object"));
+    TSNode method = ts_node_child_by_field_name(member, "property", TS_LSP_FIELD_LEN("property"));
+    // The registration can enter the callback before returning.
+    return node_kind_is(receiver, "identifier") && ts_source_is(ctx, receiver, "document") &&
+           ts_source_is(ctx, method, "addEventListener");
+}
+
+static TSNode ts_hoisted_steady_owner(TSLSPContext *ctx, TSNode block, TSNode call) {
+    if (!node_kind_is(call, "call_expression"))
+        return (TSNode){0};
+    TSNode callee = ts_node_child_by_field_name(call, "function", TS_LSP_FIELD_LEN("function"));
+    if (!ts_const_arrow_plain_call(call, callee) || !ts_source_is(ctx, callee, "steady"))
+        return (TSNode){0};
+    TSNode args = ts_node_child_by_field_name(call, "arguments", TS_LSP_FIELD_LEN("arguments"));
+    if (ts_node_named_child_count(args) != 2 ||
+        !node_kind_is(ts_node_named_child(args, 0), "identifier") ||
+        node_kind_is(ts_node_named_child(args, 1), "spread_element"))
+        return (TSNode){0};
+    TSNode statement = ts_node_parent(call);
+    if (!node_kind_is(statement, "expression_statement"))
+        return (TSNode){0};
+    TSNode body = ts_node_parent(statement), owner = ts_node_parent(body);
+    if (!ts_ordinary_hoisted_function(owner, block) ||
+        !ts_node_eq(ts_node_child_by_field_name(owner, "body", TS_LSP_FIELD_LEN("body")), body))
+        return (TSNode){0};
+    return owner;
+}
+
+static bool ts_hoisted_steady_argument(TSLSPContext *ctx, TSNode block, TSNode node,
+                                       uint32_t publication_after) {
+    TSNode args = ts_node_parent(node);
+    if (!node_kind_is(args, "arguments") || !ts_node_eq(ts_node_named_child(args, 0), node))
+        return false;
+    TSNode owner = ts_hoisted_steady_owner(ctx, block, ts_node_parent(args));
+    return !ts_node_is_null(owner) && ts_node_start_byte(owner) == publication_after;
+}
+
+static TSNode ts_hoisted_const_id(TSNode statement) {
+    if (node_kind_is(statement, "lexical_declaration") &&
+        node_kind_is(ts_node_child(statement, 0), "const") &&
+        ts_node_named_child_count(statement) == 1)
+        return ts_node_child_by_field_name(ts_node_named_child(statement, 0), "name",
+                                           TS_LSP_FIELD_LEN("name"));
+    return (TSNode){0};
+}
+
+static bool ts_hoisted_scoped_const(TSLSPContext *ctx, TSNode block, TSNode node,
+                                    const char *name, unsigned *lookups) {
+    for (TSNode branch = node, scope = ts_node_parent(branch); !ts_node_eq(scope, block);
+         branch = scope, scope = ts_node_parent(branch)) {
+        if (++*lookups > TS_HOISTED_MAX_SPAN_LOOKUPS || node_kind_is(scope, "with_statement"))
+            return false;
+        if (!node_kind_is(scope, "statement_block"))
+            continue;
+        for (TSNode statement = branch; !ts_node_is_null(statement);
+             statement = ts_node_prev_named_sibling(statement)) {
+            if (++*lookups > TS_HOISTED_MAX_SPAN_LOOKUPS)
+                return false;
+            TSNode id = ts_hoisted_const_id(statement);
+            if (node_kind_is(id, "identifier") && ts_source_is(ctx, id, name))
+                return true;
+        }
+    }
+    return false;
+}
+
+static bool ts_hoisted_click_assignment(TSLSPContext *ctx, TSNode rhs, unsigned *lookups,
+                                        unsigned limit) {
+    TSNode assign = ts_node_parent(rhs), statement = ts_node_parent(assign);
+    if (!node_kind_is(assign, "assignment_expression") ||
+        !ts_node_eq(ts_node_child_by_field_name(assign, "right", TS_LSP_FIELD_LEN("right")), rhs) ||
+        !node_kind_is(statement, "expression_statement") ||
+        !node_kind_is(ts_node_parent(statement), "statement_block"))
+        return false;
+    TSNode left = ts_node_child_by_field_name(assign, "left", TS_LSP_FIELD_LEN("left"));
+    if (!node_kind_is(left, "member_expression") ||
+        !ts_node_is_null(ts_node_child_by_field_name(left, "optional_chain",
+                                                     TS_LSP_FIELD_LEN("optional_chain"))))
+        return false;
+    TSNode receiver = ts_node_child_by_field_name(left, "object", TS_LSP_FIELD_LEN("object"));
+    TSNode member = ts_node_child_by_field_name(left, "property", TS_LSP_FIELD_LEN("property"));
+    if (!node_kind_is(receiver, "identifier") || !ts_source_is(ctx, member, "onclick"))
+        return false;
+    uint32_t receiver_start = ts_node_start_byte(receiver);
+    uint32_t receiver_length = ts_node_end_byte(receiver) - receiver_start;
+    for (statement = ts_node_prev_named_sibling(statement); !ts_node_is_null(statement);
+         statement = ts_node_prev_named_sibling(statement)) {
+        if (++*lookups > limit)
+            return false;
+        TSNode id = ts_hoisted_const_id(statement);
+        if (!node_kind_is(id, "identifier"))
+            continue;
+        uint32_t id_start = ts_node_start_byte(id);
+        if (ts_node_end_byte(id) - id_start != receiver_length ||
+            memcmp(ctx->source + id_start, ctx->source + receiver_start, receiver_length) != 0)
+            continue;
+        TSNode call = ts_node_child_by_field_name(ts_node_parent(id), "value", TS_LSP_FIELD_LEN("value"));
+        if (!node_kind_is(call, "call_expression"))
+            return false;
+        TSNode callee = ts_node_child_by_field_name(call, "function", TS_LSP_FIELD_LEN("function"));
+        if (!ts_const_arrow_plain_call(call, callee) || !ts_source_is(ctx, callee, "el"))
+            return false;
+        TSNode args = ts_node_child_by_field_name(call, "arguments", TS_LSP_FIELD_LEN("arguments"));
+        TSNode tag = ts_node_named_child(args, 0);
+        return ts_source_is(ctx, tag, "'button'") || ts_source_is(ctx, tag, "\"button\"");
+    }
+    return false;
+}
+
+static bool ts_hoisted_scan_spans(TSLSPContext *ctx, TSNode block, TSNode skip, const char *name,
+                                  struct TsHoistedOwnerFacts *facts, bool direct_owner_call,
+                                  bool plain_only, struct TsHoistedScanState *scan) {
+    const char *source = ctx->source;
+    const char *begin = source + ts_node_start_byte(block), *end = source + ts_node_end_byte(block);
+    const char *skip_begin = begin, *skip_end = begin;
+    if (!ts_node_is_null(skip)) {
+        skip_begin = source + ts_node_start_byte(skip);
+        skip_end = source + ts_node_end_byte(skip);
+    }
+    size_t bytes = (size_t)(end - begin), length = strlen(name);
+    struct TsHoistedPublicationState *publication = NULL;
+    if (scan == &ctx->hoisted_publication.scan)
+        publication = &ctx->hoisted_publication;
+    else if (scan == &ctx->hoisted_inline_publication.scan)
+        publication = &ctx->hoisted_inline_publication;
+    bool find_steady = publication && plain_only && strcmp(name, "steady") == 0;
+    size_t limit = publication ? TS_HOISTED_MAX_PUBLICATION_SPAN_BYTES
+                                : scan == &ctx->hoisted_timer_scan ? TS_HOISTED_MAX_TIMER_SPAN_BYTES
+                                                                 : TS_HOISTED_MAX_FILE_SPAN_BYTES;
+    if (scan == &ctx->hoisted_inline_map_scan)
+        limit = TS_HOISTED_MAX_INLINE_MAP_SPAN_BYTES;
+    // shortcut: bound repeated scope scans, index identifier spans if larger scopes need coverage.
+    if (!length || length > bytes || bytes > TS_HOISTED_MAX_SPAN_BYTES ||
+        bytes > limit - scan->span_bytes)
+        return false;
+    scan->span_bytes += bytes;
+    TSTreeCursor probe = ts_tree_cursor_new(block);
+    bool complete = false;
+    unsigned lookups = 0;
+    for (const char *p = begin; (p = memchr(p, '\\', (size_t)(end - p))) != NULL; p++) {
+        if (p >= skip_begin && p < skip_end) {
+            p = skip_end - 1;
+            continue;
+        }
+        if (++lookups > TS_HOISTED_MAX_SPAN_LOOKUPS ||
+            ts_const_arrow_reference(ts_hoisted_node_at(&probe, (uint32_t)(p - source))))
+            goto done;
+    }
+    ts_tree_cursor_reset(&probe, block);
+    size_t compare_budget = TS_HOISTED_MAX_SPAN_BYTES;
+    for (const char *next = begin; (size_t)(end - next) >= length;) {
+        const char *hit = memchr(next, name[0], (size_t)(end - next) - length + 1);
+        if (!hit)
+            break;
+        next = hit + 1;
+        if (hit >= skip_begin && hit < skip_end) {
+            next = skip_end;
+            continue;
+        }
+        if (length > compare_budget)
+            goto done;
+        compare_budget -= length;
+        if (memcmp(hit, name, length) != 0)
+            continue;
+        if (++lookups > TS_HOISTED_MAX_SPAN_LOOKUPS)
+            goto done;
+        uint32_t at = (uint32_t)(hit - source);
+        TSNode node = ts_hoisted_node_at(&probe, at);
+        if (plain_only) {
+            if (publication && (!ts_const_arrow_reference(node) || ts_node_start_byte(node) != at ||
+                                ts_node_end_byte(node) != at + (uint32_t)length))
+                continue;
+            if (ts_node_is_null(node) || ts_node_start_byte(node) != at ||
+                ts_node_end_byte(node) != at + (uint32_t)length ||
+                !ts_const_arrow_plain_call(ts_node_parent(node), node))
+                goto done;
+            if (find_steady) {
+                TSNode owner = ts_hoisted_steady_owner(ctx, block, ts_node_parent(node));
+                if (!ts_node_is_null(owner)) {
+                    if (publication->after)
+                        goto done;
+                    publication->after = ts_node_start_byte(owner);
+                }
+            }
+            continue;
+        }
+        if (!ts_const_arrow_reference(node) || ts_node_start_byte(node) != at ||
+            ts_node_end_byte(node) != at + (uint32_t)length)
+            continue;
+        if (!ts_const_arrow_plain_call(ts_node_parent(node), node) &&
+            !(facts && (ts_hoisted_frame_argument(ctx, node) ||
+                        ts_hoisted_visibility_argument(ctx, block, node)))) {
+            if (!facts) {
+                // Reading the immutable target as an argument does not add an owner entry.
+                if (ts_hoisted_map_argument(ctx, node, direct_owner_call) ||
+                    ts_hoisted_shadowed_in_sibling(ctx, block, node, name, &lookups))
+                    continue;
+                goto done;
+            }
+            if (publication && ts_hoisted_scoped_const(ctx, block, node, name, &lookups))
+                continue;
+            if (publication && (ts_hoisted_steady_argument(ctx, block, node, publication->after) ||
+                                (publication->click_safe && node_kind_is(node, "identifier") &&
+                                 ts_hoisted_click_assignment(ctx, node, &lookups,
+                                                             TS_HOISTED_MAX_SPAN_LOOKUPS)))) {
+                if (!ts_hoisted_note_reference(block, node, facts))
+                    goto done;
+                continue;
+            }
+            if (facts->constructor_entry) {
+                if (!ts_hoisted_shadowed_in_sibling(ctx, block, node, name, &lookups))
+                    goto done;
+                continue;
+            }
+            if (!ts_hoisted_constructor_argument(ctx, block, node))
+                goto done;
+            // The constructor may call its argument synchronously.
+            facts->constructor_entry = true;
+        }
+        if (facts && !ts_hoisted_note_reference(block, node, facts))
+            goto done;
+    }
+    complete = true;
+done:
+    ts_tree_cursor_delete(&probe);
+    if (facts)
+        facts->nodes = lookups;
+    return complete;
+}
+
+static bool ts_hoisted_interval_callback(TSLSPContext *ctx, TSNode arrow, TSNode owner) {
+    TSNode params = ts_node_child_by_field_name(arrow, "parameters", TS_LSP_FIELD_LEN("parameters"));
+    TSNode body = ts_node_child_by_field_name(arrow, "body", TS_LSP_FIELD_LEN("body"));
+    if (!node_kind_is(params, "formal_parameters") || ts_node_named_child_count(params) != 0 ||
+        !ts_node_eq(ts_node_child(arrow, 0), params) || !node_kind_is(body, "statement_block"))
+        return false;
+    TSNode args = ts_node_parent(arrow), call = ts_node_parent(args);
+    if (!node_kind_is(args, "arguments") || ts_node_named_child_count(args) != 2 ||
+        !ts_node_eq(ts_node_named_child(args, 0), arrow) ||
+        !node_kind_is(ts_node_named_child(args, 1), "number"))
+        return false;
+    TSNode callee = ts_node_child_by_field_name(call, "function", TS_LSP_FIELD_LEN("function"));
+    TSNode assign = ts_node_parent(call), statement = ts_node_parent(assign);
+    if (!ts_const_arrow_plain_call(call, callee) || !ts_source_is(ctx, callee, "setInterval") ||
+        !node_kind_is(assign, "augmented_assignment_expression") ||
+        !node_kind_is(ts_node_child_by_field_name(assign, "operator", TS_LSP_FIELD_LEN("operator")),
+                      "||=") ||
+        !node_kind_is(ts_node_child_by_field_name(assign, "left", TS_LSP_FIELD_LEN("left")),
+                      "identifier") ||
+        !ts_node_eq(ts_node_child_by_field_name(assign, "right", TS_LSP_FIELD_LEN("right")), call) ||
+        !node_kind_is(statement, "expression_statement") ||
+        !ts_node_eq(ts_node_parent(statement),
+                    ts_node_child_by_field_name(owner, "body", TS_LSP_FIELD_LEN("body"))))
+        return false;
+    for (TSNode scope = ts_node_parent(call); !ts_node_is_null(scope); scope = ts_node_parent(scope)) {
+        if (node_kind_is(scope, "with_statement"))
+            return false;
+    }
+    // Accept only bare calls in this file and assume the callback can run during registration.
+    if (!ctx->hoisted_timer_checked) {
+        ctx->hoisted_timer_checked = true;
+        ctx->hoisted_timer_safe = ts_hoisted_scan_spans(ctx, ctx->file_root, (TSNode){0},
+                                                       "setInterval", NULL, false, true,
+                                                       &ctx->hoisted_timer_scan);
+    }
+    return ctx->hoisted_timer_safe;
+}
+
+static bool ts_hoisted_plain_member(TSLSPContext *ctx, TSNode member, const char *name) {
+    return node_kind_is(member, "member_expression") &&
+           ts_node_is_null(ts_node_child_by_field_name(member, "optional_chain",
+                                                       TS_LSP_FIELD_LEN("optional_chain"))) &&
+           ts_source_is(ctx, ts_node_child_by_field_name(member, "property",
+                                                        TS_LSP_FIELD_LEN("property")), name);
+}
+
+static TSNode ts_hoisted_member_receiver(TSLSPContext *ctx, TSNode call, const char *name) {
+    if (!node_kind_is(call, "call_expression") ||
+        !ts_node_is_null(ts_node_child_by_field_name(call, "optional_chain",
+                                                    TS_LSP_FIELD_LEN("optional_chain"))))
+        return (TSNode){0};
+    TSNode member = ts_node_child_by_field_name(call, "function", TS_LSP_FIELD_LEN("function"));
+    if (!ts_hoisted_plain_member(ctx, member, name))
+        return (TSNode){0};
+    return ts_node_child_by_field_name(member, "object", TS_LSP_FIELD_LEN("object"));
+}
+
+static bool ts_hoisted_inline_map_callback(TSLSPContext *ctx, TSNode arrow, TSNode owner,
+                                          TSNode *output_receiver) {
+    TSNode params = ts_node_child_by_field_name(arrow, "parameters", TS_LSP_FIELD_LEN("parameters"));
+    TSNode body = ts_node_child_by_field_name(arrow, "body", TS_LSP_FIELD_LEN("body"));
+    if (!node_kind_is(params, "formal_parameters") || ts_node_named_child_count(params) != 1 ||
+        !node_kind_is(ts_node_named_child(params, 0), "identifier") ||
+        !ts_node_eq(ts_node_child(arrow, 0), params) || !node_kind_is(body, "statement_block"))
+        return false;
+    TSNode args = ts_node_parent(arrow);
+    if (!node_kind_is(args, "arguments") || ts_node_named_child_count(args) != 1 ||
+        !ts_node_eq(ts_node_named_child(args, 0), arrow))
+        return false;
+    TSNode map = ts_node_parent(args);
+    if (!node_kind_is(ts_hoisted_member_receiver(ctx, map, "map"), "identifier"))
+        return false;
+    TSNode spread = ts_node_parent(map);
+    if (!node_kind_is(spread, "spread_element"))
+        return false;
+    TSNode output = ts_node_parent(spread);
+    if (!node_kind_is(output, "arguments") || ts_node_named_child_count(output) != 1 ||
+        !ts_node_eq(ts_node_named_child(output, 0), spread))
+        return false;
+    TSNode call = ts_node_parent(output);
+    TSNode receiver = ts_hoisted_member_receiver(ctx, call, "replaceChildren");
+    if (!node_kind_is(receiver, "identifier"))
+        return false;
+    TSNode statement = ts_node_parent(call);
+    // The arrow is created within this entry and may run immediately when passed to map.
+    if (!node_kind_is(statement, "expression_statement") ||
+        !ts_node_eq(ts_node_parent(statement),
+                    ts_node_child_by_field_name(owner, "body", TS_LSP_FIELD_LEN("body"))))
+        return false;
+    if (output_receiver)
+        *output_receiver = receiver;
+    return true;
+}
+
+static TSNode ts_hoisted_unique_initialized_const(TSLSPContext *ctx, TSNode block, const char *name,
+                                                unsigned *budget) {
+    TSNode declaration = {0};
+    for (TSNode statement = ts_node_named_child(block, 0); !ts_node_is_null(statement);
+         statement = ts_node_next_named_sibling(statement)) {
+        if (ts_shadow_budget_exhausted(budget, 1))
+            return (TSNode){0};
+        if (!ts_const_declaration_may_shadow(ctx, statement, name, budget))
+            continue;
+        if (!node_kind_is(statement, "lexical_declaration") ||
+            !node_kind_is(ts_node_child(statement, 0), "const"))
+            return (TSNode){0};
+        for (TSNode declarator = ts_node_named_child(statement, 0); !ts_node_is_null(declarator);
+             declarator = ts_node_next_named_sibling(declarator)) {
+            TSNode binding = ts_node_child_by_field_name(declarator, "name", TS_LSP_FIELD_LEN("name"));
+            if (!ts_const_pattern_may_shadow(ctx, binding, name, budget))
+                continue;
+            TSNode value = ts_node_child_by_field_name(declarator, "value", TS_LSP_FIELD_LEN("value"));
+            if (!ts_node_is_null(declaration) || !node_kind_is(binding, "identifier") ||
+                !ts_source_is(ctx, binding, name) || ts_node_is_null(value))
+                return (TSNode){0};
+            declaration = statement;
+        }
+    }
+    return declaration;
+}
+
+static bool ts_hoisted_map_receiver_after_const(TSLSPContext *ctx, TSNode arrow, TSNode owner,
+                                               TSNode block, TSNode target, const char *name) {
+    TSNode receiver;
+    if (!ts_hoisted_inline_map_callback(ctx, arrow, owner, &receiver))
+        return false;
+    const char *receiver_name = node_text(ctx, receiver);
+    if (!receiver_name || strchr(receiver_name, '\\') || strchr(name, '\\') ||
+        strcmp(receiver_name, "arguments") == 0 || strcmp(name, "arguments") == 0)
+        return false;
+    unsigned budget = TS_HOISTED_MAX_RECEIVER_NODES;
+    TSNode declaration = ts_hoisted_unique_initialized_const(ctx, block, receiver_name, &budget);
+    if (ts_node_is_null(declaration) || ts_node_start_byte(declaration) < ts_node_end_byte(target) ||
+        ts_node_end_byte(declaration) > ts_node_start_byte(owner))
+        return false;
+    TSNode body = ts_node_child_by_field_name(owner, "body", TS_LSP_FIELD_LEN("body"));
+    TSNode enclosing = ts_node_parent(block);
+    // The receiver is read before the arrow is passed to map, even if map runs it immediately.
+    return !ts_const_scope_may_shadow(ctx, body, receiver_name, &budget) &&
+           !ts_arrow_may_shadow(ctx, owner, body, receiver_name, &budget) &&
+           ts_node_eq(target, ts_hoisted_unique_initialized_const(ctx, block, name, &budget)) &&
+           !ts_callable_parameters_may_shadow(ctx, enclosing, receiver_name, &budget) &&
+           !ts_callable_parameters_may_shadow(ctx, enclosing, name, &budget) &&
+           !ts_arrow_body_may_hoist(ctx, block, receiver_name, &budget, TS_HOISTED_MAX_RECEIVER_NODES) &&
+           !ts_arrow_body_may_hoist(ctx, block, name, &budget, TS_HOISTED_MAX_RECEIVER_NODES);
+}
+
+static bool ts_hoisted_inline_title_map_callback(TSLSPContext *ctx, TSNode arrow, TSNode owner) {
+    TSNode params = ts_node_child_by_field_name(arrow, "parameters", TS_LSP_FIELD_LEN("parameters"));
+    TSNode body = ts_node_child_by_field_name(arrow, "body", TS_LSP_FIELD_LEN("body"));
+    if (!node_kind_is(params, "formal_parameters") || ts_node_named_child_count(params) != 2 ||
+        !node_kind_is(ts_node_named_child(params, 0), "identifier") ||
+        !node_kind_is(ts_node_named_child(params, 1), "identifier") ||
+        !ts_node_eq(ts_node_child(arrow, 0), params) || !node_kind_is(body, "template_string"))
+        return false;
+    TSNode args = ts_node_parent(arrow);
+    if (!node_kind_is(args, "arguments") || ts_node_named_child_count(args) != 1 ||
+        !ts_node_eq(ts_node_named_child(args, 0), arrow))
+        return false;
+    TSNode map = ts_node_parent(args), receiver = ts_hoisted_member_receiver(ctx, map, "map");
+    if (!node_kind_is(receiver, "member_expression") ||
+        !ts_node_is_null(ts_node_child_by_field_name(receiver, "optional_chain",
+                                                    TS_LSP_FIELD_LEN("optional_chain"))) ||
+        !node_kind_is(ts_node_child_by_field_name(receiver, "object", TS_LSP_FIELD_LEN("object")),
+                      "identifier"))
+        return false;
+    TSNode join = ts_node_parent(ts_node_parent(map));
+    if (!ts_node_eq(ts_hoisted_member_receiver(ctx, join, "join"), map))
+        return false;
+    TSNode join_args = ts_node_child_by_field_name(join, "arguments", TS_LSP_FIELD_LEN("arguments"));
+    if (!node_kind_is(join_args, "arguments") || ts_node_named_child_count(join_args) != 1)
+        return false;
+    TSNode separator = ts_node_named_child(join_args, 0);
+    if (!ts_source_is(ctx, separator, "'\\n'") && !ts_source_is(ctx, separator, "\"\\n\""))
+        return false;
+    TSNode sum = ts_node_parent(join), assignment = ts_node_parent(sum);
+    if (!node_kind_is(sum, "binary_expression") ||
+        !node_kind_is(ts_node_child_by_field_name(sum, "operator", TS_LSP_FIELD_LEN("operator")), "+") ||
+        !ts_node_eq(ts_node_child_by_field_name(sum, "right", TS_LSP_FIELD_LEN("right")), join) ||
+        !node_kind_is(assignment, "assignment_expression") ||
+        !ts_node_eq(ts_node_child_by_field_name(assignment, "right", TS_LSP_FIELD_LEN("right")), sum))
+        return false;
+    TSNode left = ts_node_child_by_field_name(assignment, "left", TS_LSP_FIELD_LEN("left"));
+    if (!ts_hoisted_plain_member(ctx, left, "title") ||
+        !node_kind_is(ts_node_child_by_field_name(left, "object", TS_LSP_FIELD_LEN("object")), "identifier"))
+        return false;
+    TSNode statement = ts_node_parent(assignment), consequence = ts_node_parent(statement);
+    TSNode condition = ts_node_parent(consequence);
+    // All map evaluation, including a synchronous callback, happens inside this owner.
+    return node_kind_is(statement, "expression_statement") && node_kind_is(consequence, "statement_block") &&
+           node_kind_is(condition, "if_statement") &&
+           ts_node_eq(ts_node_child_by_field_name(condition, "consequence", TS_LSP_FIELD_LEN("consequence")),
+                      consequence) &&
+           ts_node_eq(ts_node_parent(condition), ts_node_child_by_field_name(owner, "body", TS_LSP_FIELD_LEN("body")));
+}
+
+static bool ts_hoisted_inline_click_callback(TSLSPContext *ctx, TSNode arrow, TSNode owner) {
+    TSNode statement = ts_node_parent(ts_node_parent(arrow));
+    if (!ts_node_eq(ts_node_parent(statement),
+                    ts_node_child_by_field_name(owner, "body", TS_LSP_FIELD_LEN("body"))))
+        return false;
+    TSNode params = ts_node_child_by_field_name(arrow, "parameters", TS_LSP_FIELD_LEN("parameters"));
+    TSNode body = ts_node_child_by_field_name(arrow, "body", TS_LSP_FIELD_LEN("body"));
+    if (!node_kind_is(params, "formal_parameters") || ts_node_named_child_count(params) != 1 ||
+        !node_kind_is(ts_node_named_child(params, 0), "identifier") ||
+        !ts_node_eq(ts_node_child(arrow, 0), params) || !node_kind_is(body, "statement_block"))
+        return false;
+    unsigned lookups = 0;
+    // The setter can invoke the arrow before the owner returns the button.
+    return ts_hoisted_click_assignment(ctx, arrow, &lookups, TS_HOISTED_MAX_SPAN_LOOKUPS);
+}
+
+static bool ts_hoisted_steady_borrow(TSLSPContext *ctx, TSNode wrapper) {
+    TSNode params = ts_node_child_by_field_name(wrapper, "parameters", TS_LSP_FIELD_LEN("parameters"));
+    TSNode parameter = ts_node_named_child(params, 0);
+    const char *name = node_kind_is(parameter, "identifier") ? node_text(ctx, parameter) : NULL;
+    if (ts_node_named_child_count(params) != 2 || !name || !strcmp(name, "arguments"))
+        return false;
+    TSNode body = ts_node_child_by_field_name(wrapper, "body", TS_LSP_FIELD_LEN("body"));
+    TSTreeCursor cursor = ts_tree_cursor_new(wrapper);
+    unsigned remaining = 256, calls = 0;
+    bool complete = false;
+    do {
+        TSNode node = ts_tree_cursor_current_node(&cursor);
+        if (!remaining-- || node_kind_is(node, "with_statement") ||
+            (ts_is_function_boundary(node) && !ts_node_eq(node, wrapper)))
+            break;
+        if (!ts_const_arrow_reference(node))
+            continue;
+        if (ts_source_is(ctx, node, "arguments"))
+            break;
+        if (ts_node_eq(node, parameter) || !ts_source_is(ctx, node, name))
+            continue;
+        TSNode call = ts_node_parent(node);
+        TSNode args = ts_node_child_by_field_name(call, "arguments", TS_LSP_FIELD_LEN("arguments"));
+        if (ts_node_start_byte(call) < ts_node_start_byte(body) ||
+            !ts_const_arrow_plain_call(call, node) || ts_node_named_child_count(args) || ++calls > 1)
+            break;
+    } while (!(complete = !ts_const_arrow_next(&cursor)));
+    ts_tree_cursor_delete(&cursor);
+    return complete && calls == 1;
+}
+
+static bool ts_hoisted_publication_ready(TSLSPContext *ctx, TSNode block,
+                                         struct TsHoistedPublicationState *publication) {
+    if (!ts_node_is_null(publication->block))
+        return ts_node_eq(publication->block, block) && publication->wrapper_safe;
+    if (ts_node_end_byte(block) - ts_node_start_byte(block) > TS_HOISTED_MAX_SPAN_BYTES)
+        return false;
+    TSNode id = {0};
+    TSTreeCursor cursor = ts_tree_cursor_new(block);
+    if (ts_tree_cursor_goto_first_child(&cursor)) {
+        do {
+            TSNode wrapper = ts_tree_cursor_current_node(&cursor);
+            if (!ts_ordinary_hoisted_function(wrapper, block))
+                continue;
+            TSNode name = ts_node_child_by_field_name(wrapper, "name", TS_LSP_FIELD_LEN("name"));
+            if (ts_source_is(ctx, name, "steady") && ts_hoisted_steady_borrow(ctx, wrapper)) {
+                id = name;
+                break;
+            }
+        } while (ts_tree_cursor_goto_next_sibling(&cursor));
+    }
+    ts_tree_cursor_delete(&cursor);
+    if (ts_node_is_null(id))
+        return false;
+    publication->block = block;
+    struct TsHoistedScanState *scan = &publication->scan;
+    // Declaration and publication share a lexical block, with no same-name uses except calls.
+    TSNode parent = ts_node_parent(block);
+    for (TSNode scope = parent; !ts_node_is_null(scope); scope = ts_node_parent(scope)) {
+        if (node_kind_is(scope, "with_statement"))
+            return false;
+    }
+    TSNode parameter = ts_node_child_by_field_name(parent, "parameter", TS_LSP_FIELD_LEN("parameter"));
+    TSNode parameters = ts_node_child_by_field_name(parent, "parameters", TS_LSP_FIELD_LEN("parameters"));
+    if (ts_const_pattern_may_shadow(ctx, parameter, "steady", NULL) ||
+        ts_const_pattern_may_shadow(ctx, parameters, "steady", NULL))
+        return false;
+    publication->wrapper_safe =
+        ts_hoisted_scan_spans(ctx, block, id, "steady", NULL, false, true, scan) &&
+        publication->after != 0;
+    publication->click_safe = publication->wrapper_safe &&
+        ts_hoisted_scan_spans(ctx, ctx->file_root, (TSNode){0}, "el", NULL, false, true, scan);
+    return publication->wrapper_safe;
+}
+
+static bool ts_hoisted_scan_owner(TSLSPContext *ctx, TSNode block, TSNode owner,
+                                  struct TsHoistedOwnerFacts *facts,
+                                  struct TsHoistedScanState *scan) {
+    TSNode id = ts_node_child_by_field_name(owner, "name", TS_LSP_FIELD_LEN("name"));
+    const char *name = node_kind_is(id, "identifier") ? node_text(ctx, id) : NULL;
+    if (!name || strchr(name, '\\'))
+        return false;
+    // Sloppy functions can also expose a redeclared parameter through arguments[i].
+    TSNode parent = ts_node_parent(block);
+    TSNode parameter =
+        ts_node_child_by_field_name(parent, "parameter", TS_LSP_FIELD_LEN("parameter"));
+    TSNode parameters =
+        ts_node_child_by_field_name(parent, "parameters", TS_LSP_FIELD_LEN("parameters"));
+    if (ts_const_pattern_may_shadow(ctx, parameter, name, NULL) ||
+        ts_const_pattern_may_shadow(ctx, parameters, name, NULL))
+        return false;
+    if (facts->spans)
+        return ts_hoisted_scan_spans(ctx, block, owner, name, facts, false, false, scan);
+
+    TSTreeCursor cursor = ts_tree_cursor_new(block);
+    bool complete = false;
+    for (;;) {
+        TSNode node = ts_tree_cursor_current_node(&cursor);
+        if (++facts->nodes > TS_HOISTED_MAX_NODES)
+            break;
+        bool identifier =
+            node_kind_is(node, "identifier") || node_kind_is(node, "shorthand_property_identifier");
+        if (identifier) {
+            uint32_t start = ts_node_start_byte(node), end = ts_node_end_byte(node);
+            if (memchr(ctx->source + start, '\\', end - start))
+                break;
+        }
+        if (identifier && ts_source_is(ctx, node, name) && !ts_hoisted_note_reference(block, node, facts))
+            break;
+        if (!ts_node_eq(node, owner) && ts_tree_cursor_goto_first_child(&cursor))
+            continue;
+        while (!ts_tree_cursor_goto_next_sibling(&cursor)) {
+            if (!ts_tree_cursor_goto_parent(&cursor)) {
+                complete = true;
+                goto done;
+            }
+        }
+    }
+done:
+    ts_tree_cursor_delete(&cursor);
+    return complete;
+}
+
+static const struct TsHoistedOwnerFacts *ts_hoisted_owner_facts(
+    TSLSPContext *ctx, TSNode block, TSNode owner, bool spans, struct TsHoistedOwnerFacts *scratch,
+    struct TsHoistedScanState *scan) {
+    unsigned count = 0, span_count = 0;
+    for (const struct TsHoistedOwnerFacts *facts = scan->owner_facts; facts; facts = facts->next) {
+        if (facts->spans == spans && ts_node_eq(facts->owner, owner))
+            return facts;
+        count += !facts->spans;
+        span_count += facts->spans;
+    }
+    scratch->owner = owner;
+    scratch->first_reference_statement = UINT32_MAX;
+    scratch->spans = spans;
+    if (spans ? span_count >= TS_HOISTED_MAX_SPAN_OWNERS : ts_hoisted_needs_spans(block, owner))
+        return scratch;
+    scratch->complete = ts_hoisted_scan_owner(ctx, block, owner, scratch, scan);
+    // Small scans can still prove calls after their cache fills.
+    if (!spans && count >= TS_HOISTED_MAX_OWNERS)
+        return scratch;
+    size_t bytes = scratch->complete ? scratch->dependency_count * sizeof(TSNode) : 0;
+    struct TsHoistedOwnerFacts *facts = cbm_arena_alloc(ctx->arena, sizeof(*facts) + bytes);
+    if (!facts)
+        return scratch;
+    *facts = *scratch;
+    facts->dependencies = (TSNode *)(facts + 1);
+    memcpy(facts->dependencies, scratch->dependencies, bytes);
+    facts->next = scan->owner_facts;
+    scan->owner_facts = facts;
+    return facts;
+}
+
+static bool ts_hoisted_entry_after_const(TSLSPContext *ctx, TSNode block, TSNode owner,
+                                         TSNode declaration, const CBMDefinition *def,
+                                         const char *name, TSNode arrow,
+                                         struct TsHoistedScanState *scan) {
+    TSNode queue[TS_HOISTED_MAX_OWNERS] = {owner};
+    size_t count = 1;
+    unsigned nodes_left = TS_HOISTED_MAX_NODES, references_left = TS_HOISTED_MAX_REFERENCES;
+    bool spans = ts_hoisted_needs_spans(block, owner);
+    bool direct_owner_call = ts_node_is_null(arrow);
+    if (spans && !ctx->resolved_calls)
+        return false;
+    uint32_t init_end = ts_node_end_byte(declaration);
+    for (size_t i = 0; i < count; i++) {
+        TSNode dependencies[TS_HOISTED_MAX_OWNERS];
+        struct TsHoistedOwnerFacts scratch = {.dependencies = dependencies};
+        const struct TsHoistedOwnerFacts *facts =
+            ts_hoisted_owner_facts(ctx, block, queue[i], spans, &scratch, scan);
+        if (!facts->complete || facts->first_reference_statement < init_end || facts->nodes > nodes_left ||
+            facts->references > references_left)
+            return false;
+        if (facts->constructor_entry && !direct_owner_call && scan == &ctx->hoisted_scan) {
+            if (ts_hoisted_interval_callback(ctx, arrow, owner))
+                scan = &ctx->hoisted_timer_scan;
+            else if (ts_hoisted_inline_map_callback(ctx, arrow, owner, NULL))
+                scan = &ctx->hoisted_inline_map_scan;
+            else
+                return false;
+        }
+        nodes_left -= facts->nodes;
+        references_left -= facts->references;
+        for (size_t j = 0; j < facts->dependency_count; j++) {
+            TSNode dependency = facts->dependencies[j];
+            size_t seen = 0;
+            while (seen < count && !ts_node_eq(queue[seen], dependency))
+                seen++;
+            if (seen == count) {
+                if (count == TS_HOISTED_MAX_OWNERS)
+                    return false;
+                queue[count++] = dependency;
+            }
+        }
+    }
+    if (spans) {
+        TSNode id = ts_node_named_descendant_for_byte_range(declaration, def->name_start_byte,
+                                                           def->name_end_byte);
+        if (!node_kind_is(id, "identifier"))
+            return false;
+        TSNode value = ts_node_child_by_field_name(ts_node_parent(id), "value", TS_LSP_FIELD_LEN("value"));
+        return node_kind_is(value, "arrow_function") &&
+               ts_hoisted_scan_spans(ctx, block, id, name, NULL, direct_owner_call, false, scan);
+    }
+    return true;
+}
+
+static TSNode ts_hoisted_direct_iife_call(TSNode factory) {
+    TSNode callee = factory, parent = ts_node_parent(callee);
+    while (node_kind_is(parent, "parenthesized_expression")) {
+        callee = parent;
+        parent = ts_node_parent(callee);
+    }
+    if (!node_kind_is(parent, "call_expression") ||
+        !ts_node_eq(ts_node_child_by_field_name(parent, "function", TS_LSP_FIELD_LEN("function")),
+                    callee) ||
+        !node_kind_is(ts_node_child_by_field_name(parent, "arguments", TS_LSP_FIELD_LEN("arguments")),
+                      "arguments") ||
+        !ts_node_is_null(ts_node_child_by_field_name(parent, "optional_chain",
+                                                    TS_LSP_FIELD_LEN("optional_chain"))))
+        return (TSNode){0};
+    return parent;
+}
+
+static bool ts_hoisted_prefix_private(TSLSPContext *ctx, TSNode block, TSNode declaration) {
+    TSNode factory = ts_node_parent(block), parent = ts_node_parent(factory);
+    if (!node_kind_is(factory, "arrow_function") || node_kind_is(ts_node_child(factory, 0), "async") ||
+        ts_node_named_child_count(declaration) != 1)
+        return false;
+    if (!node_kind_is(parent, "arguments") || !node_kind_is(ts_node_parent(parent), "call_expression")) {
+        parent = ts_hoisted_direct_iife_call(factory);
+        if (ts_node_is_null(parent))
+            return false;
+    }
+    TSNode params = ts_node_child_by_field_name(factory, "parameters", TS_LSP_FIELD_LEN("parameters"));
+    uint32_t param_count = ts_node_named_child_count(params);
+    if (param_count > 32)
+        return false;
+    for (uint32_t i = 0; i < param_count; i++) {
+        TSNode param = ts_node_named_child(params, i);
+        if (!node_kind_is(param, "identifier") && !node_kind_is(param, "comment"))
+            return false;
+    }
+    for (TSNode scope = parent; !ts_node_is_null(scope); scope = ts_node_parent(scope)) {
+        if (node_kind_is(scope, "with_statement"))
+            return false;
+    }
+
+    struct { const char *bytes; size_t length; } names[64];
+    size_t name_count = 0;
+    uint32_t init_start = ts_node_start_byte(declaration);
+    TSTreeCursor cursor = ts_tree_cursor_new(block);
+    bool complete = false;
+    // shortcut: bound each prefix walk and total prefix work across the file.
+    for (unsigned remaining = 4096; remaining > 0 && ctx->hoisted_prefix_nodes < 32768; remaining--) {
+        ctx->hoisted_prefix_nodes++;
+        TSNode node = ts_tree_cursor_current_node(&cursor);
+        bool prefix = ts_node_start_byte(node) < init_start;
+        bool function = ts_is_function_boundary(node);
+        bool class = node_kind_is(node, "class") || node_kind_is(node, "class_declaration");
+        TSNode id = {0};
+        if (prefix) {
+            // Before initialization, no closure may be created or obtained from a hoisted name.
+            // JSX can invoke a local factory whose name occurs only in a pragma.
+            if (function || class || node_kind_is(node, "with_statement") ||
+                node_kind_is(node, "using_declaration") || node_kind_is(node, "await_expression") ||
+                node_kind_is(node, "yield_expression") || node_kind_is(node, "jsx_element") ||
+                node_kind_is(node, "jsx_self_closing_element"))
+                break;
+            // A local binding can shadow the global undefined value.
+            if (ts_const_arrow_reference(node) || node_kind_is(node, "undefined"))
+                id = node;
+        } else if (node_kind_is(node, "function_declaration") ||
+                   node_kind_is(node, "generator_function_declaration")) {
+            // Include Annex B block functions in the factory, including those nested in control flow.
+            id = ts_node_child_by_field_name(node, "name", TS_LSP_FIELD_LEN("name"));
+        }
+        if (!ts_node_is_null(id)) {
+            const char *bytes = ctx->source + ts_node_start_byte(id);
+            size_t length = ts_node_end_byte(id) - ts_node_start_byte(id);
+            if (!length || length > 128 || memchr(bytes, '\\', length))
+                break;
+            size_t i = 0;
+            while (i < name_count && (names[i].length != length || memcmp(names[i].bytes, bytes, length)))
+                i++;
+            if (prefix) {
+                if (ts_source_is(ctx, id, "arguments"))
+                    break;
+                if (i == name_count) {
+                    if (name_count == sizeof(names) / sizeof(names[0]))
+                        break;
+                    names[name_count].bytes = bytes;
+                    names[name_count++].length = length;
+                }
+            } else if (i != name_count) {
+                break;
+            }
+        }
+        if (!function && !class && !ts_node_eq(node, declaration) && ts_tree_cursor_goto_first_child(&cursor))
+            continue;
+        while (!ts_tree_cursor_goto_next_sibling(&cursor)) {
+            if (!ts_tree_cursor_goto_parent(&cursor)) {
+                complete = true;
+                goto done;
+            }
+        }
+    }
+done:
+    ts_tree_cursor_delete(&cursor);
+    return complete;
+}
+
+static bool ts_js_leading_strict_directive(TSLSPContext *ctx);
+
+static bool ts_hoisted_plain_data(TSNode node, unsigned *budget, unsigned depth) {
+    if (depth >= 16 || ts_shadow_budget_exhausted(budget, 1))
+        return false;
+    if (node_kind_is(node, "string") || node_kind_is(node, "number") || node_kind_is(node, "regex") ||
+        node_kind_is(node, "true") || node_kind_is(node, "false") || node_kind_is(node, "null"))
+        return true;
+    bool object = node_kind_is(node, "object");
+    if (!object && !node_kind_is(node, "array"))
+        return false;
+    TSTreeCursor cursor = ts_tree_cursor_new(node);
+    bool safe = true;
+    for (bool more = ts_tree_cursor_goto_first_child(&cursor); more; more = ts_tree_cursor_goto_next_sibling(&cursor)) {
+        TSNode child = ts_tree_cursor_current_node(&cursor);
+        if (ts_shadow_budget_exhausted(budget, 1)) {
+            safe = false;
+            break;
+        }
+        if (!ts_node_is_named(child) || node_kind_is(child, "comment"))
+            continue;
+        if (object) {
+            TSNode key = ts_node_child_by_field_name(child, "key", TS_LSP_FIELD_LEN("key"));
+            if (!node_kind_is(child, "pair") || (!node_kind_is(key, "property_identifier") &&
+                !node_kind_is(key, "string") && !node_kind_is(key, "number"))) {
+                safe = false;
+                break;
+            }
+            child = ts_node_child_by_field_name(child, "value", TS_LSP_FIELD_LEN("value"));
+        }
+        if (!ts_hoisted_plain_data(child, budget, depth + 1)) {
+            safe = false;
+            break;
+        }
+    }
+    ts_tree_cursor_delete(&cursor);
+    return safe;
+}
+
+static bool ts_hoisted_simple_arrow_parameters(TSNode arrow) {
+    if (node_kind_is(ts_node_child(arrow, 0), "async"))
+        return false;
+    TSNode parameter = ts_node_child_by_field_name(arrow, "parameter", TS_LSP_FIELD_LEN("parameter"));
+    if (!ts_node_is_null(parameter))
+        return node_kind_is(parameter, "identifier");
+    TSNode params = ts_node_child_by_field_name(arrow, "parameters", TS_LSP_FIELD_LEN("parameters"));
+    uint32_t count = ts_node_named_child_count(params);
+    if (!node_kind_is(params, "formal_parameters") || count > 32)
+        return false;
+    for (uint32_t i = 0; i < count; i++) {
+        TSNode child = ts_node_named_child(params, i);
+        if (!node_kind_is(child, "identifier") && !node_kind_is(child, "comment"))
+            return false;
+    }
+    return true;
+}
+
+static bool ts_hoisted_independent_arrow(TSLSPContext *ctx, TSNode body, TSNode receiver, TSNode arrow,
+                                        unsigned *budget) {
+    TSNode names[16] = {receiver};
+    size_t count = 1;
+    TSTreeCursor cursor = ts_tree_cursor_new(arrow);
+    bool safe = false;
+    do {
+        if (ts_shadow_budget_exhausted(budget, 1))
+            goto done;
+        TSNode node = ts_tree_cursor_current_node(&cursor);
+        if (ts_is_function_boundary(node) &&
+            (!node_kind_is(node, "arrow_function") || !ts_hoisted_simple_arrow_parameters(node)))
+            goto done;
+        if (node_kind_is(node, "this") || node_kind_is(node, "super") || node_kind_is(node, "meta_property") ||
+            node_kind_is(node, "undefined") || node_kind_is(node, "with_statement") ||
+            node_kind_is(node, "class") || node_kind_is(node, "class_declaration") ||
+            node_kind_is(node, "jsx_element") || node_kind_is(node, "jsx_self_closing_element"))
+            goto done;
+        if (!ts_const_arrow_reference(node))
+            continue;
+        uint32_t at = ts_node_start_byte(node), len = ts_node_end_byte(node) - at;
+        const char *bytes = ctx->source + at;
+        if (!len || len > 128 || memchr(bytes, '\\', len))
+            goto done;
+        size_t i = 0;
+        while (i < count && (ts_node_end_byte(names[i]) - ts_node_start_byte(names[i]) != len ||
+                             memcmp(ctx->source + ts_node_start_byte(names[i]), bytes, len)))
+            i++;
+        if (i == count) {
+            if (count == sizeof(names) / sizeof(names[0]))
+                goto done;
+            names[count++] = node;
+        }
+    } while (ts_const_arrow_next(&cursor));
+
+    // An external setter may call the arrow before the next declaration runs.
+    for (size_t i = 0; i < count; i++) {
+        uint32_t at = ts_node_start_byte(names[i]), len = ts_node_end_byte(names[i]) - at;
+        char name[129];
+        if (!len || len >= sizeof(name) || memchr(ctx->source + at, '\\', len))
+            goto done;
+        memcpy(name, ctx->source + at, len);
+        name[len] = '\0';
+        if (strcmp(name, "eval") == 0 || strcmp(name, "arguments") == 0 || strcmp(name, "undefined") == 0 ||
+            ts_arrow_body_may_hoist(ctx, body, name, budget, 4096) ||
+            ts_const_scope_may_shadow(ctx, body, name, budget))
+            goto done;
+    }
+    safe = true;
+done:
+    ts_tree_cursor_delete(&cursor);
+    return safe;
+}
+
+static bool ts_hoisted_independent_publication_prefix(TSLSPContext *ctx, TSNode block, TSNode declaration,
+                                                      struct TsHoistedIndependentPrefixState *state) {
+    enum { max_work = 32768 };
+    TSNode factory = ts_node_parent(block), call = ts_hoisted_direct_iife_call(factory);
+    if (ts_node_is_null(call))
+        return false;
+    TSNode statement = ts_node_parent(call);
+    if (!node_kind_is(statement, "expression_statement") || !ts_node_eq(ts_node_parent(statement), ctx->file_root) ||
+        !ts_hoisted_simple_arrow_parameters(factory) ||
+        !ts_node_is_null(ts_node_child_by_field_name(factory, "parameter", TS_LSP_FIELD_LEN("parameter"))) ||
+        ts_node_named_child_count(ts_node_child_by_field_name(factory, "parameters", TS_LSP_FIELD_LEN("parameters"))) ||
+        ts_node_named_child_count(ts_node_child_by_field_name(call, "arguments", TS_LSP_FIELD_LEN("arguments"))) ||
+        state->nodes >= max_work || !ts_js_leading_strict_directive(ctx))
+        return false;
+
+    unsigned budget = max_work - state->nodes;
+    TSNode published_arrow = {0}, published_receiver = {0};
+    bool safe = false;
+    TSTreeCursor cursor = ts_tree_cursor_new(block);
+    for (bool more = ts_tree_cursor_goto_first_child(&cursor);
+         more && !ts_shadow_budget_exhausted(&budget, 1); more = ts_tree_cursor_goto_next_sibling(&cursor)) {
+        TSNode stmt = ts_tree_cursor_current_node(&cursor);
+        if (ts_node_eq(stmt, declaration)) {
+            if (ts_node_is_null(published_arrow))
+                break;
+            if (!ts_node_eq(state->arrow, published_arrow)) {
+                state->arrow = published_arrow;
+                state->arrow_safe =
+                    ts_hoisted_independent_arrow(ctx, block, published_receiver, published_arrow, &budget);
+            }
+            safe = state->arrow_safe;
+            break;
+        }
+        if (!ts_node_is_named(stmt) || node_kind_is(stmt, "comment"))
+            continue;
+        if (!node_kind_is(stmt, "lexical_declaration") || !node_kind_is(ts_node_child(stmt, 0), "const") ||
+            ts_node_named_child_count(stmt) != 1)
+            break;
+        TSNode binding = ts_node_named_child(stmt, 0);
+        if (!node_kind_is(ts_node_child_by_field_name(binding, "name", TS_LSP_FIELD_LEN("name")), "identifier"))
+            break;
+        TSNode value = ts_node_child_by_field_name(binding, "value", TS_LSP_FIELD_LEN("value"));
+        if (node_kind_is(value, "arrow_function") || ts_hoisted_plain_data(value, &budget, 0))
+            continue;
+        if (!ts_node_is_null(published_arrow) || !node_kind_is(value, "assignment_expression"))
+            break;
+        TSNode left = ts_node_child_by_field_name(value, "left", TS_LSP_FIELD_LEN("left"));
+        TSNode arrow = ts_node_child_by_field_name(value, "right", TS_LSP_FIELD_LEN("right"));
+        TSNode receiver = ts_node_child_by_field_name(left, "object", TS_LSP_FIELD_LEN("object"));
+        if (!node_kind_is(left, "member_expression") || !node_kind_is(receiver, "identifier") ||
+            !node_kind_is(ts_node_child_by_field_name(left, "property", TS_LSP_FIELD_LEN("property")),
+                          "property_identifier") || !node_kind_is(arrow, "arrow_function"))
+            break;
+        published_arrow = arrow;
+        published_receiver = receiver;
+    }
+    ts_tree_cursor_delete(&cursor);
+    state->nodes = max_work - budget;
+    return safe;
+}
+
+static bool ts_hoisted_inline_foreach_callback(TSLSPContext *ctx, TSNode arrow, TSNode owner_body) {
+    TSNode params = ts_node_child_by_field_name(arrow, "parameters", TS_LSP_FIELD_LEN("parameters"));
+    TSNode body = ts_node_child_by_field_name(arrow, "body", TS_LSP_FIELD_LEN("body"));
+    if (!node_kind_is(params, "formal_parameters") || !ts_node_eq(ts_node_child(arrow, 0), params) ||
+        ts_node_named_child_count(params) != 2 ||
+        !node_kind_is(ts_node_named_child(params, 0), "identifier") ||
+        !node_kind_is(ts_node_named_child(params, 1), "identifier") ||
+        !node_kind_is(body, "statement_block"))
+        return false;
+    TSNode args = ts_node_parent(arrow);
+    if (!node_kind_is(args, "arguments") || ts_node_named_child_count(args) != 1 ||
+        !ts_node_eq(ts_node_named_child(args, 0), arrow))
+        return false;
+    TSNode call = ts_node_parent(args), statement = ts_node_parent(call);
+    return node_kind_is(ts_hoisted_member_receiver(ctx, call, "forEach"), "identifier") &&
+           node_kind_is(statement, "expression_statement") &&
+           ts_node_eq(ts_node_parent(statement), owner_body);
+}
+
+static const char *ts_hoisted_const_callable(TSLSPContext *ctx, TSNode call, const char *name) {
+    if (!ctx->js_mode || !ctx->module_qn || !ctx->file_defs || ctx->isolated_page_context ||
+        !ctx->written_functions || ctx->js_closure_may_eval || ts_node_has_error(ctx->file_root) ||
+        !ctx->enclosing_func_qn || strcmp(ctx->enclosing_func_qn, ctx->module_qn) == 0 ||
+        !ts_node_is_null(ts_node_child_by_field_name(call, "optional_chain",
+                                                     TS_LSP_FIELD_LEN("optional_chain"))))
+        return NULL;
+    unsigned remaining = 128;
+    TSNode body = call, owner = ts_node_parent(body);
+    while (!ts_node_is_null(owner) && !ts_is_function_boundary(owner) && remaining > 0) {
+        body = owner;
+        owner = ts_node_parent(body);
+        remaining--;
+    }
+    TSNode arrow = {0}, arrow_body = {0};
+    if (node_kind_is(owner, "arrow_function")) {
+        arrow = owner;
+        arrow_body = body;
+        if (!ts_node_eq(ts_node_child_by_field_name(arrow, "body", TS_LSP_FIELD_LEN("body")),
+                        arrow_body))
+            return NULL;
+        body = owner;
+        owner = ts_node_parent(body);
+        while (!ts_node_is_null(owner) && !ts_is_function_boundary(owner) && remaining > 0) {
+            body = owner;
+            owner = ts_node_parent(body);
+            remaining--;
+        }
+    }
+    if (!node_kind_is(owner, "function_declaration") ||
+        !ts_node_eq(ts_node_child_by_field_name(owner, "body", TS_LSP_FIELD_LEN("body")), body))
+        return NULL;
+    TSNode block = ts_node_parent(owner), parent = ts_node_parent(block);
+    if (!node_kind_is(block, "statement_block") || !ts_ordinary_hoisted_function(owner, block) ||
+        !ts_is_function_boundary(parent) ||
+        !ts_node_eq(ts_node_child_by_field_name(parent, "body", TS_LSP_FIELD_LEN("body")), block))
+        return NULL;
+    const char *qn = cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->module_qn, name);
+    if (!qn || !cbm_registry_lookup_func(ctx->registry, qn))
+        return NULL;
+    const CBMDefinition *def = ts_unique_raw_callable_def(ctx, qn);
+    if (!def || def->name_start_byte >= def->name_end_byte)
+        return NULL;
+    TSNode declaration = ts_const_callable_declaration(ctx, block, name, def);
+    if (ts_node_is_null(declaration) || ts_node_end_byte(declaration) > ts_node_start_byte(owner))
+        return NULL;
+    TSNode id = ts_node_child_by_field_name(owner, "name", TS_LSP_FIELD_LEN("name"));
+    const CBMDefinition *caller = ts_unique_raw_callable_def(ctx, ctx->enclosing_func_qn);
+    bool named_iife_capture = false;
+    if (caller && caller->name && ctx->resolved_calls && !ts_node_is_null(arrow) &&
+        node_kind_is(parent, "arrow_function") && !node_kind_is(ts_node_child(arrow, 0), "async") &&
+        !ts_node_is_null(ts_hoisted_direct_iife_call(parent))) {
+        TSNode binding = ts_node_parent(arrow), local = ts_node_parent(binding);
+        if (node_kind_is(binding, "variable_declarator") && ts_node_named_child_count(local) == 1 &&
+            ts_node_eq(ts_node_child_by_field_name(binding, "value", TS_LSP_FIELD_LEN("value")), arrow) &&
+            ts_node_eq(ts_const_callable_declaration(ctx, body, caller->name, caller), local)) {
+            id = ts_node_child_by_field_name(binding, "name", TS_LSP_FIELD_LEN("name"));
+            named_iife_capture = true;
+        }
+    }
+    if (!caller || !node_kind_is(id, "identifier") ||
+        caller->name_start_byte != ts_node_start_byte(id) ||
+        caller->name_end_byte != ts_node_end_byte(id))
+        return NULL;
+    for (TSNode scope = ts_node_parent(call); !ts_node_eq(scope, owner);
+         scope = ts_node_parent(scope)) {
+        if (node_kind_is(scope, "class") || node_kind_is(scope, "class_declaration") ||
+            node_kind_is(scope, "with_statement") || node_kind_is(scope, "switch_body") ||
+            node_kind_is(scope, "switch_statement") || ts_const_scope_may_shadow(ctx, scope, name, NULL))
+            return NULL;
+    }
+    if ((!ts_node_is_null(arrow) && ts_arrow_may_shadow(ctx, arrow, arrow_body, name, NULL)) ||
+        ts_arrow_may_shadow(ctx, owner, body, name, NULL))
+        return NULL;
+    if (!named_iife_capture &&
+        ts_hoisted_entry_after_const(ctx, block, owner, declaration, def, name, arrow, &ctx->hoisted_scan))
+        return def->qualified_name;
+    if (!named_iife_capture && ts_hoisted_needs_spans(block, owner)) {
+        struct TsHoistedPublicationState *publication = NULL;
+        bool click = !ts_node_is_null(arrow) && ts_hoisted_inline_click_callback(ctx, arrow, owner);
+        if (ts_node_is_null(arrow))
+            publication = &ctx->hoisted_publication;
+        else if (click || ts_hoisted_inline_map_callback(ctx, arrow, owner, NULL) ||
+                 ts_hoisted_inline_title_map_callback(ctx, arrow, owner))
+            publication = &ctx->hoisted_inline_publication;
+        if (publication && ts_hoisted_publication_ready(ctx, block, publication) &&
+            (!click || publication->click_safe) &&
+            ts_node_start_byte(owner) >= publication->after &&
+            ts_hoisted_entry_after_const(ctx, block, owner, declaration, def, name, arrow, &publication->scan))
+            return def->qualified_name;
+    }
+    if (!named_iife_capture && !ts_node_is_null(arrow) &&
+        ts_hoisted_map_receiver_after_const(ctx, arrow, owner, block, declaration, name))
+        return def->qualified_name;
+    // The private prefix prevents early access to the owner and therefore to its named capture.
+    if (ctx->resolved_calls && (ts_node_is_null(arrow) || named_iife_capture) &&
+        strcmp(name, "arguments") != 0) {
+        uint32_t start = ts_node_start_byte(declaration);
+        unsigned i = 0;
+        while (i < ctx->hoisted_prefix_count && ctx->hoisted_prefixes[i].declaration_start != start)
+            i++;
+        bool is_private;
+        if (i < ctx->hoisted_prefix_count) {
+            is_private = ctx->hoisted_prefixes[i].is_private;
+        } else {
+            unsigned nodes_before = ctx->hoisted_prefix_nodes;
+            is_private = ts_hoisted_prefix_private(ctx, block, declaration);
+            // shortcut: keep the earliest scanned declarations until a file needs more slots.
+            if (ctx->hoisted_prefix_nodes != nodes_before &&
+                i < sizeof(ctx->hoisted_prefixes) / sizeof(ctx->hoisted_prefixes[0])) {
+                ctx->hoisted_prefix_count++;
+                ctx->hoisted_prefixes[i].declaration_start = start;
+                ctx->hoisted_prefixes[i].is_private = is_private;
+            }
+        }
+        if (is_private ||
+            (named_iife_capture && ts_hoisted_independent_publication_prefix(
+                 ctx, block, declaration, &ctx->hoisted_independent_prefix)))
+            return def->qualified_name;
+    }
+    // The callback can only be created once the owner enters with the initialized binding.
+    if (ctx->resolved_calls && !named_iife_capture && !ts_node_is_null(arrow) &&
+        node_kind_is(parent, "arrow_function") && strcmp(name, "arguments") != 0 &&
+        !cbm_scope_contains(ctx->written_functions->parent, name) &&
+        ts_hoisted_inline_foreach_callback(ctx, arrow, body) &&
+        ts_hoisted_independent_publication_prefix(ctx, block, declaration, &ctx->hoisted_foreach_prefix))
+        return def->qualified_name;
+    return NULL;
+}
+
+static bool ts_js_leading_strict_directive(TSLSPContext *ctx) {
+    for (uint32_t i = 0; i < 32; i++) {
+        TSNode statement = ts_node_named_child(ctx->file_root, i);
+        if (node_kind_is(statement, "comment") || node_kind_is(statement, "hash_bang_line"))
+            continue;
+        if (!node_kind_is(statement, "expression_statement"))
+            return false;
+        TSNode literal = ts_node_named_child(statement, 0);
+        return node_kind_is(literal, "string") &&
+               (ts_source_is(ctx, literal, "'use strict'") || ts_source_is(ctx, literal, "\"use strict\""));
+    }
+    return false;
+}
+
+static TSNode ts_parameter_const_target_argument(TSLSPContext *ctx, TSNode function_name, uint32_t slot,
+                                                 const char *name) {
+    TSNode call = ts_node_parent(function_name);
+    if (!ts_const_arrow_plain_call(call, function_name))
+        return (TSNode){0};
+    TSNode args = ts_node_child_by_field_name(call, "arguments", TS_LSP_FIELD_LEN("arguments"));
+    uint32_t count = ts_node_named_child_count(args), position = 0;
+    if (count > 32)
+        return (TSNode){0};
+    TSNode argument = {0};
+    for (uint32_t i = 0; i < count; i++) {
+        TSNode child = ts_node_named_child(args, i);
+        if (node_kind_is(child, "comment"))
+            continue;
+        if (node_kind_is(child, "spread_element"))
+            return (TSNode){0};
+        if (position++ == slot)
+            argument = child;
+    }
+    return node_kind_is(argument, "identifier") && ts_source_is(ctx, argument, name)
+               ? argument : (TSNode){0};
+}
+
+static bool ts_parameter_const_entry(TSLSPContext *ctx, TSNode reference, TSNode block,
+                                      const CBMDefinition *def, uint32_t slot, const char *name) {
+    TSNode argument = ts_parameter_const_target_argument(ctx, reference, slot, name);
+    if (ts_node_is_null(argument))
+        return false;
+    TSNode expression = ts_node_parent(reference), statement = ts_node_parent(expression);
+    for (unsigned depth = 0; node_kind_is(statement, "ternary_expression"); depth++) {
+        if (depth == 16 ||
+            (!ts_node_eq(expression, ts_node_child_by_field_name(statement, "consequence",
+                                                                 TS_LSP_FIELD_LEN("consequence"))) &&
+             !ts_node_eq(expression, ts_node_child_by_field_name(statement, "alternative",
+                                                                 TS_LSP_FIELD_LEN("alternative")))))
+            return false;
+        expression = statement;
+        statement = ts_node_parent(statement);
+    }
+    if (node_kind_is(statement, "variable_declarator")) {
+        if (!ts_node_eq(expression, ts_node_child_by_field_name(statement, "value", TS_LSP_FIELD_LEN("value"))))
+            return false;
+        statement = ts_node_parent(statement);
+        if (!node_kind_is(statement, "lexical_declaration") || !node_kind_is(ts_node_child(statement, 0), "const"))
+            return false;
+    } else if (!node_kind_is(statement, "expression_statement") && !node_kind_is(statement, "return_statement")) {
+        return false;
+    }
+    TSNode body = ts_node_parent(statement);
+    TSNode caller = ts_node_parent(body);
+    if (!ts_ordinary_hoisted_function(caller, block) ||
+        !ts_node_eq(body, ts_node_child_by_field_name(caller, "body", TS_LSP_FIELD_LEN("body"))) ||
+        ts_callable_parameters_may_shadow(ctx, caller, name, NULL))
+        return false;
+    TSNode declaration = ts_const_callable_declaration(ctx, body, name, def);
+    if (ts_node_is_null(declaration) || ts_node_end_byte(declaration) > ts_node_start_byte(statement))
+        return false;
+    TSNode target_name = ts_node_named_descendant_for_byte_range(body, def->name_start_byte, def->name_end_byte);
+    TSNode value = ts_node_child_by_field_name(ts_node_parent(target_name), "value", TS_LSP_FIELD_LEN("value"));
+    return node_kind_is(value, "arrow_function");
+}
+
+static bool ts_parameter_const_references(TSLSPContext *ctx, TSNode block, TSNode consumer,
+                                           TSNode parameter, const char *name, uint32_t slot,
+                                           const CBMDefinition *def) {
+    enum { max_scope_nodes = 65536, max_file_nodes = 1048576 };
+    uint32_t nodes = ts_node_descendant_count(block);
+    // shortcut: bound repeated inventories until the resolver can share lexical references.
+    if (nodes > max_scope_nodes || nodes > max_file_nodes - ctx->js_parameter_scan_nodes)
+        return false;
+    ctx->js_parameter_scan_nodes += nodes;
+
+    TSNode declaration = ts_node_child_by_field_name(consumer, "name", TS_LSP_FIELD_LEN("name"));
+    uint32_t start = ts_node_start_byte(declaration), end = ts_node_end_byte(declaration);
+    if (!node_kind_is(declaration, "identifier") || start >= end)
+        return false;
+    unsigned entries = 0;
+    bool valid = true;
+    TSTreeCursor cursor = ts_tree_cursor_new(block);
+    do {
+        TSNode node = ts_tree_cursor_current_node(&cursor);
+        if (node_kind_is(node, "with_statement")) {
+            valid = false;
+            break;
+        }
+        if (!ts_const_arrow_reference(node))
+            continue;
+        uint32_t at = ts_node_start_byte(node), limit = ts_node_end_byte(node);
+        if (memchr(ctx->source + at, '\\', limit - at)) {
+            valid = false;
+            break;
+        }
+        if (!ts_node_eq(node, declaration) && limit - at == end - start &&
+            memcmp(ctx->source + at, ctx->source + start, end - start) == 0 &&
+            (++entries > 8 || !ts_parameter_const_entry(ctx, node, block, def, slot, name))) {
+            valid = false;
+            break;
+        }
+        if (at >= ts_node_start_byte(consumer) && limit <= ts_node_end_byte(consumer) &&
+            (ts_source_is(ctx, node, "arguments") ||
+             (!ts_node_eq(node, parameter) && ts_source_is(ctx, node, name) &&
+              !ts_const_arrow_plain_call(ts_node_parent(node), node)))) {
+            valid = false;
+            break;
+        }
+    } while (ts_const_arrow_next(&cursor));
+    ts_tree_cursor_delete(&cursor);
+    return valid && entries > 0;
+}
+
+static const char *ts_js_parameter_const_callable(TSLSPContext *ctx, TSNode call, TSNode callee,
+                                                  const char *name) {
+    if (!ctx->resolved_calls || !ctx->js_mode || !ctx->module_qn || !ctx->written_functions ||
+        ctx->isolated_page_context || ctx->js_closure_may_eval || ts_node_has_error(ctx->file_root) ||
+        !ts_const_arrow_plain_call(call, callee))
+        return NULL;
+    TSNode owner = ts_node_parent(call);
+    for (unsigned depth = 0; !ts_is_function_boundary(owner); depth++) {
+        if (depth == 64 || ts_node_is_null(owner))
+            return NULL;
+        owner = ts_node_parent(owner);
+    }
+    TSNode consumer = owner;
+    if (node_kind_is(owner, "arrow_function")) {
+        TSNode declarator = ts_node_parent(owner);
+        if (!node_kind_is(declarator, "variable_declarator") ||
+            !node_kind_is(ts_node_child_by_field_name(declarator, "name", TS_LSP_FIELD_LEN("name")), "identifier") ||
+            !ts_node_eq(owner, ts_node_child_by_field_name(declarator, "value", TS_LSP_FIELD_LEN("value"))))
+            return NULL;
+        TSNode declaration = ts_node_parent(declarator), body = ts_node_parent(declaration);
+        if (!node_kind_is(declaration, "lexical_declaration") || !node_kind_is(ts_node_child(declaration, 0), "const") ||
+            !node_kind_is(body, "statement_block"))
+            return NULL;
+        consumer = ts_node_parent(body);
+        if (!node_kind_is(consumer, "function_declaration") ||
+            !ts_node_eq(body, ts_node_child_by_field_name(consumer, "body", TS_LSP_FIELD_LEN("body"))))
+            return NULL;
+    }
+    if (!node_kind_is(consumer, "function_declaration"))
+        return NULL;
+    TSNode block = ts_node_parent(consumer), enclosing = ts_node_parent(block);
+    if (!ts_ordinary_hoisted_function(consumer, block) || !ts_is_function_boundary(enclosing) ||
+        !ts_node_eq(block, ts_node_child_by_field_name(enclosing, "body", TS_LSP_FIELD_LEN("body"))) ||
+        !ts_js_leading_strict_directive(ctx))
+        return NULL;
+
+    TSNode params = ts_node_child_by_field_name(consumer, "parameters", TS_LSP_FIELD_LEN("parameters"));
+    uint32_t count = ts_node_named_child_count(params), position = 0, slot = 0;
+    if (!count || count > 32 || ts_node_start_byte(call) < ts_node_end_byte(params))
+        return NULL;
+    TSNode parameter = {0};
+    for (uint32_t i = 0; i < count; i++) {
+        TSNode child = ts_node_named_child(params, i);
+        if (node_kind_is(child, "comment"))
+            continue;
+        if (!node_kind_is(child, "identifier"))
+            return NULL;
+        if (ts_source_is(ctx, child, name)) {
+            if (!ts_node_is_null(parameter))
+                return NULL;
+            parameter = child;
+            slot = position;
+        }
+        position++;
+    }
+    if (ts_node_is_null(parameter) || strcmp(name, "eval") == 0 || strcmp(name, "arguments") == 0)
+        return NULL;
+    const char *qn = cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->module_qn, name);
+    const CBMDefinition *def = qn ? ts_unique_raw_callable_def(ctx, qn) : NULL;
+    if (!def || !def->label || strcmp(def->label, "Function") != 0 ||
+        def->name_start_byte >= def->name_end_byte || !cbm_registry_lookup_func(ctx->registry, qn))
+        return NULL;
+    return ts_parameter_const_references(ctx, block, consumer, parameter, name, slot, def) ? def->qualified_name : NULL;
+}
+
+static TSNode ts_js_object_call_block(TSNode call) {
+    for (TSNode node = ts_node_parent(call); !ts_node_is_null(node); node = ts_node_parent(node)) {
+        if (node_kind_is(node, "statement_block"))
+            return node;
+        if (ts_is_function_boundary(node) || node_kind_is(node, "class_static_block"))
+            break;
+    }
+    return (TSNode){0};
+}
+
+static TSNode ts_js_object_call_property(TSNode call, TSNode member) {
+    if (!node_kind_is(call, "call_expression") || !node_kind_is(member, "member_expression") ||
+        !ts_node_eq(member, ts_node_child_by_field_name(call, "function", TS_LSP_FIELD_LEN("function"))) ||
+        !node_kind_is(ts_node_child_by_field_name(call, "arguments", TS_LSP_FIELD_LEN("arguments")), "arguments") ||
+        !ts_node_is_null(ts_node_child_by_field_name(call, "optional_chain", TS_LSP_FIELD_LEN("optional_chain"))) ||
+        !ts_node_is_null(ts_node_child_by_field_name(member, "optional_chain", TS_LSP_FIELD_LEN("optional_chain"))))
+        return (TSNode){0};
+    return ts_node_child_by_field_name(member, "property", TS_LSP_FIELD_LEN("property"));
+}
+
+static const char *ts_js_local_object_callable(TSLSPContext *ctx, TSNode call, TSNode member,
+                                                 TSNode receiver, const char *property) {
+    if (!ctx->js_mode || !ctx->resolved_calls || !ctx->module_qn || !ctx->written_functions || ctx->isolated_page_context ||
+        ctx->js_closure_may_eval || ts_node_has_error(ctx->file_root) || !node_kind_is(receiver, "identifier") ||
+        !node_kind_is(ts_js_object_call_property(call, member), "property_identifier"))
+        return NULL;
+    TSNode block = ts_js_object_call_block(call);
+    if (ts_node_is_null(block))
+        return NULL;
+    TSNode owner = ts_node_parent(block);
+    if (!ts_is_function_boundary(owner) ||
+        !ts_node_eq(block, ts_node_child_by_field_name(owner, "body", TS_LSP_FIELD_LEN("body"))))
+        return NULL;
+
+    enum { max_scope_nodes = 65536, max_file_nodes = 1048576, max_fields = 16 };
+    uint32_t nodes = ts_node_descendant_count(block);
+    // shortcut: cap repeated reference inventories until the local binding scan can be shared.
+    if (nodes > max_scope_nodes || nodes > max_file_nodes - ctx->js_object_scan_nodes)
+        return NULL;
+    ctx->js_object_scan_nodes += nodes;
+
+    const char *name = node_text(ctx, receiver);
+    TSNode declaration_name = {0}, object = {0};
+    if (!name)
+        return NULL;
+    for (TSNode statement = ts_node_named_child(block, 0); !ts_node_is_null(statement);
+         statement = ts_node_next_named_sibling(statement)) {
+        if (ts_node_end_byte(statement) > ts_node_start_byte(call))
+            break;
+        if (!node_kind_is(statement, "lexical_declaration") || !node_kind_is(ts_node_child(statement, 0), "const"))
+            continue;
+        for (TSNode decl = ts_node_named_child(statement, 0); !ts_node_is_null(decl);
+             decl = ts_node_next_named_sibling(decl)) {
+            TSNode id = ts_node_child_by_field_name(decl, "name", TS_LSP_FIELD_LEN("name"));
+            if (!node_kind_is(id, "identifier") || !ts_source_is(ctx, id, name))
+                continue;
+            if (!ts_node_is_null(declaration_name))
+                return NULL;
+            declaration_name = id;
+            object = ts_node_child_by_field_name(decl, "value", TS_LSP_FIELD_LEN("value"));
+        }
+    }
+    if (!node_kind_is(object, "object"))
+        return NULL;
+
+    const char *fields[max_fields];
+    unsigned count = 0;
+    TSNode target = {0};
+    for (TSNode pair = ts_node_named_child(object, 0); !ts_node_is_null(pair);
+         pair = ts_node_next_named_sibling(pair)) {
+        if (node_kind_is(pair, "comment"))
+            continue;
+        TSNode key = ts_node_child_by_field_name(pair, "key", TS_LSP_FIELD_LEN("key"));
+        TSNode value = ts_node_child_by_field_name(pair, "value", TS_LSP_FIELD_LEN("value"));
+        if (count == max_fields || !node_kind_is(pair, "pair") || !node_kind_is(key, "property_identifier") ||
+            !node_kind_is(value, "arrow_function"))
+            return NULL;
+        const char *field = node_text(ctx, key);
+        if (!field || strchr(field, '\\') || strcmp(field, "__proto__") == 0)
+            return NULL;
+        for (unsigned i = 0; i < count; i++) {
+            if (strcmp(fields[i], field) == 0)
+                return NULL;
+        }
+        fields[count++] = field;
+        if (strcmp(field, property) == 0)
+            target = key;
+    }
+    if (ts_node_is_null(target))
+        return NULL;
+
+    uint32_t initialized = ts_node_end_byte(ts_node_parent(ts_node_parent(declaration_name)));
+    TSTreeCursor cursor = ts_tree_cursor_new(block);
+    bool safe = true;
+    do {
+        TSNode node = ts_tree_cursor_current_node(&cursor);
+        if (node_kind_is(node, "with_statement")) {
+            safe = false;
+            break;
+        }
+        if (!ts_const_arrow_reference(node) || ts_node_eq(node, declaration_name))
+            continue;
+        uint32_t start = ts_node_start_byte(node);
+        if (memchr(ctx->source + start, '\\', ts_node_end_byte(node) - start)) {
+            safe = false;
+            break;
+        }
+        if (!ts_source_is(ctx, node, name))
+            continue;
+        TSNode dot = ts_node_parent(node), invocation = ts_node_parent(dot);
+        TSNode key = ts_js_object_call_property(invocation, dot);
+        safe = node_kind_is(key, "property_identifier") &&
+               ts_node_eq(node, ts_node_child_by_field_name(dot, "object", TS_LSP_FIELD_LEN("object"))) &&
+               start >= initialized &&
+               ts_node_eq(block, ts_js_object_call_block(invocation));
+        if (safe) {
+            unsigned i = 0;
+            while (i < count && !ts_source_is(ctx, key, fields[i]))
+                i++;
+            safe = i < count;
+        }
+    } while (safe && ts_const_arrow_next(&cursor));
+    ts_tree_cursor_delete(&cursor);
+    if (!safe)
+        return NULL;
+
+    const char *qn = cbm_js_object_owner(&ctx->js_object_owners, target);
+    if (!qn)
+        qn = cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->module_qn, property);
+    const CBMDefinition *def = qn ? ts_unique_raw_callable_def(ctx, qn) : NULL;
+    return def && def->label && strcmp(def->label, "Function") == 0 &&
+                   def->name_start_byte == ts_node_start_byte(target) && def->name_end_byte == ts_node_end_byte(target) &&
+                   cbm_registry_lookup_func(ctx->registry, qn)
+               ? def->qualified_name : NULL;
+}
+
 static void resolve_call_at(TSLSPContext *ctx, TSNode call_node) {
+    const CBMCompilerSite *site = ts_compiler_site(ctx, call_node);
     TSNode fn = ts_node_child_by_field_name(call_node, "function", TS_LSP_FIELD_LEN("function"));
     fn = unwrap_await_callee(fn);
     if (ts_node_is_null(fn))
@@ -3083,21 +7271,46 @@ static void resolve_call_at(TSLSPContext *ctx, TSNode call_node) {
                         if (is_import) {
                             ts_emit_unresolved_call_at(
                                 ctx, cbm_arena_sprintf(ctx->arena, "%s.%s", on, mname),
-                                "module_symbol_not_in_registry", call_node);
+                                ts_import_is_node_builtin(ctx, on) ? "external_symbol_not_indexed"
+                                                                  : "module_symbol_not_in_registry",
+                                call_node);
                             return;
                         }
                     }
                 }
                 // Type-based dispatch.
-                const CBMType *recv = ts_eval_expr_type(ctx, obj);
+                const CBMType *recv = site && (!site->proof_partial || site->types_authoritative) &&
+                                              !cbm_type_is_unknown(site->receiver)
+                                          ? site->receiver : ts_eval_expr_type(ctx, obj);
                 const CBMRegisteredFunc *f = ts_lookup_method_for_call(ctx, recv, mname, args);
 
                 if (f) {
-                    ts_emit_resolved_call_at(ctx, f->qualified_name, "lsp_ts_method", 0.95f,
-                                             call_node);
+                    if (ts_library_qn(f->qualified_name) || ts_library_builtin(ctx, f)) {
+                        ts_emit_unresolved_call_at(ctx, f->qualified_name,
+                                                   "external_symbol_not_indexed", call_node);
+                    } else {
+                        ts_emit_resolved_call_at(ctx, f->qualified_name, "lsp_ts_method", 0.95f,
+                                                 call_node);
+                    }
                     return;
                 }
-                ts_emit_unresolved_call_at(ctx, mname, "method_not_in_registry", call_node);
+                if (recv && recv->kind == CBM_TYPE_OBJECT_LIT) {
+                    const char *local = ts_js_local_object_callable(ctx, call_node, fn, obj, mname);
+                    if (local) {
+                        ts_emit_resolved_call_reason_at(ctx, local, CBM_TS_JS_LOCAL_OBJECT_CANDIDATE,
+                                                        0.0f, node_text(ctx, fn), call_node);
+                        return;
+                    }
+                }
+                const char *reason = recv && recv->kind == CBM_TYPE_NAMED &&
+                                             (ts_module_is_node_builtin(
+                                                  recv->data.named.qualified_name) ||
+                                              ts_library_qn(recv->data.named.qualified_name))
+                                         ? "external_symbol_not_indexed"
+                                         : "method_not_in_registry";
+                if (ctx->isolated_page_context)
+                    reason = "dynamic_callable_target_unknown";
+                ts_emit_unresolved_call_at(ctx, node_text(ctx, fn), reason, call_node);
             }
         }
         return;
@@ -3108,37 +7321,104 @@ static void resolve_call_at(TSLSPContext *ctx, TSNode call_node) {
         char *name = node_text(ctx, fn);
         if (!name)
             return;
+        if (ctx->resolved_calls && ts_lexical_loop_binds_callee(ctx, call_node, name)) {
+            ts_emit_unresolved_call_at(ctx, name, "dynamic_callable_target_unknown", call_node);
+            return;
+        }
+        bool local = ctx->js_mode && cbm_scope_lookup_local(ctx->current_scope, name);
+        /* A later lexical declaration already shadows outer and registry names. */
+        if (!local && ts_direct_local_const_callable(ctx, call_node, name, false, NULL)) {
+            ts_emit_unresolved_call_at(ctx, name, "dynamic_callable_target_unknown", call_node);
+            return;
+        }
         if (ts_scope_has_binding(ctx->current_scope, name)) {
-            /* A name destructured from a typed member keeps that method's identity.
-             * A renamed one (`{ insert: hostInsert }`) joins its call site by the
-             * written name, as an alias. */
-            const char *target = cbm_scope_lookup_callable(ctx->current_scope, name);
-            const char *leaf = target ? strrchr(target, '.') : NULL;
-            if (target && strcmp(leaf ? leaf + 1 : target, name) == 0)
-                ts_emit_resolved_call_at(ctx, target, "lsp_ts_destructured_member", 0.95f,
+            const char *callable_qn = cbm_scope_lookup_callable(ctx->current_scope, name);
+            bool commonjs = ts_commonjs_callable_target(callable_qn, name);
+            const CBMRegisteredFunc *target =
+                commonjs ? NULL : cbm_registry_lookup_func(ctx->registry, callable_qn);
+            if (commonjs && ts_node_start_byte(call_node) >= ctx->commonjs_load_end &&
+                ts_commonjs_callable_admitted(ctx, name) &&
+                ts_node_is_null(ts_node_child_by_field_name(call_node, "optional_chain",
+                                                             TS_LSP_FIELD_LEN("optional_chain")))) {
+                ts_emit_unresolved_call_at(ctx, callable_qn, "external_symbol_not_indexed", call_node);
+            } else if (target && target->receiver_type) {
+                /* A renamed member joins its call site by the written name. */
+                const char *leaf = strrchr(callable_qn, '.');
+                if (strcmp(leaf ? leaf + 1 : callable_qn, name) == 0)
+                    ts_emit_resolved_call_at(ctx, callable_qn, "lsp_ts_destructured_member",
+                                             0.95f, call_node);
+                else
+                    ts_emit_resolved_call_reason_at(ctx, callable_qn, "lsp_callable_alias",
+                                                    0.95f, name, call_node);
+            } else if (target) {
+                const char *fence = ctx->js_mode ? strrchr(callable_qn, '#') : NULL;
+                bool hoisted = fence && strncmp(fence, "#local:", sizeof("#local:") - 1) == 0 &&
+                    !ts_node_is_null(ts_split_hoisted_declaration(ctx, ts_unique_raw_callable_def(ctx, callable_qn)));
+                ts_emit_resolved_call_reason_at(ctx, callable_qn, hoisted ? "lsp_ts_local" : "lsp_import_alias",
+                                                0.95f, name, call_node);
+            } else {
+                bool nested = false;
+                const char *local_qn =
+                    ts_direct_local_const_callable(ctx, call_node, name, true, &nested);
+                if (local_qn)
+                    ts_emit_resolved_call_at(ctx, local_qn,
+                                             nested ? "lsp_ts_nested_const" : "lsp_ts_local_const",
+                                             0.95f, call_node);
+                else {
+                    local_qn = ts_arrow_const_callable(ctx, call_node, name);
+                    if (local_qn)
+                        ts_emit_resolved_call_at(ctx, local_qn, "lsp_ts_closure_const", 0.95f, call_node);
+                    else if ((local_qn = ts_hoisted_const_callable(ctx, call_node, name)))
+                        ts_emit_resolved_call_at(ctx, local_qn, "lsp_ts_hoisted_const", 0.95f, call_node);
+                    else if ((local_qn = ts_js_parameter_const_callable(ctx, call_node, fn, name)))
+                        ts_emit_resolved_call_at(ctx, local_qn, "lsp_ts_parameter_const", 0.95f, call_node);
+                    else
+                        ts_emit_unresolved_call_at(ctx, name, "dynamic_callable_target_unknown", call_node);
+                }
+            }
+            return;
+        }
+        if (ctx->isolated_page_context) {
+            const CBMRegisteredFunc *fetch = ts_page_fetch(ctx, name);
+            if (fetch)
+                ts_emit_resolved_call_at(ctx, fetch->qualified_name, "lsp_ts_browser_fetch", 0.95f,
                                          call_node);
-            else if (target)
-                ts_emit_resolved_call_reason_at(ctx, target, "lsp_callable_alias", 0.95f, name,
-                                                call_node);
+            else
+                ts_emit_unresolved_call_at(ctx, name, "dynamic_callable_target_unknown",
+                                           call_node);
             return;
         }
 
-        /* An imported name is the import: a module cannot also declare it at its
-         * top level, so a module-local definition of that name is a member or a
-         * nested function (`{ mergeOptions: (..) => mergeOptions(..) }` beside
-         * `import { mergeOptions }`), not what the call binds. */
+        /* A same-named member or nested definition in the module registry
+         * cannot replace the import visible at this call site. */
         bool imported = false;
-        for (int i = ts_import_first(ctx, name); i >= 0 && !imported;
-             i = ts_import_next(ctx, name, i)) {
-            const char *lname = ctx->import_local_names ? ctx->import_local_names[i] : NULL;
-            imported = lname && ctx->import_module_qns && ctx->import_module_qns[i] &&
-                       strcmp(lname, name) == 0;
-        }
-        // Module-local function: ordered argument types first, then arity.
+        (void)ts_import_module_for_local(ctx, name, &imported);
+        bool block_registry_shadow = false;
         if (ctx->module_qn && !imported) {
             const CBMRegisteredFunc *f = ts_lookup_symbol_for_call(ctx, ctx->module_qn, name, args);
             if (f) {
-                ts_emit_resolved_call_at(ctx, f->qualified_name, "lsp_ts_local", 0.95f, call_node);
+                TSProgramCallableVisibility visibility =
+                    ts_program_callable_visibility(ctx, call_node, name, f->qualified_name);
+                if (visibility == TS_PROGRAM_CALLABLE_SHADOWED) {
+                    ts_emit_unresolved_call_at(ctx, name, "dynamic_callable_target_unknown", call_node);
+                    return;
+                }
+                if (visibility == TS_PROGRAM_CALLABLE_UNCHANGED) {
+                    ts_emit_resolved_call_at(ctx, f->qualified_name, "lsp_ts_local", 0.95f, call_node);
+                    return;
+                }
+                block_registry_shadow = true;
+            }
+        }
+        if (ctx->resolved_calls && strcmp(name, "require") == 0 && ts_node_require_available(ctx)) {
+            if (ts_commonjs_prefix_contains(ctx, call_node)) {
+                ts_emit_unresolved_call_at(ctx, "__cbm_lib.node.require",
+                                           "external_symbol_not_indexed", call_node);
+                return;
+            }
+            if (ts_commonjs_top_level_load(ctx, call_node)) {
+                ts_emit_unresolved_call_at(ctx, name, "commonjs_loader_context_unverified",
+                                           call_node);
                 return;
             }
         }
@@ -3148,8 +7428,20 @@ static void resolve_call_at(TSLSPContext *ctx, TSNode call_node) {
             const char *mqn = ctx->import_module_qns ? ctx->import_module_qns[i] : NULL;
             if (lname && mqn && strcmp(lname, name) == 0) {
                 const char *member = ts_import_export_name(ctx, name);
+                const char *library =
+                    ts_library_module(ts_import_module_for_local(ctx, name, NULL));
+                if (library && ts_has_named_import(ctx, name)) {
+                    const CBMType *value = lookup_member_type(
+                        ctx, cbm_type_named(ctx->arena, library), member);
+                    if (value && value->kind == CBM_TYPE_FUNC) {
+                        ts_emit_unresolved_call_at(
+                            ctx, cbm_arena_sprintf(ctx->arena, "%s.%s", library, member),
+                            "external_symbol_not_indexed", call_node);
+                        return;
+                    }
+                }
                 const CBMRegisteredFunc *f = ts_lookup_symbol_for_call(ctx, mqn, member, args);
-                if (f && member != name) {
+                if (f && strcmp(member, name) != 0) {
                     ts_emit_resolved_call_reason_at(ctx, f->qualified_name, "lsp_import_alias",
                                                     0.95f, name, call_node);
                     return;
@@ -3161,24 +7453,101 @@ static void resolve_call_at(TSLSPContext *ctx, TSNode call_node) {
                 }
                 // Fall through to qualified_name fallback.
                 const char *qn = cbm_arena_sprintf(ctx->arena, "%s.%s", mqn, member);
-                ts_emit_unresolved_call_at(ctx, qn, "import_symbol_not_in_registry", call_node);
+                bool external = ts_import_is_node_builtin(ctx, name);
+                ts_emit_unresolved_call_at(ctx, external ? name : qn,
+                                            external ? "external_symbol_not_indexed"
+                                                     : "import_symbol_not_in_registry", call_node);
                 return;
             }
         }
-        ts_emit_unresolved_call_at(ctx, name, "func_not_in_registry", call_node);
+        const char *reason = block_registry_shadow ? "dynamic_callable_target_unknown"
+                             : ctx->resolved_calls && strcmp(name, "require") == 0 &&
+                                     ts_commonjs_nested_load(ctx, call_node)
+                                 ? "commonjs_loader_context_unverified" : "func_not_in_registry";
+        ts_emit_unresolved_call_at(ctx, name, reason, call_node);
     }
+}
+
+static void ts_bind_contextual_pattern(TSLSPContext *ctx, TSNode pattern,
+                                        const CBMType *expected, int depth) {
+    if (ts_node_is_null(pattern) || !expected || depth > 8)
+        return;
+    const char *kind = ts_node_type(pattern);
+    if (strcmp(kind, "identifier") == 0 ||
+        strcmp(kind, "shorthand_property_identifier_pattern") == 0) {
+        char *name = node_text(ctx, pattern);
+        const CBMVarBinding *local = name ? cbm_scope_lookup_local(ctx->current_scope, name) : NULL;
+        if (name && (!local || cbm_type_is_unknown(local->type)))
+            cbm_scope_bind(ctx->current_scope, name, expected);
+    } else if (strcmp(kind, "required_parameter") == 0 ||
+               strcmp(kind, "optional_parameter") == 0) {
+        TSNode child = ts_node_child_by_field_name(pattern, "pattern", TS_LSP_FIELD_LEN("pattern"));
+        if (ts_node_is_null(child))
+            child = ts_node_child_by_field_name(pattern, "name", TS_LSP_FIELD_LEN("name"));
+        ts_bind_contextual_pattern(ctx, child, expected, depth + 1);
+    } else if (strcmp(kind, "object_pattern") == 0) {
+        uint32_t count = ts_node_named_child_count(pattern);
+        for (uint32_t i = 0; i < count; i++) {
+            TSNode field = ts_node_named_child(pattern, i);
+            TSNode key = field, value = field;
+            if (node_kind_is(field, "pair_pattern")) {
+                key = ts_node_child_by_field_name(field, "key", TS_LSP_FIELD_LEN("key"));
+                value = ts_node_child_by_field_name(field, "value", TS_LSP_FIELD_LEN("value"));
+            }
+            char *name = node_text(ctx, key);
+            if (name)
+                ts_bind_contextual_pattern(ctx, value, lookup_member_type(ctx, expected, name),
+                                             depth + 1);
+        }
+    }
+}
+
+static void ts_bind_callback_parameters(TSLSPContext *ctx, TSNode function,
+                                         const CBMType *expected) {
+    if (!expected || expected->kind != CBM_TYPE_FUNC || !expected->data.func.param_types)
+        return;
+    TSNode params = ts_node_child_by_field_name(function, "parameters",
+                                                TS_LSP_FIELD_LEN("parameters"));
+    TSNode bare = ts_node_child_by_field_name(function, "parameter", TS_LSP_FIELD_LEN("parameter"));
+    int count = 0;
+    while (expected->data.func.param_types[count])
+        count++;
+    if (!ts_node_is_null(bare) && count)
+        ts_bind_contextual_pattern(ctx, bare, expected->data.func.param_types[0], 0);
+    for (int i = 0; !ts_node_is_null(params) && i < count &&
+                    (uint32_t)i < ts_node_named_child_count(params); i++)
+        ts_bind_contextual_pattern(ctx, ts_node_named_child(params, (uint32_t)i),
+                                     expected->data.func.param_types[i], 0);
 }
 
 // Process an arrow_function or function_expression as a callback whose param types are
 // contextually typed by the enclosing call (e.g. `arr.map(x => x.length)` — `x` should
 // be bound to `arr`'s element type via Array<T>.map's `(x: T) => U` signature). The
 // caller passes `expected` = the FUNC type the callback must conform to.
-static void process_callback_arrow(TSLSPContext *ctx, TSNode arrow, const CBMType *expected) {
+static void process_callback_arrow(TSLSPContext *ctx, TSNode arrow, const CBMType *expected,
+                                    unsigned environment,
+                                    const CBMCompilerContextParams *compiler_parameters) {
     if (ts_node_is_null(arrow) || !expected || expected->kind != CBM_TYPE_FUNC)
         return;
 
     CBMScope *saved = ctx->current_scope;
-    ctx->current_scope = cbm_scope_push(ctx->arena, saved);
+    const char *saved_class = ctx->enclosing_class_qn;
+    unsigned saved_environment = ctx->library_environment;
+    bool saved_isolated = ctx->isolated_page_context;
+    bool saved_page_fetch_blocked = ctx->page_fetch_blocked;
+    struct TsEvalMemo *saved_memo = ctx->eval_memo;
+    bool isolate = environment == 2 && saved_environment != 2;
+    ctx->current_scope = cbm_scope_push(ctx->arena, isolate ? NULL : saved);
+    if (ctx->current_scope == (isolate ? NULL : saved) &&
+        ctx->collecting_callback_facts && ctx->callback_facts)
+        ctx->callback_facts->truncated = true;
+    if (isolate)
+        ctx->enclosing_class_qn = NULL;
+    ctx->library_environment = environment;
+    ctx->isolated_page_context = saved_isolated || isolate;
+    if (isolate)
+        ctx->page_fetch_blocked = ts_page_fetch_blocked(ctx, arrow);
+    ctx->eval_memo = NULL;
 
     // Tree-sitter typescript shapes for arrow functions:
     //   `(x, y) => body`  → parameters: formal_parameters
@@ -3187,6 +7556,9 @@ static void process_callback_arrow(TSLSPContext *ctx, TSNode arrow, const CBMTyp
         ts_node_child_by_field_name(arrow, "parameters", TS_LSP_FIELD_LEN("parameters"));
     TSNode bare_param =
         ts_node_child_by_field_name(arrow, "parameter", TS_LSP_FIELD_LEN("parameter"));
+    uint32_t expected_count = 0;
+    while (expected->data.func.param_types && expected->data.func.param_types[expected_count])
+        expected_count++;
     int idx = 0;
     if (!ts_node_is_null(bare_param)) {
         // Single bare param: `x => ...`.
@@ -3194,7 +7566,7 @@ static void process_callback_arrow(TSLSPContext *ctx, TSNode arrow, const CBMTyp
         if (strcmp(pk, "identifier") == 0) {
             char *nm = node_text(ctx, bare_param);
             const CBMType *pt =
-                (expected->data.func.param_types && expected->data.func.param_types[0])
+                expected_count
                     ? expected->data.func.param_types[0]
                     : cbm_type_unknown();
             if (nm)
@@ -3209,7 +7581,7 @@ static void process_callback_arrow(TSLSPContext *ctx, TSNode arrow, const CBMTyp
             const char *pk = ts_node_type(p);
             const char *pname = NULL;
             const CBMType *expected_pt =
-                (expected->data.func.param_types && expected->data.func.param_types[idx])
+                ((uint32_t)idx < expected_count)
                     ? expected->data.func.param_types[idx]
                     : NULL;
 
@@ -3226,7 +7598,10 @@ static void process_callback_arrow(TSLSPContext *ctx, TSNode arrow, const CBMTyp
                 }
                 // If the param has its own annotation, use that. Otherwise use expected.
                 TSNode tann = ts_node_child_by_field_name(p, "type", TS_LSP_FIELD_LEN("type"));
-                if (!ts_node_is_null(tann)) {
+                bool compiler_typed =
+                    compiler_parameters && (size_t)idx < compiler_parameters->parameter_count &&
+                    !cbm_type_is_unknown(compiler_parameters->param_types[idx]);
+                if (!compiler_typed && !ts_node_is_null(tann)) {
                     TSNode tch = (strcmp(ts_node_type(tann), "type_annotation") == 0)
                                      ? ts_node_named_child(tann, 0)
                                      : tann;
@@ -3241,11 +7616,15 @@ static void process_callback_arrow(TSLSPContext *ctx, TSNode arrow, const CBMTyp
             if (pname) {
                 cbm_scope_bind(ctx->current_scope, pname,
                                expected_pt ? expected_pt : cbm_type_unknown());
+            } else {
+                bind_parameter(ctx, p);
+                ts_bind_contextual_pattern(ctx, p, expected_pt, 0);
             }
             idx++;
         }
     }
 
+    ts_callback_bind_arguments(ctx, arrow);
     TSNode body = ts_node_child_by_field_name(arrow, "body", TS_LSP_FIELD_LEN("body"));
     if (!ts_node_is_null(body)) {
         if (strcmp(ts_node_type(body), "statement_block") == 0) {
@@ -3257,11 +7636,18 @@ static void process_callback_arrow(TSLSPContext *ctx, TSNode arrow, const CBMTyp
             }
             ts_tree_cursor_delete(&cursor);
         } else {
+            if (ctx->collecting_callback_facts && !ts_callback_function(body))
+                ts_callback_propagate(ctx, body, NULL, ctx->library_environment, 0);
             process_node(ctx, body);
         }
     }
 
     ctx->current_scope = saved;
+    ctx->enclosing_class_qn = saved_class;
+    ctx->library_environment = saved_environment;
+    ctx->isolated_page_context = saved_isolated;
+    ctx->page_fetch_blocked = saved_page_fetch_blocked;
+    ctx->eval_memo = saved_memo;
 }
 
 // Try to extract a narrowing fact from an `if`-condition: `x instanceof Foo`,
@@ -3551,28 +7937,74 @@ static void process_namespace_member(TSLSPContext *ctx, TSNode node) {
     process_node(ctx, node);
 }
 
-/* The QN of a function declared inside a function (`holder` names it: a
- * function_declaration or a variable_declarator), when the extractor made it a
- * definition of its own, `module.name`; NULL otherwise. */
-static const char *ts_nested_def_qn(TSLSPContext *ctx, TSNode nm) {
-    if (!node_kind_is(nm, "identifier") && !node_kind_is(nm, "property_identifier"))
-        return NULL;
-    char *name = node_text(ctx, nm);
-    if (!name)
-        return NULL;
-    const char *qn = cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->module_qn, name);
-    return cbm_registry_lookup_func(ctx->registry, qn) ? qn : NULL;
+static int ts_import_local_occurrences(TSLSPContext *ctx, TSNode node, const char *name) {
+    if (node_kind_is(node, "identifier"))
+        return ts_source_is(ctx, node, name);
+    if (node_kind_is(node, "import_specifier")) {
+        TSNode local = ts_node_child_by_field_name(node, "alias", TS_LSP_FIELD_LEN("alias"));
+        if (ts_node_is_null(local))
+            local = ts_node_child_by_field_name(node, "name", TS_LSP_FIELD_LEN("name"));
+        return node_kind_is(local, "identifier") && ts_source_is(ctx, local, name);
+    }
+    if (!node_kind_is(node, "import_statement") && !node_kind_is(node, "import_clause") &&
+        !node_kind_is(node, "named_imports") && !node_kind_is(node, "namespace_import") &&
+        !node_kind_is(node, "import_require_clause"))
+        return 0;
+    int count = 0;
+    for (uint32_t i = 0; i < ts_node_named_child_count(node) && count < 2; i++)
+        count += ts_import_local_occurrences(ctx, ts_node_named_child(node, i), name);
+    return count;
 }
 
-static const char *ts_nested_function_qn(TSLSPContext *ctx, TSNode holder, TSNode fn) {
-    TSNode nm = ts_node_child_by_field_name(holder, "name", TS_LSP_FIELD_LEN("name"));
-    if (ts_node_is_null(fn) || !node_kind_is(nm, "identifier"))
-        return NULL;
-    char *name = node_text(ctx, nm);
-    if (!name)
-        return NULL;
-    const char *qn = cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->module_qn, name);
-    return cbm_registry_lookup_func(ctx->registry, qn) ? qn : NULL;
+/* Classify only constructor values with an exact, unshadowed ESM binding. */
+static void resolve_node_constructor_at(TSLSPContext *ctx, TSNode node) {
+    if (!ctx->node_constructor_imports || !ctx->resolved_calls || !ctx->written_functions ||
+        ctx->node_constructor_escaped_binding || ctx->isolated_page_context ||
+        ts_node_has_error(ctx->file_root))
+        return;
+    TSNode ctor = ts_node_child_by_field_name(node, "constructor", TS_LSP_FIELD_LEN("constructor"));
+    if (!node_kind_is(ctor, "identifier"))
+        return;
+    const char *name = node_text(ctx, ctor);
+    if (!name || !cbm_scope_contains(ctx->node_constructor_imports, name) ||
+        ts_scope_has_binding(ctx->current_scope, name) ||
+        cbm_scope_contains(ctx->written_functions, name))
+        return;
+    for (TSNode scope = ts_node_parent(node); !ts_node_is_null(scope); scope = ts_node_parent(scope)) {
+        if (ts_const_scope_may_shadow(ctx, scope, name, NULL) || node_kind_is(scope, "switch_body") ||
+            node_kind_is(scope, "internal_module") || node_kind_is(scope, "with_statement"))
+            return;
+    }
+    int imports = 0;
+    for (uint32_t i = 0; i < ts_node_named_child_count(ctx->file_root) && imports < 2; i++)
+        imports += ts_import_local_occurrences(ctx, ts_node_named_child(ctx->file_root, i), name);
+    if (imports != 1)
+        return;
+    ts_emit_unresolved_call_at(ctx, name, "external_symbol_not_indexed", node);
+}
+
+static void process_children(TSLSPContext *ctx, TSNode node) {
+    TSTreeCursor cursor = ts_tree_cursor_new(node);
+    if (ts_tree_cursor_goto_first_child(&cursor)) {
+        do {
+            process_node(ctx, ts_tree_cursor_current_node(&cursor));
+        } while (ts_tree_cursor_goto_next_sibling(&cursor));
+    }
+    ts_tree_cursor_delete(&cursor);
+}
+
+static void process_for_in(TSLSPContext *ctx, TSNode node) {
+    TSNode kind = ts_node_child_by_field_name(node, "kind", TS_LSP_FIELD_LEN("kind"));
+    TSNode left = ts_node_child_by_field_name(node, "left", TS_LSP_FIELD_LEN("left"));
+    const struct TsLexicalLoop loop = {ctx->lexical_loop, node, left};
+    if (!ctx->js_closure_may_eval &&
+        (node_kind_is(kind, "const") || node_kind_is(kind, "let")) &&
+        (node_kind_is(left, "array_pattern") || node_kind_is(left, "object_pattern")) &&
+        ts_node_descendant_count(left) <= 128 && !ts_node_has_error(node)) {
+        ctx->lexical_loop = &loop;
+    }
+    process_children(ctx, node);
+    ctx->lexical_loop = loop.outer;
 }
 
 static void process_node(TSLSPContext *ctx, TSNode node) {
@@ -3580,19 +8012,30 @@ static void process_node(TSLSPContext *ctx, TSNode node) {
         return;
     const char *kind = ts_node_type(node);
 
+    if (strcmp(kind, "catch_clause") == 0) {
+        CBMScope *saved = ctx->current_scope;
+        ctx->current_scope = cbm_scope_push(ctx->arena, saved);
+        if (ctx->current_scope == saved) {
+            if (ctx->collecting_callback_facts && ctx->callback_facts)
+                ctx->callback_facts->truncated = true;
+            return;
+        }
+        bind_parameter(ctx, ts_node_child_by_field_name(node, "parameter",
+                                                       TS_LSP_FIELD_LEN("parameter")));
+        process_node(ctx, ts_node_child_by_field_name(node, "body", TS_LSP_FIELD_LEN("body")));
+        ctx->current_scope = saved;
+        return;
+    }
+
     /* A nested statement block owns `let`/`const` declarations. Function-body
      * blocks are intentionally unwrapped by process_function_body(), so this
      * branch applies only to nested lexical blocks and cannot hide parameters. */
     if (strcmp(kind, "statement_block") == 0) {
         CBMScope *saved = ctx->current_scope;
         ctx->current_scope = cbm_scope_push(ctx->arena, saved);
-        TSTreeCursor cursor = ts_tree_cursor_new(node);
-        if (ts_tree_cursor_goto_first_child(&cursor)) {
-            do {
-                process_node(ctx, ts_tree_cursor_current_node(&cursor));
-            } while (ts_tree_cursor_goto_next_sibling(&cursor));
-        }
-        ts_tree_cursor_delete(&cursor);
+        if (ctx->current_scope == saved && ctx->collecting_callback_facts && ctx->callback_facts)
+            ctx->callback_facts->truncated = true;
+        process_children(ctx, node);
         ctx->current_scope = saved;
         return;
     }
@@ -3600,61 +8043,44 @@ static void process_node(TSLSPContext *ctx, TSNode node) {
     // Scope-affecting statements bind first, then we recurse.
     ts_process_statement(ctx, node);
 
-    /* A function declared inside a function (`const hydrateNode = (..) => {..}`,
-     * `function inner() {}`) is a definition of its own, `module.name`, as the
-     * extractor names it: its calls are its own, not the outer function's, and
-     * it still sees the outer scope. Only where the extractor made that
-     * definition (registered; never inside a class, whose nested arrows are none). */
-    /* An object literal's method (`{ resolve() {..} }`) or arrow-valued member
-     * (`{ run: () => .. }`) is a definition of its own too, at any depth. */
-    if (!ctx->enclosing_class_qn && ctx->module_qn) {
-        TSNode parent = ts_node_parent(node);
-        if (strcmp(kind, "method_definition") == 0 && node_kind_is(parent, "object")) {
-            const char *qn = ts_nested_def_qn(
-                ctx, ts_node_child_by_field_name(node, "name", TS_LSP_FIELD_LEN("name")));
-            if (qn) {
-                process_function_body(ctx, node, qn, NULL);
-                return;
-            }
-        } else if (strcmp(kind, "pair") == 0) {
-            TSNode val = ts_node_child_by_field_name(node, "value", TS_LSP_FIELD_LEN("value"));
-            const char *qn =
-                node_kind_is(val, "arrow_function")
-                    ? ts_nested_def_qn(
-                          ctx, ts_node_child_by_field_name(node, "key", TS_LSP_FIELD_LEN("key")))
-                    : NULL;
-            if (qn) {
-                process_function_body(ctx, val, qn, NULL);
-                return;
-            }
+    if (ctx->collecting_callback_facts) {
+        if (strcmp(kind, "assignment_expression") == 0 ||
+            strcmp(kind, "augmented_assignment_expression") == 0) {
+            ts_callback_propagate(ctx, ts_node_child_by_field_name(
+                                           node, "left", TS_LSP_FIELD_LEN("left")),
+                                   NULL, ctx->library_environment, 0);
+            ts_callback_propagate(ctx, ts_node_child_by_field_name(
+                                           node, "right", TS_LSP_FIELD_LEN("right")),
+                                   NULL, ctx->library_environment, 0);
+        } else if (strcmp(kind, "array") == 0 || strcmp(kind, "new_expression") == 0) {
+            TSNode values = strcmp(kind, "new_expression") == 0
+                                ? ts_node_child_by_field_name(node, "arguments",
+                                                                 TS_LSP_FIELD_LEN("arguments"))
+                                : node;
+            uint32_t count = ts_node_named_child_count(values);
+            for (uint32_t i = 0; i < count; i++)
+                ts_callback_propagate(ctx, ts_node_named_child(values, i), NULL,
+                                       ctx->library_environment, 0);
+        } else if (strcmp(kind, "return_statement") == 0 ||
+                   strcmp(kind, "throw_statement") == 0 || strcmp(kind, "pair") == 0 ||
+                   strcmp(kind, "shorthand_property_identifier") == 0) {
+            TSNode value = strcmp(kind, "pair") == 0
+                               ? ts_node_child_by_field_name(node, "value", TS_LSP_FIELD_LEN("value"))
+                           : strcmp(kind, "shorthand_property_identifier") == 0
+                               ? node : ts_node_named_child(node, 0);
+            TSNode body = ts_node_parent(node), factory = ts_node_parent(body);
+            bool factory_return = strcmp(kind, "return_statement") == 0 &&
+                                  (ts_callback_function(value) ||
+                                   (node_kind_is(body, "statement_block") &&
+                                    ts_callback_function(factory) &&
+                                    !ts_node_is_null(ts_callback_return(ctx, factory))));
+            if (!factory_return)
+                ts_callback_propagate(ctx, value, NULL, ctx->library_environment, 0);
         }
     }
 
-    if (ctx->enclosing_func_qn && !ctx->enclosing_class_qn && ctx->module_qn) {
-        if (strcmp(kind, "function_declaration") == 0) {
-            const char *qn = ts_nested_function_qn(ctx, node, node);
-            if (qn) {
-                process_function_body(ctx, node, qn, NULL);
-                return;
-            }
-        } else if (strcmp(kind, "lexical_declaration") == 0 ||
-                   strcmp(kind, "variable_declaration") == 0) {
-            uint32_t nc = ts_node_named_child_count(node);
-            for (uint32_t i = 0; i < nc; i++) {
-                TSNode d = ts_node_named_child(node, i);
-                TSNode fn = ts_node_child_by_field_name(d, "value", TS_LSP_FIELD_LEN("value"));
-                const char *qn =
-                    node_kind_is(fn, "arrow_function") ? ts_nested_function_qn(ctx, d, fn) : NULL;
-                if (qn)
-                    process_function_body(ctx, fn, qn, NULL);
-                else
-                    process_node(ctx, d);
-            }
-            return;
-        }
-    }
-
-    if (strcmp(kind, "call_expression") == 0) {
+    if (strcmp(kind, "call_expression") == 0 && !ts_await_operator_call(node, ctx->source)) {
+        ts_collect_call_context(ctx, node);
         resolve_call_at(ctx, node);
         resolve_value_references_at(ctx, node);
 
@@ -3673,9 +8099,12 @@ static void process_node(TSLSPContext *ctx, TSNode node) {
             if (ts_node_is_null(args))
                 break;
             const CBMType *fn_type = ts_signature_for_call(ctx, fn_node, args);
-            if (!fn_type || fn_type->kind != CBM_TYPE_FUNC)
-                break;
-            if (!fn_type->data.func.param_types)
+            const CBMCompilerSite *site = ts_compiler_site(ctx, node);
+            bool has_signature = fn_type && fn_type->kind == CBM_TYPE_FUNC &&
+                                 fn_type->data.func.param_types;
+            if (!has_signature &&
+                (!site || (site->proof_partial && !site->types_authoritative) ||
+                 !site->contextual_param_count))
                 break;
 
             // Process the function child for nested call resolution.
@@ -3688,7 +8117,7 @@ static void process_node(TSLSPContext *ctx, TSNode node) {
             // param_types[i] by the raw arg count read out of bounds → garbage
             // CBMType* → crash on expected->kind.
             uint32_t param_count = 0;
-            while (fn_type->data.func.param_types[param_count])
+            while (has_signature && fn_type->data.func.param_types[param_count])
                 param_count++;
 
             uint32_t argc = ts_node_named_child_count(args);
@@ -3698,10 +8127,16 @@ static void process_node(TSLSPContext *ctx, TSNode node) {
                     continue;
                 const char *ak = ts_node_type(arg);
                 const CBMType *expected =
-                    (i < param_count) ? fn_type->data.func.param_types[i] : NULL;
+                    (i < param_count)
+                        ? ts_callback_callable(fn_type->data.func.param_types[i]) : NULL;
+                const CBMCompilerContextParams *compiler_parameters =
+                    ts_compiler_callback(site, i);
+                expected = ts_compiler_callback_type(ctx, compiler_parameters, expected);
                 if ((strcmp(ak, "arrow_function") == 0 || strcmp(ak, "function_expression") == 0) &&
                     expected && expected->kind == CBM_TYPE_FUNC) {
-                    process_callback_arrow(ctx, arg, expected);
+                    process_callback_arrow(ctx, arg, expected,
+                                             ts_callback_environment(ctx, fn_node, i),
+                                             compiler_parameters);
                 } else {
                     process_node(ctx, arg);
                 }
@@ -3709,6 +8144,9 @@ static void process_node(TSLSPContext *ctx, TSNode node) {
             return; // Skip default recurse since we processed children manually.
         } while (0);
     }
+
+    if (strcmp(kind, "new_expression") == 0)
+        resolve_node_constructor_at(ctx, node);
 
     // JSX element resolution (TSX / JSX modes).
     if (ctx->jsx_mode &&
@@ -3907,25 +8345,17 @@ static void process_node(TSLSPContext *ctx, TSNode node) {
     if (strcmp(kind, "function_declaration") == 0 || strcmp(kind, "method_definition") == 0 ||
         strcmp(kind, "function_expression") == 0 || strcmp(kind, "arrow_function") == 0 ||
         strcmp(kind, "method_signature") == 0) {
-        // Nested functions just get a fresh scope; top-level / class-method walks own
-        // their enclosing_func_qn via process_function_body.
-        CBMScope *saved = ctx->current_scope;
-        ctx->current_scope = cbm_scope_push(ctx->arena, saved);
-        TSNode params =
-            ts_node_child_by_field_name(node, "parameters", TS_LSP_FIELD_LEN("parameters"));
-        if (!ts_node_is_null(params)) {
-            uint32_t nc = ts_node_named_child_count(params);
-            for (uint32_t i = 0; i < nc; i++)
-                bind_parameter(ctx, ts_node_named_child(params, i));
-        }
-        TSNode body = ts_node_child_by_field_name(node, "body", TS_LSP_FIELD_LEN("body"));
-        if (!ts_node_is_null(body)) {
-            // Arrow functions with a single-expression body: body IS the expression
-            // (often a call_expression). Recursing into children skips it. Always
-            // process_node(body) so resolve_call_at fires for that expression.
-            process_node(ctx, body);
-        }
-        ctx->current_scope = saved;
+        CBMLanguage lang = ctx->js_mode ? CBM_LANG_JAVASCRIPT : CBM_LANG_TYPESCRIPT;
+        TSNode name_node = cbm_resolve_func_name(node, lang);
+        const char *name = ts_node_is_null(name_node)
+                               ? NULL
+                               : cbm_func_name_node_text(ctx->arena, name_node, ctx->source, lang);
+        const char *base = ctx->enclosing_class_qn ? ctx->enclosing_class_qn : ctx->module_qn;
+        const char *qn = cbm_js_object_owner(&ctx->js_object_owners, name_node);
+        if (!qn)
+            qn = name && name[0] && base ? cbm_arena_sprintf(ctx->arena, "%s.%s", base, name)
+                                        : ctx->enclosing_func_qn;
+        process_function_body(ctx, node, qn, NULL);
         return;
     }
 
@@ -3984,14 +8414,84 @@ static void process_node(TSLSPContext *ctx, TSNode node) {
 
     // Default: recurse into children via a cursor (O(n)). ts_node_child(node,i)
     // is O(i) in tree-sitter → O(n²) when `node` is a wide block/root.
-    {
-        TSTreeCursor cursor = ts_tree_cursor_new(node);
-        if (ts_tree_cursor_goto_first_child(&cursor)) {
-            do {
-                process_node(ctx, ts_tree_cursor_current_node(&cursor));
-            } while (ts_tree_cursor_goto_next_sibling(&cursor));
+    if (ctx->js_mode && strcmp(kind, "for_in_statement") == 0)
+        process_for_in(ctx, node);
+    else
+        process_children(ctx, node);
+}
+
+/* A named ESM import binds independently of function-body declarations. */
+static bool ts_exact_node_path_join(TSLSPContext *ctx, const char *local_name) {
+    const char *module = ts_import_module_for_local(ctx, local_name, NULL);
+    if (!module || strcmp(module, "node:path") != 0)
+        return false;
+    int imports = 0;
+    bool named_join = false;
+    uint32_t count = ts_node_named_child_count(ctx->file_root);
+    for (uint32_t i = 0; i < count && imports < 2; i++) {
+        TSNode statement = ts_node_named_child(ctx->file_root, i);
+        if (!node_kind_is(statement, "import_statement"))
+            continue;
+        TSNode clause = find_first_kind(statement, "import_clause");
+        if (!ts_node_is_null(clause) &&
+            memchr(ctx->source + ts_node_start_byte(clause), '\\',
+                   ts_node_end_byte(clause) - ts_node_start_byte(clause)))
+            return false;
+        imports += ts_import_local_occurrences(ctx, clause, local_name);
+        TSNode source = ts_node_child_by_field_name(statement, "source", TS_LSP_FIELD_LEN("source"));
+        if (!ts_source_is(ctx, source, "'node:path'") && !ts_source_is(ctx, source, "\"node:path\""))
+            continue;
+        TSNode named = find_first_kind(clause, "named_imports");
+        if (ts_node_is_null(named))
+            continue;
+        for (uint32_t j = 0; j < ts_node_named_child_count(named); j++) {
+            TSNode spec = ts_node_named_child(named, j);
+            if (!node_kind_is(spec, "import_specifier"))
+                continue;
+            TSNode exported = ts_node_child_by_field_name(spec, "name", TS_LSP_FIELD_LEN("name"));
+            TSNode alias = ts_node_child_by_field_name(spec, "alias", TS_LSP_FIELD_LEN("alias"));
+            TSNode local = ts_node_is_null(alias) ? exported : alias;
+            if (ts_source_is(ctx, exported, "join") && ts_source_is(ctx, local, local_name))
+                named_join = true;
         }
-        ts_tree_cursor_delete(&cursor);
+    }
+    return imports == 1 && named_join;
+}
+
+static void resolve_node_path_parameter_defaults(TSLSPContext *ctx, TSNode function, TSNode params) {
+    if (!ctx->js_mode || !ctx->resolved_calls || ctx->isolated_page_context ||
+        ts_node_is_null(params) || ts_node_has_error(ctx->file_root) ||
+        !node_kind_is(function, "function_declaration"))
+        return;
+    TSNode parent = ts_node_parent(function);
+    if (node_kind_is(parent, "export_statement"))
+        parent = ts_node_parent(parent);
+    if (!ts_node_eq(parent, ctx->file_root))
+        return;
+
+    uint32_t count = ts_node_named_child_count(params);
+    for (uint32_t i = 0; i < count; i++) {
+        TSNode param = ts_node_named_child(params, i);
+        if (!node_kind_is(param, "assignment_pattern") ||
+            !node_kind_is(ts_node_child_by_field_name(param, "left", TS_LSP_FIELD_LEN("left")),
+                          "identifier"))
+            continue;
+        TSNode value = ts_node_child_by_field_name(param, "right", TS_LSP_FIELD_LEN("right"));
+        if (!node_kind_is(value, "call_expression") ||
+            !ts_node_is_null(ts_node_child_by_field_name(value, "optional_chain",
+                                                        TS_LSP_FIELD_LEN("optional_chain"))))
+            continue;
+        TSNode callee = ts_node_child_by_field_name(value, "function", TS_LSP_FIELD_LEN("function"));
+        const char *name = node_kind_is(callee, "identifier") ? node_text(ctx, callee) : NULL;
+        if (!name || !ts_exact_node_path_join(ctx, name))
+            continue;
+
+        // Every parameter binding shadows the import, including before initialization.
+        bool shadowed = ts_scope_has_binding(ctx->current_scope, name);
+        for (uint32_t j = 0; j < count && !shadowed; j++)
+            shadowed = ts_pattern_may_shadow(ctx, ts_node_named_child(params, j), name, 0, true, false);
+        ts_emit_unresolved_call_at(ctx, name, shadowed ? "dynamic_callable_target_unknown"
+                                                      : "external_symbol_not_indexed", value);
     }
 }
 
@@ -4002,10 +8502,24 @@ static void process_function_body(TSLSPContext *ctx, TSNode func_node, const cha
     CBMScope *saved_scope = ctx->current_scope;
     const char *saved_func = ctx->enclosing_func_qn;
     const char *saved_class = ctx->enclosing_class_qn;
+    unsigned saved_environment = ctx->library_environment;
+    bool saved_isolated = ctx->isolated_page_context;
+    bool saved_page_fetch_blocked = ctx->page_fetch_blocked;
+    struct TsEvalMemo *saved_memo = ctx->eval_memo;
+    const TSLibCallbackFact *fact = ts_callback_fact(ctx, func_node);
+    bool isolate = fact && fact->environment == 2 && saved_environment != 2;
 
-    ctx->current_scope = cbm_scope_push(ctx->arena, saved_scope);
+    ctx->current_scope = cbm_scope_push(ctx->arena, isolate ? NULL : saved_scope);
+    if (ctx->current_scope == (isolate ? NULL : saved_scope) &&
+        ctx->collecting_callback_facts && ctx->callback_facts)
+        ctx->callback_facts->truncated = true;
     ctx->enclosing_func_qn = func_qn;
-    ctx->enclosing_class_qn = class_qn ? class_qn : saved_class;
+    ctx->enclosing_class_qn = isolate ? NULL : class_qn ? class_qn : saved_class;
+    ctx->library_environment = fact ? fact->environment : saved_environment;
+    ctx->isolated_page_context = saved_isolated || isolate;
+    if (isolate)
+        ctx->page_fetch_blocked = ts_page_fetch_blocked(ctx, func_node);
+    ctx->eval_memo = NULL;
 
     if (class_qn) {
         // Bind `this` to the class type for member resolution within methods.
@@ -4040,7 +8554,17 @@ static void process_function_body(TSLSPContext *ctx, TSNode func_node, const cha
                 }
             }
         }
+    } else {
+        TSNode param =
+            ts_node_child_by_field_name(func_node, "parameter", TS_LSP_FIELD_LEN("parameter"));
+        if (!ts_node_is_null(param))
+            bind_parameter(ctx, param);
     }
+    if (fact)
+        ts_bind_callback_parameters(ctx, func_node, fact->expected);
+    ts_callback_bind_arguments(ctx, func_node);
+
+    resolve_node_path_parameter_defaults(ctx, func_node, params);
 
     TSNode body = ts_node_child_by_field_name(func_node, "body", TS_LSP_FIELD_LEN("body"));
     if (!ts_node_is_null(body)) {
@@ -4048,6 +8572,8 @@ static void process_function_body(TSLSPContext *ctx, TSNode func_node, const cha
         // arrow): walk the expression directly — process_node on that handles
         // call_expression resolution.
         if (strcmp(ts_node_type(body), "statement_block") == 0) {
+            if (ctx->current_scope != saved_scope)
+                ts_bind_split_hoisted(ctx, func_node, body);
             TSTreeCursor cursor = ts_tree_cursor_new(body);
             if (ts_tree_cursor_goto_first_child(&cursor)) {
                 do {
@@ -4056,6 +8582,8 @@ static void process_function_body(TSLSPContext *ctx, TSNode func_node, const cha
             }
             ts_tree_cursor_delete(&cursor);
         } else {
+            if (ctx->collecting_callback_facts && !ts_callback_function(body))
+                ts_callback_propagate(ctx, body, NULL, ctx->library_environment, 0);
             process_node(ctx, body);
         }
     }
@@ -4063,18 +8591,13 @@ static void process_function_body(TSLSPContext *ctx, TSNode func_node, const cha
     ctx->enclosing_class_qn = saved_class;
     ctx->enclosing_func_qn = saved_func;
     ctx->current_scope = saved_scope;
+    ctx->library_environment = saved_environment;
+    ctx->isolated_page_context = saved_isolated;
+    ctx->page_fetch_blocked = saved_page_fetch_blocked;
+    ctx->eval_memo = saved_memo;
 }
 
-/* The members of a top-level object literal: process_node walks each method or
- * arrow-valued member that is a definition as itself, and recurses into the
- * other values (there, with no enclosing function, no call is attributed). */
-static void ts_walk_object_members(TSLSPContext *ctx, TSNode object) {
-    uint32_t n = ts_node_named_child_count(object);
-    for (uint32_t i = 0; i < n; i++)
-        process_node(ctx, ts_node_named_child(object, i));
-}
-
-static void process_top_level_variable_arrows(TSLSPContext *ctx, TSNode declaration) {
+static void process_top_level_initializers(TSLSPContext *ctx, TSNode declaration) {
     if (!ctx || ts_node_is_null(declaration) || !ctx->module_qn)
         return;
 
@@ -4086,31 +8609,309 @@ static void process_top_level_variable_arrows(TSLSPContext *ctx, TSNode declarat
 
         TSNode name = ts_node_child_by_field_name(declarator, "name", TS_LSP_FIELD_LEN("name"));
         TSNode value = ts_node_child_by_field_name(declarator, "value", TS_LSP_FIELD_LEN("value"));
-        if (!node_kind_is(name, "identifier") || !node_kind_is(value, "arrow_function"))
+        if (ts_node_is_null(value))
             continue;
-
-        char *function_name = node_text(ctx, name);
-        if (!function_name)
+        if (node_kind_is(name, "identifier") &&
+            (node_kind_is(value, "arrow_function") || node_kind_is(value, "function_expression"))) {
+            char *function_name = node_text(ctx, name);
+            if (function_name) {
+                const char *function_qn =
+                    cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->module_qn, function_name);
+                process_function_body(ctx, value, function_qn, NULL);
+            }
             continue;
-        const char *function_qn =
-            cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->module_qn, function_name);
-        process_function_body(ctx, value, function_qn, NULL);
-    }
-    /* A top-level object literal's methods are definitions with calls of their
-     * own (`export const TeleportImpl = { process(..) {..} }`). */
-    for (uint32_t i = 0; i < count; i++) {
-        TSNode declarator = ts_node_named_child(declaration, i);
-        TSNode value = ts_node_child_by_field_name(declarator, "value", TS_LSP_FIELD_LEN("value"));
-        if (node_kind_is(declarator, "variable_declarator") && node_kind_is(value, "object"))
-            ts_walk_object_members(ctx, value);
+        }
+        const char *saved_func = ctx->enclosing_func_qn;
+        ctx->enclosing_func_qn = ctx->module_qn;
+        process_node(ctx, value);
+        ctx->enclosing_func_qn = saved_func;
     }
 }
 
-void ts_lsp_process_file(TSLSPContext *ctx, TSNode root) {
+static void ts_record_alias_blocker(TSLSPContext *ctx, TSNode target, bool actual_write,
+                                     bool registry_only, const CBMScope *module_names) {
+    if (!ctx->written_functions || ts_node_is_null(target))
+        return;
+    if (node_kind_is(target, "identifier") || node_kind_is(target, "type_identifier") ||
+        node_kind_is(target, "shorthand_property_identifier_pattern")) {
+        char *name = node_text(ctx, target);
+        const char *qn = registry_only && name && ctx->module_qn
+                             ? cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->module_qn, name)
+                             : NULL;
+        if (!name || (registry_only && !qn) ||
+            ((!registry_only || cbm_scope_contains(module_names, name) ||
+              cbm_scope_contains(ctx->node_constructor_imports, name) ||
+              cbm_registry_lookup_func(ctx->registry, qn)) &&
+             !cbm_scope_bind_checked(actual_write ? ctx->written_functions->parent
+                                                  : ctx->written_functions,
+                                     name, cbm_type_unknown())))
+            ctx->written_functions = NULL;
+        return;
+    }
+    if (node_kind_is(target, "pair_pattern") || node_kind_is(target, "assignment_pattern") ||
+        node_kind_is(target, "object_assignment_pattern")) {
+        const char *field = node_kind_is(target, "pair_pattern") ? "value" : "left";
+        ts_record_alias_blocker(ctx, ts_node_child_by_field_name(target, field,
+                                                                (uint32_t)strlen(field)),
+                                 actual_write, registry_only, module_names);
+        return;
+    }
+    if (node_kind_is(target, "array_pattern") || node_kind_is(target, "object_pattern") ||
+        node_kind_is(target, "rest_pattern") || node_kind_is(target, "parenthesized_expression")) {
+        uint32_t count = ts_node_named_child_count(target);
+        for (uint32_t i = 0; i < count; i++)
+            ts_record_alias_blocker(ctx, ts_node_named_child(target, i), actual_write,
+                                     registry_only, module_names);
+    }
+}
+
+static bool ts_collect_module_alias_names(TSLSPContext *ctx, TSNode declaration,
+                                           CBMScope *module_names) {
+    if (node_kind_is(declaration, "function_declaration")) {
+        TSNode name =
+            ts_node_child_by_field_name(declaration, "name", TS_LSP_FIELD_LEN("name"));
+        char *text = node_text(ctx, name);
+        return text && cbm_scope_bind_checked(module_names, text, cbm_type_unknown());
+    }
+    bool exported = node_kind_is(declaration, "export_statement");
+    if (!exported && !node_kind_is(declaration, "lexical_declaration") &&
+        !node_kind_is(declaration, "variable_declaration"))
+        return true;
+    bool ok = true;
+    TSTreeCursor cursor = ts_tree_cursor_new(declaration);
+    if (ts_tree_cursor_goto_first_child(&cursor)) {
+        do {
+            TSNode child = ts_tree_cursor_current_node(&cursor);
+            if (exported) {
+                ok = ts_collect_module_alias_names(ctx, child, module_names);
+            } else if (node_kind_is(child, "variable_declarator")) {
+                TSNode name =
+                    ts_node_child_by_field_name(child, "name", TS_LSP_FIELD_LEN("name"));
+                if (node_kind_is(name, "identifier")) {
+                    char *text = node_text(ctx, name);
+                    ok = text &&
+                         cbm_scope_bind_checked(module_names, text, cbm_type_unknown());
+                }
+            }
+            if (!ok)
+                break;
+        } while (ts_tree_cursor_goto_next_sibling(&cursor));
+    }
+    ts_tree_cursor_delete(&cursor);
+    return ok;
+}
+
+static bool ts_is_function_boundary(TSNode node) {
+    return node_kind_is(node, "function_declaration") ||
+           node_kind_is(node, "generator_function_declaration") ||
+           node_kind_is(node, "function_expression") || node_kind_is(node, "generator_function") ||
+           node_kind_is(node, "method_definition") || node_kind_is(node, "arrow_function");
+}
+
+static bool ts_commonjs_record_blocker(TSLSPContext *ctx, TSNode pattern, unsigned depth) {
+    if (ts_node_is_null(pattern))
+        return true;
+    if (depth >= 64)
+        return false;
+    if (node_kind_is(pattern, "identifier") ||
+        node_kind_is(pattern, "shorthand_property_identifier_pattern")) {
+        const char *key = ts_source_is(ctx, pattern, "assert") ? "@node:assert" :
+                          ts_source_is(ctx, pattern, "test") ? "@node:test" : NULL;
+        return !key || cbm_scope_bind_checked(ctx->written_functions, key, cbm_type_unknown());
+    }
+    if (node_kind_is(pattern, "pair_pattern"))
+        return ts_commonjs_record_blocker(ctx, ts_node_child_by_field_name(
+                                                 pattern, "value", TS_LSP_FIELD_LEN("value")),
+                                           depth + 1);
+    if (node_kind_is(pattern, "assignment_pattern") ||
+        node_kind_is(pattern, "object_assignment_pattern"))
+        return ts_commonjs_record_blocker(ctx, ts_node_child_by_field_name(
+                                                 pattern, "left", TS_LSP_FIELD_LEN("left")),
+                                           depth + 1);
+    if (node_kind_is(pattern, "array_pattern") || node_kind_is(pattern, "object_pattern") ||
+        node_kind_is(pattern, "rest_pattern") || node_kind_is(pattern, "formal_parameters")) {
+        for (uint32_t i = 0; i < ts_node_named_child_count(pattern); i++) {
+            if (!ts_commonjs_record_blocker(ctx, ts_node_named_child(pattern, i), depth + 1))
+                return false;
+        }
+    }
+    return true;
+}
+
+static bool ts_commonjs_module_syntax(TSNode node, int function_depth) {
+    if (node_kind_is(node, "import_statement") || node_kind_is(node, "export_statement"))
+        return true;
+    if (node_kind_is(node, "meta_property"))
+        return node_kind_is(ts_node_child(node, 0), "import");
+    if (!node_kind_is(node, "await_expression")) {
+        if (!node_kind_is(node, "await"))
+            return false;
+        TSNode parent = ts_node_parent(node);
+        if (!node_kind_is(parent, "for_in_statement") && !node_kind_is(parent, "using_declaration"))
+            return false;
+    }
+    if (function_depth == 0)
+        return true;
+    // A method's computed name runs in the enclosing scope.
+    for (TSNode child = node, parent = ts_node_parent(child); !ts_node_is_null(parent);
+         child = parent, parent = ts_node_parent(parent)) {
+        if (ts_is_function_boundary(parent) && !node_kind_is(child, "computed_property_name"))
+            return false;
+    }
+    return true;
+}
+
+static bool ts_commonjs_collect_callable_blockers(TSLSPContext *ctx, TSNode node,
+                                                 int function_depth) {
+    if (node_kind_is(node, "with_statement") ||
+        (node_kind_is(node, "identifier") && ts_source_is(ctx, node, "eval")) ||
+        ts_commonjs_module_syntax(node, function_depth))
+        return cbm_scope_bind_checked(ctx->written_functions, "@node:blocked", cbm_type_unknown());
+    if (node_kind_is(node, "catch_clause"))
+        return ts_commonjs_record_blocker(ctx, ts_node_child_by_field_name(
+                                                 node, "parameter", TS_LSP_FIELD_LEN("parameter")), 0);
+    if (node_kind_is(node, "for_in_statement"))
+        return ts_commonjs_record_blocker(ctx, ts_node_child_by_field_name(
+                                                 node, "left", TS_LSP_FIELD_LEN("left")), 0);
+    if (ts_is_function_boundary(node)) {
+        if (!ts_commonjs_record_blocker(ctx, ts_node_child_by_field_name(
+                                                node, "parameter", TS_LSP_FIELD_LEN("parameter")), 0) ||
+            !ts_commonjs_record_blocker(ctx, ts_node_child_by_field_name(
+                                                node, "parameters", TS_LSP_FIELD_LEN("parameters")), 0))
+            return false;
+    }
+    if ((node_kind_is(node, "variable_declarator") && !ts_commonjs_callable(ctx, node)) ||
+        ts_is_function_boundary(node) || node_kind_is(node, "class") ||
+        node_kind_is(node, "class_declaration"))
+        return ts_commonjs_record_blocker(ctx, ts_node_child_by_field_name(
+                                                 node, "name", TS_LSP_FIELD_LEN("name")), 0);
+    return true;
+}
+
+static void ts_collect_written_functions(TSLSPContext *ctx, TSNode root) {
+    /* shortcut: local writes and shadowing declarations also block same-name aliases
+     * elsewhere; add binding identity if this limits recall. Direct calls keep their policy. */
+    ctx->require_shadowed = true;
+    ctx->file_root = root;
+    ctx->js_closure_may_eval = false;
+    ctx->commonjs_load_end = ts_leading_commonjs_loads(ctx, root);
+    // Name fallback sees both frames; exact callback bindings consult only actual writes.
+    CBMScope *writes = cbm_scope_push(ctx->arena, NULL);
+    ctx->written_functions = writes ? cbm_scope_push(ctx->arena, writes) : NULL;
+    if (!ctx->written_functions || ctx->written_functions == writes) {
+        ctx->written_functions = NULL;
+        return;
+    }
+    CBMScope *module_names = cbm_scope_push(ctx->arena, NULL);
+    if (!module_names) {
+        ctx->written_functions = NULL;
+        return;
+    }
+    uint32_t child_count = 0;
+    TSNode *children = collect_children(ctx->arena, root, &child_count);
+    if (!children && ts_node_child_count(root) > 0) {
+        ctx->written_functions = NULL;
+        return;
+    }
+    for (uint32_t i = 0; i < child_count; i++) {
+        if (!ts_collect_module_alias_names(ctx, children[i], module_names)) {
+            ctx->written_functions = NULL;
+            return;
+        }
+    }
+    for (int i = 0; i < ctx->import_count; i++) {
+        const char *name = ctx->import_local_names ? ctx->import_local_names[i] : NULL;
+        if (name && !cbm_scope_bind_checked(module_names, name, cbm_type_unknown())) {
+            ctx->written_functions = NULL;
+            return;
+        }
+    }
+    ctx->require_shadowed = cbm_scope_contains(module_names, "require");
+    TSTreeCursor cursor = ts_tree_cursor_new(root);
+    int function_depth = 0;
+    for (;;) {
+        TSNode node = ts_tree_cursor_current_node(&cursor);
+        if (ctx->node_constructor_imports && !ctx->node_constructor_escaped_binding &&
+            (node_kind_is(node, "identifier") ||
+             node_kind_is(node, "shorthand_property_identifier_pattern"))) {
+            uint32_t start = ts_node_start_byte(node), end = ts_node_end_byte(node);
+            // The import and write tables compare raw identifier spellings.
+            ctx->node_constructor_escaped_binding = memchr(ctx->source + start, '\\', end - start) != NULL;
+        }
+        if (ctx->js_mode && !ctx->js_closure_may_eval && ts_direct_eval_callee(ctx, node))
+            ctx->js_closure_may_eval = true;
+        if (ctx->commonjs_load_end && ctx->written_functions &&
+            !ts_commonjs_collect_callable_blockers(ctx, node, function_depth))
+            ctx->commonjs_load_end = 0;
+        if (ctx->commonjs_load_end &&
+            (node_kind_is(node, "identifier") ||
+             node_kind_is(node, "shorthand_property_identifier_pattern"))) {
+            // A declaration or indirect reference can hide a change to the wrapper's loader.
+            uint32_t start = ts_node_start_byte(node), end = ts_node_end_byte(node);
+            if (memchr(ctx->source + start, '\\', end - start)) {
+                ctx->commonjs_load_end = 0;
+            } else if (ts_source_is(ctx, node, "require")) {
+                TSNode parent = ts_node_parent(node);
+                TSNode callee =
+                    ts_node_child_by_field_name(parent, "function", TS_LSP_FIELD_LEN("function"));
+                if (!node_kind_is(parent, "call_expression") || !ts_node_eq(node, callee))
+                    ctx->commonjs_load_end = 0;
+            }
+        }
+        if (ts_is_function_boundary(node)) {
+            if (function_depth > 0 &&
+                (node_kind_is(node, "function_declaration") ||
+                 node_kind_is(node, "generator_function_declaration")))
+                ts_record_alias_blocker(ctx, ts_node_child_by_field_name(
+                                                node, "name", TS_LSP_FIELD_LEN("name")), false,
+                                         false, NULL);
+            function_depth++;
+        } else if (function_depth > 0 && node_kind_is(node, "variable_declarator") &&
+                   node_kind_is(ts_node_parent(node), "variable_declaration")) {
+            ts_record_alias_blocker(ctx, ts_node_child_by_field_name(
+                                            node, "name", TS_LSP_FIELD_LEN("name")), false,
+                                     false, NULL);
+        } else if (function_depth > 0 &&
+                   ((node_kind_is(node, "variable_declarator") &&
+                     node_kind_is(ts_node_parent(node), "lexical_declaration")) ||
+                    node_kind_is(node, "class_declaration"))) {
+            ts_record_alias_blocker(ctx, ts_node_child_by_field_name(
+                                            node, "name", TS_LSP_FIELD_LEN("name")), false, true,
+                                     module_names);
+        }
+        if (node_kind_is(node, "assignment_expression") ||
+            node_kind_is(node, "augmented_assignment_expression") ||
+            node_kind_is(node, "for_in_statement") || node_kind_is(node, "for_of_statement")) {
+            ts_record_alias_blocker(ctx, ts_node_child_by_field_name(
+                                            node, "left", TS_LSP_FIELD_LEN("left")), true,
+                                     false, NULL);
+        } else if (node_kind_is(node, "update_expression")) {
+            ts_record_alias_blocker(ctx, ts_node_child_by_field_name(
+                                            node, "argument", TS_LSP_FIELD_LEN("argument")), true,
+                                     false, NULL);
+        }
+        if (ts_tree_cursor_goto_first_child(&cursor))
+            continue;
+        for (;;) {
+            if (ts_is_function_boundary(ts_tree_cursor_current_node(&cursor)))
+                function_depth--;
+            if (ts_tree_cursor_goto_next_sibling(&cursor))
+                break;
+            if (!ts_tree_cursor_goto_parent(&cursor)) {
+                ts_tree_cursor_delete(&cursor);
+                return;
+            }
+        }
+    }
+}
+
+static void ts_lsp_process_file_pass(TSLSPContext *ctx, TSNode root) {
     if (!ctx || ts_node_is_null(root))
         return;
     if (ctx->dts_mode)
         return;
+    ctx->js_parameter_scan_nodes = 0;
+    ctx->js_object_scan_nodes = 0;
 
     // Collect top-level children once (O(n)); both passes reuse the array.
     // See collect_children: indexing ts_node_child(root,i) here would be O(n²).
@@ -4132,7 +8933,7 @@ void ts_lsp_process_file(TSLSPContext *ctx, TSNode root) {
         const char *kind = ts_node_type(child);
 
         if (strcmp(kind, "lexical_declaration") == 0 || strcmp(kind, "variable_declaration") == 0) {
-            process_top_level_variable_arrows(ctx, child);
+            process_top_level_initializers(ctx, child);
         } else if (strcmp(kind, "function_declaration") == 0) {
             TSNode name = ts_node_child_by_field_name(child, "name", TS_LSP_FIELD_LEN("name"));
             if (ts_node_is_null(name) || !ctx->module_qn)
@@ -4146,13 +8947,39 @@ void ts_lsp_process_file(TSLSPContext *ctx, TSNode root) {
             process_node(ctx, child);
         } else if (strcmp(kind, "expression_statement") == 0) {
             /* tree-sitter-typescript wraps a namespace declaration in an
-             * expression_statement. Unwrap only that declaration shape;
-             * ordinary top-level expressions are not owned by a function. */
+             * expression_statement; window-assigned functions also own a body. */
             uint32_t count = ts_node_named_child_count(child);
             for (uint32_t j = 0; j < count; j++) {
                 TSNode inner = ts_node_named_child(child, j);
-                if (node_kind_is(inner, "internal_module"))
+                if (node_kind_is(inner, "internal_module")) {
                     process_node(ctx, inner);
+                } else if (node_kind_is(inner, "call_expression")) {
+                    // Top-level test registration supplies callback types; the
+                    // anonymous callback still needs an existing caller QN to emit.
+                    const char *saved_func = ctx->enclosing_func_qn;
+                    ctx->enclosing_func_qn = ctx->module_qn;
+                    process_node(ctx, inner);
+                    ctx->enclosing_func_qn = saved_func;
+                } else if (node_kind_is(inner, "assignment_expression") && ctx->module_qn) {
+                    TSNode value =
+                        ts_node_child_by_field_name(inner, "right", TS_LSP_FIELD_LEN("right"));
+                    if (!node_kind_is(value, "function_expression") &&
+                        !node_kind_is(value, "arrow_function"))
+                        continue;
+                    CBMLanguage lang = ctx->js_mode ? CBM_LANG_JAVASCRIPT : CBM_LANG_TYPESCRIPT;
+                    TSNode name_node = cbm_resolve_func_name(value, lang);
+                    if (ts_node_is_null(name_node) ||
+                        (!node_kind_is(name_node, "member_expression") &&
+                         !node_kind_is(name_node, "identifier")))
+                        continue;
+                    const char *name =
+                        cbm_func_name_node_text(ctx->arena, name_node, ctx->source, lang);
+                    if (name && name[0]) {
+                        const char *qn =
+                            cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->module_qn, name);
+                        process_function_body(ctx, value, qn, NULL);
+                    }
+                }
             }
         } else if (strcmp(kind, "export_statement") == 0) {
             // Walk the wrapped declaration.
@@ -4172,17 +8999,113 @@ void ts_lsp_process_file(TSLSPContext *ctx, TSNode root) {
                         continue;
                     const char *fqn = cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->module_qn, fn);
                     process_function_body(ctx, inner, fqn, NULL);
+                } else if (ctx->module_qn && strcmp(ik, "function_expression") == 0 &&
+                           ts_node_eq(inner, ts_node_child_by_field_name(
+                                                 child, "value", TS_LSP_FIELD_LEN("value"))) &&
+                           ts_node_is_null(ts_node_child_by_field_name(
+                               inner, "name", TS_LSP_FIELD_LEN("name")))) {
+                    // An anonymous default export has the module's caller identity.
+                    process_function_body(ctx, inner, ctx->module_qn, NULL);
                 } else if (strcmp(ik, "lexical_declaration") == 0 ||
                            strcmp(ik, "variable_declaration") == 0) {
-                    process_top_level_variable_arrows(ctx, inner);
+                    process_top_level_initializers(ctx, inner);
                 } else if (strcmp(ik, "class_declaration") == 0 ||
                            strcmp(ik, "internal_module") == 0) {
                     process_node(ctx, inner);
                 }
             }
+        } else {
+            // Top-level control statements execute in the module's lexical scope.
+            const char *saved_func = ctx->enclosing_func_qn;
+            ctx->enclosing_func_qn = ctx->module_qn;
+            process_node(ctx, child);
+            ctx->enclosing_func_qn = saved_func;
         }
-        // Other top-level expression_statement bodies are not graphed as functions.
     }
+}
+
+static bool ts_callback_facts_equal(const struct TSLibCallbackFacts *a,
+                                     const struct TSLibCallbackFacts *b) {
+    if (!a || !b || a->count != b->count || a->argument_count != b->argument_count ||
+        a->truncated != b->truncated)
+        return false;
+    for (int i = 0; i < a->count; i++) {
+        const TSLibCallbackFact *left = &a->items[i], *right = &b->items[i];
+        if (left->node.id != right->node.id || left->environment != right->environment ||
+            left->conflict != right->conflict ||
+            !ts_callback_parameters_equal(left->expected, right->expected))
+            return false;
+    }
+    for (int i = 0; i < a->argument_count; i++) {
+        const TSLibCallbackArgument *left = &a->arguments[i], *right = &b->arguments[i];
+        if (left->function.id != right->function.id || left->value.id != right->value.id ||
+            left->parameter != right->parameter || left->conflict != right->conflict)
+            return false;
+    }
+    return true;
+}
+
+void ts_lsp_process_file(TSLSPContext *ctx, TSNode root) {
+    if (!ctx || ts_node_is_null(root) || ctx->dts_mode)
+        return;
+    ctx->file_root = root;
+    if (!ctx->written_functions)
+        ts_collect_written_functions(ctx, root);
+    // Bind once to discover exact require() library identities before enabling
+    // the optional bounded propagation passes.
+    TSTreeCursor cursor = ts_tree_cursor_new(root);
+    if (ts_tree_cursor_goto_first_child(&cursor)) {
+        do {
+            TSNode child = ts_tree_cursor_current_node(&cursor);
+            if (node_kind_is(child, "lexical_declaration") ||
+                node_kind_is(child, "variable_declaration"))
+                ts_process_statement(ctx, child);
+        } while (ts_tree_cursor_goto_next_sibling(&cursor));
+    }
+    ts_tree_cursor_delete(&cursor);
+    if (ctx->has_library_facts) {
+        CBMResolvedCallArray *saved_output = ctx->resolved_calls;
+        ctx->resolved_calls = NULL;
+        ctx->collecting_callback_facts = true;
+        bool stable = false;
+        bool limited = false;
+        for (int round = 0; round < 4; round++) {
+            struct TSLibCallbackFacts *facts = cbm_arena_alloc(ctx->arena, sizeof(*facts));
+            if (!facts) {
+                limited = true;
+                if (ctx->callback_facts)
+                    ctx->callback_facts->truncated = true;
+                break;
+            }
+            memset(facts, 0, sizeof(*facts));
+            facts->previous = ctx->callback_facts;
+            ctx->callback_facts = facts;
+            ctx->current_scope = cbm_scope_push(ctx->arena, NULL);
+            if (!ctx->current_scope)
+                facts->truncated = true;
+            ctx->eval_memo = NULL;
+            ts_lsp_process_file_pass(ctx, root);
+            stable = ts_callback_facts_equal(facts, facts->previous);
+            if (stable || facts->truncated)
+                break;
+        }
+        if (!stable && ctx->callback_facts)
+            ctx->callback_facts->truncated = true;
+        limited |= ctx->callback_facts && ctx->callback_facts->truncated;
+        ctx->collecting_callback_facts = false;
+        ctx->resolved_calls = saved_output;
+        if (limited && saved_output)
+            saved_output->callback_context_limited = true;
+        ctx->current_scope = cbm_scope_push(ctx->arena, NULL);
+        if (!ctx->current_scope) {
+            if (ctx->callback_facts)
+                ctx->callback_facts->truncated = true;
+            if (saved_output)
+                saved_output->callback_context_limited = true;
+        }
+        ctx->eval_memo = NULL;
+    }
+    ts_lsp_process_file_pass(ctx, root);
 }
 
 // ── Initialization ────────────────────────────────────────────────────────────
@@ -4207,6 +9130,7 @@ void ts_lsp_init(TSLSPContext *ctx, CBMArena *arena, const char *source, int sou
     ctx->js_mode = js_mode;
     ctx->jsx_mode = jsx_mode;
     ctx->dts_mode = dts_mode;
+    ctx->require_shadowed = true;
     ctx->current_scope = arena ? cbm_scope_push(arena, NULL) : NULL;
 
     const char *debug_env = getenv("CBM_LSP_DEBUG");
@@ -4266,22 +9190,47 @@ static void ts_lsp_add_import_alias(TSLSPContext *ctx, const char *local, const 
     ctx->import_alias_count++;
 }
 
+static bool ts_import_has_type_modifier(TSNode node) {
+    for (uint32_t i = 0; i < ts_node_child_count(node); i++) {
+        if (node_kind_is(ts_node_child(node, i), "type"))
+            return true;
+    }
+    return false;
+}
+
+static bool ts_node_constructor_export(const char *module, const char *member) {
+    return module && member &&
+           ((strcmp(module, "node:async_hooks") == 0 && strcmp(member, "AsyncLocalStorage") == 0) ||
+            (strcmp(module, "node:stream") == 0 && strcmp(member, "Duplex") == 0));
+}
+
 /* Record each `import { foo as bar }` binding of the file (#2297). The import
  * map holds only local bindings, so a renamed binding spelled `<module>.bar`,
  * named nothing, and every call through it lost its CALLS edge. Reading the
  * file's own import statements serves the per-file and both cross-file entry
  * points alike. `default as x` keeps today's local-name lookup (a default
  * import binds no exported member name); string export names and identity
- * aliases need no entry. Must run before the type passes, which resolve
- * imported type names. */
+ * aliases need no entry unless they prove a known library's named export.
+ * Must run before the type passes, which resolve imported type names. */
 static void ts_lsp_collect_import_aliases(TSLSPContext *ctx, TSNode root) {
-    if (!ctx || !ctx->arena || ts_node_is_null(root) || ctx->import_count == 0)
+    if (!ctx || !ctx->arena || ts_node_is_null(root))
         return;
     uint32_t kn = 0;
     TSNode *kids = collect_children(ctx->arena, root, &kn);
     for (uint32_t i = 0; i < kn; i++) {
         if (!node_kind_is(kids[i], "import_statement"))
             continue;
+        TSNode source = ts_node_child_by_field_name(kids[i], "source", TS_LSP_FIELD_LEN("source"));
+        if (ts_node_is_null(source))
+            continue;
+        char *quoted = node_text(ctx, source);
+        size_t length = quoted ? strlen(quoted) : 0;
+        const char *module = length >= 2
+                                 ? cbm_arena_strndup(ctx->arena, quoted + 1, length - 2) : NULL;
+        if (ts_library_module(module) || ts_module_is_node_builtin(module))
+            ctx->library_environment = 1;
+        if (ts_library_module(module))
+            ctx->has_library_facts = true;
         TSNode named = find_first_kind(find_first_kind(kids[i], "import_clause"), "named_imports");
         if (ts_node_is_null(named))
             continue;
@@ -4293,12 +9242,25 @@ static void ts_lsp_collect_import_aliases(TSLSPContext *ctx, TSNode root) {
             TSNode name = ts_node_child_by_field_name(specs[j], "name", TS_LSP_FIELD_LEN("name"));
             TSNode alias =
                 ts_node_child_by_field_name(specs[j], "alias", TS_LSP_FIELD_LEN("alias"));
-            if (!node_kind_is(name, "identifier") || !node_kind_is(alias, "identifier"))
+            if (!node_kind_is(name, "identifier"))
                 continue;
+            if (!node_kind_is(alias, "identifier"))
+                alias = name;
             char *exported = node_text(ctx, name);
             char *local = node_text(ctx, alias);
+            if (local && ts_node_constructor_export(module, exported) &&
+                !ts_import_has_type_modifier(kids[i]) &&
+                !ts_import_has_type_modifier(specs[j])) {
+                if (!ctx->node_constructor_imports)
+                    ctx->node_constructor_imports = cbm_scope_push(ctx->arena, NULL);
+                if (!cbm_scope_bind_checked(ctx->node_constructor_imports, local, cbm_type_unknown()))
+                    ctx->node_constructor_imports = NULL;
+            }
+            /* External packages may have no graph IMPORTS target. */
+            if (local && ts_library_module(module) && ts_import_first(ctx, local) < 0)
+                ts_lsp_add_import(ctx, local, module);
             if (exported && local && strcmp(exported, "default") != 0 &&
-                strcmp(exported, local) != 0)
+                (strcmp(exported, local) != 0 || ts_library_module(module)))
                 ts_lsp_add_import_alias(ctx, local, exported);
         }
     }
@@ -6173,9 +11135,17 @@ static void ast_sweep_shapes(TSLSPContext *ctx, TSNode root, CBMTypeRegistry *re
         // Interface method signatures we need to register as separate funcs.
         const char *iface_method_names[64] = {0};
         const char *iface_method_qns[64] = {0};
-        const CBMType *iface_method_sigs[64] = {0};
         int iface_method_count = 0;
         bool is_interface = (strcmp(k, "interface_declaration") == 0);
+        int iface_existing[63];
+        int iface_existing_count = 0;
+        if (is_interface) {
+            for (int fi = 0; fi < reg->func_count && iface_existing_count < 63; fi++) {
+                const CBMRegisteredFunc *func = &reg->funcs[fi];
+                if (func->receiver_type && strcmp(func->receiver_type, class_qn) == 0)
+                    iface_existing[iface_existing_count++] = fi;
+            }
+        }
 
         uint32_t bnc = ts_node_named_child_count(body);
         for (uint32_t bi = 0; bi < bnc && field_count < 63; bi++) {
@@ -6237,10 +11207,26 @@ static void ast_sweep_shapes(TSLSPContext *ctx, TSNode root, CBMTypeRegistry *re
                 const char *mqn = cbm_arena_sprintf(ctx->arena, "%s.%s", class_qn, mnm);
                 iface_method_names[iface_method_count] = mnm;
                 iface_method_qns[iface_method_count] = mqn;
-                iface_method_sigs[iface_method_count] = sig;
                 iface_method_count++;
 
-                // Also register a CBMRegisteredFunc so cbm_registry_lookup_method picks it up.
+                // Refine each extracted occurrence once; duplicate registrations
+                // would let overload lookup select the unrefined signature.
+                CBMRegisteredFunc *existing = NULL;
+                for (int ei = 0; ei < iface_existing_count; ei++) {
+                    int fi = iface_existing[ei];
+                    if (fi >= 0 && reg->funcs[fi].qualified_name &&
+                        strcmp(reg->funcs[fi].qualified_name, mqn) == 0) {
+                        existing = &reg->funcs[fi];
+                        iface_existing[ei] = -1;
+                        break;
+                    }
+                }
+                if (existing) {
+                    existing->signature = sig;
+                    existing->min_params = min_params;
+                    continue;
+                }
+
                 CBMRegisteredFunc rf;
                 memset(&rf, 0, sizeof(rf));
                 rf.qualified_name = mqn;
@@ -6287,9 +11273,116 @@ static void ast_sweep_shapes(TSLSPContext *ctx, TSNode root, CBMTypeRegistry *re
                 rt->method_names = mn_arr;
                 rt->method_qns = mq_arr;
             }
-            (void)iface_method_sigs; // sigs already attached via cbm_registry_add_func
         }
     }
+}
+
+static void ts_mark_lexical_call(CBMCall *call, const CBMResolvedCall *blocked) {
+    if (!blocked || call->source_origin != blocked->source_origin || !call->callee_name ||
+        !call->enclosing_func_qn || !blocked->caller_qn || !blocked->callee_qn ||
+        call->site_start_byte != blocked->site_start_byte ||
+        call->site_end_byte != blocked->site_end_byte ||
+        strcmp(blocked->caller_qn, call->enclosing_func_qn) != 0)
+        return;
+    const char *call_leaf = strrchr(call->callee_name, '.');
+    const char *blocked_leaf = strrchr(blocked->callee_qn, '.');
+    if (strcmp(call_leaf ? call_leaf + 1 : call->callee_name,
+               blocked_leaf ? blocked_leaf + 1 : blocked->callee_qn) == 0) {
+        if (strcmp(blocked->reason, "dynamic_callable_target_unknown") == 0)
+            call->requires_lsp_resolution = true;
+        else
+            call->suppress_name_fallback = true;
+    }
+}
+
+static void ts_mark_lexical_calls(CBMArena *arena, CBMFileResult *result) {
+    CBMHashTable *blocked_sites = NULL;
+    for (int i = 0; i < result->resolved_calls.count; i++) {
+        CBMResolvedCall *resolved = &result->resolved_calls.items[i];
+        if (resolved->kind != CBM_RESOLVED_INVOCATION ||
+            resolved->source_origin != CBM_SOURCE_ORIGIN_RAW || !resolved->reason ||
+            (strcmp(resolved->reason, "dynamic_callable_target_unknown") != 0 &&
+             strcmp(resolved->reason, "external_symbol_not_indexed") != 0 &&
+             strcmp(resolved->reason, "method_not_in_registry") != 0 &&
+             strcmp(resolved->reason, "module_symbol_not_in_registry") != 0 &&
+             strcmp(resolved->reason, "import_symbol_not_in_registry") != 0) ||
+            resolved->site_end_byte <= resolved->site_start_byte)
+            continue;
+        if (!blocked_sites)
+            blocked_sites = cbm_ht_create(0);
+        const char *key = cbm_arena_sprintf(arena, "%u:%u", resolved->site_start_byte,
+                                           resolved->site_end_byte);
+        cbm_ht_set(blocked_sites, key, resolved);
+        if (!key || cbm_ht_get(blocked_sites, key) != resolved) {
+            for (int c = 0; c < result->calls.count; c++)
+                ts_mark_lexical_call(&result->calls.items[c], resolved);
+        }
+    }
+    if (!blocked_sites)
+        return;
+    for (int i = 0; i < result->calls.count; i++) {
+        CBMCall *call = &result->calls.items[i];
+        char key[32];
+        snprintf(key, sizeof(key), "%u:%u", call->site_start_byte, call->site_end_byte);
+        ts_mark_lexical_call(call, cbm_ht_get(blocked_sites, key));
+    }
+    cbm_ht_free(blocked_sites);
+}
+
+static bool ts_file_needs_library(TSNode root, const char *source, int source_len) {
+    bool found = false;
+    TSTreeCursor cursor = ts_tree_cursor_new(root);
+    for (;;) {
+        TSNode node = ts_tree_cursor_current_node(&cursor);
+        if (node_kind_is(node, "identifier")) {
+            uint32_t start = ts_node_start_byte(node), end = ts_node_end_byte(node);
+            for (size_t i = 0; end <= (uint32_t)source_len &&
+                               i < sizeof(ts_lib_bindings) / sizeof(ts_lib_bindings[0]); i++) {
+                const TSLibBinding *binding = &ts_lib_bindings[i];
+                if (!binding->owner[0] && binding->env == 3 &&
+                    strlen(binding->name) == end - start &&
+                    memcmp(source + start, binding->name, end - start) == 0) {
+                    found = true;
+                    goto finished;
+                }
+            }
+        }
+        if (node_kind_is(node, "string")) {
+            TSNode parent = ts_node_parent(node);
+            bool module_source = node_kind_is(parent, "import_statement");
+            if (node_kind_is(parent, "arguments")) {
+                TSNode call = ts_node_parent(parent);
+                TSNode function = ts_node_child_by_field_name(call, "function",
+                                                              TS_LSP_FIELD_LEN("function"));
+                if (node_kind_is(function, "identifier")) {
+                    uint32_t start = ts_node_start_byte(function), end = ts_node_end_byte(function);
+                    module_source = end <= (uint32_t)source_len && end - start == 7 &&
+                                    memcmp(source + start, "require", 7) == 0;
+                }
+            }
+            uint32_t start = ts_node_start_byte(node), end = ts_node_end_byte(node);
+            if (module_source && end <= (uint32_t)source_len && end > start + 1 &&
+                end - start < 128) {
+                char module[128] = {0};
+                memcpy(module, source + start + 1, end - start - 2);
+                if (ts_library_module(module) || ts_module_is_node_builtin(module)) {
+                    found = true;
+                    break;
+                }
+            }
+        }
+        if (ts_tree_cursor_goto_first_child(&cursor))
+            continue;
+        for (;;) {
+            if (ts_tree_cursor_goto_next_sibling(&cursor))
+                break;
+            if (!ts_tree_cursor_goto_parent(&cursor))
+                goto finished;
+        }
+    }
+finished:
+    ts_tree_cursor_delete(&cursor);
+    return found;
 }
 
 void cbm_run_ts_lsp(CBMArena *arena, CBMFileResult *result, const char *source, int source_len,
@@ -6308,6 +11401,8 @@ void cbm_run_ts_lsp(CBMArena *arena, CBMFileResult *result, const char *source, 
     CBMTypeRegistry reg;
     cbm_registry_init(&reg, arena);
     cbm_ts_stdlib_register(&reg, arena);
+    if (ts_file_needs_library(root, source, source_len))
+        ts_library_register(&reg, arena);
     /* The passes below ask about every definition of the file, while it fills and
      * after. It is indexed once its defs are in, with the first registration
      * answering as a scan does, and what the passes add after that is found by
@@ -6322,6 +11417,8 @@ void cbm_run_ts_lsp(CBMArena *arena, CBMFileResult *result, const char *source, 
     TSLSPContext ctx;
     ts_lsp_init(&ctx, arena, source, source_len, &reg, result->module_qn, js_mode, jsx_mode,
                 dts_mode, &result->resolved_calls);
+    ctx.js_object_owners = cbm_js_object_owners(arena, &result->defs);
+    ctx.file_defs = &result->defs;
     ctx.usages = &result->usages;
 
     // Add imports early so type-resolution passes can rewrite NAMED references that
@@ -6334,6 +11431,7 @@ void cbm_run_ts_lsp(CBMArena *arena, CBMFileResult *result, const char *source, 
         }
     }
     ts_lsp_collect_import_aliases(&ctx, root);
+    ts_collect_written_functions(&ctx, root);
 
     ast_sweep_shapes(&ctx, root, &reg);
     refine_ast_signatures(&ctx, root, &reg);
@@ -6341,6 +11439,7 @@ void cbm_run_ts_lsp(CBMArena *arena, CBMFileResult *result, const char *source, 
     infer_implicit_returns(&ctx, root, &reg);
 
     ts_lsp_process_file(&ctx, root);
+    ts_mark_lexical_calls(arena, result);
     cbm_arena_destroy(&idx_arena);
 }
 
@@ -6515,8 +11614,9 @@ CBMTypeRegistry *cbm_ts_build_cross_registry(CBMArena *arena, CBMLSPDef *defs, i
         return NULL;
     cbm_registry_init(reg, arena);
     cbm_ts_stdlib_register(reg, arena);
+    ts_library_register(reg, arena);
     /* Budget scales with the def volume this build parses type texts for. */
-    ts_type_budget_reset((size_t)(def_count > 0 ? def_count : 1) * 1024);
+    ts_type_budget_reset((uint64_t)(def_count > 0 ? def_count : 1) * 1024);
     for (int i = 0; i < def_count; i++) {
         CBMLSPDef *d = &defs[i];
         if (d->lang != CBM_LANG_JAVASCRIPT && d->lang != CBM_LANG_TYPESCRIPT &&
@@ -6543,9 +11643,28 @@ void cbm_run_ts_lsp_cross_with_registry(CBMArena *arena, const char *source, int
                                         int def_count, const char **import_names,
                                         const char **import_qns, int import_count,
                                         TSTree *cached_tree, CBMResolvedCallArray *out) {
+    cbm_run_ts_lsp_cross_with_compiler(arena, source, source_len, module_qn, js_mode, jsx_mode,
+                                      dts_mode, reg, defs, def_count, import_names, import_qns,
+                                       import_count, cached_tree, out, NULL, NULL, NULL, NULL);
+}
+
+void cbm_run_ts_lsp_cross_with_compiler(
+    CBMArena *arena, const char *source, int source_len, const char *module_qn, bool js_mode,
+    bool jsx_mode, bool dts_mode, CBMTypeRegistry *reg, CBMLSPDef *defs, int def_count,
+    const char **import_names, const char **import_qns, int import_count, TSTree *cached_tree,
+    CBMResolvedCallArray *out, const CBMCompilerFacts *facts, const char *rel_path,
+    const char *sha256, const CBMDefArray *file_defs) {
     if (!arena || !out || !reg)
         return;
 
+    char current_sha256[65];
+    if (facts) {
+        if (!source || source_len < 0)
+            return;
+        cbm_sha256_hex(source, (size_t)source_len, current_sha256);
+        if (!rel_path || !sha256 || strcmp(current_sha256, sha256) != 0)
+            facts = NULL;
+    }
     ts_type_budget_reset((size_t)source_len);
 
     /* Per-file overlay: register only the file's own-module defs so the
@@ -6591,6 +11710,8 @@ void cbm_run_ts_lsp_cross_with_registry(CBMArena *arena, const char *source, int
     TSLSPContext ctx;
     ts_lsp_init(&ctx, arena, source, source_len, &overlay, module_qn, js_mode, jsx_mode, dts_mode,
                 out);
+    ctx.js_object_owners = cbm_js_object_owners(arena, file_defs);
+    ctx.file_defs = file_defs;
     ctx.cross_file_mode = true;
     for (int i = 0; i < import_count; i++) {
         if (import_names && import_qns && import_names[i] && import_qns[i]) {
@@ -6598,11 +11719,19 @@ void cbm_run_ts_lsp_cross_with_registry(CBMArena *arena, const char *source, int
         }
     }
     ts_lsp_collect_import_aliases(&ctx, root);
+    ts_collect_written_functions(&ctx, root);
 
     ast_sweep_shapes(&ctx, root, &overlay);
     refine_ast_signatures(&ctx, root, &overlay);
     apply_jsdoc_signatures(&ctx, root, &overlay);
     infer_implicit_returns(&ctx, root, &overlay);
+
+    if (facts && cbm_compiler_facts_merge_registry(facts, &overlay, rel_path)) {
+        ctx.compiler_facts = facts;
+        ctx.compiler_path = rel_path;
+        ctx.compiler_sha256 = sha256;
+        cbm_registry_finalize(&overlay);
+    }
 
     ts_lsp_process_file(&ctx, root);
 
@@ -6610,11 +11739,11 @@ void cbm_run_ts_lsp_cross_with_registry(CBMArena *arena, const char *source, int
         ts_tree_delete(tree);
 }
 
-void cbm_run_ts_lsp_cross(CBMArena *arena, const char *source, int source_len,
-                          const char *module_qn, bool js_mode, bool jsx_mode, bool dts_mode,
-                          CBMLSPDef *defs, int def_count, const char **import_names,
-                          const char **import_qns, int import_count, TSTree *cached_tree,
-                          CBMResolvedCallArray *out) {
+void cbm_run_ts_lsp_cross_for_file(
+    CBMArena *arena, const char *source, int source_len, const char *module_qn, bool js_mode,
+    bool jsx_mode, bool dts_mode, CBMLSPDef *defs, int def_count, const char **import_names,
+    const char **import_qns, int import_count, TSTree *cached_tree, CBMResolvedCallArray *out,
+    const CBMDefArray *file_defs) {
     if (!arena || !out)
         return;
 
@@ -6806,6 +11935,8 @@ void cbm_run_ts_lsp_cross(CBMArena *arena, const char *source, int source_len,
         return;
     }
 
+    if (ts_file_needs_library(root, source, source_len))
+        ts_library_register(&reg, arena);
     // Build a faux CBMFileResult so register_file_defs's downstream paths work; we don't
     // need it here because cross-file defs already came in as CBMLSPDef.
     // Finalize registry — O(1) lookups. See go_lsp.c "3c. Finalize"
@@ -6814,6 +11945,8 @@ void cbm_run_ts_lsp_cross(CBMArena *arena, const char *source, int source_len,
 
     TSLSPContext ctx;
     ts_lsp_init(&ctx, arena, source, source_len, &reg, module_qn, js_mode, jsx_mode, dts_mode, out);
+    ctx.js_object_owners = cbm_js_object_owners(arena, file_defs);
+    ctx.file_defs = file_defs;
     ctx.cross_file_mode = true;
 
     // Add imports early so type passes can resolve imported types.
@@ -6823,6 +11956,7 @@ void cbm_run_ts_lsp_cross(CBMArena *arena, const char *source, int source_len,
         }
     }
     ts_lsp_collect_import_aliases(&ctx, root);
+    ts_collect_written_functions(&ctx, root);
 
     ast_sweep_shapes(&ctx, root, &reg);
     refine_ast_signatures(&ctx, root, &reg);

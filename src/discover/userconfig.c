@@ -18,7 +18,7 @@
 #include "foundation/sha256.h"
 #include "foundation/arena.h"
 
-enum { MAX_CONFIG_SIZE = 65536 };
+enum { MAX_CONFIG_SIZE = 65536, MAX_SQLITE_MIGRATION_PATHS = 256 };
 #include "foundation/log.h"
 
 #include <yyjson/yyjson.h>
@@ -559,13 +559,14 @@ void cbm_userconfig_free(cbm_userconfig_t *cfg) {
     free(cfg);
 }
 
-/* Frozen project-only input. The legacy pathname loaders remain fail-open. */
+/* Strict readers for the consumed fields in retained project bytes. */
 static bool snapshot_key_is(yyjson_val *key, const char *name) {
     size_t len = strlen(name);
     return yyjson_get_len(key) == len && memcmp(yyjson_get_str(key), name, len) == 0;
 }
 
-static cbm_userconfig_snapshot_status_t snapshot_extensions(yyjson_val *root, yyjson_val **out) {
+static cbm_userconfig_snapshot_status_t snapshot_object_field(yyjson_val *root, const char *name,
+                                                              yyjson_val **out) {
     *out = NULL;
     if (!yyjson_is_obj(root))
         return CBM_USERCONFIG_SNAPSHOT_INVALID;
@@ -573,7 +574,7 @@ static cbm_userconfig_snapshot_status_t snapshot_extensions(yyjson_val *root, yy
     yyjson_obj_iter_init(root, &iter);
     yyjson_val *key;
     while ((key = yyjson_obj_iter_next(&iter)) != NULL) {
-        if (!snapshot_key_is(key, "extra_extensions"))
+        if (!snapshot_key_is(key, name))
             continue;
         if (*out)
             return CBM_USERCONFIG_SNAPSHOT_INVALID;
@@ -588,6 +589,16 @@ static bool snapshot_string(yyjson_val *value) {
     if (!yyjson_is_str(value) || yyjson_get_len(value) == 0)
         return false;
     return memchr(yyjson_get_str(value), 0, yyjson_get_len(value)) == NULL;
+}
+
+static cbm_userconfig_snapshot_status_t snapshot_read(const char *bytes, size_t len,
+                                                      yyjson_doc **out) {
+    yyjson_read_err error = {0};
+    *out = yyjson_read_opts((char *)bytes, len, 0, NULL, &error);
+    if (*out)
+        return CBM_USERCONFIG_SNAPSHOT_OK;
+    return error.code == YYJSON_READ_ERROR_MEMORY_ALLOCATION ? CBM_USERCONFIG_SNAPSHOT_OOM
+                                                             : CBM_USERCONFIG_SNAPSHOT_INVALID;
 }
 
 /* Frozen config matching must not depend on the process locale. */
@@ -633,13 +644,12 @@ static cbm_userconfig_snapshot_status_t snapshot_entry(CBMArena *arena, cbm_user
 
 static cbm_userconfig_snapshot_status_t snapshot_parse(CBMArena *arena, cbm_userconfig_t *cfg) {
     cbm_userconfig_source_t *source = cfg->project_source;
-    yyjson_read_err error = {0};
-    yyjson_doc *doc = yyjson_read_opts((char *)source->bytes, source->len, 0, NULL, &error);
-    if (!doc)
-        return error.code == YYJSON_READ_ERROR_MEMORY_ALLOCATION ? CBM_USERCONFIG_SNAPSHOT_OOM
-                                                                 : CBM_USERCONFIG_SNAPSHOT_INVALID;
+    yyjson_doc *doc = NULL;
+    cbm_userconfig_snapshot_status_t status = snapshot_read(source->bytes, source->len, &doc);
+    if (status != CBM_USERCONFIG_SNAPSHOT_OK)
+        return status;
     yyjson_val *extra = NULL;
-    cbm_userconfig_snapshot_status_t status = snapshot_extensions(yyjson_doc_get_root(doc), &extra);
+    status = snapshot_object_field(yyjson_doc_get_root(doc), "extra_extensions", &extra);
     size_t count = extra ? yyjson_obj_size(extra) : 0;
     /* The 64 KiB source cap already bounds count; keep allocation math explicit. */
     if (count > MAX_CONFIG_SIZE || count > SIZE_MAX / sizeof(*cfg->entries))
@@ -707,4 +717,148 @@ cbm_userconfig_snapshot_status_t cbm_userconfig_from_project_bytes(
     source->arena = arena;
     *out = cfg;
     return CBM_USERCONFIG_SNAPSHOT_OK;
+}
+
+struct cbm_sqlite_migration_manifest {
+    yyjson_doc *document;
+    size_t database_count;
+    cbm_sqlite_migration_database_t databases[];
+};
+
+static bool sqlite_migration_database_name(yyjson_val *key) {
+    if (!snapshot_string(key))
+        return false;
+    const char *name = yyjson_get_str(key);
+    return strspn(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") ==
+           yyjson_get_len(key);
+}
+
+static bool sqlite_migration_path(yyjson_val *value) {
+    if (!snapshot_string(value) || yyjson_get_len(value) >= CBM_SZ_4K)
+        return false;
+    const char *path = yyjson_get_str(value);
+    /* Synthetic file hashes share this namespace with repository paths. */
+    static const char semantic_prefix[] = ".codebase-memory/.semantic-input/";
+    if (strncmp(path, semantic_prefix, sizeof(semantic_prefix) - 1) == 0)
+        return false;
+    const char *segment = path;
+    for (const unsigned char *p = (const unsigned char *)path;; p++) {
+        if (*p == '\0' || *p == '/') {
+            size_t len = (size_t)((const char *)p - segment);
+            if (len == 0 || (len == 1 && segment[0] == '.') ||
+                (len == 2 && segment[0] == '.' && segment[1] == '.'))
+                return false;
+            if (*p == '\0')
+                return true;
+            segment = (const char *)p + 1;
+        } else if (*p < 0x20 || *p == 0x7f || *p == '\\' || *p == ':') {
+            return false;
+        }
+    }
+}
+
+static cbm_userconfig_snapshot_status_t sqlite_migration_files(cbm_sqlite_migration_database_t *db,
+                                                               yyjson_val *files,
+                                                               const char **seen_paths,
+                                                               size_t *seen_count) {
+    size_t file_count = yyjson_arr_size(files);
+    if (!file_count)
+        return CBM_USERCONFIG_SNAPSHOT_INVALID;
+    if (file_count > CBM_SQLITE_MIGRATION_MAX_FILES ||
+        file_count > MAX_SQLITE_MIGRATION_PATHS - *seen_count)
+        return CBM_USERCONFIG_SNAPSHOT_LIMIT;
+    size_t index, max;
+    yyjson_val *value;
+    yyjson_arr_foreach(files, index, max, value) {
+        if (!sqlite_migration_path(value))
+            return CBM_USERCONFIG_SNAPSHOT_INVALID;
+        const char *path = yyjson_get_str(value);
+        for (size_t i = 0; i < *seen_count; i++) {
+            if (strcmp(path, seen_paths[i]) == 0)
+                return CBM_USERCONFIG_SNAPSHOT_INVALID;
+        }
+        seen_paths[(*seen_count)++] = path;
+        db->paths[db->file_count++] = path;
+    }
+    return CBM_USERCONFIG_SNAPSHOT_OK;
+}
+
+static cbm_userconfig_snapshot_status_t sqlite_migration_databases(
+    yyjson_val *field, cbm_sqlite_migration_manifest_t *manifest) {
+    const char *seen_paths[MAX_SQLITE_MIGRATION_PATHS];
+    size_t seen_count = 0;
+    size_t index, max;
+    yyjson_val *key, *files;
+    yyjson_obj_foreach(field, index, max, key, files) {
+        if (!sqlite_migration_database_name(key))
+            return CBM_USERCONFIG_SNAPSHOT_INVALID;
+        const char *name = yyjson_get_str(key);
+        for (size_t i = 0; i < manifest->database_count; i++) {
+            if (strcmp(name, manifest->databases[i].database) == 0)
+                return CBM_USERCONFIG_SNAPSHOT_INVALID;
+        }
+        cbm_sqlite_migration_database_t *db = &manifest->databases[manifest->database_count++];
+        db->database = name;
+        cbm_userconfig_snapshot_status_t status =
+            sqlite_migration_files(db, files, seen_paths, &seen_count);
+        if (status != CBM_USERCONFIG_SNAPSHOT_OK)
+            return status;
+    }
+    return CBM_USERCONFIG_SNAPSHOT_OK;
+}
+
+cbm_userconfig_snapshot_status_t cbm_userconfig_sqlite_migrations(
+    const cbm_userconfig_t *cfg, cbm_sqlite_migration_manifest_t **out) {
+    if (!out)
+        return CBM_USERCONFIG_SNAPSHOT_INVALID;
+    *out = NULL;
+    const char *bytes = NULL;
+    size_t len = 0;
+    cbm_userconfig_source_state_t state = cbm_userconfig_project_source(cfg, &bytes, &len);
+    cbm_userconfig_snapshot_status_t status = snapshot_input(state, bytes, len);
+    if (status != CBM_USERCONFIG_SNAPSHOT_OK || state == CBM_USERCONFIG_SOURCE_ABSENT)
+        return status;
+
+    yyjson_doc *doc = NULL;
+    status = snapshot_read(bytes, len, &doc);
+    if (status != CBM_USERCONFIG_SNAPSHOT_OK)
+        return status;
+    yyjson_val *field = NULL;
+    status = snapshot_object_field(yyjson_doc_get_root(doc), "sqlite_migrations", &field);
+    size_t count = yyjson_obj_size(field);
+    if (status != CBM_USERCONFIG_SNAPSHOT_OK || count == 0) {
+        yyjson_doc_free(doc);
+        return status;
+    }
+    if (count > MAX_SQLITE_MIGRATION_PATHS) {
+        yyjson_doc_free(doc);
+        return CBM_USERCONFIG_SNAPSHOT_LIMIT;
+    }
+    cbm_sqlite_migration_manifest_t *manifest =
+        calloc(1, sizeof(*manifest) + count * sizeof(*manifest->databases));
+    if (!manifest) {
+        yyjson_doc_free(doc);
+        return CBM_USERCONFIG_SNAPSHOT_OOM;
+    }
+    manifest->document = doc;
+    status = sqlite_migration_databases(field, manifest);
+    if (status == CBM_USERCONFIG_SNAPSHOT_OK)
+        *out = manifest;
+    else
+        cbm_sqlite_migration_manifest_free(manifest);
+    return status;
+}
+
+const cbm_sqlite_migration_database_t *cbm_sqlite_migration_databases(
+    const cbm_sqlite_migration_manifest_t *manifest, size_t *count) {
+    if (count)
+        *count = manifest ? manifest->database_count : 0;
+    return manifest ? manifest->databases : NULL;
+}
+
+void cbm_sqlite_migration_manifest_free(cbm_sqlite_migration_manifest_t *manifest) {
+    if (manifest) {
+        yyjson_doc_free(manifest->document);
+        free(manifest);
+    }
 }

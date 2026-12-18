@@ -1406,6 +1406,9 @@ static const char *compute_func_qn(CBMExtractCtx *ctx, TSNode node, const CBMLan
      * extractor bakes it into the def QN. Compose it identically here — otherwise
      * an in-body call sources to a QN one or more segments short of the def, and
      * the edge is dropped at write. */
+    const char *object_owner = cbm_js_object_owner(&state->js_object_owners, name_node);
+    if (object_owner)
+        return object_owner;
     const char *qn_name = name;
     if (ctx->language == CBM_LANG_SWIFT) {
         const char *sig = cbm_callable_sig(ctx->arena, node, ctx->source, ctx->language);
@@ -3144,6 +3147,110 @@ static void split_pending_consumed(WalkState *state) {
     state->split_function_qn = top->qn;
 }
 
+static bool c_iterator_call(CBMExtractCtx *ctx, TSNode call) {
+    if (strcmp(ts_node_type(call), "call_expression") || ts_node_has_error(call) ||
+        ts_node_start_byte(call) < ctx->c_iterator_loops->header_end)
+        return false;
+    TSNode fn = ts_node_child_by_field_name(call, TS_FIELD("function"));
+    TSNode args = ts_node_child_by_field_name(call, TS_FIELD("arguments"));
+    if (ts_node_is_null(fn) || ts_node_is_null(args) || strcmp(ts_node_type(fn), "identifier"))
+        return false;
+    const char *name = ctx->source + ts_node_start_byte(fn);
+    uint32_t len = ts_node_end_byte(fn) - ts_node_start_byte(fn);
+    if (len == 22 && !memcmp(name, "yyjson_mut_", 11)) {
+        name += 11;
+    } else if (len == 18 && !memcmp(name, "yyjson_", 7)) {
+        name += 7;
+    } else {
+        return false;
+    }
+    uint32_t arity = !memcmp(name, "arr_foreach", 11) ? 4 :
+                     !memcmp(name, "obj_foreach", 11) ? 5 : 0;
+    if (!arity || ts_node_named_child_count(args) != arity ||
+        ts_node_child_count(args) != arity * 2 + 1)
+        return false;
+    for (uint32_t i = 1; i < arity; i++)
+        if (strcmp(ts_node_type(ts_node_named_child(args, i)), "identifier"))
+            return false;
+    return true;
+}
+
+static void c_enter_iterator(CBMExtractCtx *ctx, TSNode body, WalkState *state, uint32_t depth) {
+    CBMCIteratorLoops *loops = ctx->c_iterator_loops;
+    if (loops->count >= sizeof(loops->errors) / sizeof(loops->errors[0]))
+        return;
+    if (loops->pending_body.id && ts_node_eq(loops->pending_body, body)) {
+        if (push_scope(state, SCOPE_LOOP, depth, NULL))
+            loops->errors[loops->count++] = loops->pending_error;
+        loops->pending_body = (TSNode){0};
+        return;
+    }
+    if (!ts_node_has_error(body))
+        return;
+    const char *kind = ts_node_type(body);
+    if (!strcmp(kind, "assignment_expression")) {
+        /* FOREACH(...) total += cost(v); parses as a call on the left and
+         * an ERROR containing just 'total'. Enter only at the RHS so the
+         * iterator call and its arguments stay at the enclosing depth. */
+        TSNode left = body;
+        if (ts_node_child_count(body) == 3) {
+            /* On obj->field[i] the extra identifier is under the field. */
+            left = ts_node_child(body, 0);
+            if (!strcmp(ts_node_type(left), "subscript_expression")) {
+                if (ts_node_child_count(left) != 4 ||
+                    strcmp(ts_node_type(ts_node_child(left, 2)), "identifier") ||
+                    ts_node_is_missing(ts_node_child(left, 3)))
+                    return;
+                left = ts_node_child(left, 0);
+            }
+            if (strcmp(ts_node_type(left), "field_expression"))
+                return;
+        }
+        if (ts_node_child_count(left) != 4 || !c_iterator_call(ctx, ts_node_child(left, 0)))
+            return;
+        TSNode error = ts_node_child(left, 1);
+        TSNode rhs = ts_node_child_by_field_name(body, TS_FIELD("right"));
+        TSNode stmt = ts_node_parent(body);
+        if (ts_node_is_error(error) && ts_node_child_count(error) == 1 &&
+            !strcmp(ts_node_type(ts_node_child(error, 0)), "identifier") &&
+            !ts_node_is_null(rhs) && !ts_node_has_error(rhs) && !ts_node_is_null(stmt) &&
+            !strcmp(ts_node_type(stmt), "expression_statement") && ts_node_child_count(stmt) == 2 &&
+            !ts_node_is_missing(ts_node_child(stmt, 1))) {
+            loops->pending_body = rhs;
+            loops->pending_error = error;
+        }
+        return;
+    }
+    if (strcmp(kind, "expression_statement") || ts_node_child_count(body) < 2)
+        return;
+    TSNode stmt = body;
+    uint32_t last = ts_node_child_count(stmt) - 1;
+    TSNode semi = ts_node_child(stmt, last);
+    if (!ts_node_is_missing(semi) || strcmp(ts_node_type(semi), ";") ||
+        !c_iterator_call(ctx, ts_node_child(stmt, 0)))
+        return;
+    for (uint32_t i = 1; i < last; i++)
+        if (strcmp(ts_node_type(ts_node_child(stmt, i)), "comment"))
+            return;
+    body = ts_node_next_named_sibling(stmt);
+    if (ts_node_is_null(body))
+        return;
+    kind = ts_node_type(body);
+    if (!strcmp(kind, "compound_statement")) {
+        uint32_t children = ts_node_child_count(body);
+        if (children < 2)
+            return;
+        TSNode close = ts_node_child(body, children - 1);
+        if (ts_node_is_missing(close) || strcmp(ts_node_type(close), "}"))
+            return;
+    } else if ((strcmp(kind, "if_statement") && strcmp(kind, "expression_statement")) ||
+               ts_node_has_error(body) || !ts_node_named_child_count(body)) {
+        return;
+    }
+    loops->pending_body = body;
+    loops->pending_error = semi;
+}
+
 // Push scope markers for function, class, call, and import boundary nodes.
 static void push_boundary_scopes(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec,
                                  WalkState *state, uint32_t depth,
@@ -3438,6 +3545,10 @@ void cbm_extract_unified_scoped(CBMExtractCtx *ctx, CBMScopeWalk *scope) {
     state.occurrence_cursor = &occurrence_cursor;
     state.arena = ctx->arena;
     state.language = ctx->language;
+    if (ctx->language == CBM_LANG_JAVASCRIPT || ctx->language == CBM_LANG_TYPESCRIPT ||
+        ctx->language == CBM_LANG_TSX)
+        state.js_object_owners =
+            cbm_js_object_owners(ctx->scratch ? ctx->scratch : ctx->arena, &ctx->result->defs);
     state.scopes = state.inline_scopes;
     state.scope_capacity = MAX_SCOPES;
     state.lexical_scopes = state.inline_lexical_scopes;
@@ -3518,6 +3629,8 @@ void cbm_extract_unified_scoped(CBMExtractCtx *ctx, CBMScopeWalk *scope) {
             pop_expired_scopes(&state, depth);
         }
         if (!trivia && !typespec) {
+            if (ctx->c_iterator_loops)
+                c_enter_iterator(ctx, node, &state, depth);
             (void)push_pre_node_scope(ctx, node, spec, &state, depth);
 
             /* No handler may add or change a definition or an import: the
