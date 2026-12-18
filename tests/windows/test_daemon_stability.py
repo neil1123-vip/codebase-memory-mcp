@@ -5,9 +5,10 @@ that guard the daemon's PRODUCT contract under stress and misuse:
 
 * Parameter surface: bare ``daemon`` and unknown options print usage and fail;
   an out-of-range ``--port=`` value is rejected before anything spawns.
-* Hook fail-open without a daemon: ``hook-augment`` exits 0, surfaces the
-  visible one-time notice (stderr + Claude systemMessage), stamps the
-  cache-scoped rate-limit marker, and stays silent on the next call.
+* A cold SessionStart hook exits quietly. A tool hook during a daemon outage
+  emits one notice (stderr + systemMessage), stamps the cache-scoped limit,
+  and stays silent on the next call. A subsequent MCP session can resolve an
+  existing index by directory and make hook context available again.
 * ``daemon start`` while a permanent daemon is active reports already-active
   with the SAME pid (no second daemon, no restart); ``daemon status`` reports
   the active pid; a ``--port=N`` pointing at an occupied port must not block
@@ -57,6 +58,8 @@ import sys
 import tempfile
 import threading
 import time
+
+from mcp_stdio import McpError, McpServer
 
 STATUS_POLL_S = 0.5
 # Failure excerpts show the TAIL of the output: the allocator/runtime preamble
@@ -174,18 +177,121 @@ def section_params(binary, work):
     return True
 
 
+def section_hook_startup_grace(binary, work):
+    cache = section_dirs(work, "startup")
+    pending = os.path.join(cache, ".hook-daemon-startup-pending")
+    notice = os.path.join(cache, ".hook-daemon-absent-notice")
+
+    def hook(event, forced=False, **params):
+        payload = json.dumps(dict(hookEventName=event, cwd=work, **params)).encode("utf-8")
+        args = ["hook-augment"] + (["--event", event] if forced else [])
+        return run_cli(binary, cache, args, stdin=payload, timeout=60)
+
+    first = hook("SessionStart", source="resume")
+    if first.returncode or out_text(first).strip() or not os.path.isfile(pending):
+        print("RED: resume must start one quiet grace period", excerpt(out_text(first)))
+        return False
+    stamp = os.stat(pending).st_mtime_ns
+    if os.name == "nt":
+        # Hold the same shared lock as another observer for the entire hook.
+        # A second exclusive probe would mistake it for a live daemon.
+        import ctypes
+        import msvcrt
+        from pathlib import Path
+        markers = list(Path(runtime_for(cache)).rglob("cbm-version-cohort-daemon-v1.lock"))
+        if len(markers) != 1:
+            raise SetupFailure("expected one private daemon marker, got %r" % markers)
+        with markers[0].open("r+b") as handle:
+            native = ctypes.c_void_p(msvcrt.get_osfhandle(handle.fileno()))
+            overlap = ctypes.create_string_buffer(64)
+            if not ctypes.windll.kernel32.LockFileEx(native, 1, 0, 1, 0, overlap):
+                raise SetupFailure("could not hold the shared daemon marker")
+            try:
+                child = hook("SubagentStart")
+            finally:
+                ctypes.windll.kernel32.UnlockFileEx(native, 0, 1, 0, overlap)
+    else:
+        child = hook("SubagentStart")
+    if (child.returncode or out_text(child).strip() or not os.path.isfile(pending)
+            or os.stat(pending).st_mtime_ns != stamp):
+        print("RED: a subagent must share the original grace period", excerpt(out_text(child)))
+        return False
+    for forced, source in ((True, "compact"), (False, "clear")):
+        action = hook("SessionStart", forced=forced, source=source)
+        if action.returncode or b"systemMessage" not in action.stdout or not os.path.isfile(notice):
+            print("RED: %s must bypass startup grace" % source, excerpt(out_text(action)))
+            return False
+        os.remove(notice)
+    # Age the isolated marker instead of sleeping through the startup window.
+    past = time.time() - 31
+    os.utime(pending, (past, past))
+    late = hook("SessionStart", source="startup")
+    if late.returncode or b"systemMessage" not in late.stdout or not os.path.isfile(notice):
+        print("RED: repeated startup after the grace period must warn", excerpt(out_text(late)))
+        return False
+    repeat = hook("SubagentStart")
+    if repeat.returncode or out_text(repeat).strip():
+        print("RED: confirmed outage must still be rate-limited", excerpt(out_text(repeat)))
+        return False
+    # A long gap between sessions is not evidence of daemon recovery.
+    os.remove(notice)
+    past = time.time() - 901
+    os.utime(pending, (past, past))
+    ongoing = hook("SessionStart", source="startup")
+    if ongoing.returncode or b"systemMessage" not in ongoing.stdout:
+        print("RED: a long outage must not restart the grace period", excerpt(out_text(ongoing)))
+        return False
+    print("PASS: startup grace expires on a later observation and preserves rate limiting")
+    return True
+
+
 def section_hook_fail_open(binary, work):
     cache = section_dirs(work, "hook")
+    repo = os.path.join(work, "hook-repo")
+    os.makedirs(repo)
+    with open(os.path.join(repo, "fixture.py"), "w", encoding="utf-8") as handle:
+        handle.write("def fixture():\n    return 1\n")
+    project = "hook-recovery"
+    indexed = run_cli(binary, cache, ["cli", "index_repository"],
+                      stdin=json.dumps({"repo_path": repo, "name": project,
+                                        "mode": "fast"}).encode("utf-8"))
+    if indexed.returncode != 0 or not wait_status_not_running(binary, cache, 45):
+        print("RED: the fixture must be indexed with no daemon left running:\n%s"
+              % excerpt(out_text(indexed)))
+        return False
+
+    marker = os.path.join(cache, ".hook-daemon-absent-notice")
+    pending = os.path.join(cache, ".hook-daemon-startup-pending")
+    startup_payload = json.dumps({
+        "hook_event_name": "SessionStart",
+        "source": "startup",
+        "cwd": repo.replace("\\", "/"),
+    }).encode("utf-8")
+    startup = run_cli(binary, cache, ["hook-augment"], stdin=startup_payload, timeout=60)
+    status = run_cli(binary, cache, ["daemon", "status"], timeout=30)
+    if status.returncode == 0:
+        kill_pid(pid_from(out_text(status)))
+        print("RED: a cold SessionStart started a daemon:\n%s" % excerpt(out_text(status)))
+        return False
+    if "not running" not in out_text(status):
+        print("RED: could not confirm the daemon is absent:\n%s" % excerpt(out_text(status)))
+        return False
+    if (startup.returncode != 0 or out_text(startup).strip() or os.path.exists(marker)
+            or not os.path.isfile(pending)):
+        print("RED: a cold SessionStart must be silent and leave the warning budget available "
+              "(rc=%d marker=%s):\n%s"
+              % (startup.returncode, os.path.exists(marker), excerpt(out_text(startup))))
+        return False
+
     payload = json.dumps({
         "hook_event_name": "PreToolUse",
         "tool_name": "Grep",
-        "cwd": work.replace("\\", "/"),
+        "cwd": repo.replace("\\", "/"),
         "tool_input": {"pattern": "anything"},
     }).encode("utf-8")
     first = run_cli(binary, cache, ["hook-augment"], stdin=payload, timeout=60)
     first_out = (first.stdout or b"").decode("utf-8", "replace")
     first_err = (first.stderr or b"").decode("utf-8", "replace")
-    marker = os.path.join(cache, ".hook-daemon-absent-notice")
     if first.returncode != 0:
         print("RED: hook-augment without a daemon must fail OPEN (exit 0), got rc=%d:\n%s"
               % (first.returncode, excerpt(first_out + first_err)))
@@ -204,7 +310,43 @@ def section_hook_fail_open(binary, work):
         print("RED: the second absent-daemon hook call must stay silent (rate-limited), "
               "rc=%d stdout=%r" % (second.returncode, second_out[:200]))
         return False
-    print("PASS: hook fails open without a daemon; notice is visible once, then rate-limited")
+    try:
+        with McpServer(binary, extra_env=cli_env(cache), cwd=repo) as session:
+            session.initialize()
+            if os.path.exists(pending):
+                raise McpError("MCP startup did not clear pending hook outage")
+            response = session.call_tool(
+                "index_status", {"project": repo, "compact": True, "format": "json"})
+            body, error = session.tool_text(response)
+            if error or response.get("result", {}).get("isError"):
+                raise McpError(error or body)
+            index_status = json.loads(body)
+            if (index_status.get("project") != project
+                    or index_status.get("status") != "ready"
+                    or not index_status.get("store_generation")):
+                raise McpError("expected a ready project and generation, got %r" % index_status)
+            # Cold SQLite access can exceed the Windows hook's 300 ms deadline.
+            # MCP resolution above is mandatory even if that hook fails open.
+            # Require real context on a subsequent lifecycle event.
+            for event in ("SessionStart", "SubagentStart"):
+                payload = json.dumps({"hook_event_name": event, "cwd": repo}).encode("utf-8")
+                recovered = run_cli(binary, cache, ["hook-augment"], stdin=payload, timeout=60)
+                if recovered.returncode or b"systemMessage" in recovered.stdout:
+                    raise McpError("unexpected hook failure: " + excerpt(out_text(recovered)))
+                if not recovered.stdout and event == "SessionStart":
+                    continue
+                if not recovered.stdout:
+                    raise McpError("no project context on recovered " + event)
+                hook = json.loads(recovered.stdout)
+                context = hook.get("hookSpecificOutput", {}).get("additionalContext", "")
+                if 'graph project "%s"' % project not in context:
+                    raise McpError("expected indexed project context, got %s"
+                                   % excerpt(out_text(recovered)))
+    except (McpError, ValueError) as exc:
+        print("RED: an MCP session must recover the indexed project and hook context:\n%s" % exc)
+        return False
+    print("PASS: cold SessionStart is silent, tool notices are rate-limited, "
+          "and MCP restores project and hook context")
     return True
 
 
@@ -690,6 +832,7 @@ def main():
                             dir=None if os.name == "nt" else "/tmp")
     sections = [
         section_params,
+        section_hook_startup_grace,
         section_hook_fail_open,
         section_start_status_port,
         section_start_port_waits_for_settings_writer,
