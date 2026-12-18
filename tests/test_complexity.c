@@ -2137,12 +2137,22 @@ static const char *cx_line_go_types(char *out, size_t cap, int i) {
              i, i, i, i, i);
     return out;
 }
+static const char *cx_line_go_returns(char *out, size_t cap, int i) {
+    snprintf(out, cap, "func F%d() []int { return nil }\n", i);
+    return out;
+}
 TEST(complexity_go_pass_registration_is_linear) {
-    uint64_t base = 0;
-    double ratio =
-        cx_pass_ratio(CBM_LANG_GO, "types.go", "package p\n", cx_line_go_types, "", &base);
-    ASSERT_GTE(base, (uint64_t)CX_BINDING_LINES);
-    ASSERT_TRUE(ratio >= CX_RATIO_LO && ratio <= CX_RATIO_HI);
+    uint64_t types_base = 0;
+    uint64_t returns_base = 0;
+    double types_ratio =
+        cx_pass_ratio(CBM_LANG_GO, "types.go", "package p\n", cx_line_go_types, "", &types_base);
+    double returns_ratio =
+        cx_pass_ratio(CBM_LANG_GO, "returns.go", "package p\n", cx_line_go_returns, "",
+                       &returns_base);
+    ASSERT_GTE(types_base, (uint64_t)CX_BINDING_LINES);
+    ASSERT_GTE(returns_base, (uint64_t)CX_BINDING_LINES);
+    ASSERT_TRUE(types_ratio >= CX_RATIO_LO && types_ratio <= CX_RATIO_HI &&
+                returns_ratio >= CX_RATIO_LO && returns_ratio <= CX_RATIO_HI);
     PASS();
 }
 

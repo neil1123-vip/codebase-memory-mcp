@@ -10,7 +10,7 @@
  * unchanged — a body edit — and skip recomputing its dependents, and
  * (b) rehydrate the cross registries for files it does not re-parse.
  *
- * The JSON is a versioned object {"v":2,"lang":N,"lsp":[...],"reg":[...],"py":...}.
+ * The JSON is a versioned object {"v":7,"lang":N,"lsp":[...],"reg":[...],"py":...}.
  * Python rows carry content-only namespace facts, including ordered binding
  * events and unknown effects; other languages carry an explicit null.
  * Field order and array order are fixed by the writer, so byte equality of the
@@ -45,6 +45,11 @@ int cbm_lsp_surface_build_rows(const cbm_pipeline_ctx_t *ctx, const char *projec
  * 0 for an empty surface, or -1 when the JSON is missing, malformed, or a
  * different codec version — callers route that to a full rebuild. */
 int cbm_lsp_surface_defs_from_json(CBMArena *arena, const char *defs_json, CBMLSPDef **out_defs);
+
+/* Only the flat array goes in arrays. After copying its elements the caller
+ * may drop arrays, while values keeps all nested pointers alive. */
+int cbm_lsp_surface_decode_row(CBMArena *values, CBMArena *arrays, const char *defs_json,
+                               CBMLSPDef **out_defs);
 
 /* A restored Python namespace retains its raw module identity and source path.
  * Facts and origin strings live in the caller arena; no JSON storage is borrowed. */

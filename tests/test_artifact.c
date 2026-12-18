@@ -2,6 +2,7 @@
  * test_artifact.c — Tests for persistent artifact export/import.
  */
 #include "test_framework.h"
+#include "test_helpers.h"
 #include "sqlite3.h" /* vendored/sqlite3 — seed a legacy project_summaries row in ADR tests */
 #include "store/store.h"
 #include "pipeline/artifact.h"
@@ -58,12 +59,6 @@ static void create_test_db(const char *path) {
                       "VALUES('test-proj', 1, 2, 'CALLS');");
 
     cbm_store_close(s);
-}
-
-static void cleanup_dir(const char *path) {
-    char cmd[2048];
-    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", path);
-    (void)system(cmd);
 }
 
 /* Remove a destination graph DB (+ its -wal/-shm/-journal) while leaving the ADR
@@ -181,7 +176,7 @@ TEST(artifact_import_rejects_size_mismatch) {
     int rc = cbm_artifact_import(g_repo, import_db);
     ASSERT_NEQ(rc, 0); /* must reject the mismatch, not import on the doctored size */
 
-    cleanup_dir(g_tmpdir);
+    ASSERT_EQ(th_rmtree(g_tmpdir), 0);
     PASS();
 }
 
@@ -219,7 +214,7 @@ TEST(artifact_export_fast_roundtrip) {
     ASSERT_EQ(edges, 1);
     cbm_store_close(s);
 
-    cleanup_dir(g_tmpdir);
+    ASSERT_EQ(th_rmtree(g_tmpdir), 0);
     PASS();
 }
 
@@ -268,7 +263,7 @@ TEST(artifact_export_roundtrip_keeps_adr) {
     sqlite3_finalize(st);
     sqlite3_close(raw);
 
-    cleanup_dir(g_tmpdir);
+    ASSERT_EQ(th_rmtree(g_tmpdir), 0);
     PASS();
 }
 
@@ -314,7 +309,7 @@ TEST(artifact_export_without_adr_does_not_resurrect_legacy_row) {
     cbm_store_adr_free(&adr);
     cbm_store_close(dst);
 
-    cleanup_dir(g_tmpdir);
+    ASSERT_EQ(th_rmtree(g_tmpdir), 0);
     PASS();
 }
 
@@ -356,7 +351,7 @@ TEST(artifact_import_does_not_clobber_local_adr) {
     cbm_store_adr_free(&adr);
     cbm_store_close(dst);
 
-    cleanup_dir(g_tmpdir);
+    ASSERT_EQ(th_rmtree(g_tmpdir), 0);
     PASS();
 }
 
@@ -403,7 +398,7 @@ TEST(artifact_import_restores_adr_when_local_absent) {
     cbm_store_adr_free(&adr);
     cbm_store_close(dst);
 
-    cleanup_dir(g_tmpdir);
+    ASSERT_EQ(th_rmtree(g_tmpdir), 0);
     PASS();
 }
 
@@ -439,7 +434,7 @@ TEST(artifact_import_logs_failed_adr_restore) {
     /* The store's reason is carried (the text log format maps spaces to '_'). */
     ASSERT(strstr(line, "detail=adr_sidecar_open") != NULL);
 
-    cleanup_dir(g_tmpdir);
+    ASSERT_EQ(th_rmtree(g_tmpdir), 0);
     PASS();
 }
 
@@ -469,7 +464,102 @@ TEST(artifact_export_best_roundtrip) {
     ASSERT_EQ(cbm_store_count_edges(s, "test-proj"), 1);
     cbm_store_close(s);
 
-    cleanup_dir(g_tmpdir);
+    ASSERT_EQ(th_rmtree(g_tmpdir), 0);
+    PASS();
+}
+
+typedef struct {
+    const char *filename;
+    bool injected;
+    sqlite3 *pending;
+    char path[4096];
+} failed_open_probe_t;
+
+static _Thread_local failed_open_probe_t *failed_open_probe;
+
+static void failed_open_closed(void *context) {
+    failed_open_probe_t *probe = context;
+    probe->pending = NULL;
+}
+
+static int failed_open_extension(sqlite3 *db, char **error, const sqlite3_api_routines *api) {
+    (void)error;
+    (void)api;
+    failed_open_probe_t *probe = failed_open_probe;
+    if (!probe || probe->injected) {
+        return SQLITE_OK;
+    }
+    const char *path = sqlite3_db_filename(db, "main");
+    size_t len = path ? strlen(path) : 0;
+    size_t name_len = strlen(probe->filename);
+    if (len <= name_len || len >= sizeof(probe->path) ||
+        strcmp(path + len - name_len, probe->filename) != 0) {
+        return SQLITE_OK;
+    }
+    char separator = path[len - name_len - 1];
+    if (separator != '/' && separator != '\\') {
+        return SQLITE_OK;
+    }
+    /* SQLite has opened the file and will return the live connection along
+     * with SQLITE_ERROR. Client data is destroyed when the caller closes it. */
+    int rc = sqlite3_set_clientdata(db, "cbm.failed_open_probe", probe, failed_open_closed);
+    if (rc != SQLITE_OK) {
+        return rc;
+    }
+    memcpy(probe->path, path, len + 1);
+    probe->pending = db;
+    probe->injected = true;
+    return SQLITE_ERROR;
+}
+
+TEST(artifact_export_best_closes_failed_snapshot_reopen) {
+    setup_artifact_test();
+    create_test_db(g_db);
+    failed_open_probe_t probe = {.filename = "snapshot.db"};
+    ASSERT_EQ(sqlite3_auto_extension((void (*)(void))failed_open_extension), SQLITE_OK);
+    failed_open_probe = &probe;
+    int exported = cbm_artifact_export(g_db, g_repo, "test-proj", CBM_ARTIFACT_BEST);
+    failed_open_probe = NULL;
+    (void)sqlite3_cancel_auto_extension((void (*)(void))failed_open_extension);
+
+    bool closed = probe.pending == NULL;
+    if (!closed) {
+        /* Keep the failure test itself from leaking when run against the old
+         * implementation. Its leaked handle can also block Windows cleanup. */
+        (void)sqlite3_close(probe.pending);
+        (void)cbm_unlink(probe.path);
+        probe.path[strlen(probe.path) - strlen(probe.filename) - 1] = '\0';
+        (void)cbm_rmdir(probe.path);
+    }
+    ASSERT_EQ(th_rmtree(g_tmpdir), 0);
+
+    ASSERT_TRUE(probe.injected);
+    ASSERT_EQ(exported, 0);
+    ASSERT_TRUE(closed);
+    PASS();
+}
+
+TEST(artifact_store_dump_closes_failed_staging_open) {
+    setup_artifact_test();
+    cbm_store_t *store = cbm_store_open_memory();
+    ASSERT_NOT_NULL(store);
+    char dest[1152];
+    snprintf(dest, sizeof(dest), "%s/cbm-test-dump.db", g_tmpdir);
+    failed_open_probe_t probe = {.filename = "cbm-test-dump.db.tmp"};
+    ASSERT_EQ(sqlite3_auto_extension((void (*)(void))failed_open_extension), SQLITE_OK);
+    failed_open_probe = &probe;
+    int dumped = cbm_store_dump_to_file(store, dest);
+    failed_open_probe = NULL;
+    (void)sqlite3_cancel_auto_extension((void (*)(void))failed_open_extension);
+
+    bool closed = probe.pending == NULL;
+    (void)sqlite3_close(probe.pending);
+    cbm_store_close(store);
+    ASSERT_EQ(th_rmtree(g_tmpdir), 0);
+
+    ASSERT_TRUE(probe.injected);
+    ASSERT_EQ(dumped, CBM_STORE_ERR);
+    ASSERT_TRUE(closed);
     PASS();
 }
 
@@ -484,7 +574,7 @@ TEST(artifact_exists_check) {
     cbm_artifact_export(g_db, g_repo, "test-proj", CBM_ARTIFACT_FAST);
     ASSERT_TRUE(cbm_artifact_exists(g_repo));
 
-    cleanup_dir(g_tmpdir);
+    ASSERT_EQ(th_rmtree(g_tmpdir), 0);
     PASS();
 }
 
@@ -499,7 +589,7 @@ TEST(artifact_commit_hash) {
     /* For a non-git directory, commit will be NULL (git rev-parse HEAD fails) */
     free(commit);
 
-    cleanup_dir(g_tmpdir);
+    ASSERT_EQ(th_rmtree(g_tmpdir), 0);
     PASS();
 }
 
@@ -525,7 +615,7 @@ TEST(artifact_schema_version_mismatch) {
     int rc = cbm_artifact_import(g_repo, import_db);
     ASSERT_NEQ(rc, 0);
 
-    cleanup_dir(g_tmpdir);
+    ASSERT_EQ(th_rmtree(g_tmpdir), 0);
     PASS();
 }
 
@@ -538,7 +628,7 @@ TEST(artifact_import_missing) {
     int rc = cbm_artifact_import(g_repo, import_db);
     ASSERT_NEQ(rc, 0);
 
-    cleanup_dir(g_tmpdir);
+    ASSERT_EQ(th_rmtree(g_tmpdir), 0);
     PASS();
 }
 
@@ -567,7 +657,7 @@ TEST(artifact_gitattributes_created) {
     ASSERT_NOT_NULL(strstr(content, CBM_ARTIFACT_FILENAME " binary merge=ours"));
     ASSERT_TRUE(strstr(content, "merge=ours binary") == NULL);
 
-    cleanup_dir(g_tmpdir);
+    ASSERT_EQ(th_rmtree(g_tmpdir), 0);
     PASS();
 }
 
@@ -643,7 +733,7 @@ TEST(artifact_roundtrip_non_ascii_paths) {
     ASSERT_EQ(cbm_store_count_edges(s, "test-proj"), 1);
     cbm_store_close(s);
 
-    cleanup_dir(g_tmpdir);
+    ASSERT_EQ(th_rmtree(g_tmpdir), 0);
     PASS();
 }
 
@@ -672,7 +762,7 @@ TEST(artifact_export_rename_failure_logs_specific_error) {
     ASSERT(strstr(logs, "stage=write_artifact") != NULL);
     ASSERT(strstr(logs, "err=rename_temp") != NULL);
 
-    cleanup_dir(g_tmpdir);
+    ASSERT_EQ(th_rmtree(g_tmpdir), 0);
     PASS();
 }
 
@@ -705,7 +795,7 @@ TEST(pipeline_persistence_export_failure_returns_error) {
     ASSERT(strstr(logs, "msg=pipeline.err") != NULL);
     ASSERT(strstr(logs, "phase=artifact_export") != NULL);
 
-    cleanup_dir(g_tmpdir);
+    ASSERT_EQ(th_rmtree(g_tmpdir), 0);
     PASS();
 }
 
@@ -765,7 +855,7 @@ TEST(artifact_export_refuses_symlinked_artifact_dir) {
     ASSERT_EQ(cbm_unlink(artifact_link), 0);
     ASSERT_EQ(cbm_artifact_export(g_db, g_repo, "test-proj", CBM_ARTIFACT_FAST), 0);
 
-    cleanup_dir(g_tmpdir);
+    ASSERT_EQ(th_rmtree(g_tmpdir), 0);
     PASS();
 #endif
 }
@@ -868,6 +958,7 @@ TEST(artifact_fast_export_snapshots_live_wal_store) {
     /* Torn snapshot = the WAL-resident rows are missing. */
     ASSERT_EQ(cbm_store_count_nodes(imp, "test-proj"), WAL_NODES);
     cbm_store_close(imp);
+    ASSERT_EQ(th_rmtree(g_tmpdir), 0);
     PASS();
 }
 
@@ -923,6 +1014,7 @@ TEST(store_deep_integrity_detects_page_corruption) {
     ASSERT_NOT_NULL(bad);
     ASSERT_FALSE(cbm_store_check_integrity_deep(bad));
     cbm_store_close(bad);
+    ASSERT_EQ(th_rmtree(g_tmpdir), 0);
     PASS();
 }
 
@@ -960,7 +1052,8 @@ static void git_init(const char *repo) {
  * reconcile_restamp_rows). */
 static int64_t t_mtime_ns(const char *path) {
     cbm_path_info_t info;
-    if (cbm_path_info_utf8(path, &info) != 0) {
+    if (cbm_path_info_utf8(path, &info) != CBM_PATH_INFO_OK || !info.is_regular ||
+        info.is_symlink) {
         return -1;
     }
     return info.mtime_ns;
@@ -999,19 +1092,22 @@ static int64_t row_size(cbm_file_hash_t *rows, int n, const char *rel) {
     return -1;
 }
 
-/* Overwrite one file_hashes row's mtime with a caller-chosen sentinel.
- * Tests assert against this sentinel rather than against "a different
- * wall-clock time": on Windows mtime_ns has ONE-SECOND resolution, so two
- * writes in the same second are indistinguishable and an inequality
- * assertion would be a coin flip (O9 — a verdict must not depend on
- * filesystem timestamp granularity). */
+/* Overwrite one file_hashes row's mtime with a caller-chosen sentinel so
+ * assertions do not depend on filesystem timestamp granularity. */
 static bool stamp_row_mtime(const char *db, const char *proj, const char *rel, int64_t sentinel,
                             const char *sha) {
     cbm_store_t *s = cbm_store_open_path(db);
     if (!s) {
         return false;
     }
-    int rc = cbm_store_upsert_file_hash(s, proj, rel, sha ? sha : "", sentinel, 1);
+    /* The incremental round trip needs the original hash to inherit
+     * call sites for unchanged files. Synthetic rows supply their own hash. */
+    cbm_file_hash_t original = {0};
+    int rc = sha ? CBM_STORE_OK : cbm_store_get_file_hash(s, proj, rel, &original);
+    if (rc == CBM_STORE_OK) {
+        rc = cbm_store_upsert_file_hash(s, proj, rel, sha ? sha : original.sha256, sentinel, 1);
+    }
+    cbm_store_clear_file_hash(&original);
     cbm_store_close(s);
     return rc == CBM_STORE_OK;
 }
@@ -1171,7 +1267,7 @@ TEST(artifact_export_marks_clean_basis) {
     ASSERT_FALSE(meta_contains(g_repo, "\"reconcile_basis\""));
 
     free(proj);
-    cleanup_dir(g_tmpdir);
+    ASSERT_EQ(th_rmtree(g_tmpdir), 0);
     PASS();
 }
 
@@ -1222,7 +1318,7 @@ TEST(artifact_reconcile_restamps_unchanged) {
     cbm_store_close(s);
 
     free(proj);
-    cleanup_dir(g_tmpdir);
+    ASSERT_EQ(th_rmtree(g_tmpdir), 0);
     PASS();
 }
 
@@ -1269,7 +1365,7 @@ TEST(artifact_reconcile_skips_untracked_rows) {
     cbm_store_close(s);
 
     free(proj);
-    cleanup_dir(g_tmpdir);
+    ASSERT_EQ(th_rmtree(g_tmpdir), 0);
     PASS();
 }
 
@@ -1314,7 +1410,7 @@ TEST(artifact_reconcile_skips_untrusted_metadata) {
     cbm_store_close(s);
 
     free(proj);
-    cleanup_dir(g_tmpdir);
+    ASSERT_EQ(th_rmtree(g_tmpdir), 0);
     PASS();
 }
 
@@ -1344,7 +1440,7 @@ TEST(artifact_reconcile_skips_unknown_commit) {
     ASSERT_EQ(cbm_artifact_reconcile_hashes(repoB, dbB, proj), -1);
 
     free(proj);
-    cleanup_dir(g_tmpdir);
+    ASSERT_EQ(th_rmtree(g_tmpdir), 0);
     PASS();
 }
 
@@ -1377,7 +1473,7 @@ TEST(artifact_reconcile_skips_non_hex_commit) {
     ASSERT_NEQ(stat(pwned, &st), 0);
 
     free(proj);
-    cleanup_dir(g_tmpdir);
+    ASSERT_EQ(th_rmtree(g_tmpdir), 0);
     PASS();
 }
 
@@ -1402,7 +1498,7 @@ TEST(artifact_reconcile_skips_without_git) {
     ASSERT_EQ(cbm_artifact_reconcile_hashes(repoB, dbB, proj), -1);
 
     free(proj);
-    cleanup_dir(g_tmpdir);
+    ASSERT_EQ(th_rmtree(g_tmpdir), 0);
     PASS();
 }
 
@@ -1422,7 +1518,7 @@ TEST(artifact_reconcile_roundtrip_matches_incremental_and_export) {
     const char *names[] = {"a.rs", "b.rs", "c.rs", "d.rs", "e.rs"};
     const int64_t foreign_mtime = 12345;
     for (int i = 0; i < 5; i++) {
-        ASSERT(stamp_row_mtime(dbB, proj, names[i], foreign_mtime, ""));
+        ASSERT(stamp_row_mtime(dbB, proj, names[i], foreign_mtime, NULL));
     }
 
     /* All 5 clean tracked files must restamp via cbm_path_info_utf8. */
@@ -1481,7 +1577,7 @@ TEST(artifact_reconcile_roundtrip_matches_incremental_and_export) {
     ASSERT_TRUE(ndb2 > 0 && (size_t)ndb2 < sizeof(dbB2));
     ASSERT_EQ(cbm_artifact_import(repoB, dbB2), 0);
     for (int i = 0; i < 5; i++) {
-        ASSERT(stamp_row_mtime(dbB2, proj, names[i], foreign_mtime, ""));
+        ASSERT(stamp_row_mtime(dbB2, proj, names[i], foreign_mtime, NULL));
     }
     ASSERT_EQ(cbm_artifact_reconcile_hashes(repoB, dbB2, proj), 4);
 
@@ -1517,7 +1613,7 @@ TEST(artifact_reconcile_roundtrip_matches_incremental_and_export) {
     ASSERT_NOT_NULL(strstr(logs, "unchanged=4"));
 
     free(proj);
-    cleanup_dir(g_tmpdir);
+    ASSERT_EQ(th_rmtree(g_tmpdir), 0);
     PASS();
 }
 
@@ -1631,7 +1727,7 @@ TEST(artifact_reconcile_skips_non_regular_and_symlink_rows) {
     cbm_store_close(s);
 
     free(proj);
-    cleanup_dir(g_tmpdir);
+    ASSERT_EQ(th_rmtree(g_tmpdir), 0);
     PASS();
 }
 
@@ -1648,6 +1744,8 @@ SUITE(artifact) {
     RUN_TEST(artifact_import_restores_adr_when_local_absent);
     RUN_TEST(artifact_import_logs_failed_adr_restore);
     RUN_TEST(artifact_export_best_roundtrip);
+    RUN_TEST(artifact_export_best_closes_failed_snapshot_reopen);
+    RUN_TEST(artifact_store_dump_closes_failed_staging_open);
     RUN_TEST(artifact_exists_check);
     RUN_TEST(artifact_commit_hash);
     RUN_TEST(artifact_schema_version_mismatch);

@@ -1,6 +1,5 @@
 /*
- * test_conditional_variants.c — one definition with mutually exclusive
- * variants is ONE identity in the graph, in every language.
+ * test_conditional_variants.c — conditional definitions and their call owners.
  *
  * A variant is a second definition of the same name that only one build or
  * run ever sees: C-family #if/#else, C#/F# #if, Rust #[cfg], Swift #if,
@@ -10,7 +9,10 @@
  * the exception: each keeps its own node and path QN, so it is found by its
  * file, and they share a `variant_key` (cv_platform_check below).
  *
- * Every fixture defines `pick` twice — variant A calls `alpha`, variant B
+ * Go retains the logical node and assigns each body to its physical
+ * declaration. A caller without matching build evidence stays unresolved.
+ *
+ * The ordinary fixtures define `pick` twice — variant A calls `alpha`, variant B
  * calls `beta` — plus a `caller` that calls `pick`. The graph must hold:
  *   - exactly one node for `pick` (no per-variant twins, no condition text
  *     in its qualified name);
@@ -290,6 +292,44 @@ TEST(cv_rust_cfg_methods) {
     PASS();
 }
 
+/* The logical Pick lists both spans. Each span must match a different
+ * physical declaration, whose calls stay with that file after an edit. */
+static bool cv_go_check(cv_proj_t *p, const char *alpha_file, const char *beta_file, bool gamma) {
+    cv_result_t r = cv_measure(p, "Pick", "alpha", "beta", "Caller");
+    int owners = cv_count(p,
+        "SELECT count(DISTINCT d.file_path) FROM nodes n JOIN json_each(n.properties,'$.variants') v"
+        " JOIN nodes d ON d.project=n.project AND d.name=n.name AND d.label='Function'"
+        " AND json_extract(d.properties,'$.go_logical_qn')=n.qualified_name"
+        " AND json_extract(d.properties,'$.go_physical_decl')=1"
+        " AND d.file_path=json_extract(v.value,'$.file_path')"
+        " AND d.start_line=json_extract(v.value,'$.start_line')"
+        " AND d.end_line=json_extract(v.value,'$.end_line')"
+        " WHERE n.project=?1 AND n.qualified_name=?1||'.pick.Pick' AND n.name='Pick'"
+        " AND n.label='Function' AND json_type(n.properties,'$.decl_ambiguous')='true'"
+        " AND d.file_path IN (?2,?3)", alpha_file, beta_file);
+    int unresolved = cv_count(p,
+        "SELECT count(*) FROM call_sites WHERE project=?1 AND caller_qn=?1||'.pick.Caller'"
+        " AND leaf='Pick' AND is_reference=0 AND category='unresolved'"
+        " AND reason='ambiguous_declaration' AND target_qn=''", NULL, NULL);
+    const char *call =
+        "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id"
+        " JOIN nodes t ON t.id=e.target_id WHERE e.project=?1 AND e.type='CALLS'"
+        " AND s.name='Pick' AND t.qualified_name=?1||'.pick.'||?3"
+        " AND (?2 IS NULL OR (s.file_path=?2 AND json_extract(s.properties,'$.go_physical_decl')=1))";
+    bool ok = r.nodes == 3 && r.clean_names == 3 && r.variant_spans == 2 && owners == 2 &&
+              r.from_caller == 0 && unresolved == 1 && r.to_alpha == 1 && r.to_beta == 1 &&
+              cv_count(p, call, alpha_file, "alpha") == 1 &&
+              cv_count(p, call, beta_file, "beta") == 1 &&
+              cv_count(p, call, alpha_file, "gammaFn") == (gamma ? 1 : 0) &&
+              cv_count(p, call, NULL, "gammaFn") == (gamma ? 1 : 0);
+    if (!ok)
+        fprintf(stderr, "  [go] nodes=%d spans=%d owners=%d caller=%d unresolved=%d"
+                        " alpha=%d beta=%d gamma expected=%d\n",
+                r.nodes, r.variant_spans, owners, r.from_caller, unresolved, r.to_alpha, r.to_beta,
+                gamma);
+    return ok;
+}
+
 TEST(cv_go_build_tag_files) {
     static const cv_file_t files[] = {
         {"go.mod", "module example.com/cv\n\ngo 1.22\n"},
@@ -297,7 +337,10 @@ TEST(cv_go_build_tag_files) {
         {"pick/pick_posix.go", "//go:build !windows\npackage pick\n\nfunc Pick() { beta() }\n"},
         {"pick/common.go",
          "package pick\n\nfunc alpha() {}\nfunc beta() {}\nfunc Caller() { Pick() }\n"}};
-    ASSERT_TRUE(cv_run("go", files, 4, "Pick", "alpha", "beta", "Caller"));
+    cv_proj_t p;
+    bool ok = cv_index(&p, files, 4) && cv_go_check(&p, files[1].name, files[2].name, false);
+    cv_cleanup(&p);
+    ASSERT_TRUE(ok);
     PASS();
 }
 
@@ -655,14 +698,9 @@ TEST(cv_no_cross_language_name_binding) {
 }
 
 /* ── Incremental: a definition written in several files ───────────────
- * Closure repair re-parses only the changed files and their recorded
- * dependents. `Pick` written in two Go build-tagged files is ONE node;
- * editing either file must re-parse the other too, or the repair drops the
- * other variant's span and calls (when the edited file holds the node) or
- * keeps the edited file's stale ones. C platform files are separate nodes
- * whose shared variant_key comes from each file alone, so the changed file
- * is all a repair re-parses. After each edit the repaired graph must be the
- * graph a full index of the same tree builds. */
+ * Ambiguous Go declarations need the complete inventory: each physical
+ * identity includes the source digest. C platform files have independent
+ * path QNs and can use closure repair. Both routes must match a fresh index. */
 
 static bool cv_pipeline(const char *repo, const char *db, cbm_incremental_route_t *route) {
     cbm_pipeline_t *p = cbm_pipeline_new(repo, db, CBM_MODE_FULL);
@@ -700,20 +738,23 @@ static bool cv_signature(const char *db_path, char *out, size_t n) {
     sqlite3_stmt *stmt = NULL;
     bool ok = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK;
     out[0] = '\0';
-    while (ok && sqlite3_step(stmt) == SQLITE_ROW) {
+    int rc = SQLITE_ERROR;
+    while (ok && (rc = sqlite3_step(stmt)) == SQLITE_ROW) {
         const char *line = (const char *)sqlite3_column_text(stmt, 0);
         size_t used = strlen(out);
-        snprintf(out + used, n - used, "%s\n", line ? line : "?");
+        int written = line ? snprintf(out + used, n - used, "%s\n", line) : -1;
+        ok = written >= 0 && (size_t)written < n - used;
     }
     sqlite3_finalize(stmt);
     sqlite3_close(db);
-    return ok;
+    return ok && rc == SQLITE_DONE;
 }
 
 /* Rewrite `name` in `repo`, repair the incremental DB, index the same tree
  * from scratch, and compare. */
 static bool cv_edit_matches_full(const char *repo, const char *dbdir, const char *name,
-                                 const char *content, char *sig, size_t n) {
+                                 const char *content, cbm_incremental_route_t expected,
+                                 char *sig, size_t n) {
     char inc_db[600];
     char full_db[600];
     snprintf(inc_db, sizeof(inc_db), "%s/inc.db", dbdir);
@@ -722,11 +763,16 @@ static bool cv_edit_matches_full(const char *repo, const char *dbdir, const char
     const cv_file_t file = {name, content};
     cbm_incremental_route_t route = CBM_INCREMENTAL_ROUTE_NONE;
     bool ok = cv_write(repo, &file) && cv_pipeline(repo, inc_db, &route);
-    if (route != CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR) {
-        fprintf(stderr, "  [incremental %s] route %d, not closure repair\n", name, (int)route);
+    if (route != expected) {
+        fprintf(stderr, "  [incremental %s] route %d, expected %d\n", name, (int)route,
+                (int)expected);
         ok = false;
     }
-    unlink(full_db);
+    errno = 0;
+    if ((cbm_unlink(full_db) != 0 && errno != ENOENT) || cbm_remove_db_sidecars(full_db) != 0) {
+        fprintf(stderr, "  [incremental %s] could not clear full-index database\n", name);
+        return false;
+    }
     ok = ok && cv_pipeline(repo, full_db, NULL) && cv_signature(inc_db, sig, n) &&
          cv_signature(full_db, full_sig, sizeof(full_sig));
     if (ok && strcmp(sig, full_sig) != 0) {
@@ -764,21 +810,24 @@ TEST(cv_incremental_variant_partners) {
     ASSERT_TRUE(cv_incremental_base(repo, sizeof(repo), dbdir, sizeof(dbdir), files,
                                     (int)(sizeof(files) / sizeof(files[0]))));
     static char sig[8192];
-    /* Edit each variant file in turn (one of them holds the node). */
-    ASSERT_TRUE(cv_edit_matches_full(
-        repo, dbdir, "pick/pick_linux.go",
-        "//go:build linux\npackage pick\n\nfunc Pick() { alpha(); gammaFn() }\n", sig,
-        sizeof(sig)));
-    ASSERT_TRUE(strstr(sig, "cvinc.pick.Pick>cvinc.pick.beta\n") &&
-                strstr(sig, "cvinc.pick.Pick>cvinc.pick.gammaFn\n"));
-    ASSERT_TRUE(cv_edit_matches_full(repo, dbdir, "pick/pick_windows.go",
-                                     "//go:build windows\npackage pick\n\nfunc Pick() {\n"
-                                     "\tbeta()\n}\n",
-                                     sig, sizeof(sig)));
-    ASSERT_TRUE(strstr(sig, "cvinc.pick.Pick>cvinc.pick.alpha\n") &&
-                strstr(sig, "cvinc.pick.Pick>cvinc.pick.beta\n"));
+    const cv_file_t edits[] = {
+        {files[2].name, "//go:build linux\npackage pick\n\nfunc Pick() { alpha(); gammaFn() }\n"},
+        {files[3].name, "//go:build windows\npackage pick\n\nfunc Pick() {\n\tbeta()\n}\n"},
+    };
+    bool ok = true;
+    for (size_t i = 0; ok && i < sizeof(edits) / sizeof(edits[0]); i++) {
+        ok = cv_edit_matches_full(repo, dbdir, edits[i].name, edits[i].content,
+                                  CBM_INCREMENTAL_ROUTE_FORCED_FULL, sig, sizeof(sig));
+        if (ok) {
+            cv_proj_t p = {.project = "cvinc",
+                           .store = cbm_store_open_path_query(TH_PATH(dbdir, "inc.db"))};
+            ok = p.store && cv_go_check(&p, files[2].name, files[3].name, true);
+            cbm_store_close(p.store);
+        }
+    }
     th_rmtree(repo);
     th_rmtree(dbdir);
+    ASSERT_TRUE(ok);
     PASS();
 }
 
@@ -797,14 +846,14 @@ TEST(cv_incremental_platform_files) {
                                     (int)(sizeof(files) / sizeof(files[0]))));
     static char sig[8192];
     ASSERT_TRUE(cv_edit_matches_full(repo, dbdir, "pick_linux.c",
-                                     "void pick(void) { alpha(); gamma_fn(); }\n", sig,
-                                     sizeof(sig)));
+                                     "void pick(void) { alpha(); gamma_fn(); }\n",
+                                     CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR, sig, sizeof(sig)));
     ASSERT_TRUE(strstr(sig, "cvinc.pick_linux.pick>cvinc.util.gamma_fn\n") &&
                 strstr(sig, "cvinc.pick_win.pick>cvinc.util.beta\n") &&
                 strstr(sig, "key cvinc.pick_linux.pick cvinc.pick.pick\n") &&
                 strstr(sig, "key cvinc.pick_win.pick cvinc.pick.pick\n"));
     ASSERT_TRUE(cv_edit_matches_full(repo, dbdir, "pick_win.c", "void pick(void) {\n  beta();\n}\n",
-                                     sig, sizeof(sig)));
+                                     CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR, sig, sizeof(sig)));
     ASSERT_TRUE(strstr(sig, "cvinc.pick_linux.pick>cvinc.util.alpha\n") &&
                 strstr(sig, "cvinc.pick_win.pick>cvinc.util.beta\n") &&
                 strstr(sig, "key cvinc.pick_linux.pick cvinc.pick.pick\n") &&

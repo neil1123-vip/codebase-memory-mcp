@@ -671,6 +671,71 @@ TEST(importance_second_index_run_keeps_exactly_one_key) {
 
 /* ── Closure-delta route: the graph is only complete in the store ─────── */
 
+TEST(importance_store_updates_only_changed_properties) {
+    cbm_store_t *store = cbm_store_open_memory();
+    ASSERT_NOT_NULL(store);
+    ASSERT_EQ(cbm_store_upsert_project(store, "p", "/repo"), CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_upsert_project(store, "other", "/other"), CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_exec(
+                  store,
+                  "INSERT INTO nodes(id,project,label,name,qualified_name,file_path,properties)"
+                  "VALUES"
+                  "(1,'p','Function','stable','p.stable','stable.c',"
+                  "'{\"importance\":0.000000,\"other\":[1,2]}'),"
+                  "(2,'p','Function','target','p.target','target.c','{\"importance\":0.000000}'),"
+                  "(3,'p','Method','legacy','p.legacy','legacy.c','{\"importance\":0 }'),"
+                  "(4,'p','Class','unknown','p.unknown','unknown.c','[]'),"
+                  "(5,'p','File','file','p.file','file.c','{}'),"
+                  "(6,'other','Function','foreign','other.foreign','foreign.c','{}'),"
+                  "(7,'p','Function','binary','p.binary','binary.c',"
+                  "CAST('{\"importance\":0.000000}' AS BLOB)),"
+                  "(8,'p','Method','embedded','p.embedded','embedded.c',"
+                  "'{\"importance\":0.000000}' || char(0) || 'legacy'),"
+                  "(9,'p','Class','absent','p.absent','absent.c',NULL);"
+                  "INSERT INTO edges(project,source_id,target_id,type) VALUES('p',1,2,'CALLS');"),
+              CBM_STORE_OK);
+
+    sqlite3 *db = cbm_store_get_db(store);
+    int before = sqlite3_total_changes(db);
+    ASSERT_EQ(cbm_pipeline_importance_recompute_store(store, "p"), 0);
+    /* Update the target referenced from another file, normalize the legacy
+     * number/text storage, and score the node with absent properties. */
+    ASSERT_EQ(sqlite3_total_changes(db) - before, 5);
+
+    sqlite3_stmt *rows = NULL;
+    ASSERT_EQ(sqlite3_prepare_v2(db, "SELECT properties FROM nodes ORDER BY id", -1, &rows, NULL),
+              SQLITE_OK);
+    const char *const expected[] = {
+        "{\"importance\":0.000000,\"other\":[1,2]}",
+        "{\"importance\":1.000000}",
+        "{\"importance\":0.000000}",
+        "[]",
+        "{}",
+        "{}",
+        "{\"importance\":0.000000}",
+        "{\"importance\":0.000000}",
+        "{\"importance\":0.000000}",
+    };
+    for (size_t i = 0; i < sizeof(expected) / sizeof(expected[0]); i++) {
+        ASSERT_EQ(sqlite3_step(rows), SQLITE_ROW);
+        ASSERT_EQ(sqlite3_column_type(rows, 0), SQLITE_TEXT);
+        ASSERT_STR_EQ((const char *)sqlite3_column_text(rows, 0), expected[i]);
+        ASSERT_EQ(sqlite3_column_bytes(rows, 0), (int)strlen(expected[i]));
+    }
+    ASSERT_EQ(sqlite3_step(rows), SQLITE_DONE);
+    ASSERT_EQ(sqlite3_finalize(rows), SQLITE_OK);
+
+    before = sqlite3_total_changes(db);
+    ASSERT_EQ(cbm_pipeline_importance_recompute_store(store, "p"), 0);
+    ASSERT_EQ(sqlite3_total_changes(db), before);
+    ASSERT_EQ(cbm_store_exec(store, "DELETE FROM edges;"), CBM_STORE_OK);
+    before = sqlite3_total_changes(db);
+    ASSERT_EQ(cbm_pipeline_importance_recompute_store(store, "p"), 0);
+    ASSERT_EQ(sqlite3_total_changes(db) - before, 1);
+    cbm_store_close(store);
+    PASS();
+}
+
 /* REGRESSION. `helper` lives in hot.py and is called from 25 other files. Edit
  * hot.py and re-index: the closure-delta route purges hot.py's rows, rebuilds
  * them from a PROXY buffer that holds no project-wide edges, and persists what
@@ -1300,6 +1365,7 @@ SUITE(importance) {
     RUN_TEST(importance_second_index_run_keeps_exactly_one_key);
 
     /* Closure-delta route — the store-level recompute. */
+    RUN_TEST(importance_store_updates_only_changed_properties);
     RUN_TEST(importance_closure_delta_keeps_referenced_symbol_sane);
     RUN_TEST(importance_full_and_incremental_converge_on_same_scores);
     RUN_TEST(importance_store_recompute_skips_unchanged_rows);

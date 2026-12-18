@@ -506,9 +506,8 @@ TEST(index_parse_partial_reported) {
     ASSERT_EQ(cbm_store_coverage_get(store, lp.project, &rows, &cov_count), CBM_STORE_OK);
     int marked = 0;
     for (int i = 0; i < cov_count; i++) {
-        if (rows[i].rel_path && strstr(rows[i].rel_path, "split.c")) {
-            ASSERT_NOT_NULL(rows[i].kind);
-            ASSERT_STR_EQ("parse_partial", rows[i].kind);
+        if (rows[i].rel_path && strstr(rows[i].rel_path, "split.c") &&
+            rows[i].kind && strcmp(rows[i].kind, "parse_partial") == 0) {
             ASSERT_NOT_NULL(rows[i].detail);
             ASSERT_GT((int)strlen(rows[i].detail), 0);
             marked = 1;

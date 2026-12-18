@@ -55,7 +55,19 @@ static double now_ms(void) {
     return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
 }
 
-static void write_file_at(const char *rel_path, const char *content) {
+#ifdef _WIN32
+static const char fixture_git[] = "C:/Program Files/Git/cmd/git.exe";
+#else
+static const char fixture_git[] = "git";
+#endif
+
+static bool track_file_at(const char *rel_path) {
+    const char *argv[] = {fixture_git, "-C", g_repodir, "add", "--intent-to-add", "--",
+                          rel_path, NULL};
+    return cbm_exec_no_shell(argv) == 0;
+}
+
+static bool write_file_at(const char *rel_path, const char *content) {
     char path[512];
     snprintf(path, sizeof(path), "%s/%s", g_repodir, rel_path);
     char dir[512];
@@ -66,10 +78,10 @@ static void write_file_at(const char *rel_path, const char *content) {
         cbm_mkdir(dir);
     }
     FILE *f = fopen(path, "w");
-    if (f) {
-        fputs(content, f);
-        fclose(f);
-    }
+    if (!f)
+        return false;
+    bool written = fputs(content, f) >= 0;
+    return fclose(f) == 0 && written && track_file_at(rel_path);
 }
 
 static void delete_file_at(const char *rel_path) {
@@ -239,17 +251,19 @@ static int incremental_setup(void) {
     }
     char cache_repo[640];
     snprintf(cache_repo, sizeof(cache_repo), "%s/fastapi-0.99.1", cache_root);
-    char cmd[1600];
     if (!cbm_is_dir(cache_repo)) {
         (void)cbm_mkdir_p(cache_root, 0700);
         char cache_stage[700];
         snprintf(cache_stage, sizeof(cache_stage), "%s.stage", cache_repo);
         th_rmtree(cache_stage);
-        snprintf(cmd, sizeof(cmd),
-                 "git clone --depth=1 --branch 0.99.1 --quiet "
-                 "https://github.com/fastapi/fastapi.git '%s' 2>&1",
-                 cache_stage);
-        int fetch_rc = system(cmd);
+        const char *argv[] = {fixture_git,
+#ifdef _WIN32
+                              "-c", "http.sslbackend=openssl",
+#endif
+                              "clone",
+                              "--depth=1", "--branch", "0.99.1", "--quiet",
+                              "https://github.com/fastapi/fastapi.git", cache_stage, NULL};
+        int fetch_rc = cbm_exec_no_shell(argv);
         if (fetch_rc != 0 || rename(cache_stage, cache_repo) != 0) {
             th_rmtree(cache_stage);
             if (!cbm_is_dir(cache_repo)) {
@@ -258,8 +272,8 @@ static int incremental_setup(void) {
             }
         }
     }
-    snprintf(cmd, sizeof(cmd), "git clone --quiet '%s' '%s' 2>&1", cache_repo, g_repodir);
-    int rc = system(cmd);
+    const char *argv[] = {fixture_git, "clone", "--quiet", cache_repo, g_repodir, NULL};
+    int rc = cbm_exec_no_shell(argv);
     if (rc != 0) {
         printf("  fixture local clone failed (rc=%d)\n", rc);
         return -1;
@@ -570,7 +584,8 @@ TEST(incr_purge_reports_bounded_progress_issue1300) {
     char *resp = index_repo();
     ASSERT(resp != NULL);
     free(resp);
-    reformat_files("fastapi", 30);
+    ASSERT_EQ(reformat_files("fastapi", 30), 0);
+    ASSERT_EQ(reformat_files("fastapi/security", 30), 0);
     /* The loop instrumented for #1300 sits on the legacy partial route (the
      * production closure route purges in SQL and logs delta.snapshot_purge). */
     cbm_pipeline_incremental_test_force_legacy_partial_once();
@@ -615,7 +630,7 @@ TEST(incr_purge_reports_bounded_progress_issue1300) {
 TEST(incr_add_file) {
     int nodes_before = get_node_count();
 
-    write_file_at("fastapi/incr_test_new.py", "\"\"\"New module.\"\"\"\n"
+    ASSERT_TRUE(write_file_at("fastapi/incr_test_new.py", "\"\"\"New module.\"\"\"\n"
                                               "from fastapi import FastAPI\n"
                                               "\n"
                                               "def incr_new_entry(app: FastAPI) -> None:\n"
@@ -632,7 +647,7 @@ TEST(incr_add_file) {
                                               "        return incr_new_validate(req)\n"
                                               "\n"
                                               "    def cleanup(self):\n"
-                                              "        pass\n");
+                                              "        pass\n"));
 
     char *resp = index_repo();
     ASSERT(resp != NULL);
@@ -666,7 +681,7 @@ TEST(incr_delete_file) {
 
 TEST(incr_simultaneous_changes) {
     /* Add */
-    write_file_at("tests/incr_simul_add.py", "def incr_simul_added():\n    return 'added'\n");
+    ASSERT_TRUE(write_file_at("tests/incr_simul_add.py", "def incr_simul_added():\n    return 'added'\n"));
 
     /* Modify */
     char path[512];
@@ -696,7 +711,7 @@ TEST(incr_simultaneous_changes) {
  * ══════════════════════════════════════════════════════════════════ */
 
 TEST(incr_empty_file) {
-    write_file_at("fastapi/incr_empty.py", "");
+    ASSERT_TRUE(write_file_at("fastapi/incr_empty.py", ""));
     char *resp = index_repo();
     ASSERT(resp != NULL);
     ASSERT(strstr(resp, "indexed") != NULL);
@@ -709,12 +724,12 @@ TEST(incr_empty_file) {
 TEST(incr_syntax_error) {
     int nodes_before = get_node_count();
 
-    write_file_at("fastapi/incr_broken.py", "def broken(\n"
+    ASSERT_TRUE(write_file_at("fastapi/incr_broken.py", "def broken(\n"
                                             "    # deliberately broken\n"
                                             "class @#$% {\n"
                                             "   async def nested() -> None\n"
                                             "       yield from broken(\n"
-                                            "))))\n");
+                                            "))))\n"));
 
     char *resp = index_repo();
     ASSERT(resp != NULL);
@@ -742,8 +757,9 @@ TEST(incr_huge_single_function) {
     pos += snprintf(content + pos, sz - (size_t)pos, "    return x\n");
     (void)pos;
 
-    write_file_at("fastapi/incr_huge.py", content);
+    bool written = write_file_at("fastapi/incr_huge.py", content);
     free(content);
+    ASSERT_TRUE(written);
 
     char *resp = index_repo();
     ASSERT(resp != NULL);
@@ -763,13 +779,14 @@ TEST(incr_binary_content) {
     char path[512];
     snprintf(path, sizeof(path), "%s/fastapi/incr_binary.py", g_repodir);
     FILE *f = fopen(path, "wb");
-    if (f) {
-        unsigned char bin[256];
-        for (int i = 0; i < 256; i++)
-            bin[i] = (unsigned char)i;
-        fwrite(bin, 1, sizeof(bin), f);
-        fclose(f);
-    }
+    ASSERT_NOT_NULL(f);
+    unsigned char bin[256];
+    for (int i = 0; i < 256; i++)
+        bin[i] = (unsigned char)i;
+    size_t written = fwrite(bin, 1, sizeof(bin), f);
+    ASSERT_EQ(fclose(f), 0);
+    ASSERT_EQ(written, sizeof(bin));
+    ASSERT_TRUE(track_file_at("fastapi/incr_binary.py"));
 
     char *resp = index_repo();
     ASSERT(resp != NULL);
@@ -791,8 +808,9 @@ TEST(incr_large_generated) {
         strcat(content, line);
     }
 
-    write_file_at("fastapi/incr_generated.py", content);
+    bool written = write_file_at("fastapi/incr_generated.py", content);
     free(content);
+    ASSERT_TRUE(written);
 
     char *resp = index_repo();
     ASSERT(resp != NULL);
@@ -807,9 +825,9 @@ TEST(incr_large_generated) {
 
 TEST(incr_new_subdir) {
     /* File in a brand new subdirectory */
-    write_file_at("fastapi/newpkg/__init__.py", "");
-    write_file_at("fastapi/newpkg/handler.py", "def newpkg_handler():\n"
-                                               "    return 'from_new_package'\n");
+    ASSERT_TRUE(write_file_at("fastapi/newpkg/__init__.py", ""));
+    ASSERT_TRUE(write_file_at("fastapi/newpkg/handler.py", "def newpkg_handler():\n"
+                                                           "    return 'from_new_package'\n"));
 
     char *resp = index_repo();
     ASSERT(resp != NULL);
@@ -847,8 +865,8 @@ TEST(incr_rapid_reindex) {
 }
 
 TEST(incr_replace_file_content) {
-    write_file_at("fastapi/incr_replace.py", "def replace_original_a():\n    return 'a'\n"
-                                             "def replace_original_b():\n    return 'b'\n");
+    ASSERT_TRUE(write_file_at("fastapi/incr_replace.py", "def replace_original_a():\n    return 'a'\n"
+                                             "def replace_original_b():\n    return 'b'\n"));
 
     char *resp = index_repo();
     ASSERT(resp != NULL);
@@ -858,8 +876,8 @@ TEST(incr_replace_file_content) {
     ASSERT(has_function("replace_original_b"));
 
     /* Replace entirely */
-    write_file_at("fastapi/incr_replace.py", "def replace_new_x():\n    return 'x'\n"
-                                             "def replace_new_y():\n    return replace_new_x()\n");
+    ASSERT_TRUE(write_file_at("fastapi/incr_replace.py", "def replace_new_x():\n    return 'x'\n"
+                                             "def replace_new_y():\n    return replace_new_x()\n"));
 
     resp = index_repo();
     ASSERT(resp != NULL);
@@ -883,7 +901,7 @@ TEST(incr_batch_add_delete) {
                  "def batch_%d(x):\n    return x + %d\n"
                  "def batch_h_%d(y):\n    return batch_%d(y) * 2\n",
                  i, i, i, i);
-        write_file_at(path, content);
+        ASSERT_TRUE(write_file_at(path, content));
     }
 
     char *resp = index_repo();
@@ -940,8 +958,8 @@ TEST(incr_db_deleted_recovery) {
 
 TEST(incr_accuracy_vs_full) {
     /* Modify a file to create a known incremental state */
-    write_file_at("fastapi/incr_accuracy.py", "def accuracy_a():\n    return 1\n"
-                                              "def accuracy_b():\n    return accuracy_a() + 1\n");
+    ASSERT_TRUE(write_file_at("fastapi/incr_accuracy.py", "def accuracy_a():\n    return 1\n"
+                                                        "def accuracy_b():\n    return accuracy_a() + 1\n"));
 
     char *resp = index_repo();
     ASSERT(resp != NULL);
@@ -979,7 +997,7 @@ TEST(incr_accuracy_vs_full) {
 
 TEST(incr_perf_single_file_fast) {
     /* Modifying one file should complete in <2s (not re-parse everything) */
-    write_file_at("fastapi/incr_perf_probe.py", "def perf_probe():\n    return 42\n");
+    ASSERT_TRUE(write_file_at("fastapi/incr_perf_probe.py", "def perf_probe():\n    return 42\n"));
 
     double ms = 0;
     size_t peak_mb = 0;
@@ -1143,7 +1161,7 @@ TEST(tool_list_projects_basic) {
 }
 
 TEST(tool_qg_defines_method_more_than_10) {
-    write_file_at("fastapi/big_class.py", "class BigClass:\n"
+    ASSERT_TRUE(write_file_at("fastapi/big_class.py", "class BigClass:\n"
                                           "    def m1(self): pass\n"
                                           "    def m2(self): pass\n"
                                           "    def m3(self): pass\n"
@@ -1158,7 +1176,7 @@ TEST(tool_qg_defines_method_more_than_10) {
                                           "    def m12(self): pass\n"
                                           "    def m13(self): pass\n"
                                           "    def m14(self): pass\n"
-                                          "    def m15(self): pass\n");
+                                          "    def m15(self): pass\n"));
     char *idx = index_repo();
     ASSERT(idx != NULL);
     free(idx);

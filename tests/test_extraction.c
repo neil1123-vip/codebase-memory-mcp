@@ -20093,6 +20093,20 @@ TEST(extract_spill_round_trip_keeps_every_field) {
     PASS();
 }
 
+TEST(extract_compact_owns_go_route_handler) {
+    CBMFileResult *r = extract("package main\nfunc routes(){ http.HandleFunc(\"/\", home) }\n",
+                               CBM_LANG_GO, "t", "main.go");
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(r->calls.count, 1);
+    char handler[] = "t.home";
+    r->calls.items[0].compiler_route_handler_qn = handler;
+    cbm_result_compact(r);
+    handler[0] = 'x';
+    ASSERT_STR_EQ(r->calls.items[0].compiler_route_handler_qn, "t.home");
+    cbm_free_result(r);
+    PASS();
+}
+
 /* The later declaration binds earlier closures, but not a closer parameter
  * or a sibling. The factory reference must survive both moves of the array. */
 TEST(extract_js_factory_origin_survives_spill) {
@@ -20135,6 +20149,7 @@ TEST(extract_js_factory_origin_survives_spill) {
             continue;
         ASSERT_TRUE(seen < sizeof(want) / sizeof(want[0]));
         int index = call->js_producer_call;
+        ASSERT_FALSE(call->is_macro_invocation);
         if (want[seen]) {
             ASSERT_TRUE(index > 0 && index <= r->calls.count);
             ASSERT_STR_EQ(r->calls.items[index - 1].callee_name, want[seen]);
@@ -22167,6 +22182,7 @@ SUITE(extraction) {
     RUN_TEST(extract_compact_is_idempotent_and_survives_empty_results);
     RUN_TEST(extract_spill_round_trip_keeps_every_field);
     RUN_TEST(extract_js_factory_origin_survives_spill);
+    RUN_TEST(extract_compact_owns_go_route_handler);
     RUN_TEST(extract_spill_refuses_below_the_free_disk_floor);
     RUN_TEST(extract_lsp_skipped_file_gets_no_walk);
     RUN_TEST(extract_walk_truncated_when_a_node_budget_is_set);

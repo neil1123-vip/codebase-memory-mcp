@@ -12,7 +12,7 @@
  * built from exactly one Dockerfile (Image -DEPENDS_ON {via:build}->); a
  * compose service's own build edge, else its image's; a Dockerfile's own ENV.
  * Its files: the Dockerfile Module's image_files (pass_docker.c) less the
- * image_ignore patterns, never a test file. Measured on 17 corpora: 80
+ * image_ignore patterns, excluding tests and testdata fixtures. Measured on 17 corpora: 80
  * pairs, 80 correct; a join through the global name was in the program for
  * 23 % of the pairs.
  *
@@ -291,7 +291,8 @@ static void ej_add_img(ej_t *j, int64_t owner, int64_t image, const char *props)
 }
 
 static void ej_add_reader(ej_t *j, const char *key, int64_t node, const char *file) {
-    if (!key || !file || !file[0] || cbm_is_test_path(file)) {
+    if (!key || !file || !file[0] || cbm_is_test_path(file) ||
+        cbm_str_starts_with(file, "testdata/") || strstr(file, "/testdata/")) {
         return;
     }
     ej_reader_t r = {node, cbm_arena_strdup(&j->a, file)};

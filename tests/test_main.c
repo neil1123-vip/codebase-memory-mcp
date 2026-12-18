@@ -18,7 +18,7 @@ int tf_deselected_count = 0;
 #include "foundation/log.h"            /* crash-durable worker log probe */
 #include "foundation/mem.h"            /* cbm_mem_init — worker budget */
 #include "foundation/log.h"            /* worker liveness heartbeat probe */
-#include "foundation/platform.h"       /* cbm_file_exists — blocking-git marker */
+#include "foundation/platform.h"       /* cbm_canonical_path — fixture isolation */
 #include "foundation/test_selection.h" /* shared executable selection token bound */
 #include "daemon/bootstrap.h"          /* runner rendezvous isolation */
 #include "daemon/runtime.h"            /* bounded worker response probe */
@@ -57,15 +57,6 @@ int tf_deselected_count = 0;
 #include <sys/stat.h> /* reject detectable failure-channel descriptor replacement */
 #endif
 #endif
-
-/* daemon_runtime places an exact copy of this runner at a private PATH entry
- * named git/git.exe. Only that copied basename plus this private marker opt in
- * to the probe, so an inherited environment value cannot turn the ordinary
- * test runner into a blocking process. The first invocation publishes its PID
- * with create-exclusive semantics and ignores graceful termination; later git
- * invocations see the marker and exit cleanly, allowing the parent shell to
- * unwind after either production containment or the test's verified backstop. */
-#define TF_BLOCKING_GIT_MARKER_ENV "CBM_TEST_RUNTIME_BLOCKING_GIT_PID_FILE"
 
 /* Native child for subprocess_windows_job_object_enforces_memory_limit. The
  * fixed-size commit keeps the RED path bounded: without a Job memory limit it
@@ -1563,6 +1554,20 @@ extern void suite_git_context(void);
 extern void suite_discover(void);
 extern void suite_graph_buffer(void);
 extern void suite_registry(void);
+extern void suite_compiler_facts(void);
+extern void suite_compiler_chunks(void);
+extern void suite_compiler_compact(void);
+extern void suite_compiler_runner(void);
+extern void suite_compiler_projection(void);
+extern void suite_compiler_pipeline(void);
+extern void suite_call_sites_store(void);
+extern void suite_runtime_observations(void);
+extern int cbm_test_compiler_runner_helper(int argc, char **argv);
+extern int cbm_test_compiler_pipeline_real_probe(int argc, char **argv);
+extern int cbm_test_compiler_pipeline_go_helper(int argc, char **argv);
+extern int cbm_test_compiler_chunks_probe(int argc, char **argv);
+extern int cbm_test_compiler_compact_probe(int argc, char **argv);
+extern int cbm_test_ts_type_rows_probe(int argc, char **argv);
 extern void suite_pipeline(void);
 extern void suite_pipeline_d(void);
 extern void suite_pipeline_b(void);
@@ -2121,6 +2126,12 @@ typedef struct {
 
 // clang-format off
 static const tf_role_t tf_roles[] = {
+    TF_ROLE(TF_PHASE_RAW, "__cbm_compiler_runner_helper", cbm_test_compiler_runner_helper),
+    TF_ROLE(TF_PHASE_RAW, "__cbm_compiler_pipeline_real_probe", cbm_test_compiler_pipeline_real_probe),
+    TF_ROLE(TF_PHASE_RAW, "__cbm_compiler_chunks_probe", cbm_test_compiler_chunks_probe),
+    TF_ROLE(TF_PHASE_RAW, "__cbm_compiler_compact_probe", cbm_test_compiler_compact_probe),
+    TF_ROLE(TF_PHASE_RAW, "__cbm_ts_type_rows_probe", cbm_test_ts_type_rows_probe),
+    TF_ROLE(TF_PHASE_RAW, "--root", cbm_test_compiler_pipeline_go_helper),
     TF_ROLE(TF_PHASE_RAW, "__cbm_env_values", tf_role_env_values),
     TF_ROLE(TF_PHASE_RAW, "__cbm_env_isolation", tf_role_env_isolation),
     TF_ROLE(TF_PHASE_RAW, "__cbm_rss_tree_root", tf_role_rss_tree_root),
@@ -2149,8 +2160,7 @@ static const tf_role_t tf_roles[] = {
      * pins off for every test process, so a spawner names one of the two. */
     TF_ROLE(TF_PHASE_WORKER, "--index-worker", tf_maybe_run_index_worker),
     TF_ROLE(TF_PHASE_SPAWNER, "CBM_INDEX_SUPERVISOR", tf_maybe_run_index_worker),
-    /* The blocking-git probe: argv[0] (this runner copied as git) enters it, so
-     * main calls it directly; a spawner sets the marker it writes. */
+    /* Main calls the Git probe directly. The spawner sets the marker. */
     TF_ROLE(TF_PHASE_SPAWNER, "CBM_TEST_RUNTIME_BLOCKING_GIT_PID_FILE", tf_maybe_run_blocking_git_probe),
 };
 // clang-format on
@@ -2256,8 +2266,7 @@ int main(int argc, char **argv) {
     if (role_rc >= 0) {
         return role_rc;
     }
-    /* argv[0] (this runner copied as git) enters the blocking-git probe, not
-     * argv[1], so main calls it here; tf_roles names its spawners. */
+    /* Dispatch by the Git copy's identity. See tf_roles for its spawners. */
     int blocking_git_rc = tf_maybe_run_blocking_git_probe(argc, argv);
     if (blocking_git_rc >= 0) {
         return blocking_git_rc;
@@ -2458,6 +2467,14 @@ int main(int argc, char **argv) {
 
     /* Pipeline (M8) */
     RUN_SELECTED_SUITE(registry);
+    RUN_SELECTED_SUITE(compiler_facts);
+    RUN_SELECTED_SUITE(compiler_chunks);
+    RUN_SELECTED_SUITE(compiler_compact);
+    RUN_SELECTED_SUITE(compiler_runner);
+    RUN_SELECTED_SUITE(compiler_projection);
+    RUN_SELECTED_SUITE(compiler_pipeline);
+    RUN_SELECTED_SUITE(call_sites_store);
+    RUN_SELECTED_SUITE(runtime_observations);
     RUN_SELECTED_SUITE(pipeline);
     RUN_SELECTED_SUITE(pipeline_d);
     RUN_SELECTED_SUITE(pipeline_b);

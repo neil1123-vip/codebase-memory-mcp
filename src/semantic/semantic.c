@@ -1023,9 +1023,17 @@ static void cooccur_worker_int8(int worker_id, void *ctx_ptr) {
                 tile_end = chunk_end;
             }
             for (int tid = tile_start; tid < tile_end; tid++) {
-                /* RRI pass 2 starts from zero (no self-init) */
-                memset(&cc->entries[tid].enriched_vec, 0, sizeof(cbm_sem_vec_t));
-                cooccur_int8_one_target(cc, tid, &cc->entries[tid].enriched_vec);
+                /* Neighbors are read from pass1_q. The float pass-one result
+                 * can stay in the entry until this target finishes pass two. */
+                cbm_sem_vec_t pass2 = {0};
+                cbm_sem_vec_t *enriched = &cc->entries[tid].enriched_vec;
+                cooccur_int8_one_target(cc, tid, &pass2);
+                cbm_sem_normalize(&pass2);
+                for (int d = 0; d < CBM_SEM_DIM; d++) {
+                    enriched->v[d] = (CBM_SEM_RRI_BETA * enriched->v[d]) +
+                                     (CBM_SEM_RRI_ALPHA * pass2.v[d]);
+                }
+                cbm_sem_normalize(enriched);
             }
         }
     }
@@ -1052,37 +1060,6 @@ static void normalize_worker(int worker_id, void *ctx_ptr) {
         }
         for (int i = start; i < end; i++) {
             cbm_sem_normalize(&nc->entries[i].enriched_vec);
-        }
-    }
-}
-
-typedef struct {
-    corpus_entry_t *entries;
-    const cbm_sem_vec_t *pass1;
-    int entry_count;
-    _Atomic int next_idx;
-} blend_ctx_t;
-
-static void blend_worker(int worker_id, void *ctx_ptr) {
-    (void)worker_id;
-    blend_ctx_t *bc = ctx_ptr;
-    while (true) {
-        int start = atomic_fetch_add_explicit(&bc->next_idx, CBM_SEM_WORKER_STACK_CAP,
-                                              memory_order_relaxed);
-        if (start >= bc->entry_count) {
-            break;
-        }
-        int end = start + CBM_SEM_WORKER_STACK_CAP;
-        if (end > bc->entry_count) {
-            end = bc->entry_count;
-        }
-        for (int i = start; i < end; i++) {
-            cbm_sem_normalize(&bc->entries[i].enriched_vec);
-            for (int d = 0; d < CBM_SEM_DIM; d++) {
-                bc->entries[i].enriched_vec.v[d] =
-                    (CBM_SEM_RRI_BETA * bc->pass1[i].v[d]) +
-                    (CBM_SEM_RRI_ALPHA * bc->entries[i].enriched_vec.v[d]);
-            }
         }
     }
 }
@@ -1338,56 +1315,32 @@ static void finalize_pass1(finalize_params_t *p) {
 static void finalize_pass2(finalize_params_t *p) {
     int8_t *pass1_q = cbm_alloc(CBM_MEM_CLASS_SEMANTIC,
                                 (size_t)p->corpus->entry_count * CBM_SEM_DIM * sizeof(int8_t));
-    if (pass1_q) {
-        pass1_quant_ctx_t qc = {
-            .entries = p->corpus->entries,
-            .pass1_q = pass1_q,
-            .entry_count = p->corpus->entry_count,
-        };
-        atomic_init(&qc.next_idx, 0);
-        cbm_parallel_for(p->worker_count, pass1_quantize_worker, &qc, p->opts);
+    if (!pass1_q) {
+        return; /* keep the normalized pass-one results */
     }
+    pass1_quant_ctx_t qc = {
+        .entries = p->corpus->entries,
+        .pass1_q = pass1_q,
+        .entry_count = p->corpus->entry_count,
+    };
+    atomic_init(&qc.next_idx, 0);
+    cbm_parallel_for(p->worker_count, pass1_quantize_worker, &qc, p->opts);
 
-    cbm_sem_vec_t *pass1 =
-        cbm_alloc(CBM_MEM_CLASS_SEMANTIC, (size_t)p->corpus->entry_count * sizeof(cbm_sem_vec_t));
-    if (pass1) {
-        for (int i = 0; i < p->corpus->entry_count; i++) {
-            pass1[i] = p->corpus->entries[i].enriched_vec;
-        }
-    }
-
-    if (pass1_q) {
-        cooccur_int8_ctx_t cc = {
-            .entries = p->corpus->entries,
-            .pass1_q = pass1_q,
-            .doc_token_ids = p->corpus->doc_token_ids,
-            .doc_token_counts = p->corpus->doc_token_counts,
-            .rev = p->rev,
-            .doc_count = p->corpus->doc_count,
-            .entry_count = p->corpus->entry_count,
-            .num_chunks = p->num_chunks,
-            .chunk_size = p->chunk_size,
-            .tile_size = p->tile_size,
-        };
-        atomic_init(&cc.next_chunk, 0);
-        cbm_parallel_for(p->worker_count, cooccur_worker_int8, &cc, p->opts);
-    }
-
-    if (pass1) {
-        blend_ctx_t bc = {
-            .entries = p->corpus->entries,
-            .pass1 = pass1,
-            .entry_count = p->corpus->entry_count,
-        };
-        atomic_init(&bc.next_idx, 0);
-        cbm_parallel_for(p->worker_count, blend_worker, &bc, p->opts);
-        cbm_free(CBM_MEM_CLASS_SEMANTIC, pass1);
-    }
+    cooccur_int8_ctx_t cc = {
+        .entries = p->corpus->entries,
+        .pass1_q = pass1_q,
+        .doc_token_ids = p->corpus->doc_token_ids,
+        .doc_token_counts = p->corpus->doc_token_counts,
+        .rev = p->rev,
+        .doc_count = p->corpus->doc_count,
+        .entry_count = p->corpus->entry_count,
+        .num_chunks = p->num_chunks,
+        .chunk_size = p->chunk_size,
+        .tile_size = p->tile_size,
+    };
+    atomic_init(&cc.next_chunk, 0);
+    cbm_parallel_for(p->worker_count, cooccur_worker_int8, &cc, p->opts);
     cbm_free(CBM_MEM_CLASS_SEMANTIC, pass1_q);
-
-    norm_ctx_t nc = {.entries = p->corpus->entries, .entry_count = p->corpus->entry_count};
-    atomic_init(&nc.next_idx, 0);
-    cbm_parallel_for(p->worker_count, normalize_worker, &nc, p->opts);
 }
 
 /* The per-document token id lists exist for the co-occurrence pass only;
@@ -1446,9 +1399,9 @@ void cbm_sem_corpus_finalize(cbm_sem_corpus_t *corpus) {
     };
     finalize_build_sources(&params);
     finalize_pass1(&params);
-    finalize_pass2(&params);
-
     cbm_free(CBM_MEM_CLASS_SEMANTIC, src_entries);
+
+    finalize_pass2(&params);
     free_reverse_index(rev);
     corpus_release_docs(corpus);
     corpus->finalized = true;

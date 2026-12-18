@@ -212,86 +212,16 @@ static const char *imp_find_importance_key(const char *json) {
     return NULL;
 }
 
-/* Format a score the one way every writer formats it. Returns the byte length
- * written (excluding NUL), or -1 on error/truncation. */
-static int imp_format_score(char *buf, size_t cap, double score) {
-    int n = snprintf(buf, cap, "%.6f", score);
-    if (n < 0 || (size_t)n >= cap) {
-        return -1;
-    }
-    return n;
-}
-
-typedef enum {
-    IMP_LOC_INVALID = 0, /* not a JSON object or malformed existing value */
-    IMP_LOC_ABSENT,      /* valid JSON object lacking "importance": append */
-    IMP_LOC_PRESENT,     /* existing "importance" value slice is [val_start, val_end) */
-} imp_loc_kind_t;
-
 typedef struct {
-    imp_loc_kind_t kind;
-    const char *old;       /* json ? json : "{}" */
-    size_t olen;           /* strlen(old) */
-    const char *val_start; /* valid when kind == IMP_LOC_PRESENT */
-    const char *val_end;   /* valid when kind == IMP_LOC_PRESENT */
-} imp_prop_loc_t;
+    const char *old;
+    size_t old_len;
+    size_t start;
+    size_t end;
+    char replacement[CBM_SZ_64];
+    size_t replacement_len;
+} importance_edit_t;
 
-/* Locate the "importance" value slice in `json` using the single key/value
- * scanner shared by both the writer and the change-detection fast path. */
-static imp_prop_loc_t imp_locate_prop(const char *json) {
-    imp_prop_loc_t loc = {.kind = IMP_LOC_INVALID, .old = json ? json : "{}"};
-    loc.olen = strlen(loc.old);
-    if (loc.olen < 2 || loc.old[loc.olen - 1] != '}') {
-        return loc; /* not a JSON object -- leave untouched */
-    }
-    const char *k = imp_find_importance_key(loc.old);
-    if (!k) {
-        loc.kind = IMP_LOC_ABSENT;
-        return loc;
-    }
-    const char *colon = strchr(k, ':');
-    if (!colon) {
-        return loc; /* imp_find_importance_key guarantees one, but never trust a raw scan */
-    }
-    const char *v = colon + 1;
-    while (isspace((unsigned char)*v)) {
-        v++;
-    }
-    const char *vend = imp_value_end(v);
-    if (!vend) {
-        return loc;
-    }
-    loc.kind = IMP_LOC_PRESENT;
-    loc.val_start = v;
-    loc.val_end = vend;
-    return loc;
-}
-
-/* Return true iff cbm_pipeline_importance_set_prop(json, score) would produce
- * a different properties blob. Zero heap allocations: non-object/malformed
- * blobs return false (set_prop leaves them untouched), NULL or valid objects
- * missing "importance" return true, and existing values are compared
- * byte-for-byte against the %.6f formatting. */
-static bool imp_prop_changed(const char *json, double score) {
-    imp_prop_loc_t loc = imp_locate_prop(json);
-    if (loc.kind == IMP_LOC_INVALID) {
-        return false;
-    }
-    char val[CBM_SZ_32];
-    int vn = imp_format_score(val, sizeof(val), score);
-    if (vn < 0) {
-        return false;
-    }
-    if (loc.kind == IMP_LOC_ABSENT) {
-        return true;
-    }
-    size_t existing_len = (size_t)(loc.val_end - loc.val_start);
-    return existing_len != (size_t)vn || memcmp(loc.val_start, val, (size_t)vn) != 0;
-}
-
-/* Produce a copy of `json` carrying the numeric "importance" key set to
- * `score`, or NULL if `json` is not a JSON object (caller leaves it alone) or
- * on allocation failure. Caller owns the result.
+/* Find the exact bytes to replace without allocating a new property string.
  *
  * IDEMPOTENT BY CONTRACT. Nodes reach this function already carrying an
  * "importance" key on every re-scoring route: the legacy-partial incremental
@@ -301,45 +231,68 @@ static bool imp_prop_changed(const char *json, double score) {
  * build or schema check would catch. So: overwrite an existing key in place,
  * append only when the key is genuinely absent.
  *
- * SINGLE DEFINITION. Both scoring routes (the in-memory gbuf pass and the
- * SQL-level store recompute) write through this one function, so the JSON
- * shape cannot drift between them. */
-char *cbm_pipeline_importance_set_prop(const char *json, double score) {
-    imp_prop_loc_t loc = imp_locate_prop(json);
-    if (loc.kind == IMP_LOC_INVALID) {
-        return NULL;
+ * Both scoring routes use this function to preserve the same JSON shape. */
+static bool prepare_importance_edit(const char *json, double score, importance_edit_t *edit) {
+    const char *old = json ? json : "{}";
+    size_t olen = strlen(old);
+    if (olen < 2 || old[olen - 1] != '}') {
+        return false; /* not a JSON object — leave untouched */
     }
 
     char val[CBM_SZ_32];
-    int vn = imp_format_score(val, sizeof(val), score);
-    if (vn < 0) {
-        return NULL;
+    int vn = snprintf(val, sizeof(val), "%.6f", score);
+    if (vn < 0 || (size_t)vn >= sizeof(val)) {
+        return false;
     }
 
-    if (loc.kind == IMP_LOC_PRESENT) {
-        size_t head = (size_t)(loc.val_start - loc.old);
-        size_t tail = strlen(loc.val_end);
-        char *neu = malloc(head + (size_t)vn + tail + 1);
-        if (!neu) {
-            return NULL;
+    edit->old = old;
+    edit->old_len = olen;
+    const char *k = imp_find_importance_key(old);
+    if (k) {
+        const char *colon = strchr(k, ':');
+        if (!colon) {
+            return false; /* imp_find_importance_key guarantees one, but never trust a raw scan */
         }
-        memcpy(neu, loc.old, head);
-        memcpy(neu + head, val, (size_t)vn);
-        memcpy(neu + head + (size_t)vn, loc.val_end, tail + 1);
-        return neu;
+        const char *v = colon + 1;
+        while (isspace((unsigned char)*v)) {
+            v++;
+        }
+        const char *vend = imp_value_end(v);
+        if (!vend) {
+            return false;
+        }
+        edit->start = (size_t)(v - old);
+        edit->end = (size_t)(vend - old);
+        edit->replacement_len = (size_t)vn;
+        memcpy(edit->replacement, val, edit->replacement_len);
+        return true;
     }
 
-    char frag[CBM_SZ_64];
-    int fn = snprintf(frag, sizeof(frag), "%s\"importance\":%s}", (loc.olen == 2) ? "" : ",", val);
-    if (fn < 0 || (size_t)fn >= sizeof(frag)) {
+    int fn = snprintf(edit->replacement, sizeof(edit->replacement), "%s\"importance\":%s}",
+                      (olen == 2) ? "" : ",", val);
+    if (fn < 0 || (size_t)fn >= sizeof(edit->replacement)) {
+        return false;
+    }
+    edit->start = olen - 1;
+    edit->end = olen;
+    edit->replacement_len = (size_t)fn;
+    return true;
+}
+
+/* Produce a caller-owned copy or leave malformed/non-object properties alone. */
+char *cbm_pipeline_importance_set_prop(const char *json, double score) {
+    importance_edit_t edit;
+    if (!prepare_importance_edit(json, score, &edit)) {
         return NULL;
     }
-    char *neu = malloc(loc.olen - 1 + (size_t)fn + 1);
+    size_t tail = edit.old_len - edit.end;
+    char *neu = malloc(edit.start + edit.replacement_len + tail + 1);
     if (!neu) {
         return NULL;
     }
-    memcpy(neu, loc.old, loc.olen - 1); /* copy without the trailing '}' */
-    memcpy(neu + loc.olen - 1, frag, (size_t)fn + 1);
+    memcpy(neu, edit.old, edit.start);
+    memcpy(neu + edit.start, edit.replacement, edit.replacement_len);
+    memcpy(neu + edit.start + edit.replacement_len, edit.old + edit.end, tail + 1);
     return neu;
 }
 
@@ -536,21 +489,28 @@ static void sql_importance_score(sqlite3_context *c, int argc, sqlite3_value **a
     sqlite3_result_double(c, cbm_pipeline_importance_score(&in));
 }
 
-/* UDF: cbm_imp_changed(properties, score) -> 1 iff cbm_imp_set would change
- * properties, 0 when the formatted %.6f score is already stored or properties
- * is not a valid JSON object that cbm_imp_set would touch. Zero allocation. */
-static void sql_importance_changed(sqlite3_context *c, int argc, sqlite3_value **argv) {
+/* Drives the UPDATE filter without allocating replacements for unchanged rows. */
+static void sql_importance_needs_update(sqlite3_context *c, int argc, sqlite3_value **argv) {
     if (argc != 2) {
-        sqlite3_result_error(c, "cbm_imp_changed arity", -1);
+        sqlite3_result_error(c, "cbm_imp_needs_update arity", -1);
         return;
     }
+    int type = sqlite3_value_type(argv[0]);
     const char *props = (const char *)sqlite3_value_text(argv[0]);
-    sqlite3_result_int(c, imp_prop_changed(props, sqlite3_value_double(argv[1])) ? 1 : 0);
+    importance_edit_t edit;
+    if (!prepare_importance_edit(props, sqlite3_value_double(argv[1]), &edit)) {
+        sqlite3_result_int(c, 0);
+        return;
+    }
+    /* Compare the actual replacement bytes. Preserve legacy normalization
+     * when the old text format, SQLite storage class or length differs. */
+    bool same = type == SQLITE_TEXT && (size_t)sqlite3_value_bytes(argv[0]) == edit.old_len &&
+                edit.end - edit.start == edit.replacement_len &&
+                memcmp(edit.old + edit.start, edit.replacement, edit.replacement_len) == 0;
+    sqlite3_result_int(c, !same);
 }
 
-/* UDF: cbm_imp_set(properties, score) → properties with "importance" set.
- * A non-object blob yields NULL; the UPDATE's COALESCE then leaves that row
- * untouched — the same tolerance the in-memory writer has. */
+/* UDF: cbm_imp_set(properties, score) returns a replacement for a changed row. */
 static void sql_importance_set(sqlite3_context *c, int argc, sqlite3_value **argv) {
     if (argc != 2) {
         sqlite3_result_error(c, "cbm_imp_set arity", -1);
@@ -569,7 +529,7 @@ static void sql_importance_set(sqlite3_context *c, int argc, sqlite3_value **arg
 /* The aggregate CTE is MATERIALIZED on purpose: it reads `nodes` while the
  * UPDATE writes `nodes`, and materialising settles that ordering explicitly
  * rather than relying on the planner to choose it. Filtering on
- * cbm_imp_changed() inside the CTE avoids both materialising unchanged rows
+ * cbm_imp_needs_update() inside the CTE avoids both materialising unchanged rows
  * and rewriting them in the UPDATE. */
 static const char *const kImportanceRecomputeSQL =
     "WITH agg AS MATERIALIZED ("
@@ -592,7 +552,7 @@ static const char *const kImportanceRecomputeSQL =
     "\"') = 0 GROUP BY name) f ON f.name = n.name"
     "    WHERE n.project = ?1 AND n.label IN ('Function','Method','Class')"
     "  )"
-    "  WHERE cbm_imp_changed(properties, score) != 0"
+    "  WHERE cbm_imp_needs_update(properties, score) != 0"
     ")"
     "UPDATE nodes SET properties = COALESCE(cbm_imp_set(properties, agg.score), properties)"
     " FROM agg WHERE nodes.id = agg.id";
@@ -607,8 +567,8 @@ int cbm_pipeline_importance_recompute_store(cbm_store_t *store, const char *proj
     }
     if (sqlite3_create_function(db, "cbm_imp_score", 5, SQLITE_UTF8 | SQLITE_DETERMINISTIC, NULL,
                                 sql_importance_score, NULL, NULL) != SQLITE_OK ||
-        sqlite3_create_function(db, "cbm_imp_changed", 2, SQLITE_UTF8 | SQLITE_DETERMINISTIC, NULL,
-                                sql_importance_changed, NULL, NULL) != SQLITE_OK ||
+        sqlite3_create_function(db, "cbm_imp_needs_update", 2, SQLITE_UTF8 | SQLITE_DETERMINISTIC,
+                                NULL, sql_importance_needs_update, NULL, NULL) != SQLITE_OK ||
         sqlite3_create_function(db, "cbm_imp_set", 2, SQLITE_UTF8 | SQLITE_DETERMINISTIC, NULL,
                                 sql_importance_set, NULL, NULL) != SQLITE_OK) {
         cbm_log_error("importance.store_udf_failed", "err", sqlite3_errmsg(db));

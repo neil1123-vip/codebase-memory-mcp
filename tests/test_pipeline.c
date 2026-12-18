@@ -28,6 +28,7 @@
 #include "foundation/sha256.h"
 #include "foundation/compat_fs.h"
 #include "foundation/log.h"
+#include "foundation/subprocess.h"
 #include "foundation/win_utf8.h" // cbm_utf8_to_wide (Windows pipeline_test_set_mtime); no-op elsewhere
 #include "discover/userconfig.h"
 
@@ -413,6 +414,66 @@ TEST(pipeline_cancel) {
     PASS();
 }
 
+static atomic_int cancel_after_parallel_resolve;
+static atomic_bool ran_k8s_after_resolve;
+
+static void cancel_on_parallel_resolve(const char *line) {
+    if (strstr(line, "msg=pass.timing pass=parallel_resolve "))
+        atomic_store(&cancel_after_parallel_resolve, 1);
+    if (strstr(line, "msg=pass.timing pass=k8s "))
+        atomic_store(&ran_k8s_after_resolve, true);
+}
+
+TEST(pipeline_cancel_after_parallel_resolve_skips_tail) {
+    char root[256] = "/tmp/cbm_cancel_resolve_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(root));
+    char db[512];
+    snprintf(db, sizeof(db), "%s/index.db", root);
+    for (int i = 0; i < 52; i++) {
+        char path[512];
+        snprintf(path, sizeof(path), "%s/file%d.py", root, i);
+        if (th_write_file(path, "def value():\n    return 1\n") != 0) {
+            th_rmtree(root);
+            FAIL("failed to create parallel fixture");
+        }
+    }
+    const char *names[] = {"CBM_WORKERS", "CBM_INDEX_SINGLE_THREAD", "CBM_MEM_SPILL"};
+    char *saved[] = {cbm_env_dup(names[0]), cbm_env_dup(names[1]), cbm_env_dup(names[2])};
+    cbm_setenv(names[0], "2", 1);
+    cbm_setenv(names[1], "0", 1);
+    cbm_setenv(names[2], "1", 1);
+    atomic_store(&cancel_after_parallel_resolve, 0);
+    atomic_store(&ran_k8s_after_resolve, false);
+    CBMLogLevel level = cbm_log_get_level();
+    CBMLogFormat format = cbm_log_get_format();
+    cbm_log_set_level(CBM_LOG_INFO);
+    cbm_log_set_format(CBM_LOG_FORMAT_TEXT);
+    cbm_log_set_sink(cancel_on_parallel_resolve);
+    cbm_pipeline_t *p = cbm_pipeline_new(root, db, CBM_MODE_FULL);
+    cbm_pipeline_bind_cancel_flag(p, &cancel_after_parallel_resolve);
+    int rc = p ? cbm_pipeline_run(p) : 0;
+    cbm_pipeline_free(p);
+    cbm_log_set_sink(NULL);
+    cbm_log_set_format(format);
+    cbm_log_set_level(level);
+    bool cancelled = rc != 0 && atomic_load(&cancel_after_parallel_resolve) &&
+                     !atomic_load(&ran_k8s_after_resolve) && !cbm_file_exists(db);
+    p = cbm_pipeline_new(root, db, CBM_MODE_FULL);
+    bool retry = p && cbm_pipeline_run(p) == 0 && cbm_file_exists(db);
+    cbm_pipeline_free(p);
+    for (size_t i = 0; i < 3; i++) {
+        if (saved[i])
+            cbm_setenv(names[i], saved[i], 1);
+        else
+            cbm_unsetenv(names[i]);
+        cbm_free(CBM_MEM_CLASS_OTHER, saved[i]);
+    }
+    ASSERT_EQ(th_rmtree(root), 0);
+    ASSERT_TRUE(cancelled);
+    ASSERT_TRUE(retry);
+    PASS();
+}
+
 TEST(pipeline_cancel_null) {
     cbm_pipeline_cancel(NULL); /* should not crash */
     PASS();
@@ -740,7 +801,8 @@ static char *sql_dump_small(bool mysql_esc) {
  * Standard '' escapes, which the SQL grammar reads correctly: identical.
  * MySQL \' escapes, which it misreads: the full parse's error recovery swallows
  * neighbouring rows, so the cut index must hold everything the full one has
- * (and may hold more — the rows the full parse lost). */
+ * (and may hold more — the rows the full parse lost). Check that the
+ * recovered city edge carries the original INSERT target spans. */
 TEST(pipeline_sql_dump_graph_matches_the_full_parse_issue1735) {
     for (int esc = 0; esc < 2; esc++) {
         char tmp[256];
@@ -749,7 +811,6 @@ TEST(pipeline_sql_dump_graph_matches_the_full_parse_issue1735) {
         char *src = sql_dump_small(esc == 1);
         ASSERT_NOT_NULL(src);
         write_temp_file(tmp, "dump.sql", src);
-        free(src);
 
         char *cut = index_and_list(tmp, "cut.db");
         cbm_setenv("CBM_TEST_SQL_FULL_PARSE_ON", "dump.sql", 1);
@@ -768,8 +829,31 @@ TEST(pipeline_sql_dump_graph_matches_the_full_parse_issue1735) {
         if (esc == 0) {
             ASSERT_STR_EQ(cut, full);
         } else {
+            const char *site = src;
+            int starts[3];
+            for (size_t i = 0; i < sizeof(starts) / sizeof(starts[0]); ++i) {
+                site = strstr(site, "INSERT INTO `city`");
+                ASSERT_NOT_NULL(site);
+                site += sizeof("INSERT INTO ") - 1;
+                starts[i] = (int)(site - src);
+            }
+            const int width = sizeof("`city`") - 1;
+            char recovered[128];
+            snprintf(recovered, sizeof(recovered),
+                     ".dump.city|{\"sql_table_sites\":[[%d,%d],[%d,%d],[%d,%d]],\"callee\":\"city\"}\n",
+                     starts[0], starts[0] + width, starts[1], starts[1] + width,
+                     starts[2], starts[2] + width);
+            char *edge = strstr(cut, recovered);
+            ASSERT_NOT_NULL(edge);
+            if (!strstr(full, recovered)) {
+                const char generic[] = ".dump.city|{\"callee\":\"city\"}\n";
+                const char *rest = edge + strlen(recovered);
+                memcpy(edge, generic, sizeof(generic) - 1);
+                memmove(edge + sizeof(generic) - 1, rest, strlen(rest) + 1);
+            }
             ASSERT_TRUE(listing_lines_within(full, cut));
         }
+        free(src);
         free(cut);
         free(full);
     }
@@ -1107,7 +1191,7 @@ static int pipeline_unresolved_review_case(int padding, bool spill) {
     ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
     char db[512], path[512];
     const char *names[] = {"cliente.js", "servicio.js", "ayudante.js",
-                           "directo.js", "missing.js",  "route.js"};
+                           "directo.js", "missing.js",  "route.js", "empty.js", "renamed.ts"};
     const char *sources[] = {
         "export function crearCliente() { function buscar(id) { return id; } return { buscar }; "
         "}\n",
@@ -1121,29 +1205,50 @@ static int pipeline_unresolved_review_case(int padding, bool spill) {
         "import { absent } from './ayudante.js';\n"
         "export function missing(id) { return absent(id); }\n",
         "export function setup({ app }) { app.get('/x', handler); }\n"
-        "function handler() { return 1; }\n"};
+        "function handler() { return 1; }\n",
+        "",
+        "import { staticTarget as outsideStatic, typed as outsideTyped } from 'outside';\n"
+        "export function renamed() { outsideStatic(); outsideTyped(); }\n"};
     for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
         snprintf(path, sizeof(path), "%s/%s", tmp, names[i]);
-        FILE *f = fopen(path, "w");
+        FILE *f = fopen(path, "wb");
         ASSERT_NOT_NULL(f);
         fputs(sources[i], f);
         fclose(f);
     }
+    write_temp_file(tmp, "web/listener.js", "export function listen(port) { return port; }\n");
+    write_temp_file(tmp, "web/receiver.js", "export function start(server) { server.listen(3000); }\n");
+    write_temp_file(tmp, "server.go",
+                    "package server\n"
+                    "type Server struct{}\n"
+                    "func (s *Server) listen(port int) int { return port }\n");
     for (int i = 0; i < padding; i++) {
         snprintf(path, sizeof(path), "%s/pad%d.js", tmp, i);
-        FILE *f = fopen(path, "w");
+        FILE *f = fopen(path, "wb");
         ASSERT_NOT_NULL(f);
         fprintf(f, "export function pad%d() { return %d; }\n", i, i);
         fclose(f);
     }
     snprintf(db, sizeof(db), "%s/index.db", tmp);
-    if (spill)
-        cbm_setenv("CBM_MEM_SPILL", "1", 1);
+    const char *env_names[] = {"CBM_INDEX_SINGLE_THREAD", "CBM_WORKERS", "CBM_MEM_SPILL"};
+    char *saved_env[3] = {0};
+    for (size_t i = 0; i < 3; i++) {
+        const char *old = getenv(env_names[i]);
+        saved_env[i] = old ? strdup(old) : NULL;
+    }
+    cbm_setenv("CBM_INDEX_SINGLE_THREAD", padding ? "0" : "1", 1);
+    cbm_setenv("CBM_WORKERS", padding ? "4" : "1", 1);
+    cbm_setenv("CBM_MEM_SPILL", spill ? "1" : "0", 1);
     cbm_pipeline_t *p = cbm_pipeline_new(tmp, db, CBM_MODE_FULL);
     ASSERT_NOT_NULL(p);
     int rc = cbm_pipeline_run(p);
-    if (spill)
-        cbm_unsetenv("CBM_MEM_SPILL");
+    for (size_t i = 0; i < 3; i++) {
+        if (saved_env[i])
+            cbm_setenv(env_names[i], saved_env[i], 1);
+        else
+            cbm_unsetenv(env_names[i]);
+        free(saved_env[i]);
+    }
     ASSERT_EQ(rc, 0);
     char project[256];
     snprintf(project, sizeof(project), "%s", cbm_pipeline_project_name(p));
@@ -1164,7 +1269,8 @@ static int pipeline_unresolved_review_case(int padding, bool spill) {
     cbm_store_free_coverage(rows, count);
     rows = NULL;
     count = 0;
-    ASSERT_EQ(cbm_store_coverage_get_path(st, project, "servicio.js", &rows, &count), CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_coverage_get_unresolved_path(st, project, "servicio.js", &rows, &count),
+              CBM_STORE_OK);
     ASSERT_EQ(count, 1);
     yyjson_doc *doc = yyjson_read(rows[0].detail, strlen(rows[0].detail), 0);
     ASSERT_NOT_NULL(doc);
@@ -1175,6 +1281,8 @@ static int pipeline_unresolved_review_case(int padding, bool spill) {
         const char *caller = yyjson_get_str(yyjson_obj_get(site, "caller"));
         ASSERT_NOT_NULL(caller);
         ASSERT_NOT_NULL(strstr(caller, ".procesar"));
+        ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(site, "callee")), "cliente.buscar");
+        ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(site, "category")), "unresolved");
         ASSERT_EQ(yyjson_get_int(yyjson_obj_get(site, "line")), 3);
         ASSERT_NOT_NULL(yyjson_get_str(yyjson_obj_get(site, "candidate")));
     }
@@ -1182,13 +1290,122 @@ static int pipeline_unresolved_review_case(int padding, bool spill) {
     cbm_store_free_coverage(rows, count);
     rows = NULL;
     count = 0;
-    ASSERT_EQ(cbm_store_coverage_get_path(st, project, "missing.js", &rows, &count), CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_coverage_get_unresolved_path(st, project, "missing.js", &rows, &count),
+              CBM_STORE_OK);
     ASSERT_EQ(count, 1);
     doc = yyjson_read(rows[0].detail, strlen(rows[0].detail), 0);
     ASSERT_NOT_NULL(doc);
     ASSERT_EQ(yyjson_arr_size(yyjson_doc_get_root(doc)), 1);
     yyjson_doc_free(doc);
     cbm_store_free_coverage(rows, count);
+    rows = NULL;
+    count = 0;
+    ASSERT_EQ(cbm_store_coverage_get_unresolved_path(st, project, "renamed.ts", &rows, &count),
+              CBM_STORE_OK);
+    ASSERT_EQ(count, 1);
+    doc = yyjson_read(rows[0].detail, strlen(rows[0].detail), 0);
+    ASSERT_NOT_NULL(doc);
+    sites = yyjson_doc_get_root(doc);
+    ASSERT_EQ(yyjson_arr_size(sites), 2);
+    for (size_t i = 0; i < 2; i++) {
+        yyjson_val *site = yyjson_arr_get(sites, i);
+        const char *leaf = yyjson_get_str(yyjson_obj_get(site, "leaf"));
+        ASSERT_NOT_NULL(leaf);
+        ASSERT_TRUE(strcmp(leaf, "outsideStatic") == 0 || strcmp(leaf, "outsideTyped") == 0);
+        const char *caller = yyjson_get_str(yyjson_obj_get(site, "caller"));
+        ASSERT_NOT_NULL(caller);
+        ASSERT_NOT_NULL(strstr(caller, ".renamed"));
+    }
+    yyjson_doc_free(doc);
+    cbm_store_free_coverage(rows, count);
+    rows = NULL;
+    count = 0;
+    ASSERT_EQ(cbm_store_coverage_get_unresolved_path(st, project, "web/receiver.js", &rows, &count),
+              CBM_STORE_OK);
+    ASSERT_EQ(count, 1);
+    doc = yyjson_read(rows[0].detail, strlen(rows[0].detail), 0);
+    ASSERT_NOT_NULL(doc);
+    sites = yyjson_doc_get_root(doc);
+    ASSERT_EQ(yyjson_arr_size(sites), 1);
+    yyjson_val *listen_site = yyjson_arr_get(sites, 0);
+    ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(listen_site, "callee")), "server.listen");
+    const char *listen_candidate = yyjson_get_str(yyjson_obj_get(listen_site, "candidate"));
+    ASSERT_NOT_NULL(listen_candidate);
+    ASSERT_NOT_NULL(strstr(listen_candidate, ".listener.listen"));
+    yyjson_doc_free(doc);
+    cbm_store_free_coverage(rows, count);
+    const char *summary_paths[] = {"directo.js", "servicio.js", "missing.js", "route.js",
+                                   "empty.js", "renamed.ts"};
+    const int invocations[] = {2, 2, 1, 1, 0, 2}, internal[] = {2, 0, 0, 0, 0, 0};
+    const int unknown[] = {0, 2, 1};
+    const size_t source_indexes[] = {3, 1, 4, 5, 6, 7};
+    const size_t summary_count = sizeof(summary_paths) / sizeof(summary_paths[0]);
+    for (size_t f = 0; f < summary_count; f++) {
+        rows = NULL;
+        count = 0;
+        ASSERT_EQ(cbm_store_coverage_get_path(st, project, summary_paths[f], &rows, &count),
+                  CBM_STORE_OK);
+        int summaries = 0;
+        for (int i = 0; i < count; i++) {
+            if (strcmp(rows[i].kind, "call_summary") != 0)
+                continue;
+            summaries++;
+            doc = yyjson_read(rows[i].detail, strlen(rows[i].detail), 0);
+            ASSERT_NOT_NULL(doc);
+            yyjson_val *summary = yyjson_doc_get_root(doc);
+            ASSERT_TRUE(yyjson_is_true(yyjson_obj_get(summary, "counts_complete")));
+            ASSERT_EQ(yyjson_get_uint(yyjson_obj_get(summary, "observed_invocations")),
+                      invocations[f]);
+            ASSERT_EQ(yyjson_get_uint(yyjson_obj_get(summary, "internal_resolved")), internal[f]);
+            if (f < 3)
+                ASSERT_EQ(yyjson_get_uint(yyjson_obj_get(summary, "unresolved")), unknown[f]);
+            if (f == 5) {
+                ASSERT_EQ(yyjson_get_uint(yyjson_obj_get(summary, "unresolved")), 2);
+                ASSERT_EQ(yyjson_get_uint(yyjson_obj_get(summary, "sampled_diagnostics")), 2);
+            }
+            yyjson_doc_free(doc);
+        }
+        ASSERT_EQ(summaries, 1);
+        cbm_store_free_coverage(rows, count);
+    }
+    sqlite3_stmt *statement = NULL;
+    ASSERT_EQ(sqlite3_prepare_v2(cbm_store_get_db(st),
+        "SELECT f.source_hash,f.counts_complete,COUNT(s.site_index),"
+        "SUM(s.category='internal_resolved') FROM call_site_files f"
+        " LEFT JOIN call_sites s ON s.project=f.project AND s.rel_path=f.rel_path"
+        " WHERE f.project=?1 AND f.rel_path=?2 GROUP BY f.rel_path", -1, &statement, NULL),
+        SQLITE_OK);
+    for (size_t f = 0; f < summary_count; f++) {
+        sqlite3_reset(statement);
+        sqlite3_bind_text(statement, 1, project, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(statement, 2, summary_paths[f], -1, SQLITE_TRANSIENT);
+        ASSERT_EQ(sqlite3_step(statement), SQLITE_ROW);
+        char source_hash[65];
+        const char *source = sources[source_indexes[f]];
+        cbm_sha256_hex(source, strlen(source), source_hash);
+        ASSERT_STR_EQ((const char *)sqlite3_column_text(statement, 0), source_hash);
+        ASSERT_EQ(sqlite3_column_int(statement, 1), 1);
+        ASSERT_TRUE(sqlite3_column_int(statement, 2) >= invocations[f]);
+        ASSERT_EQ(sqlite3_column_int(statement, 3), internal[f]);
+    }
+    sqlite3_finalize(statement);
+    ASSERT_EQ(sqlite3_prepare_v2(cbm_store_get_db(st),
+        "SELECT leaf,start_byte,end_byte FROM call_sites"
+        " WHERE project=?1 AND rel_path='renamed.ts' ORDER BY start_byte", -1, &statement, NULL),
+        SQLITE_OK);
+    sqlite3_bind_text(statement, 1, project, -1, SQLITE_TRANSIENT);
+    const char *alias_leaves[] = {"outsideStatic", "outsideTyped"};
+    for (size_t i = 0; i < 2; i++) {
+        ASSERT_EQ(sqlite3_step(statement), SQLITE_ROW);
+        ASSERT_STR_EQ((const char *)sqlite3_column_text(statement, 0), alias_leaves[i]);
+        const char *position = strstr(strstr(sources[7], "export"), alias_leaves[i]);
+        ASSERT_NOT_NULL(position);
+        ASSERT_EQ(sqlite3_column_int(statement, 1), position - sources[7]);
+        ASSERT_EQ(sqlite3_column_int(statement, 2),
+                  position - sources[7] + strlen(alias_leaves[i]) + 2);
+    }
+    ASSERT_EQ(sqlite3_step(statement), SQLITE_DONE);
+    sqlite3_finalize(statement);
     cbm_store_close(st);
     rm_rf(tmp);
     PASS();
@@ -1203,7 +1420,7 @@ TEST(pipeline_unresolved_capture_bounds_count_and_json_bytes) {
     snprintf(db, sizeof(db), "%s/index.db", tmp);
     cbm_pipeline_t *p = cbm_pipeline_new(tmp, db, CBM_MODE_FULL);
     ASSERT_NOT_NULL(p);
-    CBMResolvedCall *sites = calloc(1001, sizeof(*sites));
+    CBMResolvedCall *sites = calloc(1002, sizeof(*sites));
     ASSERT_NOT_NULL(sites);
     for (int i = 0; i < 1001; i++) {
         sites[i] = (CBMResolvedCall){.kind = CBM_RESOLVED_INVOCATION,
@@ -1214,7 +1431,7 @@ TEST(pipeline_unresolved_capture_bounds_count_and_json_bytes) {
                                      .site_end_byte = (uint32_t)i * 2 + 1};
     }
     CBMFileResult result = {.resolved_calls = {.items = sites, .count = 1001}};
-    cbm_pipeline_record_unresolved_calls(p, "many.js", &result, NULL);
+    cbm_pipeline_record_unresolved_calls(p, NULL, "many.js", &result, NULL, NULL);
     cbm_coverage_row_t *rows = NULL;
     int count = 0;
     bool complete = false;
@@ -1228,6 +1445,21 @@ TEST(pipeline_unresolved_capture_bounds_count_and_json_bytes) {
     ASSERT_TRUE(yyjson_arr_size(array) <= 1001);
     ASSERT_TRUE(yyjson_get_bool(yyjson_obj_get(yyjson_arr_get_last(array), "truncated")));
     yyjson_doc_free(doc);
+    cbm_coverage_row_t *summaries = NULL;
+    int summary_count = 0;
+    cbm_pipeline_get_call_summaries(p, &summaries, &summary_count);
+    ASSERT_EQ(summary_count, 1);
+    doc = yyjson_read(summaries[0].detail, strlen(summaries[0].detail), 0);
+    ASSERT_NOT_NULL(doc);
+    yyjson_val *summary = yyjson_doc_get_root(doc);
+    ASSERT_TRUE(yyjson_is_true(yyjson_obj_get(summary, "counts_complete")));
+    ASSERT_EQ(yyjson_get_uint(yyjson_obj_get(summary, "observed_invocations")), 1001);
+    ASSERT_EQ(yyjson_get_uint(yyjson_obj_get(summary, "unresolved")), 1001);
+    ASSERT_TRUE(yyjson_is_true(yyjson_obj_get(summary, "samples_truncated")));
+    ASSERT_LT(yyjson_get_uint(yyjson_obj_get(summary, "sampled_diagnostics")), 1001);
+    ASSERT_EQ(yyjson_get_uint(yyjson_obj_get(yyjson_obj_get(summary, "reasons"), "unresolved")),
+              1001);
+    yyjson_doc_free(doc);
 
     char *reason = malloc(200000);
     ASSERT_NOT_NULL(reason);
@@ -1235,7 +1467,7 @@ TEST(pipeline_unresolved_capture_bounds_count_and_json_bytes) {
     reason[199999] = '\0';
     sites[0].reason = reason;
     result.resolved_calls.count = 1;
-    cbm_pipeline_record_unresolved_calls(p, "huge.js", &result, NULL);
+    cbm_pipeline_record_unresolved_calls(p, NULL, "huge.js", &result, NULL, NULL);
     cbm_pipeline_get_unresolved_calls(p, &rows, &count, &complete);
     ASSERT_TRUE(complete);
     ASSERT_EQ(count, 2);
@@ -1246,8 +1478,326 @@ TEST(pipeline_unresolved_capture_bounds_count_and_json_bytes) {
     ASSERT_EQ(yyjson_arr_size(array), 1);
     ASSERT_TRUE(yyjson_get_bool(yyjson_obj_get(yyjson_arr_get_last(array), "truncated")));
     yyjson_doc_free(doc);
+    sites[0].reason = NULL;
+    sites[0].callee_qn = reason;
+    cbm_pipeline_record_unresolved_calls(p, NULL, "huge-callee.js", &result, NULL, NULL);
+    cbm_pipeline_get_unresolved_calls(p, &rows, &count, &complete);
+    ASSERT_TRUE(complete);
+    ASSERT_EQ(count, 3);
+    doc = yyjson_read(rows[2].detail, strlen(rows[2].detail), 0);
+    ASSERT_NOT_NULL(doc);
+    array = yyjson_doc_get_root(doc);
+    ASSERT_EQ(yyjson_arr_size(array), 1);
+    ASSERT_TRUE(yyjson_get_bool(yyjson_obj_get(yyjson_arr_get_last(array), "truncated")));
+    yyjson_doc_free(doc);
+
+    sites[0].callee_qn = "r.Time.Before";
+    sites[0].reason = "unknown_receiver_type";
+    sites[1001] = sites[0];
+    sites[1001].callee_qn = "time.Time.Before";
+    sites[1001].strategy = "lsp_type_dispatch";
+    sites[1001].confidence = 0.97f;
+    result.resolved_calls.count = 1002;
+    cbm_pipeline_record_unresolved_calls(p, NULL, "late.go", &result, NULL, NULL);
+    cbm_pipeline_get_unresolved_calls(p, &rows, &count, &complete);
+    ASSERT_TRUE(complete);
+    ASSERT_EQ(count, 4);
+    doc = yyjson_read(rows[3].detail, strlen(rows[3].detail), 0);
+    ASSERT_NOT_NULL(doc);
+    array = yyjson_doc_get_root(doc);
+    ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(yyjson_arr_get_first(array), "callee")),
+                  "time.Time.Before");
+    ASSERT_TRUE(yyjson_get_bool(yyjson_obj_get(yyjson_arr_get_last(array), "truncated")));
+    yyjson_doc_free(doc);
+    cbm_pipeline_get_call_summaries(p, &summaries, &summary_count);
+    ASSERT_EQ(summary_count, 4);
+    doc = yyjson_read(summaries[3].detail, strlen(summaries[3].detail), 0);
+    ASSERT_NOT_NULL(doc);
+    summary = yyjson_doc_get_root(doc);
+    ASSERT_EQ(yyjson_get_uint(yyjson_obj_get(summary, "observed_invocations")), 1001);
+    ASSERT_EQ(yyjson_get_uint(yyjson_obj_get(summary, "external_dependency")), 1);
+    ASSERT_EQ(yyjson_get_uint(yyjson_obj_get(summary, "unresolved")), 1000);
+    yyjson_doc_free(doc);
+
+    sites[1001].callee_qn = reason;
+    memcpy(reason, "time.", 5);
+    memcpy(reason + 199992, ".Before", 8);
+    cbm_pipeline_record_unresolved_calls(p, NULL, "oversize.go", &result, NULL, NULL);
+    cbm_pipeline_get_unresolved_calls(p, &rows, &count, &complete);
+    ASSERT_TRUE(complete);
+    ASSERT_EQ(count, 5);
+    ASSERT_NULL(strstr(rows[4].detail, "r.Time.Before"));
+    ASSERT_NOT_NULL(strstr(rows[4].detail, "\"truncated\":true"));
+    CBMCall *calls = calloc(1001, sizeof(*calls));
+    CBMCallEvidence *evidence = calloc(1001, sizeof(*evidence));
+    ASSERT_NOT_NULL(calls);
+    ASSERT_NOT_NULL(evidence);
+    for (int i = 0; i < 1001; i++) {
+        calls[i] = (CBMCall){.callee_name = "missing", .enclosing_func_qn = "cap.run",
+                              .site_start_byte = (uint32_t)i * 2,
+                              .site_end_byte = (uint32_t)i * 2 + 1};
+        evidence[i] = (CBMCallEvidence){.ambiguous_target = true, .candidate_qn = "cap.missing"};
+    }
+    sites[0].callee_qn = "missing";
+    sites[0].reason = "unknown_receiver_type";
+    result.resolved_calls.count = 1;
+    result.calls = (CBMCallArray){.items = calls, .count = 1001};
+    cbm_pipeline_record_unresolved_calls(p, NULL, "ambiguous.go", &result, evidence, NULL);
+    cbm_pipeline_get_unresolved_calls(p, &rows, &count, &complete);
+    ASSERT_TRUE(complete);
+    ASSERT_EQ(count, 6);
+    ASSERT_TRUE(strlen(rows[5].detail) <= 128 * 1024);
+    ASSERT_NULL(strstr(rows[5].detail, "unknown_receiver_type"));
+    doc = yyjson_read(rows[5].detail, strlen(rows[5].detail), 0);
+    ASSERT_NOT_NULL(doc);
+    array = yyjson_doc_get_root(doc);
+    ASSERT_TRUE(yyjson_arr_size(array) <= 1001);
+    ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(yyjson_arr_get_first(array), "reason")),
+                  "ambiguous_declaration");
+    ASSERT_TRUE(yyjson_get_bool(yyjson_obj_get(yyjson_arr_get_last(array), "truncated")));
+    yyjson_doc_free(doc);
+    cbm_pipeline_get_call_summaries(p, &summaries, &summary_count);
+    ASSERT_EQ(summary_count, 6);
+    doc = yyjson_read(summaries[5].detail, strlen(summaries[5].detail), 0);
+    ASSERT_NOT_NULL(doc);
+    ASSERT_EQ(yyjson_get_uint(yyjson_obj_get(yyjson_doc_get_root(doc), "unresolved")), 1001);
+    yyjson_doc_free(doc);
+    free(calls);
+    free(evidence);
     free(reason);
     free(sites);
+    cbm_pipeline_free(p);
+    rm_rf(tmp);
+    PASS();
+}
+
+TEST(pipeline_call_summary_joins_final_evidence_and_keeps_unknowns) {
+    char tmp[256] = "/tmp/cbm_call_summary_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    char db[512];
+    snprintf(db, sizeof(db), "%s/index.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    CBMResolvedCall resolved[] = {
+        {.caller_qn = "outer", .callee_qn = "clock.Now", .strategy = "lsp_unresolved",
+         .reason = "unknown_receiver_type", .site_start_byte = 1, .site_end_byte = 8},
+        {.caller_qn = "outer", .callee_qn = "time.Now", .strategy = "lsp_type_dispatch",
+         .confidence = 0.97f, .site_start_byte = 1, .site_end_byte = 8},
+        {.caller_qn = "outer", .callee_qn = "obj.run", .strategy = "lsp_unresolved",
+         .reason = "unknown_receiver_type", .site_start_byte = 10, .site_end_byte = 18},
+        {.caller_qn = "outer", .callee_qn = "callback", .strategy = "lsp_unresolved",
+         .reason = "dynamic_callable_target_unknown", .site_start_byte = 20, .site_end_byte = 28},
+        {.caller_qn = "outer", .callee_qn = "callback", .strategy = "lsp_unresolved",
+         .reason = "dynamic_callable_target_unknown", .site_start_byte = 20, .site_end_byte = 28},
+        {.caller_qn = "outer", .callee_qn = "missing", .strategy = "lsp_unresolved",
+         .reason = "method_not_found", .site_start_byte = 30, .site_end_byte = 38},
+        {.caller_qn = "outer", .callee_qn = "missing", .strategy = "lsp_unresolved",
+         .reason = "method_not_found", .site_start_byte = 30, .site_end_byte = 38,
+         .source_origin = CBM_SOURCE_ORIGIN_PREPROCESSED},
+        {.caller_qn = "outer", .callee_qn = "reference", .strategy = "lsp_direct",
+         .kind = CBM_RESOLVED_CALL_REFERENCE, .site_start_byte = 40, .site_end_byte = 48},
+        {.caller_qn = "outer", .callee_qn = "reference", .strategy = "lsp_direct",
+         .kind = CBM_RESOLVED_CALL_REFERENCE, .site_start_byte = 40, .site_end_byte = 48}};
+    CBMCall calls[] = {
+        {.callee_name = "clock.Now", .enclosing_func_qn = "inner",
+         .site_start_byte = 1, .site_end_byte = 8},
+        {.callee_name = "obj.run", .enclosing_func_qn = "inner",
+         .site_start_byte = 10, .site_end_byte = 18},
+        {.callee_name = "other", .enclosing_func_qn = "inner",
+         .site_start_byte = 50, .site_end_byte = 58},
+        {.callee_name = "app.get", .enclosing_func_qn = "inner",
+         .site_start_byte = 60, .site_end_byte = 68}};
+    /* A candidate and a synthetic Route CALLS edge are not callable targets. */
+    CBMCallEvidence evidence[] = {
+        {0},
+        {.emitted_target_qn = "project.obj.run", .calls_emitted = true},
+        {.candidate_qn = "project.other"},
+        {.candidate_qn = "project.app.get", .calls_emitted = true}};
+    CBMFileResult result = {
+        .resolved_calls = {.items = resolved, .count = 9},
+        .calls = {.items = calls, .count = 4}};
+    cbm_pipeline_record_unresolved_calls(p, NULL, "mixed.go", &result, evidence, NULL);
+    cbm_coverage_row_t *rows = NULL;
+    int count = 0;
+    cbm_pipeline_get_call_summaries(p, &rows, &count);
+    ASSERT_EQ(count, 1);
+    yyjson_doc *doc = yyjson_read(rows[0].detail, strlen(rows[0].detail), 0);
+    ASSERT_NOT_NULL(doc);
+    yyjson_val *summary = yyjson_doc_get_root(doc);
+    ASSERT_EQ(yyjson_get_uint(yyjson_obj_get(summary, "observed_invocations")), 7);
+    ASSERT_EQ(yyjson_get_uint(yyjson_obj_get(summary, "internal_resolved")), 1);
+    ASSERT_EQ(yyjson_get_uint(yyjson_obj_get(summary, "external_dependency")), 1);
+    ASSERT_EQ(yyjson_get_uint(yyjson_obj_get(summary, "dynamic_callable")), 1);
+    ASSERT_EQ(yyjson_get_uint(yyjson_obj_get(summary, "unresolved")), 2);
+    ASSERT_EQ(yyjson_get_uint(yyjson_obj_get(summary, "unclassified")), 2);
+    ASSERT_EQ(yyjson_get_uint(yyjson_obj_get(summary, "call_references")), 1);
+    ASSERT_TRUE(yyjson_is_true(yyjson_obj_get(summary, "counts_complete")));
+    yyjson_doc_free(doc);
+    /* Exact spans are required to suppress a diagnostic with a real edge. */
+    result.resolved_calls.count = 1;
+    result.calls.count = 1;
+    resolved[0].site_start_byte = resolved[0].site_end_byte = 0;
+    calls[0].site_start_byte = calls[0].site_end_byte = 0;
+    calls[0].enclosing_func_qn = "outer";
+    evidence[0].calls_emitted = true;
+    evidence[0].emitted_target_qn = "project.clock.Now";
+    cbm_pipeline_record_unresolved_calls(p, NULL, "unlocated.go", &result, evidence, NULL);
+    cbm_pipeline_get_call_summaries(p, &rows, &count);
+    ASSERT_EQ(count, 2);
+    doc = yyjson_read(rows[1].detail, strlen(rows[1].detail), 0);
+    ASSERT_NOT_NULL(doc);
+    summary = yyjson_doc_get_root(doc);
+    ASSERT_FALSE(yyjson_is_true(yyjson_obj_get(summary, "counts_complete")));
+    ASSERT_EQ(yyjson_get_uint(yyjson_obj_get(summary, "internal_resolved")), 0);
+    ASSERT_EQ(yyjson_get_uint(yyjson_obj_get(summary, "unresolved")), 1);
+    yyjson_doc_free(doc);
+    result.calls.count = 0;
+    result.resolved_calls.count = 2;
+    resolved[0].kind = resolved[1].kind = CBM_RESOLVED_CALL_REFERENCE;
+    resolved[1].site_start_byte = resolved[1].site_end_byte = 0;
+    cbm_pipeline_record_unresolved_calls(p, NULL, "unlocated-reference.go", &result, NULL, NULL);
+    cbm_pipeline_get_call_summaries(p, &rows, &count);
+    ASSERT_EQ(count, 3);
+    doc = yyjson_read(rows[2].detail, strlen(rows[2].detail), 0);
+    ASSERT_NOT_NULL(doc);
+    summary = yyjson_doc_get_root(doc);
+    ASSERT_FALSE(yyjson_is_true(yyjson_obj_get(summary, "counts_complete")));
+    ASSERT_EQ(yyjson_get_uint(yyjson_obj_get(summary, "observed_invocations")), 0);
+    ASSERT_EQ(yyjson_get_uint(yyjson_obj_get(summary, "unlocated_references")), 1);
+    yyjson_doc_free(doc);
+    CBMResolvedCall diverse[90] = {0};
+    char reason_names[90][24];
+    for (int i = 0; i < 90; i++) {
+        snprintf(reason_names[i], sizeof(reason_names[i]), "reason_%d", i);
+        diverse[i] = (CBMResolvedCall){
+            .caller_qn = "outer", .callee_qn = "missing", .strategy = "lsp_unresolved",
+            .reason = reason_names[i], .site_start_byte = (uint32_t)i * 10,
+            .site_end_byte = (uint32_t)i * 10 + 8};
+    }
+    result.resolved_calls.items = diverse;
+    result.resolved_calls.count = 90;
+    cbm_pipeline_record_unresolved_calls(p, NULL, "diverse.go", &result, NULL, NULL);
+    cbm_pipeline_get_call_summaries(p, &rows, &count);
+    ASSERT_EQ(count, 4);
+    doc = yyjson_read(rows[3].detail, strlen(rows[3].detail), 0);
+    ASSERT_NOT_NULL(doc);
+    summary = yyjson_doc_get_root(doc);
+    ASSERT_EQ(yyjson_get_uint(yyjson_obj_get(summary, "unresolved")), 90);
+    ASSERT_TRUE(yyjson_is_true(yyjson_obj_get(summary, "reasons_grouped")));
+    yyjson_val *reasons = yyjson_obj_get(summary, "reasons");
+    ASSERT_EQ(yyjson_obj_size(reasons), 64);
+    ASSERT_EQ(yyjson_get_uint(yyjson_obj_get(reasons, "other")), 27);
+    yyjson_doc_free(doc);
+    cbm_pipeline_free(p);
+    rm_rf(tmp);
+    PASS();
+}
+
+TEST(pipeline_call_summary_counts_proven_compiler_self_without_edges) {
+    char tmp[256] = "/tmp/cbm_compiler_self_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    char db[512];
+    snprintf(db, sizeof(db), "%s/index.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    CBMCall calls[] = {
+        {.callee_name = "run", .enclosing_func_qn = "project.run",
+         .site_start_byte = 1, .site_end_byte = 8},
+        {.callee_name = "run", .enclosing_func_qn = "project.run",
+         .site_start_byte = 10, .site_end_byte = 18},
+        {.callee_name = "run", .enclosing_func_qn = "project.run"},
+        {.callee_name = "run", .enclosing_func_qn = "project.run",
+         .site_start_byte = 20, .site_end_byte = 28},
+        {.callee_name = "run", .enclosing_func_qn = "project.run",
+         .site_start_byte = 20, .site_end_byte = 28}};
+    CBMCallEvidence evidence[] = {
+        {.compiler_self_qn = "project.run"},
+        {.candidate_qn = "project.run"},
+        {.compiler_self_qn = "project.run"},
+        {.compiler_self_qn = "project.run"},
+        {.compiler_self_qn = "project.run"}};
+    CBMFileResult result = {.calls = {.items = calls, .count = 5}};
+    cbm_pipeline_record_unresolved_calls(p, NULL, "self.ts", &result, evidence, NULL);
+    cbm_coverage_row_t *rows = NULL;
+    int count = 0;
+    cbm_pipeline_get_call_summaries(p, &rows, &count);
+    ASSERT_EQ(count, 1);
+    yyjson_doc *doc = yyjson_read(rows[0].detail, strlen(rows[0].detail), 0);
+    ASSERT_NOT_NULL(doc);
+    yyjson_val *summary = yyjson_doc_get_root(doc);
+    ASSERT_EQ(yyjson_get_uint(yyjson_obj_get(summary, "observed_invocations")), 4);
+    ASSERT_EQ(yyjson_get_uint(yyjson_obj_get(summary, "internal_resolved")), 1);
+    ASSERT_EQ(yyjson_get_uint(yyjson_obj_get(summary, "unclassified")), 3);
+    ASSERT_EQ(yyjson_get_uint(yyjson_obj_get(summary, "ambiguous_carriers")), 1);
+    ASSERT_EQ(yyjson_get_uint(yyjson_obj_get(summary, "unlocated_invocations")), 1);
+    ASSERT_FALSE(yyjson_get_bool(yyjson_obj_get(summary, "counts_complete")));
+    ASSERT_FALSE(evidence[0].calls_emitted);
+    ASSERT_NULL(evidence[0].emitted_target_qn);
+    yyjson_doc_free(doc);
+    cbm_pipeline_free(p);
+    rm_rf(tmp);
+    PASS();
+}
+
+TEST(pipeline_call_summary_import_alias_occurrence_boundaries) {
+    char tmp[256] = "/tmp/cbm_alias_summary_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    char db[512];
+    snprintf(db, sizeof(db), "%s/index.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    CBMCall calls[] = {
+        {.callee_name = "sourceAlias", .enclosing_func_qn = "inner",
+         .site_start_byte = 1, .site_end_byte = 8},
+        {.callee_name = "leftAlias", .enclosing_func_qn = "inner",
+         .site_start_byte = 10, .site_end_byte = 18},
+        {.callee_name = "rightAlias", .enclosing_func_qn = "inner",
+         .site_start_byte = 10, .site_end_byte = 18},
+        {.callee_name = "unlocatedAlias", .enclosing_func_qn = "inner"}};
+    CBMResolvedCall resolved[] = {
+        {.caller_qn = "outer", .callee_qn = "library.canonical",
+         .strategy = "lsp_unresolved", .site_start_byte = 1, .site_end_byte = 8},
+        {.caller_qn = "outer", .callee_qn = "sourceAlias",
+         .strategy = "lsp_unresolved", .site_start_byte = 1, .site_end_byte = 8},
+        {.caller_qn = "outer", .callee_qn = "library.canonical",
+         .strategy = "lsp_unresolved", .site_start_byte = 10, .site_end_byte = 18},
+        {.caller_qn = "outer", .callee_qn = "library.unlocated", .strategy = "lsp_unresolved"},
+        {.caller_qn = "outer", .callee_qn = "library.canonical",
+         .strategy = "lsp_unresolved", .site_start_byte = 1, .site_end_byte = 8,
+         .source_origin = CBM_SOURCE_ORIGIN_PREPROCESSED},
+        {.caller_qn = "outer", .callee_qn = "library.canonical",
+         .strategy = "lsp_direct", .site_start_byte = 1, .site_end_byte = 8,
+         .kind = CBM_RESOLVED_CALL_REFERENCE},
+        {.caller_qn = "outer", .callee_qn = "sourceAlias",
+         .strategy = "lsp_unresolved", .site_start_byte = 20, .site_end_byte = 28}};
+    CBMCallEvidence evidence[4] = {
+        {.calls_emitted = true, .emitted_target_qn = "project.realTarget"}};
+    CBMFileResult result = {.calls = {.items = calls, .count = 4},
+                            .resolved_calls = {.items = resolved, .count = 7}};
+    cbm_pipeline_record_unresolved_calls(p, NULL, "aliases.ts", &result, evidence, NULL);
+    cbm_coverage_row_t *rows = NULL;
+    int count = 0;
+    cbm_pipeline_get_call_summaries(p, &rows, &count);
+    ASSERT_EQ(count, 1);
+    yyjson_doc *doc = yyjson_read(rows[0].detail, strlen(rows[0].detail), 0);
+    ASSERT_NOT_NULL(doc);
+    yyjson_val *summary = yyjson_doc_get_root(doc);
+    ASSERT_EQ(yyjson_get_uint(yyjson_obj_get(summary, "observed_invocations")), 8);
+    ASSERT_EQ(yyjson_get_uint(yyjson_obj_get(summary, "internal_resolved")), 1);
+    ASSERT_EQ(yyjson_get_uint(yyjson_obj_get(summary, "unresolved")), 4);
+    ASSERT_EQ(yyjson_get_uint(yyjson_obj_get(summary, "unclassified")), 3);
+    ASSERT_EQ(yyjson_get_uint(yyjson_obj_get(summary, "call_references")), 1);
+    ASSERT_EQ(yyjson_get_uint(yyjson_obj_get(summary, "sampled_diagnostics")), 4);
+    ASSERT_FALSE(yyjson_get_bool(yyjson_obj_get(summary, "counts_complete")));
+    yyjson_doc_free(doc);
+    bool complete = false;
+    cbm_pipeline_get_unresolved_calls(p, &rows, &count, &complete);
+    ASSERT_TRUE(complete);
+    ASSERT_EQ(count, 1);
+    doc = yyjson_read(rows[0].detail, strlen(rows[0].detail), 0);
+    ASSERT_NOT_NULL(doc);
+    ASSERT_EQ(yyjson_arr_size(yyjson_doc_get_root(doc)), 4);
+    yyjson_doc_free(doc);
     cbm_pipeline_free(p);
     rm_rf(tmp);
     PASS();
@@ -1256,6 +1806,214 @@ TEST(pipeline_unresolved_capture_bounds_count_and_json_bytes) {
 TEST(pipeline_unresolved_review_sequential) {
     return pipeline_unresolved_review_case(0, false);
 }
+
+TEST(pipeline_unresolved_preserves_target_and_diagnostic_category) {
+    char tmp[256] = "/tmp/cbm_unresolved_category_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    char db[512];
+    snprintf(db, sizeof(db), "%s/index.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    const char *targets[] = {"fs.readFile", "callback", "work", "local.missing"};
+    const char *reasons[] = {"external_symbol_not_indexed", "dynamic_callable_target_unknown",
+                             "lexical_value_not_exact_callable", "method_not_found"};
+    const char *categories[] = {"external_dependency", "dynamic_callable", "dynamic_callable",
+                                "unresolved"};
+    CBMResolvedCall sites[4] = {0};
+    for (int i = 0; i < 4; i++) {
+        sites[i] = (CBMResolvedCall){.kind = CBM_RESOLVED_INVOCATION,
+                                     .caller_qn = "diagnostics.run",
+                                     .callee_qn = targets[i],
+                                     .strategy = "lsp_unresolved",
+                                     .reason = reasons[i],
+                                     .site_start_byte = (uint32_t)i * 10,
+                                     .site_end_byte = (uint32_t)i * 10 + 5};
+    }
+    CBMFileResult result = {.resolved_calls = {.items = sites, .count = 4}};
+    cbm_pipeline_record_unresolved_calls(p, NULL, "diagnostics.js", &result, NULL, NULL);
+    cbm_coverage_row_t *rows = NULL;
+    int count = 0;
+    bool complete = false;
+    cbm_pipeline_get_unresolved_calls(p, &rows, &count, &complete);
+    ASSERT_TRUE(complete);
+    ASSERT_EQ(count, 1);
+    yyjson_doc *doc = yyjson_read(rows[0].detail, strlen(rows[0].detail), 0);
+    ASSERT_NOT_NULL(doc);
+    yyjson_val *array = yyjson_doc_get_root(doc);
+    ASSERT_EQ(yyjson_arr_size(array), 4);
+    for (int i = 0; i < 4; i++) {
+        yyjson_val *site = yyjson_arr_get(array, (size_t)i);
+        ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(site, "callee")), targets[i]);
+        ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(site, "reason")), reasons[i]);
+        ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(site, "category")), categories[i]);
+        ASSERT_EQ(yyjson_get_uint(yyjson_obj_get(site, "start_byte")), i * 10);
+        ASSERT_EQ(yyjson_get_uint(yyjson_obj_get(site, "end_byte")), i * 10 + 5);
+    }
+    yyjson_doc_free(doc);
+    cbm_pipeline_free(p);
+    rm_rf(tmp);
+    PASS();
+}
+
+TEST(pipeline_unresolved_captures_positive_go_stdlib_targets) {
+    char tmp[256] = "/tmp/cbm_unresolved_go_stdlib_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    char db[512];
+    snprintf(db, sizeof(db), "%s/index.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    const char *targets[] = {"time.Now", "sync.Mutex.Lock", "diagnostics.Run",
+                             "time.Now", "time.Now"};
+    const char *sources[] = {"time.Now", "held.Lock", "Run", "clock", "later"};
+    CBMResolvedCall sites[7] = {0};
+    CBMCall calls[5] = {0};
+    CBMCallEvidence evidence[5] = {
+        [1] = {.emitted_target_qn = "project.held.Lock", .calls_emitted = true},
+        [4] = {.emitted_target_qn = "project.later", .calls_emitted = true}};
+    for (int i = 0; i < 5; i++) {
+        sites[i + 1] = (CBMResolvedCall){.kind = CBM_RESOLVED_INVOCATION,
+                                     .caller_qn = "diagnostics.outer",
+                                     .callee_qn = targets[i],
+                                     .confidence = 0.97f,
+                                     .strategy = i >= 3 ? "lsp_callable_alias" : "lsp_type_dispatch",
+                                     .reason = i >= 3 ? sources[i] : NULL,
+                                     .site_start_byte = (uint32_t)i * 10 + 1,
+                                     .site_end_byte = (uint32_t)i * 10 + 8};
+        calls[i] = (CBMCall){.enclosing_func_qn = "diagnostics.inner",
+                             .callee_name = sources[i],
+                             .start_line = i + 10,
+                             .site_start_byte = sites[i + 1].site_start_byte,
+                             .site_end_byte = sites[i + 1].site_end_byte};
+    }
+    sites[0] = sites[1];
+    sites[0].callee_qn = "clock.Now";
+    sites[0].strategy = "lsp_unresolved";
+    sites[0].reason = "unknown_receiver_type";
+    sites[6] = sites[4];
+    sites[6].callee_qn = "clock";
+    sites[6].strategy = "lsp_unresolved";
+    sites[6].reason = "dynamic_callable_target_unknown";
+    CBMFileResult result = {.resolved_calls = {.items = sites, .count = 7},
+                            .calls = {.items = calls, .count = 5}};
+    cbm_coverage_row_t *rows = NULL;
+    int count = 0;
+    bool complete = false;
+    cbm_pipeline_record_unresolved_calls(p, NULL, "diagnostics.js", &result, evidence, NULL);
+    cbm_pipeline_record_unresolved_calls(p, NULL, "diagnostics.py", &result, evidence, NULL);
+    cbm_pipeline_get_unresolved_calls(p, &rows, &count, &complete);
+    ASSERT_TRUE(complete);
+    ASSERT_EQ(count, 2);
+
+    cbm_pipeline_record_unresolved_calls(p, NULL, "diagnostics.go", &result, evidence, NULL);
+    cbm_pipeline_get_unresolved_calls(p, &rows, &count, &complete);
+    ASSERT_TRUE(complete);
+    ASSERT_EQ(count, 3);
+    yyjson_doc *doc = yyjson_read(rows[2].detail, strlen(rows[2].detail), 0);
+    ASSERT_NOT_NULL(doc);
+    yyjson_val *array = yyjson_doc_get_root(doc);
+    ASSERT_EQ(yyjson_arr_size(array), 2);
+    for (int i = 0; i < 2; i++) {
+        yyjson_val *site = yyjson_arr_get(array, (size_t)i);
+        ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(site, "caller")), "diagnostics.inner");
+        ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(site, "callee")), "time.Now");
+        ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(site, "category")), "external_dependency");
+        ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(site, "reason")),
+                      "external_symbol_not_indexed");
+        ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(site, "leaf")), i ? "clock" : "Now");
+        ASSERT_EQ(yyjson_get_uint(yyjson_obj_get(site, "start_byte")), i ? 31 : 1);
+        ASSERT_EQ(yyjson_get_int(yyjson_obj_get(site, "line")), i ? 13 : 10);
+    }
+    ASSERT_NULL(sites[1].reason);
+    ASSERT_STR_EQ(sites[4].reason, "clock");
+    ASSERT_STR_EQ(sites[5].reason, "later");
+    ASSERT_STR_EQ(sites[4].strategy, "lsp_callable_alias");
+    yyjson_doc_free(doc);
+    cbm_pipeline_free(p);
+    rm_rf(tmp);
+    PASS();
+}
+
+TEST(pipeline_go_ambiguity_prefers_exact_dispatch_evidence) {
+    char tmp[256] = "/tmp/cbm_go_ambiguity_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    char db[512];
+    snprintf(db, sizeof(db), "%s/index.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    CBMCall calls[] = {
+        {.callee_name = "f.Close", .enclosing_func_qn = "fixture.run",
+         .site_start_byte = 10, .site_end_byte = 19},
+        {.callee_name = "ln.Close", .enclosing_func_qn = "fixture.run",
+         .site_start_byte = 20, .site_end_byte = 30},
+        {.callee_name = "unix.Close", .enclosing_func_qn = "fixture.run",
+         .site_start_byte = 40, .site_end_byte = 54},
+        {.callee_name = "other.Close", .enclosing_func_qn = "fixture.run",
+         .site_start_byte = 60, .site_end_byte = 75},
+        {.callee_name = "same.Close", .enclosing_func_qn = "fixture.run",
+         .site_start_byte = 80, .site_end_byte = 92},
+        {.callee_name = "Competing", .enclosing_func_qn = "fixture.run",
+         .site_start_byte = 80, .site_end_byte = 92},
+    };
+    CBMResolvedCall rows[] = {
+        {.callee_qn = "os.File.Close", .strategy = "lsp_type_dispatch", .confidence = 0.95f},
+        {.callee_qn = "net.Listener.Close", .strategy = "lsp_interface_dispatch",
+         .reason = "dynamic_callable_target_unknown"},
+        {.callee_qn = "golang.org/x/sys/unix.Close", .strategy = "lsp_compiler_external",
+         .reason = "unix.Close"},
+        {.callee_qn = "os.File.Close", .strategy = "lsp_type_dispatch", .confidence = 0.95f},
+        {.callee_qn = "os.File.Close", .strategy = "lsp_type_dispatch", .confidence = 0.95f},
+        {.callee_qn = "net.Listener.Close", .strategy = "lsp_interface_dispatch",
+         .reason = "dynamic_callable_target_unknown"},
+    };
+    CBMCallEvidence evidence[6] = {0};
+    for (int i = 0; i < 6; i++) {
+        const CBMCall *call = &calls[i == 5 ? 3 : i];
+        rows[i].caller_qn = call->enclosing_func_qn;
+        rows[i].site_start_byte = call->site_start_byte;
+        rows[i].site_end_byte = call->site_end_byte;
+        rows[i].kind = CBM_RESOLVED_INVOCATION;
+        evidence[i] = (CBMCallEvidence){.ambiguous_target = true,
+                                       .candidate_qn = "fixture.Conn.Close"};
+    }
+    CBMFileResult result = {.resolved_calls = {.items = rows, .count = 6},
+                            .calls = {.items = calls, .count = 6}};
+    cbm_pipeline_record_unresolved_calls(p, NULL, "calls.go", &result, evidence, NULL);
+    cbm_coverage_row_t *reports = NULL;
+    int count = 0;
+    bool complete = false;
+    cbm_pipeline_get_unresolved_calls(p, &reports, &count, &complete);
+    ASSERT_TRUE(complete);
+    ASSERT_EQ(count, 1);
+    yyjson_doc *doc = yyjson_read(reports[0].detail, strlen(reports[0].detail), 0);
+    ASSERT_NOT_NULL(doc);
+    yyjson_val *sites = yyjson_doc_get_root(doc);
+    ASSERT_EQ(yyjson_arr_size(sites), 6);
+    for (int i = 0; i < 3; i++) {
+        yyjson_val *site = yyjson_arr_get(sites, (size_t)i);
+        ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(site, "callee")), rows[i].callee_qn);
+        ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(site, "category")),
+                      i == 1 ? "dynamic_callable" : "external_dependency");
+        ASSERT_NULL(yyjson_obj_get(site, "candidate"));
+    }
+    for (int i = 3; i < 6; i++) {
+        yyjson_val *site = yyjson_arr_get(sites, (size_t)i);
+        ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(site, "reason")), "ambiguous_declaration");
+    }
+    yyjson_doc_free(doc);
+    cbm_pipeline_get_call_summaries(p, &reports, &count);
+    ASSERT_EQ(count, 1);
+    doc = yyjson_read(reports[0].detail, strlen(reports[0].detail), 0);
+    ASSERT_NOT_NULL(doc);
+    yyjson_val *summary = yyjson_doc_get_root(doc);
+    ASSERT_EQ(yyjson_get_uint(yyjson_obj_get(summary, "external_dependency")), 2);
+    ASSERT_EQ(yyjson_get_uint(yyjson_obj_get(summary, "dynamic_callable")), 1);
+    ASSERT_EQ(yyjson_get_uint(yyjson_obj_get(summary, "unresolved")), 3);
+    yyjson_doc_free(doc);
+    cbm_pipeline_free(p);
+    rm_rf(tmp);
+    PASS();
+}
+
 TEST(pipeline_unresolved_review_parallel) {
     return pipeline_unresolved_review_case(55, false);
 }
@@ -2156,6 +2914,885 @@ static bool cross_file_call_has_strategy(cbm_store_t *s, const char *project, co
     return found;
 }
 
+static int pipeline_go_conversions_keep_exact_calls(int padding, bool spill) {
+    char tmp[256] = "/tmp/cbm_go_conversion_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "go.mod", "module example.test/conversions\n\ngo 1.26\n");
+    const char *app_source =
+        "package app\n"
+        "import \"path/filepath\"\n"
+        "import j \"encoding/json\"\n"
+        "import \"os\"\n"
+        "import sl \"slices\"\n"
+        "import \"hash/maphash\"\n"
+        "import tm \"time\"\n"
+        "import dep \"example.test/dependency\"\n"
+        "import svc \"example.test/conversions/service\"\n"
+        "type Count int\n"
+        "type Box[T any] struct { Value T }\n"
+        "func interfaceCall(receiver Pinger) { receiver.Ping() }\n"
+        "func concreteCall(receiver *ConcretePinger) { receiver.Ping() }\n"
+        "type StampHolder struct { At tm.Time }\n"
+        "type EmbeddedStamp struct { tm.Time }\n"
+        "func known() int { return 1 }\n"
+        "func generic[T any](v T) T { return v }\n"
+        "func convert() { _ = string(known()); _ = Count(known()) }\n"
+        "func inventory() {\n"
+        " _ = len([]int{known()}); _ = []byte(\"x\")\n"
+        " _ = Box[int](Box[int]{Value: known()}); _ = generic[int](known())\n"
+        "}\n"
+        "func shadowedBuiltin() { len := known; _ = len() }\n"
+        "func standard() { _ = filepath.Join(\"a\", \"b\"); _ = j.Unmarshal(nil, nil) }\n"
+        "func metadata(info os.FileInfo) { info.ModTime(); info.Size() }\n"
+        "func unindexed(h *maphash.Hash) { sl.Clip([]int{1}); h.WriteString(\"x\") }\n"
+        "func imported(client *dep.Client) { client.Perform() }\n"
+        "func missingPackage() { dep.Clip() }\n"
+        "func projectCall() { svc.InvokeTarget() }\n"
+        "func closureField(h *StampHolder) { _ = func(h *StampHolder) { h.At.Before(tm.Time{}) } }\n"
+        "func embeddedField(h *EmbeddedStamp) { h.Before(tm.Time{}) }\n"
+        "func blockAssigned() { cb := firstTarget; { cb = secondTarget }; cb() }\n"
+        "func blockShadowed() { cb := firstTarget; { cb := secondTarget; _ = cb }; cb() }\n"
+        "func branchAssigned(flag bool) { cb := firstTarget; if flag { cb = secondTarget }; cb() }\n"
+        "func dynamic(run func()) { run(); missing() }\n";
+    write_temp_file(tmp, "app.go", app_source);
+    write_temp_file(tmp, "callbacks.go",
+                    "package app\nfunc firstTarget() {}\nfunc secondTarget() {}\n");
+    write_temp_file(tmp, "types.go",
+                    "package app\n"
+                    "type Pinger interface { Ping() string }\n"
+                    "type ConcretePinger struct{}\n"
+                    "func (*ConcretePinger) Ping() string { return \"pong\" }\n");
+    char other[512];
+    snprintf(other, sizeof(other), "%s/other", tmp);
+    ASSERT_EQ(cbm_mkdir(other), 0);
+    write_temp_file(other, "decoy.go",
+                    "package other\n"
+                    "func string(v int) string { return \"\" }\n"
+                    "func Count(v int) int { return v }\n"
+                    "func len(v interface{}) int { return 0 }\n"
+                    "func byte(v interface{}) int { return 0 }\n"
+                    "func Box(v interface{}) int { return 0 }\n"
+                    "func Join(a, b string) string { return a + b }\n"
+                    "func Unmarshal(a, b interface{}) error { return nil }\n"
+                    "func ModTime() int64 { return 0 }\n"
+                    "func Size() int64 { return 0 }\n"
+                    "func Clip() {}\n"
+                    "func WriteString() {}\n"
+                    "func Before() {}\n"
+                    "func Perform() {}\n"
+                    "func cb() {}\n"
+                    "func run() {}\n");
+    char service[512];
+    snprintf(service, sizeof(service), "%s/service", tmp);
+    ASSERT_EQ(cbm_mkdir(service), 0);
+    write_temp_file(service, "service.go", "package service\nfunc InvokeTarget() {}\n");
+    for (int i = 0; i < padding; i++) {
+        char name[64], source[128];
+        snprintf(name, sizeof(name), "pad%d.go", i);
+        snprintf(source, sizeof(source), "package app\nfunc pad%d() {}\n", i);
+        write_temp_file(tmp, name, source);
+    }
+    char db[512];
+    snprintf(db, sizeof(db), "%s/index.db", tmp);
+    const char *env_names[] = {"CBM_INDEX_SINGLE_THREAD", "CBM_WORKERS", "CBM_MEM_SPILL",
+                              "CBM_GO_FACTS_HELPER", "CBM_TS_FACTS_HELPER"};
+    char *saved_env[5] = {0};
+    for (size_t i = 0; i < 5; i++)
+        saved_env[i] = cbm_env_dup(env_names[i]);
+    cbm_setenv("CBM_INDEX_SINGLE_THREAD", padding ? "0" : "1", 1);
+    cbm_setenv("CBM_WORKERS", padding ? "4" : "1", 1);
+    cbm_setenv("CBM_MEM_SPILL", spill ? "1" : "0", 1);
+    cbm_unsetenv("CBM_GO_FACTS_HELPER");
+    cbm_unsetenv("CBM_TS_FACTS_HELPER");
+    cbm_pipeline_worker_count_test_reset();
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db, CBM_MODE_FULL);
+    int run_rc = p ? cbm_pipeline_run(p) : -1;
+    int workers = cbm_pipeline_worker_count_test_last();
+    for (size_t i = 0; i < 5; i++) {
+        if (saved_env[i])
+            cbm_setenv(env_names[i], saved_env[i], 1);
+        else
+            cbm_unsetenv(env_names[i]);
+        cbm_free(CBM_MEM_CLASS_OTHER, saved_env[i]);
+    }
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(run_rc, 0);
+    if (padding)
+        ASSERT_GT(workers, 1);
+    cbm_store_t *s = cbm_store_open_path(db);
+    ASSERT_NOT_NULL(s);
+    const char *project = cbm_pipeline_project_name(p);
+    ASSERT_TRUE(cross_file_call_exists(s, project, "convert", "known"));
+    ASSERT_TRUE(cross_file_call_exists(s, project, "inventory", "known"));
+    ASSERT_TRUE(cross_file_call_exists(s, project, "inventory", "generic"));
+    ASSERT_TRUE(cross_file_call_exists(s, project, "shadowedBuiltin", "known"));
+    ASSERT_FALSE(cross_file_call_exists(s, project, "inventory", "len"));
+    ASSERT_FALSE(cross_file_call_exists(s, project, "inventory", "byte"));
+    ASSERT_FALSE(cross_file_call_exists(s, project, "inventory", "Box"));
+    ASSERT_FALSE(cross_file_call_exists(s, project, "shadowedBuiltin", "len"));
+    ASSERT_TRUE(cross_file_call_exists(s, project, "projectCall", "InvokeTarget"));
+    ASSERT_TRUE(cross_file_call_exists(s, project, "concreteCall", "Ping"));
+    ASSERT_FALSE(cross_file_call_exists(s, project, "interfaceCall", "Ping"));
+    ASSERT_TRUE(cross_file_call_exists(s, project, "blockAssigned", "secondTarget"));
+    ASSERT_FALSE(cross_file_call_exists(s, project, "blockAssigned", "firstTarget"));
+    ASSERT_TRUE(cross_file_call_exists(s, project, "blockShadowed", "firstTarget"));
+    ASSERT_FALSE(cross_file_call_exists(s, project, "blockShadowed", "secondTarget"));
+    ASSERT_FALSE(cross_file_call_exists(s, project, "branchAssigned", "firstTarget"));
+    ASSERT_FALSE(cross_file_call_exists(s, project, "branchAssigned", "secondTarget"));
+    ASSERT_FALSE(cross_file_call_exists(s, project, "branchAssigned", "cb"));
+    ASSERT_FALSE(cross_file_call_exists(s, project, "convert", "string"));
+    ASSERT_FALSE(cross_file_call_exists(s, project, "convert", "Count"));
+    ASSERT_FALSE(cross_file_call_exists(s, project, "dynamic", "run"));
+    ASSERT_FALSE(cross_file_call_exists(s, project, "standard", "Join"));
+    ASSERT_FALSE(cross_file_call_exists(s, project, "standard", "Unmarshal"));
+    ASSERT_FALSE(cross_file_call_exists(s, project, "metadata", "ModTime"));
+    ASSERT_FALSE(cross_file_call_exists(s, project, "metadata", "Size"));
+    ASSERT_FALSE(cross_file_call_exists(s, project, "unindexed", "Clip"));
+    ASSERT_FALSE(cross_file_call_exists(s, project, "unindexed", "WriteString"));
+    ASSERT_FALSE(cross_file_call_exists(s, project, "imported", "Perform"));
+    ASSERT_FALSE(cross_file_call_exists(s, project, "missingPackage", "Clip"));
+    ASSERT_FALSE(cross_file_call_exists(s, project, "closureField", "Before"));
+    ASSERT_FALSE(cross_file_call_exists(s, project, "embeddedField", "Before"));
+    sqlite3_stmt *sites = NULL;
+    ASSERT_EQ(sqlite3_prepare_v2(
+                  cbm_store_get_db(s),
+                  "SELECT category,target_qn,caller_qn,origin,is_reference FROM call_sites "
+                  "WHERE project=?1 AND rel_path='app.go' AND start_byte=?2 AND end_byte=?3",
+                  -1, &sites, NULL),
+              SQLITE_OK);
+    const struct {
+        const char *anchor, *invocation, *caller, *target;
+    } inventory[] = {
+        {"len([]int{known()})", "len([]int{known()})", ".inventory", NULL},
+        {"[]byte(\"x\")", "[]byte(\"x\")", ".inventory", NULL},
+        {"Box[int](Box[int]{Value: known()})", "Box[int](Box[int]{Value: known()})",
+         ".inventory", NULL},
+        {"len([]int{known()})", "known()", ".inventory", ".known"},
+        {"Box[int](Box[int]{Value: known()})", "known()", ".inventory", ".known"},
+        {"generic[int](known())", "generic[int](known())", ".inventory", ".generic"},
+        {"generic[int](known())", "known()", ".inventory", ".known"},
+        {"func shadowedBuiltin()", "len()", ".shadowedBuiltin", ".known"},
+    };
+    for (size_t i = 0; i < sizeof(inventory) / sizeof(inventory[0]); i++) {
+        const char *anchor = strstr(app_source, inventory[i].anchor);
+        ASSERT_NOT_NULL(anchor);
+        const char *position = strstr(anchor, inventory[i].invocation);
+        ASSERT_NOT_NULL(position);
+        ASSERT_EQ(sqlite3_reset(sites), SQLITE_OK);
+        ASSERT_EQ(sqlite3_bind_text(sites, 1, project, -1, SQLITE_TRANSIENT), SQLITE_OK);
+        ASSERT_EQ(sqlite3_bind_int64(sites, 2, position - app_source), SQLITE_OK);
+        ASSERT_EQ(sqlite3_bind_int64(sites, 3,
+                                    position - app_source + strlen(inventory[i].invocation)),
+                  SQLITE_OK);
+        ASSERT_EQ(sqlite3_step(sites), SQLITE_ROW);
+        ASSERT_STR_EQ((const char *)sqlite3_column_text(sites, 0),
+                      inventory[i].target ? "internal_resolved" : "unclassified");
+        const char *target = (const char *)sqlite3_column_text(sites, 1);
+        ASSERT_NOT_NULL(target);
+        if (inventory[i].target) {
+            size_t target_len = strlen(target), suffix_len = strlen(inventory[i].target);
+            ASSERT_TRUE(target_len >= suffix_len);
+            ASSERT_STR_EQ(target + target_len - suffix_len, inventory[i].target);
+        } else {
+            ASSERT_STR_EQ(target, "");
+        }
+        const char *owner = (const char *)sqlite3_column_text(sites, 2);
+        ASSERT_NOT_NULL(owner);
+        size_t owner_len = strlen(owner), suffix_len = strlen(inventory[i].caller);
+        ASSERT_TRUE(owner_len >= suffix_len);
+        ASSERT_STR_EQ(owner + owner_len - suffix_len, inventory[i].caller);
+        ASSERT_EQ(sqlite3_column_int(sites, 3), CBM_SOURCE_ORIGIN_RAW);
+        ASSERT_EQ(sqlite3_column_int(sites, 4), 0);
+        ASSERT_EQ(sqlite3_step(sites), SQLITE_DONE);
+    }
+    sqlite3_finalize(sites);
+    cbm_coverage_row_t *rows = NULL;
+    int count = 0;
+    ASSERT_EQ(cbm_store_coverage_get_path(s, project, "app.go", &rows, &count), CBM_STORE_OK);
+    bool missing = false, dynamic = false, external = false, imported = false;
+    bool package_gap = false, type_gap = false, dependency_gap = false, callback_gap = false;
+    bool interface_gap = false, external_interface_modtime = false, external_interface_size = false;
+    for (int i = 0; i < count; i++) {
+        if (strcmp(rows[i].kind, "unresolved_calls") != 0)
+            continue;
+        ASSERT_NULL(strstr(rows[i].detail, "\"leaf\":\"string\""));
+        ASSERT_NULL(strstr(rows[i].detail, "\"leaf\":\"Count\""));
+        missing |= strstr(rows[i].detail, "\"leaf\":\"missing\"") != NULL;
+        dynamic |= strstr(rows[i].detail, "\"leaf\":\"run\"") != NULL;
+        if (strstr(rows[i].detail, "\"leaf\":\"run\""))
+            ASSERT_NOT_NULL(strstr(rows[i].detail, "\"category\":\"dynamic_callable\""));
+        external |= strstr(rows[i].detail, "\"callee\":\"path/filepath.Join\"") != NULL &&
+                    strstr(rows[i].detail, "\"category\":\"external_dependency\"") != NULL;
+        imported |=
+            strstr(rows[i].detail, "\"callee\":\"example.test/dependency.Client.Perform\"") !=
+                NULL &&
+            strstr(rows[i].detail, "\"reason\":\"imported_type_not_indexed\"") != NULL;
+        yyjson_doc *doc = yyjson_read(rows[i].detail, strlen(rows[i].detail), 0);
+        ASSERT_NOT_NULL(doc);
+        yyjson_val *array = yyjson_doc_get_root(doc);
+        size_t idx, len;
+        yyjson_val *site;
+        yyjson_arr_foreach(array, idx, len, site) {
+            const char *callee = yyjson_get_str(yyjson_obj_get(site, "callee"));
+            if (!callee)
+                continue;
+            const char *caller = yyjson_get_str(yyjson_obj_get(site, "caller"));
+            ASSERT_FALSE(caller && strstr(caller, ".inventory"));
+            ASSERT_FALSE(caller && strstr(caller, ".shadowedBuiltin"));
+            if (caller && strstr(caller, ".interfaceCall")) {
+                ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(site, "category")),
+                              "dynamic_callable");
+                ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(site, "reason")),
+                              "dynamic_callable_target_unknown");
+                interface_gap = true;
+            }
+            if (caller && strstr(caller, ".metadata")) {
+                ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(site, "category")),
+                              "dynamic_callable");
+                ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(site, "reason")),
+                              "dynamic_callable_target_unknown");
+                external_interface_modtime |= strcmp(callee, "io/fs.FileInfo.ModTime") == 0;
+                external_interface_size |= strcmp(callee, "io/fs.FileInfo.Size") == 0;
+                ASSERT_TRUE(strcmp(callee, "io/fs.FileInfo.ModTime") == 0 ||
+                            strcmp(callee, "io/fs.FileInfo.Size") == 0);
+            }
+            if (caller && strstr(caller, ".branchAssigned") && strcmp(callee, "cb") == 0) {
+                ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(site, "category")),
+                              "dynamic_callable");
+                callback_gap = true;
+            }
+            if (strcmp(callee, "dep.Clip") == 0) {
+                ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(site, "reason")),
+                              "symbol_not_in_registry");
+                ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(site, "category")),
+                              "unresolved");
+                dependency_gap = true;
+            }
+            bool package = strcmp(callee, "slices.Clip") == 0;
+            bool type = strcmp(callee, "hash/maphash.Hash.WriteString") == 0;
+            if (package || type) {
+                ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(site, "category")),
+                              "external_dependency");
+                ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(site, "reason")),
+                              "external_symbol_not_indexed");
+                package_gap |= package;
+                type_gap |= type;
+            }
+        }
+        yyjson_doc_free(doc);
+        ASSERT_NULL(strstr(rows[i].detail, "\"reason\":\"unknown_receiver_type\""));
+    }
+    ASSERT_TRUE(missing);
+    ASSERT_TRUE(dynamic);
+    ASSERT_TRUE(external);
+    ASSERT_TRUE(imported);
+    ASSERT_TRUE(package_gap);
+    ASSERT_TRUE(type_gap);
+    ASSERT_TRUE(dependency_gap);
+    ASSERT_TRUE(callback_gap);
+    ASSERT_TRUE(interface_gap);
+    ASSERT_TRUE(external_interface_modtime);
+    ASSERT_TRUE(external_interface_size);
+    cbm_store_free_coverage(rows, count);
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    PASS();
+}
+
+TEST(pipeline_go_conversions_keep_exact_calls_sequential) {
+    return pipeline_go_conversions_keep_exact_calls(0, false);
+}
+
+TEST(pipeline_go_conversions_keep_exact_calls_parallel) {
+    return pipeline_go_conversions_keep_exact_calls(60, false);
+}
+
+TEST(pipeline_go_conversions_keep_exact_calls_spill) {
+    return pipeline_go_conversions_keep_exact_calls(60, true);
+}
+
+static int pipeline_js_exact_and_dynamic_calls(int padding, bool spill) {
+    char tmp[256] = "/tmp/cbm_js_callable_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "app.js",
+                    "import { readFile as read } from 'node:fs';\n"
+                    "function target() {}\n"
+                    "function get() {}\nfunction toggle() {}\nfunction add() {}\n"
+                    "const run = () => target();\n"
+                    "export function exact() { const cb = target; cb(); run(); }\n"
+                    "export function dynamic(cb) { cb(); }\n"
+                    "export function external() { read('x', () => {}); }\n"
+                    "export function browser() {\n"
+                    " const params = new URLSearchParams('mode=panel'); params.get('mode');\n"
+                    " const c = document.documentElement.classList;\n"
+                    " c.toggle('panel', true); c.add('ready');\n"
+                    "}\n"
+                    "export function local() { get(); toggle(); add(); }\n");
+    write_temp_file(tmp, "record.mjs",
+                    "import path from 'node:path';\n"
+                    "import { fileURLToPath } from 'node:url';\n"
+                    "const here = path.dirname(fileURLToPath(import.meta.url));\n");
+    write_temp_file(tmp, "namesake.go", "package namesake\nfunc url() {}\n");
+    write_temp_file(tmp, "decoy.js",
+                    "export function cb() {}\n"
+                    "export function read() {}\n"
+                    "export function readFile() {}\n");
+    for (int i = 0; i < padding; i++) {
+        char name[64], source[128];
+        snprintf(name, sizeof(name), "pad%d.js", i);
+        snprintf(source, sizeof(source), "export function pad%d() {}\n", i);
+        write_temp_file(tmp, name, source);
+    }
+    char db[512];
+    snprintf(db, sizeof(db), "%s/index.db", tmp);
+    const char *env_names[] = {"CBM_INDEX_SINGLE_THREAD", "CBM_WORKERS", "CBM_MEM_SPILL"};
+    char *saved_env[3] = {0};
+    for (size_t i = 0; i < 3; i++)
+        saved_env[i] = cbm_env_dup(env_names[i]);
+    cbm_setenv("CBM_INDEX_SINGLE_THREAD", padding ? "0" : "1", 1);
+    cbm_setenv("CBM_WORKERS", padding ? "4" : "1", 1);
+    cbm_setenv("CBM_MEM_SPILL", spill ? "1" : "0", 1);
+    cbm_pipeline_worker_count_test_reset();
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db, CBM_MODE_FULL);
+    int run_rc = p ? cbm_pipeline_run(p) : -1;
+    int workers = cbm_pipeline_worker_count_test_last();
+    for (size_t i = 0; i < 3; i++) {
+        if (saved_env[i])
+            cbm_setenv(env_names[i], saved_env[i], 1);
+        else
+            cbm_unsetenv(env_names[i]);
+        cbm_free(CBM_MEM_CLASS_OTHER, saved_env[i]);
+    }
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(run_rc, 0);
+    if (padding)
+        ASSERT_GT(workers, 1);
+    cbm_store_t *s = cbm_store_open_path(db);
+    ASSERT_NOT_NULL(s);
+    const char *project = cbm_pipeline_project_name(p);
+    ASSERT_TRUE(cross_file_call_exists(s, project, "exact", "target"));
+    ASSERT_TRUE(cross_file_call_exists(s, project, "exact", "run"));
+    const char *const members[] = {"get", "toggle", "add"};
+    for (size_t i = 0; i < sizeof(members) / sizeof(members[0]); i++) {
+        if (i > 0)
+            ASSERT_TRUE(cross_file_call_exists(s, project, "local", members[i]));
+        ASSERT_FALSE(cross_file_call_exists(s, project, "browser", members[i]));
+    }
+    cbm_node_t *namesakes = NULL;
+    int namesake_count = 0;
+    ASSERT_EQ(cbm_store_find_nodes_by_name(s, project, "url", &namesakes, &namesake_count),
+              CBM_STORE_OK);
+    ASSERT_EQ(namesake_count, 1);
+    cbm_store_free_nodes(namesakes, namesake_count);
+    sqlite3_stmt *wrong_import = NULL;
+    ASSERT_EQ(sqlite3_prepare_v2(
+                  cbm_store_get_db(s),
+                  "SELECT count(*) FROM edges e JOIN nodes a ON a.id=e.source_id "
+                  "JOIN nodes b ON b.id=e.target_id WHERE e.project=?1 AND e.type='CALLS' "
+                  "AND a.file_path='record.mjs' AND b.name='url'",
+                  -1, &wrong_import, NULL),
+              SQLITE_OK);
+    ASSERT_EQ(sqlite3_bind_text(wrong_import, 1, project, -1, SQLITE_TRANSIENT), SQLITE_OK);
+    ASSERT_EQ(sqlite3_step(wrong_import), SQLITE_ROW);
+    ASSERT_EQ(sqlite3_column_int(wrong_import, 0), 0);
+    sqlite3_finalize(wrong_import);
+    ASSERT_FALSE(cross_file_call_exists(s, project, "exact", "cb"));
+    ASSERT_FALSE(cross_file_call_exists(s, project, "dynamic", "cb"));
+    ASSERT_FALSE(cross_file_call_exists(s, project, "external", "read"));
+    ASSERT_FALSE(cross_file_call_exists(s, project, "external", "readFile"));
+    cbm_coverage_row_t *rows = NULL;
+    int count = 0;
+    ASSERT_EQ(cbm_store_coverage_get_path(s, project, "app.js", &rows, &count), CBM_STORE_OK);
+    bool dynamic = false, external = false;
+    for (int i = 0; i < count; i++) {
+        if (strcmp(rows[i].kind, "unresolved_calls") != 0)
+            continue;
+        yyjson_doc *doc = yyjson_read(rows[i].detail, strlen(rows[i].detail), 0);
+        ASSERT_NOT_NULL(doc);
+        yyjson_val *sites = yyjson_doc_get_root(doc);
+        for (size_t j = 0; j < yyjson_arr_size(sites); j++) {
+            yyjson_val *site = yyjson_arr_get(sites, j);
+            const char *callee = yyjson_get_str(yyjson_obj_get(site, "callee"));
+            const char *category = yyjson_get_str(yyjson_obj_get(site, "category"));
+            ASSERT_NOT_NULL(callee);
+            ASSERT_NOT_NULL(category);
+            if (strcmp(callee, "cb") == 0) {
+                ASSERT_STR_EQ(category, "dynamic_callable");
+                dynamic = true;
+            }
+            if (strcmp(callee, "read") == 0) {
+                ASSERT_STR_EQ(category, "external_dependency");
+                external = true;
+            }
+        }
+        yyjson_doc_free(doc);
+    }
+    ASSERT_TRUE(dynamic);
+    ASSERT_TRUE(external);
+    cbm_store_free_coverage(rows, count);
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    PASS();
+}
+
+TEST(pipeline_js_exact_and_dynamic_calls_sequential) {
+    return pipeline_js_exact_and_dynamic_calls(0, false);
+}
+
+TEST(pipeline_js_exact_and_dynamic_calls_parallel) {
+    return pipeline_js_exact_and_dynamic_calls(60, false);
+}
+
+TEST(pipeline_js_exact_and_dynamic_calls_spill) {
+    return pipeline_js_exact_and_dynamic_calls(60, true);
+}
+
+static int fixture_node_count(cbm_store_t *store, const char *project, const char *path,
+                              const char *name, const char *label);
+
+static int pipeline_esm_bare_call_scope(bool parallel) {
+    char tmp[256] = "/tmp/cbm_esm_bare_call_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    const char app[] =
+        "import { imported, importedValue } from './library.mjs';\n"
+        "import * as ns from './namespace.mjs';\n"
+        "import { execFile } from 'node:child_process';\n"
+        "function local() {}\n"
+        "export function runModule() { imported(); local(); unbound(); }\n"
+        "export function writeLocal() { let n = 2; n += 1; return n; }\n"
+        "export function replaceLocal() { local = () => 1; }\n"
+        "export function useImported() { return importedValue; }\n"
+        "export function nsReader() { return ns.member; }\n"
+        "export function nsValueReader() { return ns.memberValue; }\n"
+        "export function readProperty(config) { return config?.models; }\n"
+        "export function createRecord() { return { purpose: 'llm' }; }\n"
+        "export function createEnvironment(termux, prefix) {\n"
+        "  return { ...process.env, PREFIX: termux ? prefix : '' };\n"
+        "}\n"
+        "export function raiseBuiltin() { throw new Error('test'); }\n"
+        "class FixtureError extends Error {}\n"
+        "export function raiseCustom() { throw new FixtureError('test'); }\n"
+        "export function useExternal() { return execFile; }\n"
+        "export async function readPartners() {\n"
+        "  const { PARTNERS } = await import('./partners.js'); return PARTNERS;\n"
+        "}\n"
+        "export async function readSponsors() {\n"
+        "  const { SPONSORS } = await import('./sponsors.js'); return SPONSORS;\n"
+        "}\n"
+        "export function readParameter({ models }) { return models; }\n";
+    write_temp_file(tmp, "app.mjs", app);
+    write_temp_file(tmp, "library.mjs",
+                    "export function imported() {}\n"
+                    "export function unbound() {}\n"
+                    "export let importedValue = 1;\n");
+    write_temp_file(tmp, "namespace.mjs",
+                    "export function member() {}\n"
+                    "export const memberValue = 1;\n");
+    write_temp_file(tmp, "secrets.mjs",
+                    "const PREFIX = 'v10';\n"
+                    "export function readPrefix() { return PREFIX; }\n");
+    write_temp_file(tmp, "bun.go", "package bun\ntype Error struct{}\n");
+    write_temp_file(tmp, "partners.js", "export const PARTNERS = { a: 1 };\n");
+    write_temp_file(tmp, "sponsors.js", "export const SPONSORS = { a: 1 };\n");
+    write_temp_file(tmp, "caller.js", "function runClassic() { classicShared(); }\n");
+    write_temp_file(tmp, "classic.js",
+                    "function classicShared() {}\n"
+                    "function host() { const n = value => Number(value); return n(1); }\n"
+                    "function models() {}\n"
+                    "function purpose() {}\n"
+                    "var execFile = 0;\n");
+    const char loop[] =
+        "function selected() {}\n"
+        "function runLoop(pairs, visit) {\n"
+        "  for (const [label, selected] of pairs) {\n"
+        "    visit(() => selected());\n"
+        "  }\n"
+        "  selected();\n"
+        "}\n"
+        "function runRhs() {\n"
+        "  for (let {selected} of selected()) {}\n"
+        "}\n"
+        "function runAssignment() {\n"
+        "  for ([selected] of selected()) {}\n"
+        "}\n";
+    write_temp_file(tmp, "loop.cjs", loop);
+    for (int i = 0; parallel && i < 55; i++) {
+        char name[64], source[128];
+        snprintf(name, sizeof(name), "pad%d.js", i);
+        snprintf(source, sizeof(source), "function pad%d() {}\n", i);
+        write_temp_file(tmp, name, source);
+    }
+
+    const char *env_names[] = {"CBM_INDEX_SINGLE_THREAD", "CBM_WORKERS", "CBM_MEM_SPILL"};
+    char *saved_env[3] = {0};
+    for (size_t i = 0; i < 3; i++)
+        saved_env[i] = cbm_env_dup(env_names[i]);
+    cbm_setenv("CBM_INDEX_SINGLE_THREAD", parallel ? "0" : "1", 1);
+    cbm_setenv("CBM_WORKERS", parallel ? "4" : "1", 1);
+    cbm_setenv("CBM_MEM_SPILL", "0", 1);
+    cbm_pipeline_worker_count_test_reset();
+    char db[512];
+    snprintf(db, sizeof(db), "%s/index.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db, CBM_MODE_FULL);
+    int run_rc = p ? cbm_pipeline_run(p) : -1;
+    int workers = cbm_pipeline_worker_count_test_last();
+    for (size_t i = 0; i < 3; i++) {
+        if (saved_env[i])
+            cbm_setenv(env_names[i], saved_env[i], 1);
+        else
+            cbm_unsetenv(env_names[i]);
+        cbm_free(CBM_MEM_CLASS_OTHER, saved_env[i]);
+    }
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(run_rc, 0);
+    ASSERT_EQ(workers > 1, parallel);
+    cbm_store_t *s = cbm_store_open_path(db);
+    ASSERT_NOT_NULL(s);
+    const char *project = cbm_pipeline_project_name(p);
+    ASSERT_TRUE(cross_file_call_exists(s, project, "runModule", "imported"));
+    ASSERT_TRUE(cross_file_call_exists(s, project, "runModule", "local"));
+    ASSERT_FALSE(cross_file_call_exists(s, project, "runModule", "unbound"));
+    ASSERT_TRUE(cross_file_call_exists(s, project, "runClassic", "classicShared"));
+    ASSERT_EQ(fixture_node_count(s, project, "classic.js", "n", "Function"), 1);
+    ASSERT_FALSE(cross_file_edge_exists(s, project, "writeLocal", "n", "WRITES"));
+    ASSERT_TRUE(cross_file_edge_exists(s, project, "replaceLocal", "local", "WRITES"));
+    ASSERT_TRUE(cross_file_edge_exists(s, project, "useImported", "importedValue", "USAGE"));
+    ASSERT_TRUE(cross_file_edge_exists(s, project, "nsReader", "member", "USAGE"));
+    ASSERT_TRUE(cross_file_edge_exists(s, project, "nsValueReader", "memberValue", "USAGE"));
+    ASSERT_EQ(fixture_node_count(s, project, "secrets.mjs", "PREFIX", "Variable"), 1);
+    ASSERT_TRUE(cross_file_edge_exists(s, project, "readPrefix", "PREFIX", "USAGE"));
+    ASSERT_FALSE(cross_file_edge_exists(s, project, "createEnvironment", "PREFIX", "USAGE"));
+    ASSERT_EQ(fixture_node_count(s, project, "bun.go", "Error", "Struct"), 1);
+    ASSERT_FALSE(cross_file_edge_exists(s, project, "raiseBuiltin", "Error", "RAISES"));
+    ASSERT_TRUE(cross_file_edge_exists(s, project, "raiseCustom", "FixtureError", "RAISES"));
+    ASSERT_EQ(fixture_node_count(s, project, "classic.js", "models", "Function"), 1);
+    ASSERT_EQ(fixture_node_count(s, project, "classic.js", "purpose", "Function"), 1);
+    ASSERT_EQ(fixture_node_count(s, project, "classic.js", "execFile", "Variable"), 1);
+    ASSERT_FALSE(cross_file_edge_exists(s, project, "readProperty", "models", "USAGE"));
+    ASSERT_FALSE(cross_file_edge_exists(s, project, "createRecord", "purpose", "USAGE"));
+    ASSERT_FALSE(cross_file_edge_exists(s, project, "useExternal", "execFile", "USAGE"));
+    ASSERT_FALSE(cross_file_edge_exists(s, project, "readParameter", "models", "USAGE"));
+    ASSERT_TRUE(cross_file_edge_exists(s, project, "readPartners", "PARTNERS", "USAGE"));
+    ASSERT_TRUE(cross_file_edge_exists(s, project, "readSponsors", "SPONSORS", "USAGE"));
+
+    sqlite3_stmt *stmt = NULL;
+    ASSERT_EQ(sqlite3_prepare_v2(
+                  cbm_store_get_db(s),
+                  "SELECT s.category,s.target_qn,s.reason,s.strategy,s.origin,s.is_reference,"
+                  " n.file_path"
+                  " FROM call_sites s LEFT JOIN nodes n"
+                  " ON n.project=s.project AND n.qualified_name=s.target_qn"
+                  " WHERE s.project=?1 AND s.rel_path=?2 AND s.leaf=?3"
+                  " AND s.start_byte=?4 AND s.end_byte=?5",
+                  -1, &stmt, NULL),
+              SQLITE_OK);
+    const struct {
+        const char *file, *source, *anchor, *invocation, *leaf, *category, *target_file, *reason;
+    } sites[] = {
+        {"app.mjs", app, "unbound()", "unbound()", "unbound", "unresolved", NULL,
+         "func_not_in_registry"},
+        {"loop.cjs", loop, "visit(() =>", "selected()", "selected", "dynamic_callable", NULL,
+         "dynamic_callable_target_unknown"},
+        {"loop.cjs", loop, "selected();", "selected()", "selected", "internal_resolved",
+         "loop.cjs", ""},
+        {"loop.cjs", loop, "of selected()", "selected()", "selected", "dynamic_callable", NULL,
+         "dynamic_callable_target_unknown"},
+        {"loop.cjs", loop, "[selected] of", "selected()", "selected", "internal_resolved",
+         "loop.cjs", ""},
+    };
+    for (size_t i = 0; i < sizeof(sites) / sizeof(sites[0]); i++) {
+        const char *anchor = strstr(sites[i].source, sites[i].anchor);
+        ASSERT_NOT_NULL(anchor);
+        const char *site = strstr(anchor, sites[i].invocation);
+        ASSERT_NOT_NULL(site);
+        ASSERT_EQ(sqlite3_reset(stmt), SQLITE_OK);
+        ASSERT_EQ(sqlite3_bind_text(stmt, 1, project, -1, SQLITE_TRANSIENT), SQLITE_OK);
+        ASSERT_EQ(sqlite3_bind_text(stmt, 2, sites[i].file, -1, SQLITE_STATIC), SQLITE_OK);
+        ASSERT_EQ(sqlite3_bind_text(stmt, 3, sites[i].leaf, -1, SQLITE_STATIC), SQLITE_OK);
+        ASSERT_EQ(sqlite3_bind_int64(stmt, 4, site - sites[i].source), SQLITE_OK);
+        ASSERT_EQ(sqlite3_bind_int64(stmt, 5,
+                                     site - sites[i].source + strlen(sites[i].invocation)),
+                  SQLITE_OK);
+        ASSERT_EQ(sqlite3_step(stmt), SQLITE_ROW);
+        ASSERT_STR_EQ((const char *)sqlite3_column_text(stmt, 0), sites[i].category);
+        if (sites[i].target_file) {
+            ASSERT_STR_EQ((const char *)sqlite3_column_text(stmt, 6), sites[i].target_file);
+        } else {
+            ASSERT_STR_EQ((const char *)sqlite3_column_text(stmt, 1), "");
+        }
+        ASSERT_STR_EQ((const char *)sqlite3_column_text(stmt, 2), sites[i].reason);
+        ASSERT_STR_EQ((const char *)sqlite3_column_text(stmt, 3),
+                      sites[i].target_file ? "graph_calls" : "lsp_unresolved");
+        ASSERT_EQ(sqlite3_column_int(stmt, 4), CBM_SOURCE_ORIGIN_RAW);
+        ASSERT_EQ(sqlite3_column_int(stmt, 5), 0);
+        ASSERT_EQ(sqlite3_step(stmt), SQLITE_DONE);
+    }
+    sqlite3_finalize(stmt);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    PASS();
+}
+
+TEST(pipeline_esm_bare_call_scope_sequential) {
+    return pipeline_esm_bare_call_scope(false);
+}
+
+TEST(pipeline_esm_bare_call_scope_parallel) {
+    return pipeline_esm_bare_call_scope(true);
+}
+
+static int pipeline_js_callback_budget_coverage(int padding, bool spill) {
+    char tmp[256] = "/tmp/cbm_js_callback_budget_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "app.js",
+                    "const {test}=require('@playwright/test');\n"
+                    "function target() {}\n"
+                    "function fulfill() {}\n"
+                    "export function exact() { target(); }\n"
+                    "const c0=route=>route.fulfill({body:'ok'});\n"
+                    "const c1=c0; const c2=c1; const c3=c2; const c4=c3;\n"
+                    "const c5=c4; const c6=c5; const c7=c6; const c8=c7;\n"
+                    "const c9=c8; const c10=c9;\n"
+                    "test('budget',({page})=>page.route('**/*',c10));\n");
+    for (int i = 0; i < padding; i++) {
+        char name[64], source[128];
+        snprintf(name, sizeof(name), "pad%d.js", i);
+        snprintf(source, sizeof(source), "export function pad%d() {}\n", i);
+        write_temp_file(tmp, name, source);
+    }
+    char db[512];
+    snprintf(db, sizeof(db), "%s/index.db", tmp);
+    const char *env_names[] = {"CBM_INDEX_SINGLE_THREAD", "CBM_WORKERS", "CBM_MEM_SPILL"};
+    char *saved_env[3] = {0};
+    for (size_t i = 0; i < 3; i++)
+        saved_env[i] = cbm_env_dup(env_names[i]);
+    cbm_setenv("CBM_INDEX_SINGLE_THREAD", padding ? "0" : "1", 1);
+    cbm_setenv("CBM_WORKERS", padding ? "4" : "1", 1);
+    cbm_setenv("CBM_MEM_SPILL", spill ? "1" : "0", 1);
+    cbm_pipeline_worker_count_test_reset();
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db, CBM_MODE_FULL);
+    int run_rc = p ? cbm_pipeline_run(p) : -1;
+    int workers = cbm_pipeline_worker_count_test_last();
+    for (size_t i = 0; i < 3; i++) {
+        if (saved_env[i])
+            cbm_setenv(env_names[i], saved_env[i], 1);
+        else
+            cbm_unsetenv(env_names[i]);
+        cbm_free(CBM_MEM_CLASS_OTHER, saved_env[i]);
+    }
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(run_rc, 0);
+    if (padding)
+        ASSERT_GT(workers, 1);
+    cbm_store_t *s = cbm_store_open_path(db);
+    ASSERT_NOT_NULL(s);
+    const char *project = cbm_pipeline_project_name(p);
+    ASSERT_TRUE(cross_file_call_exists(s, project, "exact", "target"));
+    ASSERT_FALSE(cross_file_call_exists(s, project, "c0", "fulfill"));
+    cbm_coverage_row_t *rows = NULL;
+    int count = 0, budget = 0, summaries = 0;
+    ASSERT_EQ(cbm_store_coverage_get_path(s, project, "app.js", &rows, &count), CBM_STORE_OK);
+    for (int i = 0; i < count; i++) {
+        ASSERT_FALSE(strcmp(rows[i].kind, "lsp_skipped") == 0);
+        ASSERT_FALSE(strcmp(rows[i].kind, "walk_truncated") == 0);
+        ASSERT_FALSE(strcmp(rows[i].kind, "parse_partial") == 0);
+        if (strcmp(rows[i].kind, "callback_context") == 0) {
+            budget++;
+            ASSERT_STR_EQ(rows[i].detail, "callback context budget exceeded");
+        } else if (strcmp(rows[i].kind, "call_summary") == 0) {
+            summaries++;
+            yyjson_doc *doc = yyjson_read(rows[i].detail, strlen(rows[i].detail), 0);
+            ASSERT_NOT_NULL(doc);
+            yyjson_val *summary = yyjson_doc_get_root(doc);
+            ASSERT_TRUE(yyjson_is_true(yyjson_obj_get(summary, "analysis_limited")));
+            ASSERT_TRUE(yyjson_is_true(yyjson_obj_get(summary, "counts_complete")));
+            yyjson_doc_free(doc);
+        }
+    }
+    ASSERT_EQ(budget, 1);
+    ASSERT_EQ(summaries, 1);
+    cbm_store_free_coverage(rows, count);
+    sqlite3_stmt *statement = NULL;
+    ASSERT_EQ(sqlite3_prepare_v2(
+                  cbm_store_get_db(s),
+                  "SELECT analysis_limited,counts_complete FROM call_site_files"
+                  " WHERE project=?1 AND rel_path='app.js'",
+                  -1, &statement, NULL),
+              SQLITE_OK);
+    ASSERT_EQ(sqlite3_bind_text(statement, 1, project, -1, SQLITE_TRANSIENT), SQLITE_OK);
+    ASSERT_EQ(sqlite3_step(statement), SQLITE_ROW);
+    ASSERT_EQ(sqlite3_column_int(statement, 0), 1);
+    ASSERT_EQ(sqlite3_column_int(statement, 1), 1);
+    sqlite3_finalize(statement);
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    PASS();
+}
+
+TEST(pipeline_js_callback_budget_coverage_sequential) {
+    return pipeline_js_callback_budget_coverage(0, false);
+}
+
+TEST(pipeline_js_callback_budget_coverage_parallel) {
+    return pipeline_js_callback_budget_coverage(60, false);
+}
+
+TEST(pipeline_js_callback_budget_coverage_spill) {
+    return pipeline_js_callback_budget_coverage(60, true);
+}
+
+TEST(pipeline_plan9_direct_calls_keep_file_scope) {
+    char tmp[256] = "/tmp/cbm_plan9_calls_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "go.mod", "module example.test/assembly\n\ngo 1.26\n");
+    write_temp_file(tmp, "app.go", "package app\nfunc decoy() {}\n");
+    write_temp_file(tmp, "kernel_amd64.s",
+                    "TEXT \xC2\xB7" "entry(SB), NOSPLIT, $0-0\n"
+                    "loop:\n"
+                    "    CALL \xC2\xB7" "helper(SB)\n"
+                    "    CALL \xC2\xB7" "decoy(SB)\n"
+                    "    RET\n"
+                    "TEXT \xC2\xB7" "helper(SB), NOSPLIT, $0-0\n"
+                    "    BL \xC2\xB7" "entry(SB)\n"
+                    "    RET\n");
+    char db[512];
+    snprintf(db, sizeof(db), "%s/index.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    cbm_store_t *s = cbm_store_open_path(db);
+    ASSERT_NOT_NULL(s);
+    const char *project = cbm_pipeline_project_name(p);
+    ASSERT_TRUE(cross_file_call_has_strategy(s, project, "entry", "helper", "assembly_direct"));
+    ASSERT_TRUE(cross_file_call_has_strategy(s, project, "helper", "entry", "assembly_direct"));
+    ASSERT_FALSE(cross_file_call_exists(s, project, "entry", "decoy"));
+    cbm_node_t *labels = NULL;
+    int count = 0;
+    ASSERT_EQ(cbm_store_find_nodes_by_name(s, project, "loop", &labels, &count), CBM_STORE_OK);
+    ASSERT_EQ(count, 0);
+    cbm_store_free_nodes(labels, count);
+    cbm_coverage_row_t *coverage = NULL;
+    int coverage_count = 0;
+    ASSERT_EQ(cbm_store_coverage_get_path(s, project, "kernel_amd64.s", &coverage, &coverage_count),
+              CBM_STORE_OK);
+    for (int i = 0; i < coverage_count; i++) {
+        ASSERT_FALSE(strcmp(coverage[i].kind, "parse_partial") == 0);
+        ASSERT_FALSE(strcmp(coverage[i].kind, "parse_unusable") == 0);
+    }
+    cbm_store_free_coverage(coverage, coverage_count);
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    PASS();
+}
+
+TEST(pipeline_js_window_functions_resolve_across_dynamic_imports) {
+    char tmp[256] = "/tmp/cbm_js_window_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "app.js",
+                    "function renameProfile(d, p) {\n"
+                    "  return import('./profilerename.js').then(() => profRename(d, p));\n"
+                    "}\n"
+                    "async function autoBackupAsk(x) {\n"
+                    "  await import('./syncfiles.js');\n"
+                    "  return signInsSaid(x);\n"
+                    "}\n");
+    write_temp_file(tmp, "profilerename.js",
+                    "function renamed() {}\n"
+                    "window.profRename = function (d, p) {\n"
+                    "  const show = () => renamed();\n"
+                    "  show();\n"
+                    "};\n");
+    write_temp_file(tmp, "syncfiles.js",
+                    "function formatLines(r) { return r; }\n"
+                    "window.signInsSaid = function (r) { return formatLines(r); };\n");
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/window.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s);
+    const char *project = cbm_pipeline_project_name(p);
+    ASSERT_TRUE(cross_file_call_exists(s, project, "renameProfile", "profRename"));
+    ASSERT_TRUE(cross_file_call_exists(s, project, "autoBackupAsk", "signInsSaid"));
+    ASSERT_TRUE(cross_file_call_exists(s, project, "show", "renamed"));
+    ASSERT_FALSE(cross_file_call_exists(s, project, "profRename", "renamed"));
+    ASSERT_TRUE(cross_file_call_exists(s, project, "signInsSaid", "formatLines"));
+
+    /* Version 13 omitted the window function; unchanged source must rebuild it. */
+    cbm_coverage_row_t *rows = NULL;
+    int row_count = 0;
+    cbm_coverage_meta_t meta = {0};
+    ASSERT_EQ(cbm_store_coverage_get(s, project, &rows, &row_count), CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_coverage_meta_get(s, project, &meta), CBM_STORE_OK);
+    meta.coverage_version = 13;
+    ASSERT_EQ(cbm_store_coverage_replace_ex(s, project, rows, row_count, &meta), CBM_STORE_OK);
+    cbm_store_free_coverage(rows, row_count);
+    cbm_store_coverage_meta_clear(&meta);
+    ASSERT_EQ(cbm_store_exec(
+                  s, "DELETE FROM edges WHERE source_id IN "
+                     "(SELECT id FROM nodes WHERE name='profRename') OR target_id IN "
+                     "(SELECT id FROM nodes WHERE name='profRename');"
+                     "DELETE FROM nodes WHERE name='profRename';"),
+              CBM_STORE_OK);
+    ASSERT_FALSE(cross_file_call_exists(s, project, "renameProfile", "profRename"));
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+
+    p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    ASSERT_EQ(cbm_pipeline_incremental_test_last_route(), CBM_INCREMENTAL_ROUTE_FORCED_FULL);
+    s = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s);
+    project = cbm_pipeline_project_name(p);
+    ASSERT_TRUE(cross_file_call_exists(s, project, "renameProfile", "profRename"));
+    ASSERT_TRUE(cross_file_call_exists(s, project, "show", "renamed"));
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+
+    p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    ASSERT_EQ(cbm_pipeline_incremental_test_last_route(), CBM_INCREMENTAL_ROUTE_NOOP);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    PASS();
+}
+
+TEST(pipeline_js_using_member_callback_resolves_imported_target) {
+    char tmp[256] = "/tmp/cbm_js_using_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "app.js",
+                    "import { target } from './target.js';\n"
+                    "function render(back) {\n"
+                    "  const using = {};\n"
+                    "  if (back) using.title = 'ready';\n"
+                    "  using.onclick = () => target();\n"
+                    "}\n");
+    write_temp_file(tmp, "target.js", "export function target() {}\n");
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/using.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s);
+    const char *project = cbm_pipeline_project_name(p);
+    ASSERT_TRUE(cross_file_call_has_strategy(s, project, "render", "target", "lsp_ts_import"));
+    ASSERT_FALSE(cross_file_call_exists(s, project, "onclick", "target"));
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    PASS();
+}
+
 /* Nix attrpath qualification, end to end. A call inside a scoped binding must
  * source to the QUALIFIED definition.
  *
@@ -2860,8 +4497,10 @@ static int go_nethttp_client_case(int pad) {
         "func create() { http.Post(\"http://payments:8080/v1/create\", \"text/plain\", nil) }\n"
         "func probe() { h.Head(\"http://payments:8080/v1/probe\") }\n"
         "func shared() { http.DefaultClient.Get(\"http://payments:8080/v1/shared\") }\n"
-        /* The usual shape in real code: only the path is a literal. */
-        "func joined(base string) { http.Get(base + \"/x\") }\n");
+        "func relative() { h.Get(\"/v1/relative\") }\n"
+        /* A suffix cannot identify the destination of a dynamic URL. */
+        "func joined(base string) { http.Get(base + \"/x\") }\n"
+        "func late(base string) { http.Post(base, \"/content-type\", nil) }\n");
     /* Control: the same spelling on a project package is not a request. */
     write_temp_file(tmp, "local/http/http.go", "package http\n\nfunc Get(url string) {}\n");
     write_temp_file(tmp, "other/other.go",
@@ -2889,8 +4528,10 @@ static int go_nethttp_client_case(int pad) {
     int post = http_calls_to_route(s, project, "create", "__route__POST__");
     int head = http_calls_to_route(s, project, "probe", "__route__HEAD__");
     int shared = http_calls_to_route(s, project, "shared", "__route__GET__");
+    int relative = http_calls_to_route(s, project, "relative", "__route__GET__/v1/relative");
     int own = http_calls_to_route(s, project, "own", "__route__");
     int joined = http_calls_to_route(s, project, "joined", "__route__GET__/x");
+    int late = http_calls_to_route(s, project, "late", "__route__");
     /* A route registration is a CALLS edge to the Route, named by its path. */
     int joined_registration = named_edge_count(s, project, "CALLS", "joined", "/x");
     /* No client call is bound to the project's `Get`; the control still is. */
@@ -2906,8 +4547,10 @@ static int go_nethttp_client_case(int pad) {
     ASSERT_EQ(post, 1);
     ASSERT_EQ(head, 1);
     ASSERT_EQ(shared, 1);
+    ASSERT_EQ(relative, 1);
     ASSERT_EQ(own, 0);
-    ASSERT_EQ(joined, 1);
+    ASSERT_EQ(joined, 0);
+    ASSERT_EQ(late, 0);
     ASSERT_EQ(joined_registration, 0);
     ASSERT_EQ(fetch_to_get, 0);
     ASSERT_EQ(shared_to_get, 0);
@@ -3933,8 +5576,60 @@ TEST(pipeline_objectscript_export_forwards_parse_timeout) {
     PASS();
 }
 
+TEST(pipeline_objectscript_export_uses_physical_source_identity) {
+    const char *xml =
+        "<Export generator=\"Cache\"><Class name=\"Span.First\">"
+        "<Method name=\"Run\"><ClassMethod>1</ClassMethod>"
+        "<Implementation><![CDATA[ Do ##class(Span.Target).Execute() Quit ]]>"
+        "</Implementation></Method></Class>"
+        "<Class name=\"Span.Other\"><Method name=\"Run\"><ClassMethod>1</ClassMethod>"
+        "<Implementation><![CDATA[ Do ##class(Span.Target).Execute() Quit ]]>"
+        "</Implementation></Method></Class></Export>";
+    cbm_init();
+    CBMFileResult *result = cbm_pipeline_extract_objectscript_export(
+        xml, (int)strlen(xml), "source-identity", "export.xml", NULL, NULL);
+    ASSERT_NOT_NULL(result);
+    ASSERT_EQ(result->calls.count, 2);
+    char expected_hash[65];
+    cbm_sha256_hex(xml, strlen(xml), expected_hash);
+    ASSERT_STR_EQ(result->raw_source_sha256, expected_hash);
+    for (int i = 0; i < result->calls.count; i++) {
+        ASSERT_EQ(result->calls.items[i].site_start_byte, 0);
+        ASSERT_EQ(result->calls.items[i].site_end_byte, 0);
+        ASSERT_EQ(result->calls.items[i].source_origin, CBM_SOURCE_ORIGIN_PREPROCESSED);
+    }
+    for (int i = 0; i < result->defs.count; i++) {
+        ASSERT_EQ(result->defs.items[i].name_start_byte, 0);
+        ASSERT_EQ(result->defs.items[i].name_end_byte, 0);
+        ASSERT_EQ(result->defs.items[i].name_source_origin, CBM_SOURCE_ORIGIN_PREPROCESSED);
+    }
+    char tmp[256] = "/tmp/cbm_export_identity_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    char database[512];
+    snprintf(database, sizeof(database), "%s/index.db", tmp);
+    cbm_pipeline_t *pipeline = cbm_pipeline_new(tmp, database, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(pipeline);
+    cbm_pipeline_record_unresolved_calls(pipeline, NULL, "export.xml", result, NULL, NULL);
+    cbm_coverage_row_t *rows = NULL;
+    int count = 0;
+    cbm_pipeline_get_call_summaries(pipeline, &rows, &count);
+    ASSERT_EQ(count, 1);
+    yyjson_doc *doc = yyjson_read(rows[0].detail, strlen(rows[0].detail), 0);
+    ASSERT_NOT_NULL(doc);
+    yyjson_val *summary = yyjson_doc_get_root(doc);
+    ASSERT_FALSE(yyjson_get_bool(yyjson_obj_get(summary, "counts_complete")));
+    ASSERT_EQ(yyjson_get_uint(yyjson_obj_get(summary, "observed_invocations")), 2);
+    ASSERT_EQ(yyjson_get_uint(yyjson_obj_get(summary, "unlocated_invocations")), 2);
+    yyjson_doc_free(doc);
+    cbm_pipeline_free(pipeline);
+    cbm_free_result(result);
+    th_rmtree(tmp);
+    PASS();
+}
+
 SUITE(pipeline_objectscript_timeout) {
     RUN_TEST(pipeline_objectscript_export_forwards_parse_timeout);
+    RUN_TEST(pipeline_objectscript_export_uses_physical_source_identity);
 }
 
 /* Each extracted class owns a separate arena. A CBMCall includes eight argument
@@ -4883,6 +6578,7 @@ TEST(pipeline_incremental_repoints_call_reference_without_stale_edge) {
 enum { I1419_SYNC_FULL = 2, I1419_DEFAULT_AUTOCHECKPOINT = 1000 };
 static atomic_int g_i1419_wal_commits;
 static atomic_int g_i1419_full_sync_commits;
+static atomic_int g_i1419_stage_seals;
 
 static int i1419_wal_probe(void *arg, sqlite3 *db, const char *db_name, int wal_frames) {
     (void)arg;
@@ -4903,7 +6599,16 @@ static int i1419_trace(unsigned type, void *ctx, void *stmt, void *sql) {
     (void)type;
     (void)ctx;
     (void)sql;
-    (void)sqlite3_wal_hook(sqlite3_db_handle((sqlite3_stmt *)stmt), i1419_wal_probe, NULL);
+    sqlite3_stmt *statement = stmt;
+    sqlite3 *db = sqlite3_db_handle(statement);
+    (void)sqlite3_wal_hook(db, i1419_wal_probe, NULL);
+    const char *path = sqlite3_db_filename(db, "main");
+    const char *command = sqlite3_sql(statement);
+    if (path && strstr(path, ".stage.") && command &&
+        (strcmp(command, "PRAGMA journal_mode = DELETE;") == 0 ||
+         strcmp(command, "PRAGMA journal_mode=DELETE;") == 0)) {
+        atomic_fetch_add(&g_i1419_stage_seals, 1);
+    }
     return 0;
 }
 
@@ -4954,14 +6659,17 @@ TEST(pipeline_staged_publish_commits_below_full_sync_issue1419) {
 
     atomic_store(&g_i1419_wal_commits, 0);
     atomic_store(&g_i1419_full_sync_commits, 0);
+    atomic_store(&g_i1419_stage_seals, 0);
     ASSERT_EQ(sqlite3_auto_extension((void (*)(void))i1419_install_probe), SQLITE_OK);
     /* Both publish routes run before any assertion, so the probe is always
      * unregistered again even when a run fails. */
     int full_rc = i1419_index(tmp, db_path);
+    int full_seals = atomic_exchange(&g_i1419_stage_seals, 0);
     write_temp_file(tmp, "probe.go", replacement_source);
     int mtime_rc = pipeline_test_set_mtime(source_path, fixed_mtime, 123456789L);
     cbm_pipeline_incremental_test_reset_faults();
     int delta_rc = i1419_index(tmp, db_path);
+    int delta_seals = atomic_load(&g_i1419_stage_seals);
     cbm_incremental_route_t delta_route = cbm_pipeline_incremental_test_last_route();
     (void)sqlite3_cancel_auto_extension((void (*)(void))i1419_install_probe);
     th_rmtree(tmp);
@@ -4970,6 +6678,8 @@ TEST(pipeline_staged_publish_commits_below_full_sync_issue1419) {
     ASSERT_EQ(mtime_rc, 0);
     ASSERT_EQ(delta_rc, 0);
     ASSERT_EQ(delta_route, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+    ASSERT_EQ(full_seals, 1);
+    ASSERT_EQ(delta_seals, 1);
     /* Non-vacuous: both publishes commit through the WAL. */
     ASSERT_GT(atomic_load(&g_i1419_wal_commits), 0);
     ASSERT_EQ(atomic_load(&g_i1419_full_sync_commits), 0);
@@ -7746,6 +9456,1663 @@ TEST(pipeline_sql_lineage_and_relation_isolation) {
     PASS();
 }
 
+TEST(pipeline_sql_lineage_respects_cte_scope_and_relation_aliases) {
+    char tmp[256] = "/tmp/cbm_sql_cte_lineage_XXXXXX";
+    if (!cbm_mkdtemp(tmp))
+        FAIL("tmpdir");
+    write_temp_file(tmp, "schema.sql",
+                    "CREATE TABLE shadowed (id INTEGER);\n"
+                    "CREATE TABLE source_rows (id INTEGER);\n"
+                    "CREATE VIEW cte_view AS WITH shadowed AS (SELECT id FROM source_rows) "
+                    "SELECT id FROM shadowed;\n"
+                    "CREATE VIEW cte_chain AS WITH shadowed AS (SELECT id FROM source_rows), "
+                    "next_rows AS (SELECT id FROM shadowed) SELECT id FROM next_rows;\n"
+                    "CREATE VIEW nested_view AS SELECT id FROM "
+                    "(WITH shadowed AS (SELECT id FROM source_rows) SELECT id FROM shadowed) "
+                    "UNION SELECT id FROM shadowed;\n"
+                    "CREATE VIEW recursive_view AS WITH RECURSIVE shadowed(id) AS "
+                    "(SELECT id FROM source_rows UNION ALL SELECT id FROM shadowed WHERE 0) "
+                    "SELECT id FROM shadowed;\n"
+                    "CREATE VIEW qualified_view AS WITH shadowed AS (SELECT 1 AS id) "
+                    "SELECT id FROM main.shadowed;\n"
+                    "CREATE VIEW subquery_view AS SELECT id FROM "
+                    "(SELECT id FROM source_rows) AS shadowed;\n"
+                    "CREATE VIEW function_view AS SELECT value FROM json_each('[]') AS shadowed;\n");
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/lineage.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    const char *project = cbm_pipeline_project_name(p);
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s);
+    const char *scoped[] = {"cte_view", "cte_chain", "recursive_view", "subquery_view"};
+    for (size_t i = 0; i < sizeof(scoped) / sizeof(scoped[0]); i++) {
+        ASSERT_EQ(named_edge_count(s, project, "USAGE", scoped[i], "source_rows"), 1);
+        ASSERT_EQ(named_edge_count(s, project, "USAGE", scoped[i], "shadowed"), 0);
+    }
+    ASSERT_EQ(named_edge_count(s, project, "USAGE", "nested_view", "shadowed"), 1);
+    ASSERT_EQ(named_edge_count(s, project, "USAGE", "qualified_view", "shadowed"), 1);
+    ASSERT_EQ(named_edge_count(s, project, "USAGE", "function_view", "shadowed"), 0);
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    PASS();
+}
+
+TEST(pipeline_sqlite_bracketed_view_tracks_exact_table_spans) {
+    static const char schema[] =
+        "CREATE TABLE t(x); CREATE TABLE u(x); CREATE TEMP TABLE [t](x);\n"
+        "CREATE VIEW from_main AS SELECT a.x FROM [t] a JOIN main.[t] b ON a.x=b.x;\n"
+        "CREATE VIEW from_cte AS WITH [T] AS (SELECT x FROM [u]) SELECT x FROM [t];\n"
+        "CREATE VIEW from_other AS SELECT x FROM [aux].[t];\n"
+        "CREATE VIEW from_missing AS SELECT x FROM [missing];\n";
+    char tmp[256] = "/tmp/cbm_sqlite_bracketed_view_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "schema.sql", schema);
+    write_temp_file(tmp, "other.sql", "CREATE TABLE [missing](x);\n");
+    write_temp_file(tmp, "circular.sql", "CREATE VIEW circular AS SELECT x FROM [c]; "
+                    "CREATE TABLE c AS SELECT x FROM circular;\n");
+
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/bracketed_view.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s);
+    const char *project = cbm_pipeline_project_name(p);
+    ASSERT_EQ(named_edge_count(s, project, "USAGE", "from_cte", "u"), 1);
+    ASSERT_EQ(named_edge_count(s, project, "USAGE", "from_cte", "t"), 0);
+    ASSERT_EQ(named_edge_count(s, project, "USAGE", "from_cte", "[t]"), 0);
+    ASSERT_EQ(named_edge_count(s, project, "USAGE", "from_other", "t"), 0);
+    ASSERT_EQ(named_edge_count(s, project, "USAGE", "from_other", "[t]"), 0);
+    ASSERT_EQ(named_edge_count(s, project, "USAGE", "from_missing", "[missing]"), 0);
+    ASSERT_EQ(named_edge_count(s, project, "USAGE", "circular", "c"), 0);
+
+    sqlite3_stmt *stmt = NULL;
+    ASSERT_EQ(sqlite3_prepare_v2(cbm_store_get_db(s),
+        "SELECT t.name,e.properties FROM edges e "
+        "JOIN nodes v ON v.id=e.source_id JOIN nodes t ON t.id=e.target_id "
+        "WHERE e.type='USAGE' AND v.name='from_main'", -1, &stmt, NULL), SQLITE_OK);
+    ASSERT_EQ(sqlite3_step(stmt), SQLITE_ROW);
+    ASSERT_STR_EQ((const char *)sqlite3_column_text(stmt, 0), "t");
+    int first = (int)(strstr(schema, "[t] a") - schema);
+    int second = (int)(strstr(schema, "[t] b") - schema);
+    char expected[128];
+    snprintf(expected, sizeof(expected), "{\"sql_table_sites\":[[%d,%d],[%d,%d]],\"callee\":\"t\"}",
+             first, first + 3, second, second + 3);
+    ASSERT_STR_EQ((const char *)sqlite3_column_text(stmt, 1), expected);
+    ASSERT_EQ(sqlite3_step(stmt), SQLITE_DONE);
+    ASSERT_EQ(sqlite3_finalize(stmt), SQLITE_OK);
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    PASS();
+}
+
+static int pipeline_sqlite_index_and_insert_targets(int padding) {
+    static const char schema[] =
+        "CREATE TABLE \"Mixed\" (id INTEGER CHECK(id = 1), code TEXT);\n"
+        "INSERT INTO \"Mixed\" VALUES (1, 'active');\n"
+        "CREATE INDEX mixed_idx ON MiXeD(id DESC, code) WHERE id=1 AND code IS NOT NULL;\n"
+        "SELECT * FROM \"Mixed\";\n"
+        "CREATE TABLE separate (id INTEGER);\n";
+    char tmp[256] = "/tmp/cbm_sqlite_table_targets_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "schema.sql", schema);
+    write_temp_file(tmp, "load.sql", "INSERT INTO separate VALUES (1);\n");
+    write_temp_file(tmp, "unsupported.sql",
+                    "CREATE TABLE other (first INT, second TEXT);\n"
+                    "CREATE INDEX bad_key ON other(first, lower(second));\n"
+                    "CREATE INDEX bad_where ON other(second) WHERE first=1 AND second <> \"absent\";\n");
+    for (int i = 0; i < padding; i++) {
+        char path[32];
+        snprintf(path, sizeof(path), "pad%d.sql", i);
+        write_temp_file(tmp, path, "SELECT 1;\n");
+    }
+
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/sqlite_table_targets.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s);
+    sqlite3_stmt *stmt = NULL;
+    ASSERT_EQ(sqlite3_prepare_v2(cbm_store_get_db(s),
+        "SELECT n.file_path,t.name,json_remove(e.properties,'$.sql_index_sites') FROM edges e "
+        "JOIN nodes n ON n.id=e.source_id JOIN nodes t ON t.id=e.target_id "
+        "WHERE e.type='USAGE' AND n.label='Module' AND n.file_path<>'unsupported.sql'"
+        " ORDER BY n.file_path",
+        -1, &stmt, NULL), SQLITE_OK);
+    ASSERT_EQ(sqlite3_step(stmt), SQLITE_ROW);
+    ASSERT_STR_EQ((const char *)sqlite3_column_text(stmt, 0), "load.sql");
+    ASSERT_STR_EQ((const char *)sqlite3_column_text(stmt, 1), "separate");
+    ASSERT_STR_EQ((const char *)sqlite3_column_text(stmt, 2), "{\"callee\":\"separate\"}");
+    ASSERT_EQ(sqlite3_step(stmt), SQLITE_ROW);
+    ASSERT_STR_EQ((const char *)sqlite3_column_text(stmt, 0), "schema.sql");
+    ASSERT_STR_EQ((const char *)sqlite3_column_text(stmt, 1), "\"Mixed\"");
+    const int insert = (int)(strstr(schema, "\"Mixed\" VALUES") - schema);
+    const int index = (int)(strstr(schema, "MiXeD") - schema);
+    char expected[128];
+    snprintf(expected, sizeof(expected),
+             "{\"sql_table_sites\":[[%d,%d],[%d,%d]],\"callee\":\"\\\"Mixed\\\"\"}",
+             insert, insert + 7, index, index + 5);
+    ASSERT_STR_EQ((const char *)sqlite3_column_text(stmt, 2), expected);
+    ASSERT_EQ(sqlite3_step(stmt), SQLITE_DONE);
+    ASSERT_EQ(sqlite3_finalize(stmt), SQLITE_OK);
+    ASSERT_EQ(sqlite3_prepare_v2(cbm_store_get_db(s),
+        "SELECT json_extract(j.value,'$.name'),json_extract(j.value,'$.name_site[0]'),"
+        " json_extract(j.value,'$.name_site[1]'),json_extract(j.value,'$.table_site[0]'),"
+        " json_extract(j.value,'$.table_site[1]'),json_extract(j.value,'$.key'),"
+        " json_extract(j.value,'$.where') FROM edges e, json_each(e.properties,'$.sql_index_sites') j"
+        " WHERE e.type='USAGE'", -1, &stmt, NULL), SQLITE_OK);
+    ASSERT_EQ(sqlite3_step(stmt), SQLITE_ROW);
+    ASSERT_STR_EQ((const char *)sqlite3_column_text(stmt, 0), "mixed_idx");
+    const int name = (int)(strstr(schema, "mixed_idx") - schema);
+    ASSERT_EQ(sqlite3_column_int(stmt, 1), name);
+    ASSERT_EQ(sqlite3_column_int(stmt, 2), name + 9);
+    ASSERT_EQ(sqlite3_column_int(stmt, 3), index);
+    ASSERT_EQ(sqlite3_column_int(stmt, 4), index + 5);
+    int id = (int)(strstr(schema, "id DESC") - schema);
+    int code = (int)(strstr(schema, "code)") - schema);
+    snprintf(expected, sizeof(expected), "[[\"id\",%d,%d],[\"code\",%d,%d]]", id, id + 2, code, code + 4);
+    ASSERT_STR_EQ((const char *)sqlite3_column_text(stmt, 5), expected);
+    id = (int)(strstr(schema, "id=1") - schema);
+    code = (int)(strstr(schema, "code IS") - schema);
+    snprintf(expected, sizeof(expected), "[[\"id\",%d,%d],[\"code\",%d,%d]]", id, id + 2, code, code + 4);
+    ASSERT_STR_EQ((const char *)sqlite3_column_text(stmt, 6), expected);
+    ASSERT_EQ(sqlite3_step(stmt), SQLITE_DONE);
+    ASSERT_EQ(sqlite3_finalize(stmt), SQLITE_OK);
+    ASSERT_EQ(sqlite3_prepare_v2(cbm_store_get_db(s),
+        "SELECT t.name,json_extract(e.properties,'$.sql_index_key_sites'),"
+        " json_extract(e.properties,'$.sql_index_where_sites'),"
+        " json_extract(e.properties,'$.sql_check_sites'),"
+        " json_extract(t.properties,'$.name_start_byte'),json_extract(t.properties,'$.name_end_byte')"
+        " FROM nodes t JOIN edges e ON e.target_id=t.id AND e.type='USAGE'"
+        " JOIN nodes source ON source.id=e.source_id AND source.label='Table'"
+        " WHERE t.label='Field' AND source.file_path='schema.sql' AND source.name='\"Mixed\"'"
+        " ORDER BY t.name",
+        -1, &stmt, NULL), SQLITE_OK);
+    const char *columns[] = {"code", "id"};
+    const char *key_sites[] = {"code)", "id DESC"};
+    const char *where_sites[] = {"code IS", "id=1"};
+    for (size_t i = 0; i < sizeof(columns) / sizeof(columns[0]); i++) {
+        const char *column = columns[i];
+        int len = (int)strlen(column);
+        ASSERT_EQ(sqlite3_step(stmt), SQLITE_ROW);
+        ASSERT_STR_EQ((const char *)sqlite3_column_text(stmt, 0), column);
+        int start = (int)(strstr(schema, key_sites[i]) - schema);
+        snprintf(expected, sizeof(expected), "[[%d,%d]]", start, start + len);
+        ASSERT_STR_EQ((const char *)sqlite3_column_text(stmt, 1), expected);
+        start = (int)(strstr(schema, where_sites[i]) - schema);
+        snprintf(expected, sizeof(expected), "[[%d,%d]]", start, start + len);
+        ASSERT_STR_EQ((const char *)sqlite3_column_text(stmt, 2), expected);
+        if (strcmp(column, "id") == 0) {
+            start = (int)(strstr(schema, "id = 1") - schema);
+            snprintf(expected, sizeof(expected), "[[%d,%d]]", start, start + len);
+            ASSERT_STR_EQ((const char *)sqlite3_column_text(stmt, 3), expected);
+        } else {
+            ASSERT_EQ(sqlite3_column_type(stmt, 3), SQLITE_NULL);
+        }
+        start = (int)(strstr(schema, column) - schema);
+        ASSERT_EQ(sqlite3_column_int(stmt, 4), start);
+        ASSERT_EQ(sqlite3_column_int(stmt, 5), start + len);
+    }
+    ASSERT_EQ(sqlite3_step(stmt), SQLITE_DONE);
+    ASSERT_EQ(sqlite3_finalize(stmt), SQLITE_OK);
+    ASSERT_EQ(sqlite3_prepare_v2(cbm_store_get_db(s),
+        "SELECT name FROM nodes WHERE file_path='unsupported.sql' AND label='Field' ORDER BY name",
+        -1, &stmt, NULL), SQLITE_OK);
+    ASSERT_EQ(sqlite3_step(stmt), SQLITE_ROW);
+    ASSERT_STR_EQ((const char *)sqlite3_column_text(stmt, 0), "first");
+    ASSERT_EQ(sqlite3_step(stmt), SQLITE_ROW);
+    ASSERT_STR_EQ((const char *)sqlite3_column_text(stmt, 0), "second");
+    ASSERT_EQ(sqlite3_step(stmt), SQLITE_DONE);
+    ASSERT_EQ(sqlite3_finalize(stmt), SQLITE_OK);
+    ASSERT_EQ(sqlite3_prepare_v2(cbm_store_get_db(s),
+        "SELECT count(*) FROM edges e JOIN nodes n ON n.id=e.source_id"
+        " WHERE n.file_path='unsupported.sql' AND e.type='USAGE'"
+        " AND (json_type(e.properties,'$.sql_index_key_sites') IS NOT NULL"
+        " OR json_type(e.properties,'$.sql_index_where_sites') IS NOT NULL)",
+        -1, &stmt, NULL), SQLITE_OK);
+    ASSERT_EQ(sqlite3_step(stmt), SQLITE_ROW);
+    ASSERT_EQ(sqlite3_column_int(stmt, 0), 0);
+    ASSERT_EQ(sqlite3_finalize(stmt), SQLITE_OK);
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    PASS();
+}
+
+TEST(pipeline_sqlite_index_and_insert_targets_sequential) {
+    return pipeline_sqlite_index_and_insert_targets(0);
+}
+
+TEST(pipeline_sqlite_index_and_insert_targets_parallel) {
+    return pipeline_sqlite_index_and_insert_targets(60);
+}
+
+static int pipeline_sqlite_table_constraint_spans(int padding) {
+    static const char fixture[] =
+        "CREATE TABLE IF NOT EXISTS subject ("
+        "id TEXT, code TEXT, score INTEGER CHECK(score IN (0, 1) AND code <> 'score'),"
+        " mirror INTEGER CHECK(score = score), PRIMARY KEY (id, code COLLATE NOCASE DESC));\n"
+        "CREATE TABLE inline_key (id INTEGER PRIMARY KEY);\n"
+        "CREATE TABLE unknown_check (ok INT CHECK(ok = absent));\n"
+        "CREATE TABLE dqs (a INT CHECK(a = \"unbound\"));\n"
+        "CREATE TABLE duplicate (a INT CHECK(a = 1), A INT);\n"
+        "CREATE TABLE guarded (old INT);\n"
+        "CREATE TABLE IF NOT EXISTS GUARDED (ghost INT CHECK(ghost = 1));\n"
+        "CREATE TEMP TABLE temporary (b INT CHECK(b = 1));\n"
+        "BEGIN; CREATE TABLE discarded (b INT CHECK(b = 1)); ROLLBACK;\n";
+    static const struct {
+        const char *column, *key, *site;
+        size_t offset;
+    } expected[] = {
+        {"score", "sql_check_sites", "CHECK(score IN", sizeof("CHECK(") - 1},
+        {"code", "sql_check_sites", "code <>", 0},
+        {"score", "sql_check_sites", "score = score", 0},
+        {"score", "sql_check_sites", "score = score", sizeof("score = ") - 1},
+        {"id", "sql_primary_key_sites", "PRIMARY KEY (id", sizeof("PRIMARY KEY (") - 1},
+        {"code", "sql_primary_key_sites", "code COLLATE", 0},
+    };
+    char tmp[256] = "/tmp/cbm_sqlite_constraint_spans_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "schema.sql", fixture);
+    for (int i = 0; i < padding; i++) {
+        char name[64];
+        snprintf(name, sizeof(name), "pad%d.sql", i);
+        write_temp_file(tmp, name, "SELECT 1;\n");
+    }
+    char path[512];
+    snprintf(path, sizeof(path), "%s/graph.db", tmp);
+    cbm_pipeline_t *pipeline = cbm_pipeline_new(tmp, path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(pipeline);
+    ASSERT_EQ(cbm_pipeline_run(pipeline), 0);
+    cbm_store_t *store = cbm_store_open_path(path);
+    ASSERT_NOT_NULL(store);
+    sqlite3_stmt *stmt = NULL;
+    const char *sql =
+        "SELECT s.name,t.name,properties.key,json_extract(spans.value,'$[0]'),"
+        " json_extract(spans.value,'$[1]'),json_extract(t.properties,'$.name_start_byte'),"
+        " json_extract(t.properties,'$.name_end_byte')"
+        " FROM edges e JOIN nodes s ON s.id=e.source_id JOIN nodes t ON t.id=e.target_id,"
+        " json_each(e.properties) properties,"
+        " json_each(CASE WHEN properties.type='array' THEN properties.value END) spans"
+        " WHERE e.type='USAGE' AND s.label='Table' AND t.label='Field'"
+        " AND properties.key IN ('sql_primary_key_sites','sql_check_sites') ORDER BY 4";
+    ASSERT_EQ(sqlite3_prepare_v2(cbm_store_get_db(store), sql, -1, &stmt, NULL), SQLITE_OK);
+    for (size_t i = 0; i < sizeof(expected) / sizeof(expected[0]); i++) {
+        ASSERT_EQ(sqlite3_step(stmt), SQLITE_ROW);
+        ASSERT_STR_EQ((const char *)sqlite3_column_text(stmt, 0), "subject");
+        const char *column = expected[i].column;
+        ASSERT_STR_EQ((const char *)sqlite3_column_text(stmt, 1), column);
+        ASSERT_STR_EQ((const char *)sqlite3_column_text(stmt, 2), expected[i].key);
+        int begin = (int)(strstr(fixture, expected[i].site) - fixture + expected[i].offset);
+        int definition = (int)(strstr(fixture, column) - fixture);
+        ASSERT_EQ(sqlite3_column_int(stmt, 3), begin);
+        ASSERT_EQ(sqlite3_column_int(stmt, 4), begin + (int)strlen(column));
+        ASSERT_EQ(sqlite3_column_int(stmt, 5), definition);
+        ASSERT_EQ(sqlite3_column_int(stmt, 6), definition + (int)strlen(column));
+    }
+    ASSERT_EQ(sqlite3_step(stmt), SQLITE_DONE);
+    sqlite3_finalize(stmt);
+    cbm_store_close(store);
+    cbm_pipeline_free(pipeline);
+    th_rmtree(tmp);
+    PASS();
+}
+
+TEST(pipeline_sqlite_table_constraint_spans_sequential) {
+    return pipeline_sqlite_table_constraint_spans(0);
+}
+
+TEST(pipeline_sqlite_table_constraint_spans_parallel) {
+    return pipeline_sqlite_table_constraint_spans(60);
+}
+
+TEST(pipeline_sqlite_mixed_schema_transaction_preserves_bindings) {
+    static const char valid[] =
+        "PRAGMA foreign_keys=ON; BEGIN;\n"
+        "CREATE TABLE parent (id INTEGER PRIMARY KEY);\n"
+        "CREATE TABLE \"Child\" (pid REFERENCES parent, kind TEXT);\n"
+        "CREATE INDEX idx ON CHILD(pid);\n"
+        "CREATE UNIQUE INDEX idx_kind ON [child](pid, kind DESC); END";
+    static const char invalid[] =
+        "PRAGMA foreign_keys=ON; BEGIN;\n"
+        "CREATE TABLE broken_parent (id INTEGER PRIMARY KEY);\n"
+        "CREATE TABLE broken_child (pid REFERENCES broken_parent);\n"
+        "CREATE INDEX idx ON broken_child(pid);\n"
+        "CREATE TABLE [IDX] (x); END;";
+    char tmp[256] = "/tmp/cbm_sqlite_mixed_schema_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "valid.sql", valid);
+    write_temp_file(tmp, "invalid.sql", invalid);
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/mixed.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s);
+    const char *project = cbm_pipeline_project_name(p);
+    ASSERT_EQ(named_edge_count(s, project, "USAGE", "\"Child\"", "parent"), 1);
+    ASSERT_EQ(named_edge_count(s, project, "USAGE", "broken_child", "broken_parent"), 0);
+
+    sqlite3_stmt *stmt = NULL;
+    ASSERT_EQ(sqlite3_prepare_v2(cbm_store_get_db(s),
+        "SELECT e.properties FROM edges e "
+        "JOIN nodes n ON n.id=e.source_id JOIN nodes t ON t.id=e.target_id "
+        "WHERE e.type='USAGE' AND n.label='Module' AND t.label='Table' "
+        "AND json_type(e.properties,'$.sql_table_sites') IS NOT NULL", -1, &stmt, NULL), SQLITE_OK);
+    ASSERT_EQ(sqlite3_step(stmt), SQLITE_ROW);
+    const int first = (int)(strstr(valid, "CHILD(pid)") - valid);
+    const int second = (int)(strstr(valid, "[child](pid,") - valid);
+    char expected[128];
+    snprintf(expected, sizeof(expected),
+             "{\"sql_table_sites\":[[%d,%d],[%d,%d]],\"callee\":\"\\\"Child\\\"\"}",
+             first, first + 5, second, second + 7);
+    ASSERT_STR_EQ((const char *)sqlite3_column_text(stmt, 0), expected);
+    ASSERT_EQ(sqlite3_step(stmt), SQLITE_DONE);
+    ASSERT_EQ(sqlite3_finalize(stmt), SQLITE_OK);
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    PASS();
+}
+
+TEST(pipeline_sqlite_literal_inserts_require_committed_schema) {
+    static const char valid[] =
+        "PRAGMA foreign_keys=ON; BEGIN;\n"
+        "CREATE TABLE p (id INTEGER PRIMARY KEY);\n"
+        "CREATE TABLE [c.dot] (pid REFERENCES p(id), label TEXT NOT NULL);\n"
+        "INSERT INTO p VALUES (3), (4);\n"
+        "INSERT INTO [c.dot](pid, label) VALUES (3, 'test''s value');\n"
+        "INSERT INTO [main].[c.dot] VALUES (4, 'next'); END";
+    static const char invalid[] =
+        "PRAGMA foreign_keys=ON; BEGIN;\n"
+        "CREATE TABLE broken_p (id INTEGER PRIMARY KEY);\n"
+        "CREATE TABLE broken_c (pid REFERENCES broken_p(id) DEFERRABLE INITIALLY DEFERRED);\n"
+        "INSERT INTO [main].[broken_c] VALUES (3); END;";
+    static const char opaque[] =
+        "PRAGMA foreign_keys=ON; BEGIN;\n"
+        "CREATE TABLE opaque_p (id INTEGER PRIMARY KEY);\n"
+        "CREATE TABLE opaque_c (pid REFERENCES opaque_p(id));\n"
+        "INSERT INTO opaque_p SELECT 3; END;";
+    static const char runtime_default[] =
+        "PRAGMA foreign_keys=ON; BEGIN;\n"
+        "CREATE TABLE default_p (id INTEGER PRIMARY KEY);\n"
+        "CREATE TABLE default_c (pid REFERENCES default_p(id), label TEXT DEFAULT (abs(-1)));\n"
+        "INSERT INTO default_p VALUES (3);\n"
+        "INSERT INTO default_c(pid) VALUES (3); END;";
+    static const char wrong_schema[] =
+        "PRAGMA foreign_keys=ON; BEGIN;\n"
+        "CREATE TABLE scoped_p (id INTEGER PRIMARY KEY);\n"
+        "CREATE TABLE scoped_c (pid REFERENCES scoped_p(id));\n"
+        "INSERT INTO scoped_p VALUES (3);\n"
+        "INSERT INTO [temp].[scoped_c] VALUES (3); END;";
+    char tmp[256] = "/tmp/cbm_sqlite_literal_insert_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "valid.sql", valid);
+    write_temp_file(tmp, "invalid.sql", invalid);
+    write_temp_file(tmp, "opaque.sql", opaque);
+    write_temp_file(tmp, "default.sql", runtime_default);
+    write_temp_file(tmp, "wrong-schema.sql", wrong_schema);
+
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/inserts.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s);
+    const char *project = cbm_pipeline_project_name(p);
+    ASSERT_EQ(named_edge_count(s, project, "USAGE", "[c.dot]", "p"), 1);
+    ASSERT_EQ(named_edge_count(s, project, "USAGE", "broken_c", "broken_p"), 0);
+    ASSERT_EQ(named_edge_count(s, project, "USAGE", "opaque_c", "opaque_p"), 0);
+    ASSERT_EQ(named_edge_count(s, project, "USAGE", "default_c", "default_p"), 0);
+    ASSERT_EQ(named_edge_count(s, project, "USAGE", "scoped_c", "scoped_p"), 0);
+
+    sqlite3_stmt *stmt = NULL;
+    ASSERT_EQ(sqlite3_prepare_v2(cbm_store_get_db(s),
+        "SELECT t.name, json_extract(e.properties,'$.sql_table_sites') FROM edges e "
+        "JOIN nodes n ON n.id=e.source_id JOIN nodes t ON t.id=e.target_id "
+        "WHERE e.type='USAGE' AND n.label='Module' AND t.label='Table' "
+        "AND json_type(e.properties,'$.sql_table_sites') IS NOT NULL ORDER BY t.name",
+        -1, &stmt, NULL), SQLITE_OK);
+    ASSERT_EQ(sqlite3_step(stmt), SQLITE_ROW);
+    ASSERT_STR_EQ((const char *)sqlite3_column_text(stmt, 0), "[c.dot]");
+    const int first = (int)(strstr(valid, "[c.dot](pid,") - valid);
+    const int second = (int)(strstr(valid, "[c.dot] VALUES") - valid);
+    char expected[64];
+    snprintf(expected, sizeof(expected), "[[%d,%d],[%d,%d]]", first, first + 7, second, second + 7);
+    ASSERT_STR_EQ((const char *)sqlite3_column_text(stmt, 1), expected);
+    ASSERT_EQ(sqlite3_step(stmt), SQLITE_ROW);
+    ASSERT_STR_EQ((const char *)sqlite3_column_text(stmt, 0), "p");
+    const int parent = (int)(strstr(valid, "p VALUES") - valid);
+    snprintf(expected, sizeof(expected), "[[%d,%d]]", parent, parent + 1);
+    ASSERT_STR_EQ((const char *)sqlite3_column_text(stmt, 1), expected);
+    ASSERT_EQ(sqlite3_step(stmt), SQLITE_DONE);
+    ASSERT_EQ(sqlite3_finalize(stmt), SQLITE_OK);
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    PASS();
+}
+
+TEST(pipeline_sqlite_explicit_commits_require_replay_with_foreign_keys_on) {
+    static const struct {
+        const char *name, *pragma, *begin, *end, *after_create;
+        int result;
+    } cases[] = {
+        {"valid", "foreign_keys=ON", "BEGIN", "COMMIT", "INSERT INTO p VALUES (3);", SQLITE_OK},
+        {"valid-end", "foreign_keys='yes'", "BEGIN TRANSACTION", "END TRANSACTION",
+         "INSERT INTO p VALUES (3);", SQLITE_OK},
+        {"commit", "foreign_keys=ON", "BEGIN", "COMMIT", "", SQLITE_CONSTRAINT},
+        {"end-transaction", "foreign_keys=ON", "BEGIN", "END TRANSACTION", "", SQLITE_CONSTRAINT},
+        {"begin-transaction", "foreign_keys=ON", "BEGIN TRANSACTION", "END", "", SQLITE_CONSTRAINT},
+        {"numeric", "foreign_keys=1", "BEGIN", "COMMIT TRANSACTION", "", SQLITE_CONSTRAINT},
+        {"parentheses", "main.foreign_keys(TRUE)", "BEGIN", "COMMIT", "", SQLITE_CONSTRAINT},
+        {"off", "foreign_keys=OFF", "BEGIN TRANSACTION", "COMMIT", "", SQLITE_OK},
+        {"add", "foreign_keys=ON", "BEGIN", "COMMIT",
+         "INSERT INTO p VALUES (3); ALTER TABLE main.p ADD COLUMN [x.y] TEXT; "
+         "CREATE INDEX i ON p([x.y]);", SQLITE_OK},
+        {"add-bare", "foreign_keys=ON", "BEGIN", "END",
+         "ALTER TABLE p ADD COLUMN extra; INSERT INTO p VALUES (3, 'after');", SQLITE_OK},
+        {"add-rejected", "foreign_keys=ON", "BEGIN", "COMMIT",
+         "ALTER TABLE p ADD COLUMN extra;", SQLITE_CONSTRAINT},
+        {"add-duplicate", "foreign_keys=ON", "BEGIN", "COMMIT",
+         "INSERT INTO p VALUES (3); ALTER TABLE p ADD COLUMN ID TEXT;", SQLITE_ERROR},
+        {"rename", "foreign_keys=ON", "BEGIN", "COMMIT",
+         "INSERT INTO p VALUES (3); ALTER TABLE main.p RENAME id TO [new.id];", SQLITE_OK},
+        {"rename-rejected", "foreign_keys=ON", "BEGIN", "COMMIT",
+         "ALTER TABLE p RENAME id TO [new.id];", SQLITE_CONSTRAINT},
+        {"drop", "foreign_keys=ON", "BEGIN", "END",
+         "ALTER TABLE p ADD [extra]; ALTER TABLE p DROP [extra]; INSERT INTO p VALUES (3);", SQLITE_OK},
+        {"drop-key", "foreign_keys=ON", "BEGIN", "COMMIT",
+         "INSERT INTO p VALUES (3); ALTER TABLE p DROP COLUMN id;", SQLITE_ERROR},
+    };
+    char tmp[256] = "/tmp/cbm_sqlite_explicit_commit_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char sql[512], path[64];
+        snprintf(sql, sizeof(sql), "PRAGMA %s; %s; "
+                 "CREATE TABLE p (id INTEGER PRIMARY KEY); "
+                 "CREATE TABLE c (pid INTEGER REFERENCES p(id) DEFERRABLE INITIALLY DEFERRED); "
+                 "INSERT INTO c VALUES (3); %s %s;",
+                 cases[i].pragma, cases[i].begin, cases[i].after_create, cases[i].end);
+        sqlite3 *oracle = NULL;
+        ASSERT_EQ(sqlite3_open(":memory:", &oracle), SQLITE_OK);
+        ASSERT_EQ(sqlite3_exec(oracle, sql, NULL, NULL, NULL), cases[i].result);
+        ASSERT_EQ(sqlite3_get_autocommit(oracle), cases[i].result == SQLITE_OK);
+        ASSERT_EQ(sqlite3_close(oracle), SQLITE_OK);
+        snprintf(path, sizeof(path), "%s.sql", cases[i].name);
+        write_temp_file(tmp, path, sql);
+    }
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/commits.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s);
+    sqlite3_stmt *stmt = NULL;
+    ASSERT_EQ(sqlite3_prepare_v2(cbm_store_get_db(s),
+        "SELECT COUNT(*) FILTER (WHERE n.label='Table' AND n.name='c' AND t.name='p'),"
+        " COUNT(*) FILTER (WHERE n.label='Field' AND t.label='Field'"
+        " AND json_extract(e.properties,'$.sql_foreign_column')=1),"
+        " COUNT(*) FILTER (WHERE n.label='Module' AND t.label='Table' AND t.name='c'),"
+        " COUNT(*) FILTER (WHERE n.label='Module' AND t.name='c'"
+        " AND json_type(e.properties,'$.sql_table_sites')='array')"
+        " FROM edges e JOIN nodes n ON n.id=e.source_id JOIN nodes t ON t.id=e.target_id"
+        " WHERE e.type='USAGE' AND t.file_path=?1", -1, &stmt, NULL), SQLITE_OK);
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char path[64];
+        snprintf(path, sizeof(path), "%s.sql", cases[i].name);
+        ASSERT_EQ(sqlite3_bind_text(stmt, 1, path, -1, SQLITE_TRANSIENT), SQLITE_OK);
+        ASSERT_EQ(sqlite3_step(stmt), SQLITE_ROW);
+        for (int column = 0; column < 4; column++)
+            ASSERT_EQ(sqlite3_column_int(stmt, column), cases[i].result == SQLITE_OK);
+        ASSERT_EQ(sqlite3_reset(stmt), SQLITE_OK);
+    }
+    ASSERT_EQ(sqlite3_finalize(stmt), SQLITE_OK);
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    PASS();
+}
+
+static int pipeline_sqlite_trigger_scopes(int padding) {
+    char tmp[256] = "/tmp/cbm_sqlite_trigger_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "schema.sql",
+                    "CREATE TABLE threads (id INTEGER PRIMARY KEY);\n"
+                    "CREATE TABLE audit (id INTEGER);\n"
+                    "CREATE VIEW as_view AS SELECT id FROM threads;\n"
+                    "CREATE TABLE view_fk (id INTEGER REFERENCES as_view(id));\n"
+                    "CREATE TABLE inline_fk (id INTEGER REFERENCES threads(id));\n"
+                    "CREATE TABLE declared_fk (id INTEGER, FOREIGN KEY (id) REFERENCES threads(id));\n"
+                    "CREATE TABLE qualified_fk (id INTEGER REFERENCES other.threads(id));\n"
+                    "CREATE TABLE other_file_fk (id INTEGER REFERENCES decoy(id));\n"
+                    "CREATE TABLE other.remote_parent (id INTEGER);\n"
+                    "CREATE TABLE other_schema_fk (id INTEGER REFERENCES remote_parent(id));\n"
+                    "CREATE TABLE broken_fk (id INTEGER REFERENCES threads());\n"
+                    "CREATE TABLE case_fk (id INTEGER REFERENCES THREADS(id));\n"
+                    "CREATE FUNCTION ready(x INTEGER) RETURNS INTEGER AS $$ SELECT x; $$ LANGUAGE SQL;\n"
+                    "CREATE FUNCTION normalize(x INTEGER) RETURNS INTEGER AS $$ SELECT x; $$ LANGUAGE SQL;\n");
+    write_temp_file(tmp, "external.sql", "CREATE TABLE decoy (id INTEGER);\n");
+    write_temp_file(tmp, "renamed.sql",
+                    "CREATE TABLE old_parent (id INTEGER PRIMARY KEY);\n"
+                    "CREATE TABLE old_fk (id INTEGER REFERENCES old_parent(id));\n"
+                    "ALTER TABLE old_parent RENAME TO new_parent;\n");
+    write_temp_file(tmp, "column-rename.sql",
+                    "CREATE TABLE column_parent (id INTEGER PRIMARY KEY);\n"
+                    "CREATE TABLE column_fk (id INTEGER REFERENCES column_parent(id));\n"
+                    "ALTER TABLE column_parent RENAME COLUMN id TO new_id;\n");
+    write_temp_file(tmp, "duplicate.sql",
+                    "CREATE TABLE duplicate_parent (id INTEGER PRIMARY KEY);\n"
+                    "CREATE TABLE IF NOT EXISTS DUPLICATE_PARENT (id INTEGER PRIMARY KEY);\n"
+                    "CREATE TABLE duplicate_fk (id INTEGER REFERENCES duplicate_parent(id));\n"
+                    "CREATE TABLE unique_parent (id INTEGER PRIMARY KEY);\n"
+                    "CREATE TABLE same_owner (id INTEGER REFERENCES unique_parent(id));\n"
+                    "CREATE TABLE IF NOT EXISTS SAME_OWNER (id INTEGER);\n");
+    write_temp_file(tmp, "trigger.sql",
+                    "CREATE TRIGGER sync_thread AFTER INSERT ON threads\n"
+                    "WHEN ready(NEW.id) BEGIN\n"
+                    "  UPDATE audit SET id = normalize(NEW.id);\n"
+                    "END;\n");
+    write_temp_file(tmp, "broken.sql",
+                    "CREATE TRIGGER broken AFTER INSERT ON threads BEGIN\n"
+                    "  UPDATE audit SET id = ;\n"
+                    "END;\n");
+    write_temp_file(tmp, "cte_trigger.sql",
+                    "CREATE TABLE trigger_base(x); CREATE TABLE [shadow](x);\n"
+                    "CREATE TABLE cte_source(x); CREATE TABLE cte_audit(x);\n"
+                    "CREATE TRIGGER cte_trigger AFTER INSERT ON trigger_base BEGIN\n"
+                    "  INSERT INTO cte_audit SELECT x FROM "
+                    "(WITH [shadow] AS (SELECT x FROM cte_source) SELECT x FROM [shadow]);\n"
+                    "END;\n"
+                    "CREATE TRIGGER main_trigger AFTER INSERT ON trigger_base BEGIN\n"
+                    "  INSERT INTO cte_audit SELECT x FROM [main].[shadow];\n"
+                    "END;\n"
+                    "CREATE TRIGGER other_trigger AFTER INSERT ON trigger_base BEGIN\n"
+                    "  INSERT INTO cte_audit SELECT x FROM [aux].[shadow];\n"
+                    "END;\n");
+    for (int i = 0; i < padding; i++) {
+        char name[64];
+        snprintf(name, sizeof(name), "pad%d.sql", i);
+        write_temp_file(tmp, name, "SELECT 1;\n");
+    }
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/trigger.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    const char *project = cbm_pipeline_project_name(p);
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(named_node_count(s, project, "sync_thread"), 1);
+    ASSERT_TRUE(cross_file_call_exists(s, project, "sync_thread", "ready"));
+    ASSERT_TRUE(cross_file_call_exists(s, project, "sync_thread", "normalize"));
+    ASSERT_EQ(named_edge_count(s, project, "USAGE", "sync_thread", "threads"), 1);
+    ASSERT_EQ(named_edge_count(s, project, "USAGE", "sync_thread", "audit"), 1);
+    ASSERT_EQ(named_edge_count(s, project, "USAGE", "cte_trigger", "cte_source"), 1);
+    ASSERT_EQ(named_edge_count(s, project, "USAGE", "cte_trigger", "cte_audit"), 1);
+    ASSERT_EQ(named_edge_count(s, project, "USAGE", "cte_trigger", "[shadow]"), 0);
+    ASSERT_EQ(named_edge_count(s, project, "USAGE", "main_trigger", "[shadow]"), 1);
+    ASSERT_EQ(named_edge_count(s, project, "USAGE", "other_trigger", "[shadow]"), 0);
+    ASSERT_EQ(named_edge_count(s, project, "USAGE", "inline_fk", "threads"), 1);
+    ASSERT_EQ(named_edge_count(s, project, "USAGE", "declared_fk", "threads"), 1);
+    ASSERT_EQ(named_edge_count(s, project, "USAGE", "qualified_fk", "threads"), 0);
+    ASSERT_EQ(named_edge_count(s, project, "USAGE", "other_file_fk", "decoy"), 0);
+    ASSERT_EQ(named_edge_count(s, project, "USAGE", "other_schema_fk", "remote_parent"), 0);
+    ASSERT_EQ(named_edge_count(s, project, "USAGE", "broken_fk", "threads"), 0);
+    ASSERT_EQ(named_edge_count(s, project, "USAGE", "view_fk", "as_view"), 0);
+    ASSERT_EQ(named_edge_count(s, project, "USAGE", "case_fk", "threads"), 1);
+    ASSERT_EQ(named_edge_count(s, project, "USAGE", "old_fk", "old_parent"), 0);
+    ASSERT_EQ(named_edge_count(s, project, "USAGE", "column_fk", "column_parent"), 1);
+    ASSERT_EQ(named_edge_count(s, project, "USAGE", "duplicate_fk", "duplicate_parent"), 0);
+    ASSERT_EQ(named_edge_count(s, project, "USAGE", "same_owner", "unique_parent"), 0);
+    cbm_coverage_row_t *rows = NULL;
+    int count = 0;
+    ASSERT_EQ(cbm_store_coverage_get_path(s, project, "trigger.sql", &rows, &count), CBM_STORE_OK);
+    for (int i = 0; i < count; i++) {
+        ASSERT_FALSE(strcmp(rows[i].kind, "parse_partial") == 0);
+        ASSERT_FALSE(strcmp(rows[i].kind, "parse_unusable") == 0);
+    }
+    cbm_store_free_coverage(rows, count);
+    rows = NULL;
+    count = 0;
+    ASSERT_EQ(cbm_store_coverage_get_path(s, project, "broken.sql", &rows, &count), CBM_STORE_OK);
+    bool malformed = false;
+    for (int i = 0; i < count; i++) {
+        malformed |= strcmp(rows[i].kind, "parse_partial") == 0 ||
+                     strcmp(rows[i].kind, "parse_unusable") == 0;
+    }
+    ASSERT_TRUE(malformed);
+    cbm_store_free_coverage(rows, count);
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    PASS();
+}
+
+TEST(pipeline_sqlite_trigger_scopes_sequential) {
+    return pipeline_sqlite_trigger_scopes(0);
+}
+
+TEST(pipeline_sqlite_trigger_scopes_parallel) {
+    return pipeline_sqlite_trigger_scopes(60);
+}
+
+static int sql_fk_column_count(cbm_store_t *store, const char *project, const char *from,
+                               const char *to, int start, int end, bool implicit) {
+    static const char sql[] =
+        "SELECT COUNT(*) FROM edges e JOIN nodes s ON s.id=e.source_id"
+        " JOIN nodes t ON t.id=e.target_id WHERE e.project=?1 AND e.type='USAGE'"
+        " AND s.label='Field' AND t.label='Field' AND s.file_path=t.file_path"
+        " AND json_extract(e.properties, '$.sql_foreign_column')=1"
+        " AND COALESCE(json_extract(e.properties, '$.sql_foreign_implicit'),0)=?6"
+        " AND (?2 IS NULL OR s.qualified_name LIKE '%.'||?2)"
+        " AND (?3 IS NULL OR t.qualified_name LIKE '%.'||?3)"
+        " AND (?4 < 0 OR (json_extract(e.properties, '$.site_start_byte')=?4"
+        " AND json_extract(e.properties, '$.site_end_byte')=?5))";
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(cbm_store_get_db(store), sql, -1, &stmt, NULL) != SQLITE_OK)
+        return -1;
+    sqlite3_bind_text(stmt, 1, project, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, from, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 3, to, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(stmt, 4, start);
+    sqlite3_bind_int(stmt, 5, end);
+    sqlite3_bind_int(stmt, 6, implicit);
+    int count = sqlite3_step(stmt) == SQLITE_ROW ? sqlite3_column_int(stmt, 0) : -1;
+    sqlite3_finalize(stmt);
+    return count;
+}
+
+TEST(pipeline_sqlite_foreign_columns_follow_alter_order) {
+    static const char schema[] =
+        "PRAGMA foreign_keys=ON; BEGIN;\n"
+        "CREATE TABLE parent (id INTEGER PRIMARY KEY, spare TEXT);\n"
+        "CREATE TABLE early (pid REFERENCES parent(ID));\n"
+        "CREATE TABLE removed (keep INTEGER, pid REFERENCES parent(id));\n"
+        "CREATE TABLE replacement (pid REFERENCES parent(spare));\n"
+        "ALTER TABLE parent RENAME COLUMN id TO [new.id];\n"
+        "CREATE TABLE implicit (pid REFERENCES parent);\n"
+        "CREATE TABLE middle (pid REFERENCES parent([new.id]));\n"
+        "ALTER TABLE parent DROP spare;\n"
+        "ALTER TABLE parent ADD spare TEXT;\n"
+        "CREATE UNIQUE INDEX spare_key ON parent(spare);\n"
+        "ALTER TABLE removed DROP COLUMN pid;\n"
+        "ALTER TABLE removed ADD COLUMN pid;\n"
+        "ALTER TABLE main.parent RENAME [new.id] TO final_id;\n"
+        "CREATE TABLE late (pid REFERENCES parent(final_ID));\n"
+        "INSERT INTO parent VALUES (1, 'a');\n"
+        "INSERT INTO early VALUES (1); INSERT INTO implicit VALUES (1);\n"
+        "INSERT INTO middle VALUES (1); INSERT INTO replacement VALUES ('a');\n"
+        "INSERT INTO late VALUES (1); INSERT INTO removed VALUES (1, 999); COMMIT;";
+    sqlite3 *oracle = NULL;
+    ASSERT_EQ(sqlite3_open(":memory:", &oracle), SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(oracle, schema, NULL, NULL, NULL), SQLITE_OK);
+    ASSERT_EQ(sqlite3_get_autocommit(oracle), 1);
+    ASSERT_EQ(sqlite3_close(oracle), SQLITE_OK);
+
+    char tmp[256] = "/tmp/cbm_sqlite_column_order_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "schema.sql", schema);
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/columns.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    cbm_store_t *store = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(store);
+    const char *project = cbm_pipeline_project_name(p);
+    const char *const refs[] = {"ID));", "[new.id]));", "final_ID));"};
+    const char *const fields[] = {"early.pid", "middle.pid", "late.pid"};
+    for (size_t i = 0; i < sizeof(refs) / sizeof(refs[0]); i++) {
+        int start = (int)(strstr(schema, refs[i]) - schema);
+        ASSERT_EQ(sql_fk_column_count(store, project, fields[i], "parent.id", start,
+                                      start + (int)strlen(refs[i]) - 3, false), 1);
+    }
+    ASSERT_EQ(sql_fk_column_count(store, project, "implicit.pid", "parent.id", -1, 0, true), 1);
+    ASSERT_EQ(sql_fk_column_count(store, project, NULL, "parent.spare", -1, 0, false), 0);
+    int added = (int)(strstr(schema, "ADD spare") + strlen("ADD ") - schema);
+    int ref = (int)(strstr(schema, "spare));") - schema);
+    char target[48];
+    snprintf(target, sizeof(target), "parent.spare@%d", added);
+    ASSERT_EQ(sql_fk_column_count(store, project, "replacement.pid", target, ref, ref + 5, false), 1);
+    ASSERT_EQ(named_edge_count(store, project, "USAGE", "removed", "parent"), 0);
+    ASSERT_EQ(sql_fk_column_count(store, project, NULL, NULL, -1, 0, false), 4);
+    cbm_store_close(store);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    PASS();
+}
+
+TEST(pipeline_sqlite_transaction_uses_preceding_schema) {
+    static const char *const changes[] = {
+        ("BEGIN; CREATE TABLE c (pid REFERENCES p([new.id])); "
+         "ALTER TABLE p RENAME id TO [new.id]; "
+         "INSERT INTO p VALUES (5); INSERT INTO c VALUES (5); COMMIT;"),
+        ("BEGIN TRANSACTION; ALTER TABLE p RENAME id TO [new.id]; "
+         "CREATE TABLE c (pid REFERENCES p([new.id])); "
+         "INSERT INTO p VALUES (5); INSERT INTO c VALUES (5); END TRANSACTION;"),
+        ("BEGIN; ALTER TABLE p RENAME id TO [new.id]; "
+         "CREATE TABLE c (pid REFERENCES p([new.id])); "
+         "INSERT INTO p VALUES (5); INSERT INTO c VALUES (9); COMMIT;"),
+        ("DELETE FROM p; BEGIN; CREATE TABLE c (pid REFERENCES p(id)); "
+         "INSERT INTO p VALUES (5); INSERT INTO c VALUES (5); COMMIT;"),
+    };
+    char tmp[256] = "/tmp/cbm_sqlite_preceding_schema_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    for (size_t i = 0; i < sizeof(changes) / sizeof(changes[0]); i++) {
+        char sql[512], file[32];
+        snprintf(sql, sizeof(sql), "PRAGMA foreign_keys=ON; CREATE TABLE p (id INTEGER); "
+                 "CREATE UNIQUE INDEX pk ON p(id); %s", changes[i]);
+        sqlite3 *oracle = NULL;
+        ASSERT_EQ(sqlite3_open(":memory:", &oracle), SQLITE_OK);
+        ASSERT_EQ(sqlite3_exec(oracle, sql, NULL, NULL, NULL), i == 2 ? SQLITE_CONSTRAINT : SQLITE_OK);
+        ASSERT_EQ(sqlite3_close(oracle), SQLITE_OK);
+        snprintf(file, sizeof(file), "case%zu.sql", i);
+        write_temp_file(tmp, file, sql);
+    }
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/schema.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    cbm_store_t *store = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(store);
+    ASSERT_EQ(sql_fk_column_count(store, cbm_pipeline_project_name(p), "c.pid", "p.id", -1, 0,
+                                  false), 2);
+    ASSERT_EQ(named_edge_count(store, cbm_pipeline_project_name(p), "USAGE", "c", "p"), 2);
+    cbm_store_close(store);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    PASS();
+}
+
+TEST(pipeline_sqlite_column_alters_require_valid_foreign_keys) {
+    static const char *const changes[] = {
+        "ALTER TABLE p RENAME COLUMN id TO [new.id];",
+        "ALTER TABLE p DROP COLUMN spare; ALTER TABLE p ADD COLUMN spare;",
+        ("ALTER TABLE p DROP COLUMN spare; ALTER TABLE p ADD COLUMN spare;"
+         "CREATE UNIQUE INDEX spare_key ON p(spare);"),
+    };
+    char tmp[256] = "/tmp/cbm_sqlite_alter_fk_check_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    for (size_t i = 0; i < sizeof(changes) / sizeof(changes[0]); i++) {
+        char sql[384], path[32];
+        snprintf(sql, sizeof(sql), "PRAGMA foreign_keys=ON; BEGIN; "
+                 "CREATE TABLE p (id INTEGER PRIMARY KEY, spare); "
+                 "CREATE TABLE c (id REFERENCES p(spare)); %s COMMIT;", changes[i]);
+        sqlite3 *oracle = NULL;
+        ASSERT_EQ(sqlite3_open(":memory:", &oracle), SQLITE_OK);
+        ASSERT_EQ(sqlite3_exec(oracle, sql, NULL, NULL, NULL), SQLITE_OK);
+        ASSERT_EQ(sqlite3_exec(oracle, "PRAGMA main.foreign_key_check", NULL, NULL, NULL),
+                  i == 2 ? SQLITE_OK : SQLITE_ERROR);
+        ASSERT_EQ(sqlite3_close(oracle), SQLITE_OK);
+        snprintf(path, sizeof(path), "case%zu.sql", i);
+        write_temp_file(tmp, path, sql);
+    }
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/columns.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    cbm_store_t *store = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(store);
+    sqlite3_stmt *stmt = NULL;
+    ASSERT_EQ(sqlite3_prepare_v2(cbm_store_get_db(store),
+        "SELECT t.file_path,s.label FROM edges e JOIN nodes s ON s.id=e.source_id"
+        " JOIN nodes t ON t.id=e.target_id WHERE e.type='USAGE' AND s.file_path=t.file_path"
+        " AND ((s.label='Table' AND t.label='Table') OR"
+        "      json_extract(e.properties,'$.sql_foreign_column')=1) ORDER BY s.label",
+        -1, &stmt, NULL), SQLITE_OK);
+    ASSERT_EQ(sqlite3_step(stmt), SQLITE_ROW);
+    ASSERT_STR_EQ((const char *)sqlite3_column_text(stmt, 0), "case2.sql");
+    ASSERT_STR_EQ((const char *)sqlite3_column_text(stmt, 1), "Field");
+    ASSERT_EQ(sqlite3_step(stmt), SQLITE_ROW);
+    ASSERT_STR_EQ((const char *)sqlite3_column_text(stmt, 0), "case2.sql");
+    ASSERT_STR_EQ((const char *)sqlite3_column_text(stmt, 1), "Table");
+    ASSERT_EQ(sqlite3_step(stmt), SQLITE_DONE);
+    ASSERT_EQ(sqlite3_finalize(stmt), SQLITE_OK);
+    cbm_store_close(store);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    PASS();
+}
+
+static int pipeline_sqlite_foreign_columns(int padding) {
+    static const char schema[] =
+        "PRAGMA foreign_keys=ON;\n"
+        "CREATE TABLE parent (Id INTEGER, Bucket INTEGER, PRIMARY KEY(Id, Bucket));\n"
+        "CREATE TABLE child (a INTEGER, b INTEGER, CONSTRAINT child_fk FOREIGN KEY (a,b)"
+        " REFERENCES parent(ID, Bucket)"
+        " DEFERRABLE /* timing */ INITIALLY DEFERRED);\n"
+        "CREATE TABLE keep_parent (Code INTEGER PRIMARY KEY);\n"
+        "CREATE TABLE keep_child (ref INTEGER REFERENCES keep_parent(CODE) NOT DEFERRABLE);\n"
+        "CREATE TABLE duplicate_column (id INTEGER, ID INTEGER);\n"
+        "CREATE TABLE duplicate_use (a INTEGER REFERENCES duplicate_column(id));\n"
+        "CREATE TABLE repeated (a INTEGER, b INTEGER, FOREIGN KEY (a,b) REFERENCES parent(Id, Id));\n"
+        "CREATE TABLE partial (a INTEGER, b INTEGER, FOREIGN KEY (a,b) REFERENCES parent(Id, absent));\n"
+        "CREATE TABLE wrong_file (a INTEGER REFERENCES decoy(Id));\n";
+    static const char multiple[] =
+        "CREATE TABLE first_parent (A INTEGER PRIMARY KEY);\n"
+        "CREATE TABLE next_parent (B INTEGER PRIMARY KEY);\n"
+        "CREATE TABLE last_parent (C INTEGER PRIMARY KEY);\n"
+        "CREATE TABLE multiple_fk (x INTEGER REFERENCES first_parent"
+        " REFERENCES /* between */ next_parent(B) REFERENCES last_parent);\n";
+    static const char single_pair[] =
+        "CREATE TABLE pair_parent (A INTEGER, B INTEGER, PRIMARY KEY (A,B));\n"
+        "CREATE TABLE pair_child (x INTEGER, y INTEGER,"
+        " FOREIGN KEY (x,y) REFERENCES pair_parent(A,B));\n";
+    static const char repeat_pair[] = ", FOREIGN KEY (x,y) REFERENCES pair_parent);\n";
+#define MISSING_FK_CHILD_DDL                                                                       \
+    "CREATE TABLE missing_child_col (x INTEGER, y INTEGER, FOREIGN KEY (x,absent) REFERENCES composite);"
+    static const char implicit[] =
+        "CREATE TABLE p (Id INTEGER PRIMARY KEY);\n"
+        "CREATE TABLE c (pid REFERENCES P ON DELETE CASCADE);\n"
+        "CREATE TABLE tab (Id INTEGER, CONSTRAINT pk_tab PRIMARY KEY (id COLLATE NOCASE DESC));\n"
+        "CREATE TABLE tab_child (pid INTEGER, FOREIGN KEY (pid) REFERENCES tab);\n"
+        "CREATE TABLE no_pk (id INTEGER);\n"
+        "CREATE TABLE no_pk_fk (a INTEGER REFERENCES no_pk);\n"
+        "CREATE TABLE only_unique (id INTEGER UNIQUE);\n"
+        "CREATE TABLE unique_fk (a INTEGER REFERENCES only_unique);\n"
+        "CREATE TABLE repeated_parent (id INTEGER PRIMARY KEY);\n"
+        "CREATE TABLE IF NOT EXISTS REPEATED_PARENT (id INTEGER PRIMARY KEY);\n"
+        "CREATE TABLE repeated_fk (a INTEGER REFERENCES repeated_parent);\n"
+        "CREATE TABLE composite (a INTEGER, b INTEGER,"
+        " PRIMARY KEY (b /* order */ COLLATE \"binary\" ASC, A DESC), UNIQUE (b, a));\n"
+        "CREATE TABLE composite_fk (x INTEGER, y INTEGER, FOREIGN KEY (x,y) REFERENCES composite);\n"
+        "CREATE TABLE short_fk (x INTEGER REFERENCES composite);\n"
+        "CREATE TABLE long_fk (x INTEGER, y INTEGER, z INTEGER,"
+        " FOREIGN KEY (x,y,z) REFERENCES composite);\n"
+        MISSING_FK_CHILD_DDL "\n"
+        "CREATE TABLE repeated_child_col (x INTEGER, y INTEGER,"
+        " FOREIGN KEY (x,x) REFERENCES composite);\n"
+        "CREATE TABLE missing_parent_col (a INTEGER, b INTEGER, PRIMARY KEY (b, absent));\n"
+        "CREATE TABLE missing_parent_fk (x INTEGER, y INTEGER,"
+        " FOREIGN KEY (x,y) REFERENCES missing_parent_col);\n"
+        "CREATE TABLE repeated_parent_col (a INTEGER, b INTEGER, PRIMARY KEY (b, b));\n"
+        "CREATE TABLE repeated_parent_fk (x INTEGER, y INTEGER,"
+        " FOREIGN KEY (x,y) REFERENCES repeated_parent_col);\n"
+        "CREATE TABLE wrong_arity (a INTEGER, b INTEGER, FOREIGN KEY (a,b) REFERENCES p);\n"
+        "CREATE TABLE cross_file (a INTEGER REFERENCES decoy);\n"
+        "CREATE TABLE aux.in_other_schema (id INTEGER PRIMARY KEY);\n"
+        "CREATE TABLE other_schema (a INTEGER REFERENCES in_other_schema);\n"
+        "CREATE TABLE changed (id INTEGER PRIMARY KEY);\n"
+        "ALTER TABLE changed ADD COLUMN extra;\n"
+        "CREATE TABLE changed_fk (a INTEGER REFERENCES changed);\n"
+        "CREATE TABLE compound (id INTEGER PRIMARY KEY, tag TEXT);\n"
+        "ALTER TABLE compound ADD COLUMN extra TEXT, DROP COLUMN tag;\n"
+        "CREATE TABLE compound_fk (a INTEGER REFERENCES compound);\n"
+        "CREATE TABLE two_keys (a INTEGER PRIMARY KEY, b INTEGER, PRIMARY KEY (b));\n"
+        "CREATE TABLE two_keys_fk (a INTEGER REFERENCES two_keys);\n";
+    sqlite3 *oracle = NULL;
+    ASSERT_EQ(sqlite3_open(":memory:", &oracle), SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(oracle, "CREATE TABLE composite(a INT, b INT, PRIMARY KEY(b,a));",
+                           NULL, NULL, NULL), SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(oracle, MISSING_FK_CHILD_DDL, NULL, NULL, NULL), SQLITE_ERROR);
+    ASSERT_STR_EQ(sqlite3_errmsg(oracle), "unknown column \"absent\" in foreign key definition");
+    ASSERT_EQ(sqlite3_close(oracle), SQLITE_OK);
+#undef MISSING_FK_CHILD_DDL
+    char tmp[256] = "/tmp/cbm_sql_fk_columns_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "schema.sql", schema);
+    write_temp_file(tmp, "decoy.sql", "CREATE TABLE decoy (Id INTEGER PRIMARY KEY);\n");
+    write_temp_file(tmp, "implicit.sql", implicit);
+    write_temp_file(tmp, "multiple.sql", multiple);
+    char repeated[sizeof(single_pair) + sizeof(repeat_pair)];
+    snprintf(repeated, sizeof(repeated), "%.*s%s", (int)sizeof(single_pair) - 4, single_pair,
+             repeat_pair);
+    write_temp_file(tmp, "repeated.sql", repeated);
+    write_temp_file(tmp, "expression.sql",
+                    "CREATE TABLE expr_parent (a INTEGER, b INTEGER, PRIMARY KEY (b, a+1));\n"
+                    "CREATE TABLE expr_fk (x INTEGER, y INTEGER,"
+                    " FOREIGN KEY (x,y) REFERENCES expr_parent);\n");
+    for (int i = 0; i < padding; i++) {
+        char name[64];
+        snprintf(name, sizeof(name), "pad%d.sql", i);
+        write_temp_file(tmp, name, "SELECT 1;\n");
+    }
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/schema.db", tmp);
+    int id = (int)(strstr(schema, "ID, Bucket") - schema);
+    int bucket = id + 4;
+    int code = (int)(strstr(schema, "CODE)") - schema);
+    int inline_target = (int)(strstr(implicit, "P ON DELETE") - implicit);
+    int table_target = (int)(strstr(implicit, "tab);") - implicit);
+    int composite_target = (int)(strstr(implicit, "composite);") - implicit);
+    int changed_target = (int)(strstr(implicit, "changed);") - implicit);
+    int compound_target = (int)(strstr(implicit, "compound);") - implicit);
+    int first_target = (int)(strstr(multiple, "first_parent REFERENCES") - multiple);
+    int next_target = (int)(strstr(multiple, "next_parent(B)") - multiple) +
+                       (int)(sizeof("next_parent(") - 1);
+    int last_target = (int)(strstr(multiple, "last_parent);") - multiple);
+    int explicit_pair = (int)(strstr(repeated, "pair_parent(A,B)") - repeated +
+                              sizeof("pair_parent(") - 1);
+    int implicit_pair = (int)(strstr(repeated, "pair_parent);") - repeated);
+    for (int phase = 0; phase < 2; phase++) {
+        if (phase) {
+            char edited[sizeof(schema) + 80];
+            snprintf(edited, sizeof(edited), "%sALTER TABLE parent RENAME COLUMN Id TO RefId;\n",
+                     schema);
+            write_temp_file(tmp, "schema.sql", edited);
+            char implicit_edited[sizeof(implicit) + 48];
+            snprintf(implicit_edited, sizeof(implicit_edited),
+                     "%sALTER TABLE composite ADD COLUMN extra TEXT;\n", implicit);
+            write_temp_file(tmp, "implicit.sql", implicit_edited);
+            write_temp_file(tmp, "repeated.sql", single_pair);
+        }
+        cbm_pipeline_t *pipeline = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+        ASSERT_NOT_NULL(pipeline);
+        ASSERT_EQ(cbm_pipeline_run(pipeline), 0);
+        const char *project = cbm_pipeline_project_name(pipeline);
+        cbm_store_t *store = cbm_store_open_path(db_path);
+        ASSERT_NOT_NULL(store);
+        ASSERT_EQ(sql_fk_column_count(store, project, NULL, NULL, -1, -1, false), 4);
+        ASSERT_EQ(sql_fk_column_count(store, project, NULL, NULL, -1, -1, true), phase ? 7 : 9);
+        ASSERT_EQ(sql_fk_column_count(store, project, "child.a", "parent.Id", id, id + 2, false),
+                  phase ? 0 : 1);
+        ASSERT_EQ(sql_fk_column_count(store, project, "child.b", "parent.Bucket", bucket, bucket + 6,
+                                     false),
+                  phase ? 0 : 1);
+        ASSERT_EQ(sql_fk_column_count(store, project, "keep_child.ref", "keep_parent.Code",
+                                     code, code + 4, false), 1);
+        ASSERT_EQ(sql_fk_column_count(store, project, "c.pid", "p.Id", inline_target,
+                                     inline_target + 1, true), 1);
+        ASSERT_EQ(sql_fk_column_count(store, project, "tab_child.pid", "tab.Id", table_target,
+                                     table_target + 3, true), 1);
+        ASSERT_EQ(sql_fk_column_count(store, project, "composite_fk.x", "composite.b",
+                                     composite_target, composite_target + 9, true), 1);
+        ASSERT_EQ(sql_fk_column_count(store, project, "composite_fk.y", "composite.a",
+                                     composite_target, composite_target + 9, true), 1);
+        ASSERT_EQ(sql_fk_column_count(store, project, "changed_fk.a", "changed.id",
+                                     changed_target, changed_target + 7, true), 1);
+        ASSERT_EQ(sql_fk_column_count(store, project, "compound_fk.a", "compound.id",
+                                     compound_target, compound_target + 8, true), 0);
+        ASSERT_EQ(sql_fk_column_count(store, project, "multiple_fk.x", "first_parent.A",
+                                     first_target, first_target + 12, true), 1);
+        ASSERT_EQ(sql_fk_column_count(store, project, "multiple_fk.x", "next_parent.B",
+                                     next_target, next_target + 1, false), 1);
+        ASSERT_EQ(sql_fk_column_count(store, project, "multiple_fk.x", "last_parent.C",
+                                     last_target, last_target + 11, true), 1);
+        ASSERT_EQ(named_edge_count(store, project, "USAGE", "multiple_fk", "first_parent"), 1);
+        ASSERT_EQ(named_edge_count(store, project, "USAGE", "multiple_fk", "next_parent"), 1);
+        ASSERT_EQ(named_edge_count(store, project, "USAGE", "multiple_fk", "last_parent"), 1);
+        sqlite3_stmt *pairs = NULL;
+        ASSERT_EQ(sqlite3_prepare_v2(cbm_store_get_db(store),
+            "SELECT s.name,t.name,e.properties FROM edges e"
+            " JOIN nodes s ON s.id=e.source_id JOIN nodes t ON t.id=e.target_id"
+            " WHERE e.project=?1 AND s.file_path='repeated.sql' AND e.type='USAGE'"
+            " AND s.label='Field' AND t.label='Field' ORDER BY s.name",
+            -1, &pairs, NULL), SQLITE_OK);
+        ASSERT_EQ(sqlite3_bind_text(pairs, 1, project, -1, SQLITE_TRANSIENT), SQLITE_OK);
+        for (int pair = 0; pair < 2; pair++) {
+            int token = explicit_pair + 2 * pair;
+            ASSERT_EQ(sqlite3_step(pairs), SQLITE_ROW);
+            ASSERT_STR_EQ((const char *)sqlite3_column_text(pairs, 0), pair ? "y" : "x");
+            ASSERT_STR_EQ((const char *)sqlite3_column_text(pairs, 1), pair ? "B" : "A");
+            char expected[256];
+            char evidence[128] = {0};
+            if (!phase)
+                snprintf(evidence, sizeof(evidence),
+                         ",\"sql_foreign_implicit\":true,\"sql_foreign_sites\":[[%d,%d,false],[%d,%d,true]]",
+                         token, token + 1, implicit_pair, implicit_pair + 11);
+            int representative = phase ? token : implicit_pair;
+            snprintf(expected, sizeof(expected),
+                     "{\"callee\":\"%c\",\"sql_foreign_column\":true,\"site_start_byte\":%d,"
+                     "\"site_end_byte\":%d%s}",
+                     pair ? 'B' : 'A', representative, representative + (phase ? 1 : 11), evidence);
+            ASSERT_STR_EQ((const char *)sqlite3_column_text(pairs, 2), expected);
+        }
+        ASSERT_EQ(sqlite3_step(pairs), SQLITE_DONE);
+        ASSERT_EQ(sqlite3_finalize(pairs), SQLITE_OK);
+        ASSERT_EQ(named_edge_count(store, project, "USAGE", "c", "p"), 1);
+        ASSERT_EQ(named_edge_count(store, project, "USAGE", "tab_child", "tab"), 1);
+        ASSERT_EQ(named_edge_count(store, project, "USAGE", "composite_fk", "composite"), 1);
+        ASSERT_EQ(named_edge_count(store, project, "USAGE", "missing_child_col", "composite"), 0);
+        ASSERT_EQ(named_edge_count(store, project, "USAGE", "other_schema", "in_other_schema"), 0);
+        ASSERT_EQ(named_edge_count(store, project, "USAGE", "cross_file", "decoy"), 0);
+        ASSERT_EQ(named_edge_count(store, project, "USAGE", "child", "parent"), 1);
+        cbm_coverage_row_t *rows = NULL;
+        int count = 0;
+        static const struct {
+            const char *path, *partial;
+        } covered[] = {{"schema.sql", NULL}, {"implicit.sql", "16-16"}};
+        for (size_t file = 0; file < sizeof(covered) / sizeof(covered[0]); file++) {
+            ASSERT_EQ(cbm_store_coverage_get_path(store, project, covered[file].path, &rows, &count),
+                      CBM_STORE_OK);
+            int partials = 0;
+            for (int i = 0; i < count; i++) {
+                ASSERT_FALSE(strcmp(rows[i].kind, "parse_unusable") == 0);
+                if (strcmp(rows[i].kind, "parse_partial") == 0) {
+                    ASSERT_NOT_NULL(covered[file].partial);
+                    ASSERT_STR_EQ(rows[i].detail, covered[file].partial);
+                    partials++;
+                }
+            }
+            ASSERT_EQ(partials, covered[file].partial ? 1 : 0);
+            cbm_store_free_coverage(rows, count);
+        }
+        cbm_store_close(store);
+        cbm_pipeline_free(pipeline);
+    }
+    th_rmtree(tmp);
+    PASS();
+}
+
+TEST(pipeline_sqlite_foreign_columns_sequential) {
+    return pipeline_sqlite_foreign_columns(0);
+}
+
+TEST(pipeline_sqlite_foreign_columns_parallel) {
+    return pipeline_sqlite_foreign_columns(60);
+}
+
+static int pipeline_sqlite_quoted_schema_bindings(int padding) {
+    static const char fixture[] =
+        "CREATE TABLE \"Parent.dot\" (\"I d\" INTEGER PRIMARY KEY, `out.dot` TEXT);\n"
+        "CREATE TABLE `Child.dot` (`X.y` INTEGER REFERENCES `PARENT.dot`(`i d`));\n"
+        "CREATE TABLE \"Child two\" (\"X y\" REFERENCES \"parent.dot\");\n"
+        "CREATE TRIGGER watcher AFTER UPDATE ON \"Parent.dot\""
+        " BEGIN SELECT NEW.\"I d\", OLD.`out.dot`, NEW.absent; END;\n"
+        "CREATE TABLE \"quoted owner\" ('key column' INTEGER PRIMARY KEY);\n"
+        "CREATE TABLE member (x REFERENCES \"QUOTED OWNER\"(\"key column\"));\n"
+        "CREATE TABLE dupe (id INTEGER PRIMARY KEY);\n"
+        "CREATE TABLE IF NOT EXISTS \"DUPE\" (id INTEGER PRIMARY KEY);\n"
+        "CREATE TABLE forbidden (x REFERENCES dupe);\n"
+        "CREATE TABLE dup_col (id INTEGER PRIMARY KEY, \"ID\" TEXT);\n"
+        "CREATE TABLE forbidden_column (x REFERENCES dup_col);\n"
+        "CREATE TABLE aux.\"other.table\" (\"Id\" INTEGER PRIMARY KEY);\n"
+        "CREATE TABLE forbidden_schema (x REFERENCES \"other.table\");\n"
+        "CREATE TABLE \"same name\" (id INTEGER PRIMARY KEY);\n"
+        "CREATE TABLE \"same-name\" (id INTEGER PRIMARY KEY);\n"
+        "CREATE TABLE first_collision (x REFERENCES \"same name\");\n"
+        "CREATE TABLE second_collision (x REFERENCES \"same-name\");\n";
+    static const char dump[] =
+        "PRAGMA foreign_keys=OFF;\n"
+        "BEGIN TRANSACTION;\n"
+        "CREATE TABLE `session_message` (\n"
+        "  `id` text PRIMARY KEY,\n"
+        "  `session_id` text NOT NULL,\n"
+        "  CONSTRAINT `fk_session_message_session_id_session_v2_id_fk`"
+        " FOREIGN KEY (`session_id`) REFERENCES `session_v2`(`id`) ON DELETE CASCADE\n"
+        ");\n"
+        "CREATE TABLE `session_v2` (\n"
+        "  `id` text PRIMARY KEY,\n"
+        "  `project_id` text NOT NULL,\n"
+        "  CONSTRAINT `fk_session_v2_project_id_project_id_fk`"
+        " FOREIGN KEY (`project_id`) REFERENCES `project`(`id`) ON DELETE CASCADE\n"
+        ");\n"
+        "COMMIT;\n"
+        "BEGIN TRANSACTION;\n"
+        "CREATE TABLE rolled_back (x REFERENCES `session_v2`);\n"
+        "ROLLBACK;\n"
+        "CREATE TABLE steady (x REFERENCES `session_v2`);\n";
+    char tmp[256] = "/tmp/cbm_sql_quoted_schema_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "schema.sql", fixture);
+    write_temp_file(tmp, "dump.sql", dump);
+    write_temp_file(tmp, "savepoint.sql",
+                    "SAVEPOINT s;"
+                    "CREATE TABLE \"saved parent\" (\"id\" INTEGER PRIMARY KEY);"
+                    "CREATE TABLE saved_child (x REFERENCES \"saved parent\");"
+                    "ROLLBACK TO SAVEPOINT s; RELEASE s;");
+    write_temp_file(tmp, "rollback-to.sql",
+                    "BEGIN; SAVEPOINT s; ROLLBACK TRANSACTION TO s;"
+                    "CREATE TABLE \"rolled parent\" (\"id\" INTEGER PRIMARY KEY);"
+                    "CREATE TABLE rolled_child (x REFERENCES \"rolled parent\");"
+                    "ROLLBACK;");
+    write_temp_file(tmp, "token-control.sql",
+                    "/* ROLLBACK TO s; */ CREATE TABLE token_parent (id INTEGER PRIMARY KEY);"
+                    "CREATE TABLE token_child (x REFERENCES token_parent);"
+                    "SELECT 'SAVEPOINT s; RELEASE s';"
+                    "BROKEN STATEMENT;");
+    for (int i = 0; i < padding; i++) {
+        char name[64];
+        snprintf(name, sizeof(name), "pad%d.sql", i);
+        write_temp_file(tmp, name, "SELECT 1;\n");
+    }
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/schema.db", tmp);
+    int explicit_site = (int)(strstr(fixture, "`i d`") - fixture);
+    int implicit_site = (int)(strstr(fixture, "\"parent.dot\"") - fixture);
+    int dump_site = (int)(strstr(dump, "`session_v2`(`id`)") - dump +
+                          sizeof("`session_v2`(") - 1);
+    for (int phase = 0; phase < 2; phase++) {
+        if (phase) {
+            char edited[sizeof(fixture) + 60];
+            snprintf(edited, sizeof(edited), "%sALTER TABLE `PARENT.dot` ADD COLUMN \"Other\";\n",
+                     fixture);
+            write_temp_file(tmp, "schema.sql", edited);
+        }
+        cbm_pipeline_t *pipeline = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+        ASSERT_NOT_NULL(pipeline);
+        ASSERT_EQ(cbm_pipeline_run(pipeline), 0);
+        const char *project = cbm_pipeline_project_name(pipeline);
+        cbm_store_t *store = cbm_store_open_path(db_path);
+        ASSERT_NOT_NULL(store);
+        ASSERT_EQ(named_edge_count(store, project, "USAGE", "`Child.dot`", "\"Parent.dot\""), 1);
+        ASSERT_EQ(named_edge_count(store, project, "USAGE", "\"Child two\"", "\"Parent.dot\""), 1);
+        ASSERT_EQ(named_edge_count(store, project, "USAGE", "member", "\"quoted owner\""), 1);
+        ASSERT_EQ(named_edge_count(store, project, "USAGE", "forbidden", "dupe"), 0);
+        ASSERT_EQ(named_edge_count(store, project, "USAGE", "forbidden_schema", "\"other.table\""), 0);
+        ASSERT_EQ(named_edge_count(store, project, "USAGE", "first_collision", "\"same name\""), 0);
+        ASSERT_EQ(named_edge_count(store, project, "USAGE", "first_collision", "\"same-name\""), 0);
+        ASSERT_EQ(named_edge_count(store, project, "USAGE", "second_collision", "\"same name\""), 0);
+        ASSERT_EQ(named_edge_count(store, project, "USAGE", "second_collision", "\"same-name\""), 0);
+        ASSERT_EQ(sql_fk_column_count(store, project, "`Child.dot`.`X.y`",
+                                     "\"Parent.dot\".\"I d\"", explicit_site, explicit_site + 5, false), 1);
+        ASSERT_EQ(sql_fk_column_count(store, project, "\"Child-two\".\"X y\"",
+                                     "\"Parent.dot\".\"I d\"", implicit_site, implicit_site + 12, true), 1);
+        ASSERT_EQ(sql_fk_column_count(store, project, "member.x", "\"quoted-owner\".'key column'",
+                                     -1, -1, false), 1);
+        ASSERT_EQ(sql_fk_column_count(store, project, NULL, NULL, -1, -1, false), 3);
+        ASSERT_EQ(sql_fk_column_count(store, project, NULL, NULL, -1, -1, true), 3);
+        ASSERT_EQ(sql_fk_column_count(store, project, "`session_message`.`session_id`",
+                                     "`session_v2`.`id`", dump_site, dump_site + 4, false), 1);
+        ASSERT_EQ(named_edge_count(store, project, "USAGE", "`session_message`", "`session_v2`"), 1);
+        ASSERT_EQ(named_edge_count(store, project, "USAGE", "`session_v2`", "`project`"), 0);
+        ASSERT_EQ(named_edge_count(store, project, "USAGE", "rolled_back", "`session_v2`"), 0);
+        ASSERT_EQ(named_edge_count(store, project, "USAGE", "steady", "`session_v2`"), 1);
+        ASSERT_EQ(named_edge_count(store, project, "USAGE", "saved_child", "\"saved parent\""), 0);
+        ASSERT_EQ(named_edge_count(store, project, "USAGE", "rolled_child", "\"rolled parent\""), 0);
+        ASSERT_EQ(named_edge_count(store, project, "USAGE", "token_child", "token_parent"), 1);
+        ASSERT_EQ(named_edge_count(store, project, "USAGE", "watcher", "\"I d\""), 1);
+        ASSERT_EQ(named_edge_count(store, project, "USAGE", "watcher", "`out.dot`"), 1);
+        ASSERT_EQ(named_edge_count(store, project, "USAGE", "watcher", "absent"), 0);
+        cbm_store_close(store);
+        cbm_pipeline_free(pipeline);
+    }
+    th_rmtree(tmp);
+    PASS();
+}
+
+TEST(pipeline_sqlite_quoted_schema_bindings_sequential) {
+    return pipeline_sqlite_quoted_schema_bindings(0);
+}
+
+TEST(pipeline_sqlite_quoted_schema_bindings_parallel) {
+    return pipeline_sqlite_quoted_schema_bindings(60);
+}
+
+static int pipeline_sqlite_trigger_columns(int padding) {
+    static const char source[] =
+        "CREATE TABLE watched (WhenCol INTEGER, OnInsert INTEGER, OnDelete INTEGER, "
+        "OnUpdate INTEGER, Prior INTEGER, Shadow INTEGER, OuterCol INTEGER, "
+        "InsideCol INTEGER, SiblingCol INTEGER, MainTarget INTEGER, MainTrigger INTEGER, "
+        "HeaderOnly INTEGER, SingleOnly INTEGER);\n"
+        "CREATE TABLE sink (ValueCol INTEGER, Shadow INTEGER);\n"
+        "CREATE TRIGGER on_insert AFTER INSERT ON watched WHEN [NEW].WhenCol > 0 BEGIN\n"
+        "  INSERT INTO sink(ValueCol) VALUES ('new' /* keep */ .OnInsert);\n"
+        "  SELECT [OLD].Shadow;\n"
+        "END;\n"
+        "CREATE TRIGGER on_delete AFTER DELETE ON watched BEGIN\n"
+        "  DELETE FROM sink WHERE ValueCol = [oLd].OnDelete;\n"
+        "  SELECT 'NEW'.Shadow;\n"
+        "END;\n"
+        "CREATE TRIGGER on_update AFTER UPDATE OF OnUpdate, /* header */ [HEADERONLY], "
+        "'singleonly', [onupdate], Absent ON watched BEGIN\n"
+        "  UPDATE sink SET ValueCol = NEW.OnUpdate WHERE ValueCol = `OlD`.Prior;\n"
+        "  SELECT [NEW].Shadow FROM sink AS [new];\n"
+        "  SELECT 'OLD'.Shadow FROM sink 'old';\n"
+        "  SELECT NEW.Shadow FROM watched JOIN sink AS 'NEW' ON watched.Shadow = 0;\n"
+        "  SELECT '[NEW].Shadow' /* 'OLD'.Shadow */;\n"
+        "  SELECT main.\"NEW\".Shadow;\n"
+        "  SELECT OLD.Shadow FROM main.old;\n"
+        "  SELECT (SELECT NEW.Shadow FROM sink New) + NEW.OuterCol;\n"
+        "  SELECT NEW.Shadow, (SELECT NEW.InsideCol) FROM sink AS New;\n"
+        "  SELECT (SELECT OLD.Shadow FROM sink AS Old), (SELECT OLD.SiblingCol);\n"
+        "  SELECT NEW.Absent;\n"
+        "END;\n"
+        "CREATE TRIGGER qualified AFTER UPDATE ON MaIn.watched BEGIN SELECT NEW.MainTarget; END;\n"
+        "CREATE TRIGGER main.qualified_owner AFTER UPDATE ON watched BEGIN SELECT OLD.MainTrigger; END;\n"
+        "CREATE TRIGGER attached.wrong_owner AFTER UPDATE ON main.watched BEGIN SELECT NEW.Shadow; END;\n"
+        "CREATE TRIGGER wrong_target AFTER UPDATE ON attached.watched BEGIN SELECT NEW.Shadow; END;\n"
+        "CREATE TEMP TRIGGER temporary AFTER UPDATE ON watched BEGIN SELECT NEW.Shadow; END;\n"
+        "CREATE VIEW watched_view AS SELECT Shadow FROM watched;\n"
+        "CREATE TRIGGER on_view INSTEAD OF UPDATE ON watched_view BEGIN SELECT NEW.Shadow; END;\n"
+        "CREATE TABLE stable (KeepCol INTEGER);\n"
+        "CREATE TRIGGER stable_insert AFTER INSERT ON stable BEGIN SELECT NEW.KeepCol; END;\n"
+        "SELECT NEW.Shadow FROM watched;\n";
+    static const struct { const char *owner, *column, *token, *table; } expected[] = {
+        {"on_delete", "OnDelete", "[oLd].OnDelete", "watched"},
+        {"on_insert", "OnInsert", "'new' /* keep */ .OnInsert", "watched"},
+        {"on_insert", "WhenCol", "[NEW].WhenCol", "watched"},
+        {"on_update", "HeaderOnly", "[HEADERONLY]", "watched"},
+        {"on_update", "InsideCol", "NEW.InsideCol", "watched"},
+        {"on_update", "OnUpdate", "NEW.OnUpdate", "watched"},
+        {"on_update", "OuterCol", "NEW.OuterCol", "watched"},
+        {"on_update", "Prior", "`OlD`.Prior", "watched"},
+        {"on_update", "SiblingCol", "OLD.SiblingCol", "watched"},
+        {"on_update", "SingleOnly", "'singleonly'", "watched"},
+        {"qualified", "MainTarget", "NEW.MainTarget", "watched"},
+        {"qualified_owner", "MainTrigger", "OLD.MainTrigger", "watched"},
+        {"stable_insert", "KeepCol", "NEW.KeepCol", "stable"},
+    };
+    char tmp[256] = "/tmp/cbm_sql_trigger_columns_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "schema.sql", source);
+    write_temp_file(tmp, "external.sql",
+                    "CREATE TRIGGER elsewhere AFTER INSERT ON watched BEGIN SELECT NEW.Shadow; END;\n");
+    write_temp_file(tmp, "duplicate.sql",
+                    "CREATE TABLE ambiguous (id INTEGER);\n"
+                    "CREATE TABLE IF NOT EXISTS AMBIGUOUS (id INTEGER);\n"
+                    "CREATE TRIGGER excluded AFTER UPDATE OF id ON ambiguous BEGIN SELECT NEW.id; END;\n");
+    write_temp_file(tmp, "forward.sql",
+                    "CREATE TRIGGER missing AFTER UPDATE OF id ON later BEGIN SELECT NEW.id; END;\n"
+                    "CREATE TABLE later (id INTEGER);\n");
+    for (int i = 0; i < padding; i++) {
+        char file[32];
+        snprintf(file, sizeof(file), "pad%d.sql", i);
+        write_temp_file(tmp, file, "SELECT 1;\n");
+    }
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/schema.db", tmp);
+    for (int phase = 0; phase < 2; phase++) {
+        if (phase == 1) {
+            char edited[sizeof(source) + 80];
+            snprintf(edited, sizeof(edited),
+                     "%sALTER TABLE watched RENAME COLUMN OnUpdate TO Updated;\n", source);
+            write_temp_file(tmp, "schema.sql", edited);
+        }
+        cbm_pipeline_t *pipeline = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+        ASSERT_NOT_NULL(pipeline);
+        ASSERT_EQ(cbm_pipeline_run(pipeline), 0);
+        cbm_store_t *store = cbm_store_open_path(db_path);
+        ASSERT_NOT_NULL(store);
+        sqlite3_stmt *stmt = NULL;
+        ASSERT_EQ(sqlite3_prepare_v2(
+                      cbm_store_get_db(store),
+                      "SELECT s.name,t.name,t.qualified_name,json_extract(e.properties,'$.site_start_byte'),"
+                      " json_extract(e.properties,'$.site_end_byte'),s.file_path,t.file_path FROM edges e"
+                      " JOIN nodes s ON s.id=e.source_id JOIN nodes t ON t.id=e.target_id"
+                      " WHERE e.type='USAGE' AND s.label='Function' AND t.label='Field'"
+                      " AND json_extract(e.properties,'$.sql_trigger_column')=1"
+                      " ORDER BY s.name,t.name",
+                      -1, &stmt, NULL), SQLITE_OK);
+        size_t count = sizeof(expected) / sizeof(expected[0]);
+        for (size_t i = phase ? count - 1 : 0; i < count; i++) {
+            ASSERT_EQ(sqlite3_step(stmt), SQLITE_ROW);
+            ASSERT_STR_EQ((const char *)sqlite3_column_text(stmt, 0), expected[i].owner);
+            ASSERT_STR_EQ((const char *)sqlite3_column_text(stmt, 1), expected[i].column);
+            char suffix[100];
+            snprintf(suffix, sizeof(suffix), ".schema.%s.%s", expected[i].table, expected[i].column);
+            const char *qualified = (const char *)sqlite3_column_text(stmt, 2);
+            ASSERT_NOT_NULL(strstr(qualified, suffix));
+            int start = (int)(strstr(source, expected[i].token) - source);
+            ASSERT_EQ(sqlite3_column_int(stmt, 3), start);
+            ASSERT_EQ(sqlite3_column_int(stmt, 4), start + (int)strlen(expected[i].token));
+            ASSERT_STR_EQ((const char *)sqlite3_column_text(stmt, 5), "schema.sql");
+            ASSERT_STR_EQ((const char *)sqlite3_column_text(stmt, 6), "schema.sql");
+        }
+        ASSERT_EQ(sqlite3_step(stmt), SQLITE_DONE);
+        ASSERT_EQ(sqlite3_finalize(stmt), SQLITE_OK);
+        ASSERT_EQ(sqlite3_prepare_v2(
+                      cbm_store_get_db(store),
+                      "SELECT t.name,json_extract(j.value,'$[0]'),json_extract(j.value,'$[1]')"
+                      " FROM edges e JOIN nodes t ON t.id=e.target_id,"
+                      " json_each(e.properties,'$.sql_trigger_of_sites') j"
+                      " WHERE e.type='USAGE' ORDER BY 2",
+                      -1, &stmt, NULL), SQLITE_OK);
+        static const struct { const char *column, *token; } header[] = {
+            {"OnUpdate", "OnUpdate,"},
+            {"HeaderOnly", "[HEADERONLY]"},
+            {"SingleOnly", "'singleonly'"},
+            {"OnUpdate", "[onupdate]"},
+        };
+        for (size_t i = 0; !phase && i < sizeof(header) / sizeof(header[0]); i++) {
+            ASSERT_EQ(sqlite3_step(stmt), SQLITE_ROW);
+            ASSERT_STR_EQ((const char *)sqlite3_column_text(stmt, 0), header[i].column);
+            const int start = (int)(strstr(source, header[i].token) - source);
+            ASSERT_EQ(sqlite3_column_int(stmt, 1), start);
+            ASSERT_EQ(sqlite3_column_int(stmt, 2), start + (int)strcspn(header[i].token, ","));
+        }
+        ASSERT_EQ(sqlite3_step(stmt), SQLITE_DONE);
+        ASSERT_EQ(sqlite3_finalize(stmt), SQLITE_OK);
+        ASSERT_EQ(named_edge_count(store, cbm_pipeline_project_name(pipeline),
+                                   "USAGE", "on_update", "watched"), 1);
+        cbm_store_close(store);
+        cbm_pipeline_free(pipeline);
+    }
+    th_rmtree(tmp);
+    PASS();
+}
+
+TEST(pipeline_sqlite_trigger_columns_sequential) {
+    return pipeline_sqlite_trigger_columns(0);
+}
+
+TEST(pipeline_sqlite_trigger_columns_parallel) {
+    return pipeline_sqlite_trigger_columns(60);
+}
+
+TEST(pipeline_sqlite_trigger_update_set_columns) {
+    static const char source[] =
+        "CREATE TABLE watched (id INTEGER PRIMARY KEY, counter INTEGER, payload INTEGER, "
+        "foreign_only INTEGER);\n"
+        "CREATE TABLE other (id INTEGER PRIMARY KEY, foreign_only INTEGER);\n"
+        "CREATE TRIGGER capture AFTER UPDATE OF counter ON watched WHEN NEW.counter = 1 BEGIN\n"
+        "  UPDATE WATCHED SET counter=NEW.counter+1, payload=NEW.counter WHERE id = NEW.id;\n"
+        "  UPDATE watched SET PAYLOAD=8 WHERE OLD.id = id;\n"
+        "  UPDATE other SET foreign_only=9 WHERE id = NEW.id;\n"
+        "  UPDATE watched SET foreign_only=n FROM (SELECT 7 AS n) WHERE id = NEW.id;\n"
+        "  UPDATE watched SET (id,foreign_only)=(1,6) WHERE id = NEW.id;\n"
+        "  UPDATE watched SET foreign_only=6 WHERE (SELECT id FROM other) = NEW.id;\n"
+        "END;\n"
+        "UPDATE watched SET foreign_only=10;\n"
+        "CREATE TEMP TRIGGER ephemeral AFTER UPDATE ON watched BEGIN\n"
+        "  UPDATE watched SET foreign_only=11;\nEND;\n";
+    static const struct { const char *column, *token; } expected[] = {
+        {"counter", "counter=NEW.counter+1"},
+        {"payload", "payload=NEW.counter"},
+        {"payload", "PAYLOAD=8"},
+        {"foreign_only", "foreign_only=6 WHERE"},
+    };
+    sqlite3 *oracle = NULL;
+    ASSERT_EQ(sqlite3_open(":memory:", &oracle), SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(oracle, source, NULL, NULL, NULL), SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(oracle, "INSERT INTO watched VALUES (1,0,0,0);"
+                                  "INSERT INTO other VALUES (1,0);"
+                                  "UPDATE watched SET counter=1;", NULL, NULL, NULL), SQLITE_OK);
+    sqlite3_stmt *stmt = NULL;
+    ASSERT_EQ(sqlite3_prepare_v2(oracle, "SELECT counter,payload,foreign_only FROM watched WHERE id=1",
+                                 -1, &stmt, NULL), SQLITE_OK);
+    ASSERT_EQ(sqlite3_step(stmt), SQLITE_ROW);
+    ASSERT_EQ(sqlite3_column_int(stmt, 0), 2);
+    ASSERT_EQ(sqlite3_column_int(stmt, 1), 8);
+    ASSERT_EQ(sqlite3_column_int(stmt, 2), 11);
+    ASSERT_EQ(sqlite3_finalize(stmt), SQLITE_OK);
+    static const struct { const char *file, *source; } invalid[] = {
+        {"generated.sql", "CREATE TABLE unwritable (base INTEGER, derived INTEGER AS (base+1));\n"
+                          "CREATE TRIGGER generated_column AFTER INSERT ON unwritable BEGIN "
+                          "UPDATE unwritable SET base=1, derived=1 WHERE base=NEW.base; END;\n"},
+        {"missing.sql", "CREATE TABLE undefined (base INTEGER);\n"
+                        "CREATE TRIGGER missing_column AFTER INSERT ON undefined BEGIN "
+                        "UPDATE undefined SET base=1, absent=1 WHERE base=NEW.base; END;\n"},
+    };
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++)
+        ASSERT_EQ(sqlite3_exec(oracle, invalid[i].source, NULL, NULL, NULL), SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(oracle, "INSERT INTO unwritable(base) VALUES (0);", NULL, NULL, NULL),
+              SQLITE_ERROR);
+    ASSERT_EQ(sqlite3_exec(oracle, "INSERT INTO undefined(base) VALUES (0);", NULL, NULL, NULL),
+              SQLITE_ERROR);
+    ASSERT_EQ(sqlite3_close(oracle), SQLITE_OK);
+
+    char tmp[256] = "/tmp/cbm_sql_trigger_set_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "schema.sql", source);
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++)
+        write_temp_file(tmp, invalid[i].file, invalid[i].source);
+    write_temp_file(tmp, "qualified.sql",
+                    "CREATE TABLE checked (base INTEGER);\n"
+                    "CREATE TRIGGER qualified_update AFTER INSERT ON checked BEGIN "
+                    "UPDATE main.checked SET base=1; END;\n");
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/schema.db", tmp);
+    cbm_pipeline_t *pipeline = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(pipeline);
+    ASSERT_EQ(cbm_pipeline_run(pipeline), 0);
+    cbm_store_t *store = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(store);
+    ASSERT_EQ(sqlite3_prepare_v2(cbm_store_get_db(store),
+        "SELECT s.name,t.name,json_extract(j.value,'$[0]'),json_extract(j.value,'$[1]')"
+        " FROM edges e JOIN nodes s ON s.id=e.source_id JOIN nodes t ON t.id=e.target_id,"
+        " json_each(e.properties,'$.sql_trigger_set_sites') j"
+        " WHERE e.type='USAGE' ORDER BY 3",
+        -1, &stmt, NULL), SQLITE_OK);
+    for (size_t i = 0; i < sizeof(expected) / sizeof(expected[0]); i++) {
+        ASSERT_EQ(sqlite3_step(stmt), SQLITE_ROW);
+        ASSERT_STR_EQ((const char *)sqlite3_column_text(stmt, 0), "capture");
+        ASSERT_STR_EQ((const char *)sqlite3_column_text(stmt, 1), expected[i].column);
+        int start = (int)(strstr(source, expected[i].token) - source);
+        ASSERT_EQ(sqlite3_column_int(stmt, 2), start);
+        ASSERT_EQ(sqlite3_column_int(stmt, 3), start + (int)strlen(expected[i].column));
+    }
+    ASSERT_EQ(sqlite3_step(stmt), SQLITE_DONE);
+    ASSERT_EQ(sqlite3_finalize(stmt), SQLITE_OK);
+    ASSERT_EQ(sqlite3_prepare_v2(cbm_store_get_db(store),
+        "SELECT s.name,t.name,json_extract(j.value,'$[0]'),json_extract(j.value,'$[1]'),"
+        " json_extract(e.properties,'$.site_start_byte'),json_extract(e.properties,'$.site_end_byte')"
+        " FROM edges e JOIN nodes s ON s.id=e.source_id JOIN nodes t ON t.id=e.target_id,"
+        " json_each(e.properties,'$.sql_trigger_where_sites') j"
+        " WHERE e.type='USAGE' ORDER BY 3",
+        -1, &stmt, NULL), SQLITE_OK);
+    const char *where_fields[] = {strstr(source, "id = NEW.id"),
+                                  strstr(source, "OLD.id = id") + strlen("OLD.id = ")};
+    int representative = (int)(strstr(source, "other) = NEW.id;") - source + strlen("other) = "));
+    for (size_t i = 0; i < sizeof(where_fields) / sizeof(where_fields[0]); i++) {
+        ASSERT_EQ(sqlite3_step(stmt), SQLITE_ROW);
+        ASSERT_STR_EQ((const char *)sqlite3_column_text(stmt, 0), "capture");
+        ASSERT_STR_EQ((const char *)sqlite3_column_text(stmt, 1), "id");
+        int start = (int)(where_fields[i] - source);
+        ASSERT_EQ(sqlite3_column_int(stmt, 2), start);
+        ASSERT_EQ(sqlite3_column_int(stmt, 3), start + 2);
+        ASSERT_EQ(sqlite3_column_int(stmt, 4), representative);
+        ASSERT_EQ(sqlite3_column_int(stmt, 5), representative + (int)strlen("NEW.id"));
+    }
+    ASSERT_EQ(sqlite3_step(stmt), SQLITE_DONE);
+    ASSERT_EQ(sqlite3_finalize(stmt), SQLITE_OK);
+    ASSERT_EQ(sqlite3_prepare_v2(cbm_store_get_db(store),
+        "SELECT json_extract(e.properties,'$.site_start_byte'),"
+        " json_extract(e.properties,'$.sql_trigger_of_sites[0][0]')"
+        " FROM edges e JOIN nodes s ON s.id=e.source_id JOIN nodes t ON t.id=e.target_id"
+        " WHERE e.type='USAGE' AND s.name='capture' AND t.name='counter' AND t.label='Field'",
+        -1, &stmt, NULL), SQLITE_OK);
+    ASSERT_EQ(sqlite3_step(stmt), SQLITE_ROW);
+    ASSERT_EQ(sqlite3_column_int(stmt, 0), (int)(strstr(source, "NEW.counter WHERE") - source));
+    ASSERT_EQ(sqlite3_column_int(stmt, 1), (int)(strstr(source, "counter ON watched") - source));
+    ASSERT_EQ(sqlite3_step(stmt), SQLITE_DONE);
+    ASSERT_EQ(sqlite3_finalize(stmt), SQLITE_OK);
+    ASSERT_EQ(sqlite3_prepare_v2(cbm_store_get_db(store),
+        "SELECT t.name,json_extract(j.value,'$[0]'),json_extract(j.value,'$[1]')"
+        " FROM edges e JOIN nodes t ON t.id=e.target_id,"
+        " json_each(e.properties,'$.sql_trigger_row_sites') j"
+        " WHERE e.type='USAGE' ORDER BY 2",
+        -1, &stmt, NULL), SQLITE_OK);
+    static const struct { const char *column, *match; } row_sites[] = {
+        {"counter", "NEW.counter = 1"},
+        {"counter", "NEW.counter+1"},
+        {"counter", "NEW.counter WHERE"},
+        {"id", "NEW.id;\n  UPDATE watched SET PAYLOAD"},
+        {"id", "OLD.id = id"},
+        {"id", "NEW.id;\n  UPDATE watched SET foreign_only=n"},
+        {"id", "NEW.id;\n  UPDATE watched SET (id,foreign_only)"},
+        {"id", "NEW.id;\n  UPDATE watched SET foreign_only=6"},
+        {"id", "NEW.id;\nEND"},
+    };
+    for (size_t i = 0; i < sizeof(row_sites) / sizeof(row_sites[0]); i++) {
+        const char *site = strstr(source, row_sites[i].match);
+        ASSERT_NOT_NULL(site);
+        int start = (int)(site - source);
+        ASSERT_EQ(sqlite3_step(stmt), SQLITE_ROW);
+        ASSERT_STR_EQ((const char *)sqlite3_column_text(stmt, 0), row_sites[i].column);
+        ASSERT_EQ(sqlite3_column_int(stmt, 1), start);
+        ASSERT_EQ(sqlite3_column_int(stmt, 2), start + 4 + (int)strlen(row_sites[i].column));
+    }
+    ASSERT_EQ(sqlite3_step(stmt), SQLITE_DONE);
+    ASSERT_EQ(sqlite3_finalize(stmt), SQLITE_OK);
+    cbm_store_close(store);
+    cbm_pipeline_free(pipeline);
+    th_rmtree(tmp);
+    PASS();
+}
+
+TEST(pipeline_sqlite_top_level_add_binds_trigger_columns) {
+    static const char pragma[] = "PRAGMA foreign_keys=ON;\n";
+    static const char tables[] =
+        "CREATE TABLE watched (id INTEGER PRIMARY KEY);\n"
+        "CREATE TABLE sink (value INTEGER);\n";
+    static const char add[] = "ALTER TABLE watched ADD COLUMN Added INTEGER;\n";
+    static const char trigger[] =
+        "CREATE TRIGGER capture AFTER UPDATE OF [added] ON watched BEGIN\n"
+        "  INSERT INTO sink VALUES (NEW.\"ADDED\");\nEND;\n";
+    static const struct {
+        const char *before_add, *after_add;
+        bool local_tables, early_trigger;
+        int sqlite_result;
+    } cases[] = {
+        {"", "", true, false, SQLITE_OK},
+        {"", "ALTER TABLE watched ADD COLUMN added INTEGER;", true, false, SQLITE_ERROR},
+        {"CREATE TEMP TABLE watched (id INTEGER);", "", true, false, SQLITE_OK},
+        {"", "ALTER TABLE watched DROP COLUMN Added;", true, false, SQLITE_OK},
+        {"", "ALTER TABLE watched RENAME COLUMN Added TO Moved;", true, false, SQLITE_OK},
+        {"", "", true, true, SQLITE_OK},
+        {"BEGIN;", "ROLLBACK;", true, false, SQLITE_OK},
+        {"", "", false, false, SQLITE_ERROR},
+        {"", "CREATE TRIGGER invalid AFTER UPDATE ON watched BEGIN "
+             "INSERT INTO main.sink VALUES (NEW.Added); END;", true, false, SQLITE_ERROR},
+    };
+    char tmp[256] = "/tmp/cbm_sql_trigger_add_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "external.sql", tables);
+    char source[1024];
+    int row_start = 0, header_start = 0;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        snprintf(source, sizeof(source), "%s%s%s%s%s%s%s", pragma,
+                 cases[i].local_tables ? tables : "", cases[i].before_add,
+                 cases[i].early_trigger ? trigger : "", add, cases[i].after_add,
+                 cases[i].early_trigger ? "" : trigger);
+        sqlite3 *oracle = NULL;
+        ASSERT_EQ(sqlite3_open(":memory:", &oracle), SQLITE_OK);
+        ASSERT_EQ(sqlite3_exec(oracle, source, NULL, NULL, NULL), cases[i].sqlite_result);
+        if (i == 0) {
+            row_start = (int)(strstr(source, "NEW.\"ADDED\"") - source);
+            header_start = (int)(strstr(source, "[added]") - source);
+            ASSERT_EQ(sqlite3_exec(oracle, "INSERT INTO watched VALUES (1, 0);"
+                                          "UPDATE watched SET Added=4;", NULL, NULL, NULL),
+                      SQLITE_OK);
+            sqlite3_stmt *value = NULL;
+            ASSERT_EQ(sqlite3_prepare_v2(oracle, "SELECT value FROM sink", -1, &value, NULL),
+                      SQLITE_OK);
+            ASSERT_EQ(sqlite3_step(value), SQLITE_ROW);
+            ASSERT_EQ(sqlite3_column_int(value, 0), 4);
+            ASSERT_EQ(sqlite3_step(value), SQLITE_DONE);
+            ASSERT_EQ(sqlite3_finalize(value), SQLITE_OK);
+        }
+        ASSERT_EQ(sqlite3_close(oracle), SQLITE_OK);
+        char file[32];
+        snprintf(file, sizeof(file), "case%zu.sql", i);
+        write_temp_file(tmp, file, source);
+    }
+
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/columns.db", tmp);
+    cbm_pipeline_t *pipeline = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(pipeline);
+    ASSERT_EQ(cbm_pipeline_run(pipeline), 0);
+    cbm_store_t *store = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(store);
+    sqlite3_stmt *stmt = NULL;
+    ASSERT_EQ(sqlite3_prepare_v2(cbm_store_get_db(store),
+        "SELECT s.file_path,t.file_path,t.name,"
+        " json_extract(e.properties,'$.site_start_byte'),"
+        " json_extract(e.properties,'$.site_end_byte'),"
+        " json_extract(e.properties,'$.sql_trigger_of_sites[0][0]'),"
+        " json_extract(e.properties,'$.sql_trigger_of_sites[0][1]')"
+        " FROM edges e JOIN nodes s ON s.id=e.source_id JOIN nodes t ON t.id=e.target_id"
+        " WHERE e.type='USAGE' AND s.name='capture' AND t.label='Field'",
+        -1, &stmt, NULL), SQLITE_OK);
+    ASSERT_EQ(sqlite3_step(stmt), SQLITE_ROW);
+    ASSERT_STR_EQ((const char *)sqlite3_column_text(stmt, 0), "case0.sql");
+    ASSERT_STR_EQ((const char *)sqlite3_column_text(stmt, 1), "case0.sql");
+    ASSERT_STR_EQ((const char *)sqlite3_column_text(stmt, 2), "Added");
+    ASSERT_EQ(sqlite3_column_int(stmt, 3), row_start);
+    ASSERT_EQ(sqlite3_column_int(stmt, 4), row_start + (int)strlen("NEW.\"ADDED\""));
+    ASSERT_EQ(sqlite3_column_int(stmt, 5), header_start);
+    ASSERT_EQ(sqlite3_column_int(stmt, 6), header_start + (int)strlen("[added]"));
+    ASSERT_EQ(sqlite3_step(stmt), SQLITE_DONE);
+    ASSERT_EQ(sqlite3_finalize(stmt), SQLITE_OK);
+    cbm_store_close(store);
+    cbm_pipeline_free(pipeline);
+    th_rmtree(tmp);
+    PASS();
+}
+
+TEST(pipeline_sqlite_add_column_check_preserves_calls) {
+    const char *const sources[] = {
+        "PRAGMA foreign_keys=ON;\nCREATE TABLE checked (score INTEGER);\n"
+        "ALTER TABLE CHECKED ADD COLUMN extra INTEGER;\n"
+        "ALTER TABLE checked ADD COLUMN note TEXT DEFAULT 'ready' CHECK (length(note) <= score + extra);\n",
+        "PRAGMA foreign_keys=ON;\nCREATE TABLE checked (score INTEGER);\n"
+        "ALTER TABLE CHECKED ADD COLUMN extra INTEGER;\n"
+        "ALTER TABLE checked ADD COLUMN note TEXT DEFAULT pending CHECK (length(note) <= score + extra);\n",
+        "PRAGMA foreign_keys=ON;\nCREATE TABLE checked (score INTEGER);\n"
+        "ALTER TABLE CHECKED ADD extra INTEGER;\n"
+        "ALTER TABLE checked ADD note TEXT DEFAULT pending CHECK (length(note) <= score + extra);\n",
+        "PRAGMA foreign_keys=ON;\nCREATE TABLE \"main\".checked (score INTEGER);\n"
+        "CREATE TEMP TABLE checked (decoy INTEGER);\n"
+        "ALTER TABLE MaIn.CHECKED ADD extra INTEGER;\n"
+        "ALTER TABLE \"MAIN\".checked ADD note TEXT DEFAULT pending CHECK (length(note) <= score + extra);\n",
+        "PRAGMA foreign_keys=ON;\nCREATE TABLE main.\"checked-log\" (\"score value\" INTEGER);\n"
+        "CREATE TEMP TABLE `checked-log` (decoy INTEGER);\n"
+        "ALTER TABLE MaIn.`CHECKED-LOG` ADD `extra score` INTEGER;\n"
+        "ALTER TABLE \"MAIN\".\"checked-log\" ADD note TEXT DEFAULT 'ready' "
+        "CHECK (length(note) <= `score value` + `extra score`);\n",
+        "PRAGMA foreign_keys=ON;\nCREATE TABLE main.\"checked-log\" (\"score value\" INTEGER);\n"
+        "CREATE TEMP TABLE `checked-log` (decoy INTEGER);\n"
+        "ALTER TABLE MaIn.`CHECKED-LOG` ADD `extra score` INTEGER;\n"
+        "ALTER TABLE \"MAIN\".\"checked-log\" ADD note TEXT DEFAULT pending "
+        "CHECK (length(note) <= `score value` + `extra score`);\n",
+    };
+    char tmp[256] = "/tmp/cbm_sql_add_column_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/schema.db", tmp);
+    const char *const call = "length(note)";
+    for (size_t i = 0; i < sizeof(sources) / sizeof(sources[0]); i++) {
+        const char *source = sources[i];
+        write_temp_file(tmp, "schema.sql", source);
+        cbm_pipeline_t *pipeline = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+        ASSERT_NOT_NULL(pipeline);
+        cbm_pipeline_incremental_test_reset_faults();
+        ASSERT_EQ(cbm_pipeline_run(pipeline), 0);
+        if (i) {
+            cbm_incremental_route_t expected = i == 4 ? CBM_INCREMENTAL_ROUTE_FORCED_FULL
+                                                      : CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR;
+            ASSERT_EQ(cbm_pipeline_incremental_test_last_route(), expected);
+        }
+        cbm_store_t *store = cbm_store_open_path(db_path);
+        ASSERT_NOT_NULL(store);
+        sqlite3_stmt *stmt = NULL;
+        ASSERT_EQ(sqlite3_prepare_v2(cbm_store_get_db(store),
+                      "SELECT s.leaf,s.start_byte,s.end_byte,s.origin,f.source_hash FROM call_sites s"
+                      " JOIN call_site_files f USING (project,rel_path) WHERE s.rel_path='schema.sql'"
+                      " AND s.is_reference=0 ORDER BY s.start_byte",
+                      -1, &stmt, NULL), SQLITE_OK);
+        ASSERT_EQ(sqlite3_step(stmt), SQLITE_ROW);
+        ASSERT_STR_EQ((const char *)sqlite3_column_text(stmt, 0), "length");
+        int start = (int)(strstr(source, call) - source);
+        ASSERT_EQ(sqlite3_column_int(stmt, 1), start);
+        ASSERT_EQ(sqlite3_column_int(stmt, 2), start + (int)strlen(call));
+        ASSERT_EQ(sqlite3_column_int(stmt, 3), CBM_SOURCE_ORIGIN_RAW);
+        char sha[65];
+        cbm_sha256_hex(source, strlen(source), sha);
+        ASSERT_STR_EQ((const char *)sqlite3_column_text(stmt, 4), sha);
+        ASSERT_EQ(sqlite3_step(stmt), SQLITE_DONE);
+        ASSERT_EQ(sqlite3_finalize(stmt), SQLITE_OK);
+        cbm_coverage_row_t *coverage = NULL;
+        int count = 0;
+        ASSERT_EQ(cbm_store_coverage_get_path(store, cbm_pipeline_project_name(pipeline),
+                                              "schema.sql", &coverage, &count), CBM_STORE_OK);
+        for (int k = 0; k < count; k++) {
+            ASSERT_FALSE(strcmp(coverage[k].kind, "parse_partial") == 0);
+            ASSERT_FALSE(strcmp(coverage[k].kind, "parse_unusable") == 0);
+        }
+        cbm_store_free_coverage(coverage, count);
+        cbm_store_close(store);
+        cbm_pipeline_free(pipeline);
+    }
+    th_rmtree(tmp);
+    PASS();
+}
+
 /* dbt lineage end-to-end. A dbt project's dependency structure lives entirely
  * in Jinja ({{ ref('x') }}), which the SQL grammar cannot read, so this is the
  * whole value: model -> model edges across files, plus the join onto a Table
@@ -7799,7 +11166,10 @@ TEST(pipeline_incremental_sql_table_rename_drops_stale_lineage) {
     if (!cbm_mkdtemp(tmp)) {
         FAIL("tmpdir");
     }
-    write_temp_file(tmp, "tables.sql", "CREATE TABLE users (id INTEGER PRIMARY KEY);\n");
+    write_temp_file(tmp, "tables.sql",
+                    "CREATE TABLE users (id INTEGER PRIMARY KEY);\n"
+                    "CREATE TABLE owner (id INTEGER PRIMARY KEY);\n"
+                    "CREATE TABLE item (owner_id INTEGER REFERENCES owner(id));\n");
     write_temp_file(tmp, "views.sql", "CREATE VIEW active AS SELECT * FROM users;\n");
     char db_path[512];
     snprintf(db_path, sizeof(db_path), "%s/sql_rename.db", tmp);
@@ -7810,10 +11180,15 @@ TEST(pipeline_incremental_sql_table_rename_drops_stale_lineage) {
     cbm_store_t *first_store = cbm_store_open_path(db_path);
     ASSERT_NOT_NULL(first_store);
     ASSERT_EQ(named_edge_count(first_store, first_project, "USAGE", "active", "users"), 1);
+    ASSERT_EQ(named_edge_count(first_store, first_project, "USAGE", "item", "owner"), 1);
     cbm_store_close(first_store);
     cbm_pipeline_free(first);
 
-    write_temp_file(tmp, "tables.sql", "CREATE TABLE people (id INTEGER PRIMARY KEY);\n");
+    write_temp_file(tmp, "tables.sql",
+                    "CREATE TABLE people (id INTEGER PRIMARY KEY);\n"
+                    "CREATE TABLE owner (id INTEGER PRIMARY KEY);\n"
+                    "CREATE TABLE item (owner_id INTEGER REFERENCES owner(id));\n"
+                    "ALTER TABLE owner RENAME TO archived_owner;\n");
     cbm_pipeline_incremental_test_reset_faults();
     cbm_pipeline_t *second = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
     ASSERT_NOT_NULL(second);
@@ -7826,6 +11201,7 @@ TEST(pipeline_incremental_sql_table_rename_drops_stale_lineage) {
      * not have been rebound to the renamed table either. */
     ASSERT_EQ(named_edge_count(second_store, second_project, "USAGE", "active", "users"), 0);
     ASSERT_EQ(named_edge_count(second_store, second_project, "USAGE", "active", "people"), 0);
+    ASSERT_EQ(named_edge_count(second_store, second_project, "USAGE", "item", "owner"), 0);
     cbm_store_close(second_store);
     cbm_pipeline_free(second);
     th_rmtree(tmp);
@@ -8514,6 +11890,10 @@ TEST(pipeline_closure_repair_body_edit_converges_with_fresh_full) {
     repaired_edges = cbm_store_count_edges(store, project);
     repaired_refs = named_edge_to_file_count(store, project, "CALL_REFERENCE", "closureProbeCaller",
                                              "closureProbeHelper", "lib.ts");
+    cbm_lsp_surface_row_t *repaired_surfaces = NULL;
+    int repaired_surface_count = 0;
+    ASSERT_EQ(cbm_store_get_lsp_surfaces(store, project, &repaired_surfaces,
+                                         &repaired_surface_count), CBM_STORE_OK);
     cbm_store_close(store);
 
     char full_db[512];
@@ -8522,12 +11902,150 @@ TEST(pipeline_closure_repair_body_edit_converges_with_fresh_full) {
     int full_edges;
     int full_refs;
     closure_fresh_full(tmp, full_db, &full_nodes, &full_edges, &full_refs, project);
+    store = cbm_store_open_path(full_db);
+    ASSERT_NOT_NULL(store);
+    cbm_lsp_surface_row_t *full_surfaces = NULL;
+    int full_surface_count = 0;
+    ASSERT_EQ(cbm_store_get_lsp_surfaces(store, project, &full_surfaces, &full_surface_count),
+              CBM_STORE_OK);
+    cbm_store_close(store);
+    /* The changed row must be independently owned through publication. */
+    bool matched_repaired_file = false;
+    ASSERT_EQ(repaired_surface_count, full_surface_count);
+    for (int i = 0; i < full_surface_count; i++) {
+        ASSERT_STR_EQ(repaired_surfaces[i].rel_path, full_surfaces[i].rel_path);
+        ASSERT_STR_EQ(repaired_surfaces[i].surface_sha, full_surfaces[i].surface_sha);
+        ASSERT_STR_EQ(repaired_surfaces[i].defs_json, full_surfaces[i].defs_json);
+        matched_repaired_file |= strcmp(repaired_surfaces[i].rel_path, "lib.ts") == 0;
+    }
+    cbm_store_free_lsp_surfaces(repaired_surfaces, repaired_surface_count);
+    cbm_store_free_lsp_surfaces(full_surfaces, full_surface_count);
     th_rmtree(tmp);
 
+    ASSERT_TRUE(matched_repaired_file);
     ASSERT_EQ(repaired_refs, 1);
     ASSERT_EQ(repaired_nodes, full_nodes);
     ASSERT_EQ(repaired_edges, full_edges);
     ASSERT_EQ(repaired_refs, full_refs);
+    PASS();
+}
+
+static char *closure_similarity_snapshot(const char *db_path, const char *project, int *count) {
+    *count = -1;
+    cbm_store_t *store = cbm_store_open_path_query(db_path);
+    sqlite3_stmt *stmt = NULL;
+    const char *sql =
+        "SELECT COUNT(*),json_group_array(json_array(source_file,source_qn,"
+        "target_file,target_qn,properties)) FROM ("
+        " SELECT s.file_path AS source_file,s.qualified_name AS source_qn,"
+        " t.file_path AS target_file,t.qualified_name AS target_qn,e.properties"
+        " FROM edges e JOIN nodes s ON s.id=e.source_id JOIN nodes t ON t.id=e.target_id"
+        " WHERE e.project=?1 AND e.type='SIMILAR_TO'"
+        " ORDER BY s.file_path,s.qualified_name,t.file_path,t.qualified_name,e.properties)";
+    char *snapshot = NULL;
+    if (store &&
+        sqlite3_prepare_v2(cbm_store_get_db(store), sql, -1, &stmt, NULL) == SQLITE_OK &&
+        sqlite3_bind_text(stmt, 1, project, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+        sqlite3_step(stmt) == SQLITE_ROW) {
+        *count = sqlite3_column_int(stmt, 0);
+        const char *rows = (const char *)sqlite3_column_text(stmt, 1);
+        snapshot = rows ? strdup(rows) : NULL;
+    }
+    sqlite3_finalize(stmt);
+    cbm_store_close(store);
+    return snapshot;
+}
+
+/* A closure repair needs the unchanged functions' fingerprints too. Compare
+ * every similarity endpoint and property, including the unchanged pair that
+ * must survive replacing the globally recomputed edge set. */
+TEST(pipeline_closure_repair_similarity_matches_fresh_full) {
+    char tmp[256] = "/tmp/cbm_closure_similarity_XXXXXX";
+    char dbdir[256] = "/tmp/cbm_closure_similarity_db_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    ASSERT_NOT_NULL(cbm_mkdtemp(dbdir));
+    static const char *const paths[] = {
+        "edited/clone.py", "stable_b/clone.py", "stable_c/clone.py",
+    };
+    static const char *const names[] = {
+        "similarityEdited", "similarityStableB", "similarityStableC",
+    };
+    static const char body[] =
+        "    total = 0\n"
+        "    accepted = []\n"
+        "    for item in items:\n"
+        "        if item > 0:\n"
+        "            scaled = item * 3\n"
+        "            total += scaled\n"
+        "            accepted.append(scaled)\n"
+        "        else:\n"
+        "            total -= item\n"
+        "    if total > 100:\n"
+        "        return accepted\n"
+        "    return [total] + accepted\n";
+    for (int i = 0; i < 3; i++) {
+        char source[2048];
+        snprintf(source, sizeof(source), "def %s(items):\n%s", names[i], body);
+        write_temp_file(tmp, paths[i], source);
+    }
+    char db[512];
+    snprintf(db, sizeof(db), "%s/closure.db", dbdir);
+    cbm_pipeline_t *baseline = cbm_pipeline_new(tmp, db, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(baseline);
+    ASSERT_EQ(cbm_pipeline_run(baseline), 0);
+    char project[512];
+    snprintf(project, sizeof(project), "%s", cbm_pipeline_project_name(baseline));
+    cbm_pipeline_free(baseline);
+    int initial_count = -1;
+    char *initial = closure_similarity_snapshot(db, project, &initial_count);
+    ASSERT_NOT_NULL(initial);
+    ASSERT_EQ(initial_count, 3);
+
+    static const int expected_counts[] = {3, 1, 0};
+    for (int phase = 0; phase < 3; phase++) {
+        if (phase == 0) {
+            ASSERT_EQ(th_append_file(TH_PATH(tmp, paths[0]), "# body remains identical\n"), 0);
+        } else if (phase == 1) {
+            write_temp_file(tmp, paths[0], "def similarityEdited(items):\n    return items\n");
+        } else {
+            write_temp_file(tmp, paths[1], "def similarityStableB(items):\n    return items\n");
+        }
+        cbm_pipeline_incremental_test_reset_faults();
+        cbm_pipeline_t *repair = cbm_pipeline_new(tmp, db, CBM_MODE_FULL);
+        ASSERT_NOT_NULL(repair);
+        ASSERT_EQ(cbm_pipeline_run(repair), 0);
+        ASSERT_EQ(cbm_pipeline_incremental_test_last_route(), CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+        cbm_pipeline_free(repair);
+        int repaired_count = -1;
+        char *repaired = closure_similarity_snapshot(db, project, &repaired_count);
+        ASSERT_NOT_NULL(repaired);
+        ASSERT_EQ(repaired_count, expected_counts[phase]);
+        if (phase == 0) {
+            ASSERT_STR_EQ(repaired, initial);
+        } else if (phase == 1) {
+            ASSERT_NULL(strstr(repaired, paths[0]));
+            ASSERT_NOT_NULL(strstr(repaired, paths[1]));
+            ASSERT_NOT_NULL(strstr(repaired, paths[2]));
+        }
+
+        char full_db[512];
+        snprintf(full_db, sizeof(full_db), "%s/full-%d.db", dbdir, phase);
+        cbm_pipeline_t *full = cbm_pipeline_new(tmp, full_db, CBM_MODE_FULL);
+        ASSERT_NOT_NULL(full);
+        ASSERT_EQ(cbm_pipeline_run(full), 0);
+        int full_count = -1;
+        char *fresh = closure_similarity_snapshot(full_db, project, &full_count);
+        cbm_pipeline_free(full);
+        ASSERT_NOT_NULL(fresh);
+        ASSERT_EQ(repaired_count, full_count);
+        ASSERT_STR_EQ(repaired, fresh);
+        free(repaired);
+        free(fresh);
+    }
+    free(initial);
+    th_rmtree(tmp);
+    th_rmtree(dbdir);
+    cbm_pipeline_incremental_test_reset_faults();
     PASS();
 }
 
@@ -9194,14 +12712,18 @@ TEST(incremental_env_join_repair_keeps_unchanged_pairs) {
                     "              value: \"8080\"\n            - name: MODE\n"
                     "              value: prod\n");
     write_temp_file(tmp, "compose.yaml",
-                    "services:\n  web:\n    image: acme/web:1\n    build: ./web\n");
+                    "services:\n  web:\n    image: acme/web:1\n    build: .\n");
     write_temp_file(
-        tmp, "web/Dockerfile",
-        "FROM node:20\nCOPY src ./src\nCOPY lib ./lib\nCMD [\"node\", \"src/server.js\"]\n");
+        tmp, "Dockerfile",
+        "FROM node:20 AS build\nCOPY . /app\n"
+        "FROM node:20\nCOPY --from=build /app /app\nCMD [\"node\", \"/app/web/src/server.js\"]\n");
     write_temp_file(tmp, "web/src/server.js",
                     "const port = process.env.PORT;\nconst mode = process.env.MODE;\n");
     write_temp_file(tmp, "web/lib/conf.js", "module.exports = process.env.MODE;\n");
     write_temp_file(tmp, "web/lib/more.js", "module.exports = process.env.PORT;\n");
+    write_temp_file(tmp, "testdata/root.js", "module.exports = process.env.MODE;\n");
+    write_temp_file(tmp, "web/testdata/nested.js", "module.exports = process.env.MODE;\n");
+    write_temp_file(tmp, "testdata_prod/runtime.js", "module.exports = process.env.MODE;\n");
     write_temp_file(tmp, "misc/other.sh", "#!/bin/sh\nother() {\n  echo other\n}\n");
     char db[512];
     snprintf(db, sizeof(db), "%s/envjoin.db", tmp);
@@ -9213,13 +12735,20 @@ TEST(incremental_env_join_repair_keeps_unchanged_pairs) {
     "'%#env/web/" key "' AND t.file_path='" file "'"
     static const char mode_server[] = ENVJOIN_PAIR("MODE", "web/src/server.js");
     static const char mode_conf[] = ENVJOIN_PAIR("MODE", "web/lib/conf.js");
+    static const char mode_runtime[] = ENVJOIN_PAIR("MODE", "testdata_prod/runtime.js");
     static const char port_server[] = ENVJOIN_PAIR("PORT", "web/src/server.js");
     static const char port_more[] = ENVJOIN_PAIR("PORT", "web/lib/more.js");
 #undef ENVJOIN_PAIR
+    static const char fixture_reads[] =
+        "SELECT COUNT(*) FROM edges e JOIN nodes s ON s.id=e.source_id "
+        "WHERE e.type='CONFIGURES' AND instr(e.properties,'\"strategy\":\"env_access\"') > 0 "
+        "AND s.file_path IN ('testdata/root.js','web/testdata/nested.js')";
 
     int full_rc = stem_index(tmp, db);
     int full_joins = k8s_inc_count(db, joins);
     int full_mode_server = k8s_inc_count(db, mode_server);
+    int full_mode_runtime = k8s_inc_count(db, mode_runtime);
+    int full_fixture_reads = k8s_inc_count(db, fixture_reads);
 
     write_temp_file(tmp, "web/src/server.js", "const port = process.env.PORT;\n");
     int inc_rc = stem_index(tmp, db);
@@ -9238,22 +12767,28 @@ TEST(incremental_env_join_repair_keeps_unchanged_pairs) {
     cbm_incremental_route_t far_route = cbm_pipeline_incremental_test_last_route();
     int far_joins = k8s_inc_count(db, joins);
     int far_mode_conf = k8s_inc_count(db, mode_conf);
+    int far_mode_runtime = k8s_inc_count(db, mode_runtime);
+    int far_fixture_reads = k8s_inc_count(db, fixture_reads);
     th_rmtree(tmp);
 
     ASSERT_EQ(full_rc, 0);
-    ASSERT_EQ(full_joins, 4);
+    ASSERT_EQ(full_joins, 5);
     ASSERT_EQ(full_mode_server, 1);
+    ASSERT_EQ(full_mode_runtime, 1);
+    ASSERT_EQ(full_fixture_reads, 2);
     ASSERT_EQ(inc_rc, 0);
     ASSERT_EQ(route, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
-    ASSERT_EQ(inc_joins, 3);
+    ASSERT_EQ(inc_joins, 4);
     ASSERT_EQ(inc_mode_server, 0);
     ASSERT_EQ(inc_mode_conf, 1);
     ASSERT_EQ(inc_port_server, 1);
     ASSERT_EQ(inc_port_more, 1);
     ASSERT_EQ(far_rc, 0);
     ASSERT_EQ(far_route, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
-    ASSERT_EQ(far_joins, 3);
+    ASSERT_EQ(far_joins, 4);
     ASSERT_EQ(far_mode_conf, 1);
+    ASSERT_EQ(far_mode_runtime, 1);
+    ASSERT_EQ(far_fixture_reads, 2);
     PASS();
 }
 
@@ -9537,6 +13072,12 @@ static bool split_published_generation(const char *generation, char uid[18],
     return true;
 }
 
+static void count_repair_stages(void *userdata) {
+    int *count = userdata;
+    if (++*count == 1)
+        cbm_pipeline_incremental_test_after_stage_created_once(count_repair_stages, count);
+}
+
 /* Every published database must carry cursor-generation metadata. A complete
  * replacement gets a fresh database identity; an isolated delta clones the
  * live database and advances only its mutation counter. */
@@ -9569,9 +13110,15 @@ TEST(pipeline_publication_stamps_full_and_delta_generations) {
     cbm_pipeline_incremental_test_reset_faults();
     cbm_pipeline_t *delta = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
     ASSERT_NOT_NULL(delta);
-    ASSERT_EQ(cbm_pipeline_run(delta), 0);
-    ASSERT_EQ(cbm_pipeline_incremental_test_last_route(), CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+    int stages = 0;
+    cbm_pipeline_incremental_test_after_stage_created_once(count_repair_stages, &stages);
+    int delta_rc = cbm_pipeline_run(delta);
+    cbm_incremental_route_t route = cbm_pipeline_incremental_test_last_route();
+    cbm_pipeline_incremental_test_reset_faults();
     cbm_pipeline_free(delta);
+    ASSERT_EQ(delta_rc, 0);
+    ASSERT_EQ(route, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+    ASSERT_EQ(stages, 1);
     char third[128];
     ASSERT_EQ(read_published_generation(db_path, third, sizeof(third)), CBM_STORE_OK);
 
@@ -10736,6 +14283,68 @@ static void fail_unresolved_capture_before_publication(void *userdata) {
     cbm_pipeline_add_file_error(userdata, "generation.py", "1-1", "parse_partial");
 }
 
+TEST(pipeline_skipped_source_marks_call_capture_incomplete) {
+    const char *env_names[] = {"CBM_MAX_FILE_BYTES", "CBM_INDEX_SINGLE_THREAD", "CBM_WORKERS"};
+    char *saved[3] = {0};
+    for (size_t i = 0; i < 3; i++) {
+        const char *old = getenv(env_names[i]);
+        saved[i] = old ? strdup(old) : NULL;
+    }
+    bool complete[2] = {true, true};
+    int run_rc[2] = {-1, -1}, oversized[2] = {0, 0};
+    for (int parallel = 0; parallel < 2; parallel++) {
+        char tmp[256] = "/tmp/cbm_skipped_capture_XXXXXX";
+        ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+        write_temp_file(tmp, "skipped.js",
+                        "export function oversized() { missing(); missing(); missing(); }\n");
+        for (int i = 0; i < 55; i++) {
+            char path[32];
+            snprintf(path, sizeof(path), "pad%d.js", i);
+            write_temp_file(tmp, path, "export {};\n");
+        }
+        cbm_setenv("CBM_MAX_FILE_BYTES", "32", 1);
+        cbm_setenv("CBM_INDEX_SINGLE_THREAD", parallel ? "0" : "1", 1);
+        cbm_setenv("CBM_WORKERS", "4", 1);
+        char database[512];
+        snprintf(database, sizeof(database), "%s/index.db", tmp);
+        cbm_pipeline_t *pipeline = cbm_pipeline_new(tmp, database, CBM_MODE_FULL);
+        ASSERT_NOT_NULL(pipeline);
+        run_rc[parallel] = cbm_pipeline_run(pipeline);
+        cbm_store_t *store = cbm_store_open_path(database);
+        if (store) {
+            cbm_coverage_meta_t meta = {0};
+            const char *project = cbm_pipeline_project_name(pipeline);
+            if (cbm_store_coverage_meta_get(store, project, &meta) == CBM_STORE_OK)
+                complete[parallel] = meta.unresolved_calls_complete;
+            cbm_store_coverage_meta_clear(&meta);
+            cbm_coverage_row_t *rows = NULL;
+            int count = 0;
+            if (cbm_store_coverage_get_path(store, project, "skipped.js", &rows, &count) ==
+                CBM_STORE_OK) {
+                for (int i = 0; i < count; i++)
+                    oversized[parallel] += strcmp(rows[i].kind, "oversized") == 0;
+            }
+            cbm_store_free_coverage(rows, count);
+            cbm_store_close(store);
+        }
+        cbm_pipeline_free(pipeline);
+        th_rmtree(tmp);
+    }
+    for (size_t i = 0; i < 3; i++) {
+        if (saved[i])
+            cbm_setenv(env_names[i], saved[i], 1);
+        else
+            cbm_unsetenv(env_names[i]);
+        free(saved[i]);
+    }
+    for (int parallel = 0; parallel < 2; parallel++) {
+        ASSERT_EQ(run_rc[parallel], 0);
+        ASSERT_EQ(oversized[parallel], 1);
+        ASSERT_FALSE(complete[parallel]);
+    }
+    PASS();
+}
+
 TEST(pipeline_capture_failure_preserves_general_coverage_and_rebuilds) {
     char tmp[256] = "/tmp/cbm_capture_metadata_XXXXXX";
     ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
@@ -10761,8 +14370,10 @@ TEST(pipeline_capture_failure_preserves_general_coverage_and_rebuilds) {
     int row_count = 0;
     ASSERT_EQ(cbm_store_coverage_get_path(store, project, "generation.py", &rows, &row_count),
               CBM_STORE_OK);
-    ASSERT_EQ(row_count, 1);
-    ASSERT_STR_EQ(rows[0].kind, "parse_partial");
+    int partial_rows = 0;
+    for (int i = 0; i < row_count; i++)
+        partial_rows += strcmp(rows[i].kind, "parse_partial") == 0;
+    ASSERT_EQ(partial_rows, 1);
     cbm_store_free_coverage(rows, row_count);
     cbm_store_coverage_meta_clear(&meta);
     cbm_store_close(store);
@@ -10785,8 +14396,10 @@ TEST(pipeline_capture_failure_preserves_general_coverage_and_rebuilds) {
     row_count = 0;
     ASSERT_EQ(cbm_store_coverage_get_path(store, project, "generation.py", &rows, &row_count),
               CBM_STORE_OK);
-    ASSERT_EQ(row_count, 1);
-    ASSERT_STR_EQ(rows[0].kind, "parse_partial");
+    partial_rows = 0;
+    for (int i = 0; i < row_count; i++)
+        partial_rows += strcmp(rows[i].kind, "parse_partial") == 0;
+    ASSERT_EQ(partial_rows, 1);
     cbm_store_free_coverage(rows, row_count);
     cbm_store_close(store);
     cbm_pipeline_incremental_test_reset_faults();
@@ -10925,6 +14538,432 @@ TEST(pipeline_non_utf8_source_keeps_surfaces_and_unresolved_capture) {
     PASS();
 }
 
+static char *pipeline_call_sites_canonical(cbm_store_t *store, const char *project) {
+    sqlite3_stmt *statement = NULL;
+    const char *sql =
+        "SELECT f.rel_path,f.source_hash,f.counts_complete,f.analysis_limited,"
+        "s.site_index,s.start_byte,s.end_byte,s.origin,s.is_reference,s.leaf,s.caller_qn,"
+        "s.category,s.target_qn,s.reason,s.strategy FROM call_site_files f"
+        " LEFT JOIN call_sites s ON s.project=f.project AND s.rel_path=f.rel_path"
+        " WHERE f.project=?1 ORDER BY f.rel_path,s.site_index";
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *root = doc ? yyjson_mut_arr(doc) : NULL;
+    bool ok = root && sqlite3_prepare_v2(cbm_store_get_db(store), sql, -1,
+                                         &statement, NULL) == SQLITE_OK &&
+              sqlite3_bind_text(statement, 1, project, -1, SQLITE_TRANSIENT) == SQLITE_OK;
+    int step = SQLITE_DONE;
+    while (ok && (step = sqlite3_step(statement)) == SQLITE_ROW) {
+        yyjson_mut_val *row = yyjson_mut_arr_add_arr(doc, root);
+        ok = row != NULL;
+        for (int column = 0; ok && column < sqlite3_column_count(statement); column++) {
+            const char *value = (const char *)sqlite3_column_text(statement, column);
+            ok = yyjson_mut_arr_add_strcpy(doc, row, value ? value : "");
+        }
+    }
+    sqlite3_finalize(statement);
+    if (doc)
+        yyjson_mut_doc_set_root(doc, root);
+    char *canonical = ok && step == SQLITE_DONE ? yyjson_mut_write(doc, 0, NULL) : NULL;
+    yyjson_mut_doc_free(doc);
+    return canonical;
+}
+
+static int pipeline_call_summary_incremental_case(bool legacy, bool empty) {
+    char tmp[256] = "/tmp/cbm_call_summary_incremental_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "target.js", "export function target() { return 1; }\n");
+    /* The test-only legacy route skips cross-file LSP; exercise its counters
+     * with a local target and retain imported targets on the closure route. */
+    const char *binding = legacy ? "function target() { return 1; }\n"
+                                 : "import { target } from './target.js';\n";
+    char caller_buffer[256];
+    snprintf(caller_buffer, sizeof(caller_buffer),
+             "%sexport function run() { target(); missing(); }\n", binding);
+    const char *caller_source = empty ? "missing(); missing();\n" : caller_buffer;
+    write_temp_file(tmp, "caller.js", caller_source);
+    write_temp_file(tmp, "removed.js", "export function removed() {}\n");
+    for (int i = 0; i < 20; i++) {
+        char name[32];
+        snprintf(name, sizeof(name), "pad%d.js", i);
+        write_temp_file(tmp, name, "export function pad() {}\n");
+    }
+    char db_path[512], reference_path[512], removed_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/index.db", tmp);
+    snprintf(reference_path, sizeof(reference_path), "%s/reference.db", tmp);
+    snprintf(removed_path, sizeof(removed_path), "%s/removed.js", tmp);
+    char *incremental_summary = NULL;
+    char *incremental_sites = NULL;
+    for (int phase = 0; phase < 3; phase++) {
+        if (phase == 1) {
+            snprintf(caller_buffer, sizeof(caller_buffer),
+                     "%sexport function run() { target(); target(); }\n", binding);
+            caller_source = empty ? "" : caller_buffer;
+            write_temp_file(tmp, "caller.js", caller_source);
+            if (legacy)
+                ASSERT_EQ(remove(removed_path), 0);
+        }
+        cbm_pipeline_incremental_test_reset_faults();
+        if (phase == 1 && legacy)
+            cbm_pipeline_incremental_test_force_legacy_partial_once();
+        const char *database = phase == 2 ? reference_path : db_path;
+        cbm_pipeline_t *p = cbm_pipeline_new(tmp, database, CBM_MODE_FULL);
+        ASSERT_NOT_NULL(p);
+        ASSERT_EQ(cbm_pipeline_run(p), 0);
+        if (phase == 1)
+            ASSERT_EQ(cbm_pipeline_incremental_test_last_route(),
+                      legacy ? CBM_INCREMENTAL_ROUTE_LEGACY_PARTIAL
+                             : CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+        cbm_store_t *store = cbm_store_open_path(database);
+        ASSERT_NOT_NULL(store);
+        cbm_coverage_row_t *rows = NULL;
+        int count = 0;
+        ASSERT_EQ(cbm_store_coverage_get(store, cbm_pipeline_project_name(p), &rows, &count),
+                  CBM_STORE_OK);
+        int summaries = 0, caller_summaries = 0;
+        for (int i = 0; i < count; i++) {
+            if (strcmp(rows[i].kind, "call_summary") != 0)
+                continue;
+            summaries++;
+            if (strcmp(rows[i].rel_path, "caller.js") != 0)
+                continue;
+            caller_summaries++;
+            yyjson_doc *doc = yyjson_read(rows[i].detail, strlen(rows[i].detail), 0);
+            ASSERT_NOT_NULL(doc);
+            yyjson_val *summary = yyjson_doc_get_root(doc);
+            ASSERT_TRUE(yyjson_is_true(yyjson_obj_get(summary, "counts_complete")));
+            bool now_empty = empty && phase > 0;
+            ASSERT_EQ(yyjson_get_uint(yyjson_obj_get(summary, "observed_invocations")),
+                      now_empty ? 0 : 2);
+            ASSERT_EQ(yyjson_get_uint(yyjson_obj_get(summary, "internal_resolved")),
+                      empty ? 0 : phase == 0 ? 1 : 2);
+            ASSERT_EQ(yyjson_get_uint(yyjson_obj_get(summary, "unresolved")),
+                      phase == 0 ? empty ? 2 : 1 : 0);
+            ASSERT_EQ(yyjson_get_uint(yyjson_obj_get(summary, "unclassified")), 0);
+            yyjson_doc_free(doc);
+            if (phase == 1)
+                incremental_summary = strdup(rows[i].detail);
+            if (phase == 2) {
+                ASSERT_NOT_NULL(incremental_summary);
+                ASSERT_STR_EQ(rows[i].detail, incremental_summary);
+            }
+        }
+        ASSERT_EQ(summaries, legacy && phase > 0 ? 22 : 23);
+        ASSERT_EQ(caller_summaries, 1);
+        if (empty) {
+            sqlite3_stmt *statement = NULL;
+            ASSERT_EQ(sqlite3_prepare_v2(cbm_store_get_db(store),
+                "SELECT f.source_hash,f.counts_complete,f.analysis_limited,COUNT(s.site_index),"
+                "SUM(s.category='unresolved' AND s.reason='func_not_in_registry'"
+                " AND s.leaf='missing' AND s.caller_qn<>''"
+                " AND EXISTS(SELECT 1 FROM nodes n WHERE n.project=s.project"
+                " AND n.qualified_name=s.caller_qn AND n.file_path=s.rel_path"
+                " AND n.label IN ('File','Module'))"
+                " AND s.origin=0 AND s.is_reference=0"
+                " AND ((s.start_byte=0 AND s.end_byte=9)"
+                " OR (s.start_byte=11 AND s.end_byte=20)))"
+                " FROM call_site_files f LEFT JOIN call_sites s"
+                " ON s.project=f.project AND s.rel_path=f.rel_path"
+                " WHERE f.project=?1 AND f.rel_path='caller.js' GROUP BY f.rel_path",
+                -1, &statement, NULL), SQLITE_OK);
+            ASSERT_EQ(sqlite3_bind_text(statement, 1, cbm_pipeline_project_name(p), -1,
+                                       SQLITE_TRANSIENT), SQLITE_OK);
+            ASSERT_EQ(sqlite3_step(statement), SQLITE_ROW);
+            char source_hash[65];
+            cbm_sha256_hex(caller_source, strlen(caller_source), source_hash);
+            ASSERT_STR_EQ((const char *)sqlite3_column_text(statement, 0), source_hash);
+            ASSERT_EQ(sqlite3_column_int(statement, 1), 1);
+            ASSERT_EQ(sqlite3_column_int(statement, 2), 0);
+            ASSERT_EQ(sqlite3_column_int(statement, 3), phase == 0 ? 2 : 0);
+            ASSERT_EQ(sqlite3_column_int(statement, 4), phase == 0 ? 2 : 0);
+            ASSERT_EQ(sqlite3_step(statement), SQLITE_DONE);
+            sqlite3_finalize(statement);
+        }
+        char *sites = pipeline_call_sites_canonical(store, cbm_pipeline_project_name(p));
+        ASSERT_NOT_NULL(sites);
+        if (phase == 1)
+            incremental_sites = sites;
+        else {
+            if (phase == 2) {
+                ASSERT_NOT_NULL(incremental_sites);
+                ASSERT_STR_EQ(sites, incremental_sites);
+            }
+            free(sites);
+        }
+        cbm_store_free_coverage(rows, count);
+        cbm_store_close(store);
+        cbm_pipeline_free(p);
+    }
+    free(incremental_summary);
+    free(incremental_sites);
+    cbm_pipeline_incremental_test_reset_faults();
+    th_rmtree(tmp);
+    PASS();
+}
+
+TEST(pipeline_call_summary_closure_matches_full) {
+    return pipeline_call_summary_incremental_case(false, false);
+}
+
+TEST(pipeline_call_summary_legacy_matches_full) {
+    return pipeline_call_summary_incremental_case(true, false);
+}
+
+TEST(pipeline_call_summary_empty_closure_matches_full) {
+    return pipeline_call_summary_incremental_case(false, true);
+}
+
+TEST(pipeline_call_summary_empty_legacy_matches_full) {
+    return pipeline_call_summary_incremental_case(true, true);
+}
+
+static int pipeline_ambiguous_declarations_refresh_case(bool legacy) {
+    char tmp[256] = "/tmp/cbm_decl_refresh_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "a.go", "package probe\nfunc Dup() {}\n");
+    write_temp_file(tmp, "b.go", "package probe\nfunc Dup() {}\n");
+    for (int i = 0; i < 20; i++) {
+        char path[32], source[80];
+        snprintf(path, sizeof(path), "pad%d.go", i);
+        snprintf(source, sizeof(source), "package probe\nfunc Pad%d() {}\n", i);
+        write_temp_file(tmp, path, source);
+    }
+    char db[512], reference[512], removed[512] = {0};
+    snprintf(db, sizeof(db), "%s/index.db", tmp);
+    snprintf(reference, sizeof(reference), "%s/reference.db", tmp);
+    char *repaired_properties = NULL;
+    int repaired_nodes = 0, repaired_edges = 0;
+    for (int phase = 0; phase < 4; phase++) {
+        if (phase == 2)
+            ASSERT_EQ(remove(removed), 0);
+        cbm_pipeline_incremental_test_reset_faults();
+        if (phase == 2 && legacy)
+            cbm_pipeline_incremental_test_force_legacy_partial_once();
+        const char *path = phase == 3 ? reference : db;
+        cbm_pipeline_t *p = cbm_pipeline_new(tmp, path, CBM_MODE_FULL);
+        ASSERT_NOT_NULL(p);
+        ASSERT_EQ(cbm_pipeline_run(p), 0);
+        if (phase == 1)
+            ASSERT_EQ(cbm_pipeline_incremental_test_last_route(), CBM_INCREMENTAL_ROUTE_NOOP);
+        if (phase == 2)
+            ASSERT_EQ(cbm_pipeline_incremental_test_last_route(), CBM_INCREMENTAL_ROUTE_FORCED_FULL);
+        cbm_store_t *store = cbm_store_open_path(path);
+        ASSERT_NOT_NULL(store);
+        sqlite3_stmt *statement = NULL;
+        ASSERT_EQ(sqlite3_prepare_v2(cbm_store_get_db(store),
+                                     "SELECT file_path,properties FROM nodes"
+                                     " WHERE name='Dup' AND label='Function'"
+                                     " AND json_extract(properties,'$.go_physical_decl') IS NOT 1",
+                                     -1, &statement, NULL), SQLITE_OK);
+        ASSERT_EQ(sqlite3_step(statement), SQLITE_ROW);
+        const char *winner = (const char *)sqlite3_column_text(statement, 0);
+        const char *properties = (const char *)sqlite3_column_text(statement, 1);
+        ASSERT_NOT_NULL(winner);
+        ASSERT_NOT_NULL(properties);
+        yyjson_doc *doc = yyjson_read(properties, strlen(properties), 0);
+        ASSERT_NOT_NULL(doc);
+        bool ambiguous =
+            yyjson_is_true(yyjson_obj_get(yyjson_doc_get_root(doc), "decl_ambiguous"));
+        ASSERT_EQ(ambiguous, phase < 2);
+        yyjson_doc_free(doc);
+        if (phase == 0) {
+            ASSERT_TRUE(strcmp(winner, "a.go") == 0 || strcmp(winner, "b.go") == 0);
+            snprintf(removed, sizeof(removed), "%s/%s", tmp,
+                     strcmp(winner, "a.go") == 0 ? "b.go" : "a.go");
+        }
+        if (phase == 2)
+            repaired_properties = strdup(properties);
+        if (phase == 3) {
+            ASSERT_NOT_NULL(repaired_properties);
+            ASSERT_STR_EQ(properties, repaired_properties);
+        }
+        ASSERT_EQ(sqlite3_step(statement), SQLITE_DONE);
+        sqlite3_finalize(statement);
+        ASSERT_EQ(sqlite3_prepare_v2(cbm_store_get_db(store),
+                                     "SELECT COUNT(*) FROM nodes WHERE name='Dup'"
+                                     " AND label='Function'"
+                                     " AND json_extract(properties,'$.go_physical_decl')=1",
+                                     -1, &statement, NULL), SQLITE_OK);
+        ASSERT_EQ(sqlite3_step(statement), SQLITE_ROW);
+        ASSERT_EQ(sqlite3_column_int(statement, 0), phase < 2 ? 2 : 0);
+        ASSERT_EQ(sqlite3_step(statement), SQLITE_DONE);
+        sqlite3_finalize(statement);
+        if (phase == 2) {
+            repaired_nodes = cbm_store_count_nodes(store, cbm_pipeline_project_name(p));
+            repaired_edges = cbm_store_count_edges(store, cbm_pipeline_project_name(p));
+        }
+        if (phase == 3) {
+            ASSERT_EQ(cbm_store_count_nodes(store, cbm_pipeline_project_name(p)), repaired_nodes);
+            ASSERT_EQ(cbm_store_count_edges(store, cbm_pipeline_project_name(p)), repaired_edges);
+        }
+        cbm_store_close(store);
+        cbm_pipeline_free(p);
+    }
+    free(repaired_properties);
+    cbm_pipeline_incremental_test_reset_faults();
+    th_rmtree(tmp);
+    PASS();
+}
+
+TEST(pipeline_ambiguous_declarations_refresh) {
+    return pipeline_ambiguous_declarations_refresh_case(false);
+}
+
+TEST(pipeline_ambiguous_declarations_refresh_legacy) {
+    return pipeline_ambiguous_declarations_refresh_case(true);
+}
+
+/* Changing only a receiver can create a logical-QN collision without adding a
+ * short name. The untouched variant's caller must survive the forced rebuild. */
+static int pipeline_go_receiver_collision_case(bool legacy, bool parallel) {
+    char tmp[256] = "/tmp/cbm_go_receiver_collision_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "types.go",
+                    "package probe\ntype A struct{}\ntype B struct{}\nfunc Bar() {}\n");
+    write_temp_file(tmp, "a_linux.go",
+                    "//go:build linux\npackage probe\nfunc (a A) Foo() { Bar() }\n");
+    write_temp_file(tmp, "b_windows.go",
+                    "//go:build windows\npackage probe\nfunc (b B) Foo() {}\n");
+    for (int i = 0; i < 55; i++) {
+        char path[32], source[96];
+        snprintf(path, sizeof(path), "pad%d.go", i);
+        snprintf(source, sizeof(source), "package probe\nfunc Pad%d() {}\n", i);
+        write_temp_file(tmp, path, source);
+    }
+    char db[512], reference[512];
+    snprintf(db, sizeof(db), "%s/index.db", tmp);
+    snprintf(reference, sizeof(reference), "%s/reference.db", tmp);
+    char *repaired_graph = NULL, *repaired_sites = NULL;
+    for (int phase = 0; phase < 3; phase++) {
+        if (phase == 1) {
+            write_temp_file(tmp, "b_windows.go",
+                            "//go:build windows\npackage probe\nfunc (b A) Foo() {}\n");
+            /* Only the legacy parallel branch needs > 50 changed files.
+             * Keep the closure fixture below its repair-size threshold. */
+            if (legacy && parallel) {
+                for (int i = 0; i < 55; i++) {
+                    char path[32], source[96];
+                    snprintf(path, sizeof(path), "pad%d.go", i);
+                    snprintf(source, sizeof(source),
+                             "package probe\nfunc Pad%d() {}\n// changed\n", i);
+                    write_temp_file(tmp, path, source);
+                }
+            }
+        }
+        const char *env_names[] = {"CBM_INDEX_SINGLE_THREAD", "CBM_WORKERS", "CBM_MEM_SPILL",
+                                  "CBM_GO_FACTS_HELPER", "CBM_TS_FACTS_HELPER"};
+        char *saved_env[5] = {0};
+        for (size_t i = 0; i < 5; i++)
+            saved_env[i] = cbm_env_dup(env_names[i]);
+        cbm_setenv("CBM_INDEX_SINGLE_THREAD", parallel ? "0" : "1", 1);
+        cbm_setenv("CBM_WORKERS", parallel ? "4" : "1", 1);
+        cbm_setenv("CBM_MEM_SPILL", "0", 1);
+        cbm_unsetenv("CBM_GO_FACTS_HELPER");
+        cbm_unsetenv("CBM_TS_FACTS_HELPER");
+        cbm_pipeline_incremental_test_reset_faults();
+        cbm_pipeline_worker_count_test_reset();
+        if (phase == 1 && legacy)
+            cbm_pipeline_incremental_test_force_legacy_partial_once();
+        const char *path = phase == 2 ? reference : db;
+        cbm_pipeline_t *p = cbm_pipeline_new(tmp, path, CBM_MODE_FULL);
+        int run_rc = p ? cbm_pipeline_run(p) : -1;
+        int workers = cbm_pipeline_worker_count_test_last();
+        for (size_t i = 0; i < 5; i++) {
+            if (saved_env[i])
+                cbm_setenv(env_names[i], saved_env[i], 1);
+            else
+                cbm_unsetenv(env_names[i]);
+            cbm_free(CBM_MEM_CLASS_OTHER, saved_env[i]);
+        }
+        ASSERT_NOT_NULL(p);
+        ASSERT_EQ(run_rc, 0);
+        if (parallel)
+            ASSERT_GT(workers, 1);
+        if (phase == 1)
+            ASSERT_EQ(cbm_pipeline_incremental_test_last_route(), CBM_INCREMENTAL_ROUTE_FORCED_FULL);
+        cbm_store_t *store = cbm_store_open_path(path);
+        ASSERT_NOT_NULL(store);
+        const char *project = cbm_pipeline_project_name(p);
+        sqlite3_stmt *statement = NULL;
+        ASSERT_EQ(sqlite3_prepare_v2(cbm_store_get_db(store),
+                      "SELECT COUNT(*),"
+                      "COUNT(CASE WHEN json_extract(properties,'$.go_physical_decl')=1 THEN 1 END),"
+                      "COUNT(CASE WHEN json_extract(properties,'$.decl_ambiguous')=1"
+                      " AND json_extract(properties,'$.go_physical_decl') IS NOT 1 THEN 1 END)"
+                      " FROM nodes WHERE project=?1 AND name='Foo'"
+                      " AND label IN ('Function','Method')", -1, &statement, NULL), SQLITE_OK);
+        ASSERT_EQ(sqlite3_bind_text(statement, 1, project, -1, SQLITE_TRANSIENT), SQLITE_OK);
+        ASSERT_EQ(sqlite3_step(statement), SQLITE_ROW);
+        ASSERT_EQ(sqlite3_column_int(statement, 0), phase == 0 ? 2 : 3);
+        ASSERT_EQ(sqlite3_column_int(statement, 1), phase == 0 ? 0 : 2);
+        ASSERT_EQ(sqlite3_column_int(statement, 2), phase == 0 ? 0 : 1);
+        ASSERT_EQ(sqlite3_step(statement), SQLITE_DONE);
+        sqlite3_finalize(statement);
+        ASSERT_EQ(sqlite3_prepare_v2(cbm_store_get_db(store),
+                      "SELECT COUNT(*),"
+                      "COUNT(CASE WHEN s.file_path='a_linux.go'"
+                      " AND json_extract(s.properties,'$.go_physical_decl')=1 THEN 1 END)"
+                      " FROM edges e JOIN nodes s ON s.id=e.source_id"
+                      " JOIN nodes t ON t.id=e.target_id WHERE e.project=?1"
+                      " AND e.type='CALLS' AND s.name='Foo' AND t.name='Bar'",
+                      -1, &statement, NULL), SQLITE_OK);
+        ASSERT_EQ(sqlite3_bind_text(statement, 1, project, -1, SQLITE_TRANSIENT), SQLITE_OK);
+        ASSERT_EQ(sqlite3_step(statement), SQLITE_ROW);
+        ASSERT_EQ(sqlite3_column_int(statement, 0), 1);
+        ASSERT_EQ(sqlite3_column_int(statement, 1), phase == 0 ? 0 : 1);
+        ASSERT_EQ(sqlite3_step(statement), SQLITE_DONE);
+        sqlite3_finalize(statement);
+        ASSERT_EQ(sqlite3_prepare_v2(cbm_store_get_db(store),
+                      "SELECT c.file_path,json_extract(c.properties,'$.go_physical_decl'),"
+                      "s.category,t.name FROM call_sites s"
+                      " JOIN nodes c ON c.project=s.project AND c.qualified_name=s.caller_qn"
+                      " JOIN nodes t ON t.project=s.project AND t.qualified_name=s.target_qn"
+                      " WHERE s.project=?1 AND s.rel_path='a_linux.go' AND s.leaf='Bar'",
+                      -1, &statement, NULL), SQLITE_OK);
+        ASSERT_EQ(sqlite3_bind_text(statement, 1, project, -1, SQLITE_TRANSIENT), SQLITE_OK);
+        ASSERT_EQ(sqlite3_step(statement), SQLITE_ROW);
+        ASSERT_STR_EQ((const char *)sqlite3_column_text(statement, 0), "a_linux.go");
+        ASSERT_EQ(sqlite3_column_int(statement, 1), phase == 0 ? 0 : 1);
+        ASSERT_STR_EQ((const char *)sqlite3_column_text(statement, 2), "internal_resolved");
+        ASSERT_STR_EQ((const char *)sqlite3_column_text(statement, 3), "Bar");
+        ASSERT_EQ(sqlite3_step(statement), SQLITE_DONE);
+        sqlite3_finalize(statement);
+        if (phase > 0) {
+            char *graph = graph_listing(path, project);
+            char *sites = pipeline_call_sites_canonical(store, project);
+            ASSERT_NOT_NULL(graph);
+            ASSERT_NOT_NULL(sites);
+            if (phase == 1) {
+                repaired_graph = graph;
+                repaired_sites = sites;
+            } else {
+                ASSERT_NOT_NULL(repaired_graph);
+                ASSERT_NOT_NULL(repaired_sites);
+                ASSERT_STR_EQ(graph, repaired_graph);
+                ASSERT_STR_EQ(sites, repaired_sites);
+                free(graph);
+                free(sites);
+            }
+        }
+        cbm_store_close(store);
+        cbm_pipeline_free(p);
+    }
+    free(repaired_graph);
+    free(repaired_sites);
+    cbm_pipeline_incremental_test_reset_faults();
+    th_rmtree(tmp);
+    PASS();
+}
+
+TEST(pipeline_go_receiver_collision_closure_matches_full) {
+    ASSERT_EQ(pipeline_go_receiver_collision_case(false, false), 0);
+    return pipeline_go_receiver_collision_case(false, true);
+}
+
+TEST(pipeline_go_receiver_collision_legacy_matches_full) {
+    ASSERT_EQ(pipeline_go_receiver_collision_case(true, false), 0);
+    return pipeline_go_receiver_collision_case(true, true);
+}
+
 /* Metadata participates in exact-input compatibility. Old coverage schema or
  * an upgrade to a more comprehensive discovery/index mode must force a
  * complete replacement even when every semantic-input byte is unchanged; the
@@ -10954,6 +14993,10 @@ static int pipeline_exact_inputs_migrate_metadata_and_mode(int legacy_version) {
 
     cbm_store_t *metadata_store = cbm_store_open_path(db_path);
     ASSERT_NOT_NULL(metadata_store);
+    cbm_file_hash_t source = {0};
+    ASSERT_EQ(cbm_store_get_file_hash(metadata_store, project, "generation.py", &source),
+              CBM_STORE_OK);
+    cbm_store_clear_file_hash(&source);
     cbm_coverage_row_t *coverage_rows = NULL;
     int coverage_count = 0;
     ASSERT_EQ(cbm_store_coverage_get(metadata_store, project, &coverage_rows, &coverage_count),
@@ -10962,6 +15005,15 @@ static int pipeline_exact_inputs_migrate_metadata_and_mode(int legacy_version) {
     ASSERT_EQ(cbm_store_coverage_meta_get(metadata_store, project, &current_meta), CBM_STORE_OK);
     cbm_coverage_meta_t legacy_meta = current_meta;
     legacy_meta.coverage_version = legacy_version;
+    if (legacy_version == 28 || legacy_version == CBM_SEMANTIC_INDEX_VERSION) {
+        /* Pre-consolidation versions can share the current number. Their
+         * mandatory Git context key still distinguishes identical inputs. */
+        ASSERT_EQ(cbm_store_exec(metadata_store,
+                                 "UPDATE file_hashes SET rel_path = '"
+                                 CBM_SEMANTIC_INPUT_PREFIX "git-context-v1' WHERE rel_path = '"
+                                 CBM_SEMANTIC_INPUT_GIT_CONTEXT "';"),
+                  CBM_STORE_OK);
+    }
     ASSERT_EQ(cbm_store_coverage_replace_ex(metadata_store, project, coverage_rows, coverage_count,
                                             &legacy_meta),
               CBM_STORE_OK);
@@ -10987,6 +15039,13 @@ static int pipeline_exact_inputs_migrate_metadata_and_mode(int legacy_version) {
              migrated_meta.index_mode ? migrated_meta.index_mode : "");
     cbm_store_coverage_meta_clear(&migrated_meta);
     cbm_store_close(metadata_store);
+
+    cbm_pipeline_incremental_test_reset_faults();
+    cbm_pipeline_t *repeat = cbm_pipeline_new(tmp, db_path, CBM_MODE_FAST);
+    ASSERT_NOT_NULL(repeat);
+    ASSERT_EQ(cbm_pipeline_run(repeat), 0);
+    cbm_incremental_route_t repeat_route = cbm_pipeline_incremental_test_last_route();
+    cbm_pipeline_free(repeat);
 
     cbm_pipeline_incremental_test_reset_faults();
     cbm_pipeline_t *mode_change = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
@@ -11020,6 +15079,7 @@ static int pipeline_exact_inputs_migrate_metadata_and_mode(int legacy_version) {
     ASSERT_EQ(migrated_version, CBM_SEMANTIC_INDEX_VERSION);
     ASSERT_TRUE(migrated_hashes_complete);
     ASSERT_STR_EQ(migrated_mode, "fast");
+    ASSERT_EQ(repeat_route, CBM_INCREMENTAL_ROUTE_NOOP);
     ASSERT_EQ(mode_change_route, CBM_INCREMENTAL_ROUTE_FORCED_FULL);
     ASSERT_EQ(full_version, CBM_SEMANTIC_INDEX_VERSION);
     ASSERT_TRUE(full_hashes_complete);
@@ -11043,9 +15103,49 @@ TEST(pipeline_semantic_version_10_index_is_rebuilt_once) {
     return pipeline_exact_inputs_migrate_metadata_and_mode(10);
 }
 
+TEST(pipeline_semantic_version_14_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(14);
+}
+
+TEST(pipeline_semantic_version_15_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(15);
+}
+
+TEST(pipeline_semantic_version_16_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(16);
+}
+
+TEST(pipeline_semantic_version_17_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(17);
+}
+
+TEST(pipeline_semantic_version_18_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(18);
+}
+
+TEST(pipeline_semantic_version_19_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(19);
+}
+
+TEST(pipeline_semantic_version_20_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(20);
+}
+
+TEST(pipeline_semantic_version_21_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(21);
+}
+
+TEST(pipeline_semantic_version_22_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(22);
+}
+
 /* Version 23 predates Dart's own-method call answers. */
 TEST(pipeline_semantic_version_23_index_is_rebuilt_once) {
     return pipeline_exact_inputs_migrate_metadata_and_mode(23);
+}
+
+TEST(pipeline_semantic_version_24_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(24);
 }
 
 /* Version 25 could bind a directly imported Java member type to another owner. */
@@ -11126,6 +15226,306 @@ TEST(pipeline_java_grammar_preserves_non_java_index) {
     th_rmtree(tmp);
     ASSERT_EQ(route, CBM_INCREMENTAL_ROUTE_NOOP);
     PASS();
+}
+
+TEST(pipeline_semantic_version_26_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(26);
+}
+
+TEST(pipeline_legacy_version_28_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(28);
+}
+
+TEST(pipeline_legacy_version_30_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(30);
+}
+
+TEST(pipeline_legacy_version_32_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(32);
+}
+
+TEST(pipeline_semantic_version_354_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(354);
+}
+
+TEST(pipeline_semantic_version_31_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(31);
+}
+
+TEST(pipeline_semantic_version_33_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(33);
+}
+
+TEST(pipeline_semantic_version_34_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(34);
+}
+
+TEST(pipeline_semantic_version_35_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(35);
+}
+
+TEST(pipeline_semantic_version_36_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(36);
+}
+
+TEST(pipeline_semantic_version_37_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(37);
+}
+
+TEST(pipeline_semantic_version_38_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(38);
+}
+
+TEST(pipeline_semantic_version_39_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(39);
+}
+
+TEST(pipeline_semantic_version_40_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(40);
+}
+
+TEST(pipeline_semantic_version_41_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(41);
+}
+
+TEST(pipeline_semantic_version_42_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(42);
+}
+
+TEST(pipeline_semantic_version_46_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(46);
+}
+
+TEST(pipeline_semantic_version_89_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(89);
+}
+
+TEST(pipeline_semantic_version_90_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(90);
+}
+
+TEST(pipeline_semantic_version_91_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(91);
+}
+
+TEST(pipeline_semantic_version_92_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(92);
+}
+
+TEST(pipeline_semantic_version_93_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(93);
+}
+
+TEST(pipeline_semantic_version_94_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(94);
+}
+
+TEST(pipeline_semantic_version_95_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(95);
+}
+
+TEST(pipeline_semantic_version_96_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(96);
+}
+
+TEST(pipeline_semantic_version_97_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(97);
+}
+
+TEST(pipeline_semantic_version_98_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(98);
+}
+
+TEST(pipeline_semantic_version_99_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(99);
+}
+
+TEST(pipeline_semantic_version_101_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(101);
+}
+
+TEST(pipeline_semantic_version_102_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(102);
+}
+
+TEST(pipeline_semantic_version_103_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(103);
+}
+
+TEST(pipeline_semantic_version_104_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(104);
+}
+
+TEST(pipeline_semantic_version_105_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(105);
+}
+
+TEST(pipeline_semantic_version_106_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(106);
+}
+
+TEST(pipeline_semantic_version_107_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(107);
+}
+
+TEST(pipeline_semantic_version_108_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(108);
+}
+
+TEST(pipeline_semantic_version_109_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(109);
+}
+
+TEST(pipeline_semantic_version_110_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(110);
+}
+
+TEST(pipeline_semantic_version_111_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(111);
+}
+
+TEST(pipeline_semantic_version_112_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(112);
+}
+
+TEST(pipeline_semantic_version_113_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(113);
+}
+
+TEST(pipeline_semantic_version_114_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(114);
+}
+
+TEST(pipeline_semantic_version_115_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(115);
+}
+
+TEST(pipeline_semantic_version_117_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(117);
+}
+
+TEST(pipeline_semantic_version_118_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(118);
+}
+
+TEST(pipeline_semantic_version_119_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(119);
+}
+
+TEST(pipeline_semantic_version_120_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(120);
+}
+
+TEST(pipeline_semantic_version_121_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(121);
+}
+
+TEST(pipeline_semantic_version_122_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(122);
+}
+
+TEST(pipeline_semantic_version_123_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(123);
+}
+
+TEST(pipeline_semantic_version_124_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(124);
+}
+
+TEST(pipeline_semantic_version_125_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(125);
+}
+
+TEST(pipeline_semantic_version_235_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(235);
+}
+
+TEST(pipeline_semantic_version_245_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(245);
+}
+
+TEST(pipeline_semantic_version_246_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(246);
+}
+
+TEST(pipeline_semantic_version_247_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(247);
+}
+
+TEST(pipeline_semantic_version_248_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(248);
+}
+
+TEST(pipeline_semantic_version_249_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(249);
+}
+
+TEST(pipeline_semantic_version_250_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(250);
+}
+
+TEST(pipeline_semantic_version_251_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(251);
+}
+
+TEST(pipeline_semantic_version_261_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(261);
+}
+
+TEST(pipeline_semantic_version_262_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(262);
+}
+
+TEST(pipeline_semantic_version_263_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(263);
+}
+
+TEST(pipeline_semantic_version_264_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(264);
+}
+
+TEST(pipeline_semantic_version_265_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(265);
+}
+
+TEST(pipeline_semantic_version_266_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(266);
+}
+
+TEST(pipeline_semantic_version_267_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(267);
+}
+
+TEST(pipeline_semantic_version_268_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(268);
+}
+
+TEST(pipeline_semantic_version_269_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(269);
+}
+
+TEST(pipeline_semantic_version_270_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(270);
+}
+
+TEST(pipeline_semantic_version_271_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(271);
+}
+
+TEST(pipeline_semantic_version_272_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(272);
+}
+
+TEST(pipeline_semantic_version_273_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(273);
+}
+
+TEST(pipeline_semantic_version_274_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(274);
+}
+
+TEST(pipeline_semantic_version_275_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(275);
 }
 
 /* Index `repo` into `db_path` (full mode); the route and the project name
@@ -12164,6 +16564,95 @@ TEST(pipeline_full_index_survives_nul_device_file_issue2646) {
     PASS();
 }
 #endif /* _WIN32 */
+
+TEST(pipeline_semantic_manifest_filters_control_walk) {
+    char tmp[256] = "/tmp/cbm_manifest_controls_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    static const char *controls[] = {
+        ".cbmignore",
+        "package.json",
+        "nested/.gitignore",
+        "nested/deep/go.mod",
+        ".dockerignore",
+        "nested/Dockerfile.dockerignore",
+    };
+    write_temp_file(tmp, controls[0], "excluded/\n");
+    write_temp_file(tmp, controls[1], "{}\n");
+    write_temp_file(tmp, controls[2], "*.log\n");
+    write_temp_file(tmp, controls[3], "module example.test/nested\n");
+    write_temp_file(tmp, controls[4], "build/\n");
+    write_temp_file(tmp, controls[5], "local/\n");
+    write_temp_file(tmp, "node_modules/package.json", "{}\n");
+    write_temp_file(tmp, "excluded/package.json", "{}\n");
+    write_temp_file(tmp, "ordinary.txt", "not a semantic control\n");
+
+#ifdef _WIN32
+    /* A real NUL file makes the old walker fail during its unfiltered metadata lookup. */
+    wchar_t *wide_root = cbm_utf8_to_wide(tmp);
+    ASSERT_NOT_NULL(wide_root);
+    wchar_t absolute[512];
+    DWORD length = GetFullPathNameW(wide_root, 512, absolute, NULL);
+    free(wide_root);
+    ASSERT_TRUE(length > 0 && length < 512);
+    cbm_win_path_normalize_wide_separators(absolute);
+    wchar_t reserved[600];
+    if (absolute[0] == L'\\' && absolute[1] == L'\\') {
+        swprintf(reserved, 600, L"\\\\?\\UNC\\%ls\\NUL", absolute + 2);
+    } else {
+        swprintf(reserved, 600, L"\\\\?\\%ls\\NUL", absolute);
+    }
+    HANDLE handle =
+        CreateFileW(reserved, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    bool reserved_created = handle != INVALID_HANDLE_VALUE;
+    DWORD written = 0;
+    bool reserved_written = reserved_created && WriteFile(handle, "fixture\n", 8, &written, NULL);
+    if (reserved_created) {
+        CloseHandle(handle);
+    }
+    WIN32_FILE_ATTRIBUTE_DATA reserved_info = {0};
+    bool reserved_is_real = GetFileAttributesExW(reserved, GetFileExInfoStandard, &reserved_info) &&
+                            reserved_info.nFileSizeHigh == 0 && reserved_info.nFileSizeLow == 8;
+#endif
+
+    char *excluded[] = {"excluded"};
+    cbm_file_hash_t *manifest = NULL;
+    int manifest_count = 0;
+    int rc = cbm_pipeline_build_semantic_manifest(NULL, "manifest-controls", tmp, NULL, 0, excluded, 1,
+                                                  NULL, NULL, &manifest, &manifest_count);
+    bool found[sizeof(controls) / sizeof(controls[0])] = {false};
+    bool has_excluded = false;
+    bool has_unrelated = false;
+    for (int i = 0; i < manifest_count; i++) {
+        for (size_t j = 0; j < sizeof(controls) / sizeof(controls[0]); j++) {
+            found[j] |= strcmp(manifest[i].rel_path, controls[j]) == 0;
+        }
+        has_excluded |= strcmp(manifest[i].rel_path, "node_modules/package.json") == 0 ||
+                        strcmp(manifest[i].rel_path, "excluded/package.json") == 0;
+        has_unrelated |= strcmp(manifest[i].rel_path, "NUL") == 0 ||
+                         strcmp(manifest[i].rel_path, "ordinary.txt") == 0;
+    }
+    cbm_pipeline_free_semantic_manifest(manifest, manifest_count);
+#ifdef _WIN32
+    bool reserved_deleted = reserved_created && DeleteFileW(reserved);
+#endif
+    int cleanup_rc = th_rmtree(tmp);
+
+#ifdef _WIN32
+    ASSERT_TRUE(reserved_created);
+    ASSERT_TRUE(reserved_written);
+    ASSERT_EQ(written, 8);
+    ASSERT_TRUE(reserved_is_real);
+    ASSERT_TRUE(reserved_deleted);
+#endif
+    ASSERT_EQ(cleanup_rc, 0);
+    ASSERT_EQ(rc, 0);
+    for (size_t i = 0; i < sizeof(controls) / sizeof(controls[0]); i++) {
+        ASSERT_TRUE(found[i]);
+    }
+    ASSERT_FALSE(has_excluded);
+    ASSERT_FALSE(has_unrelated);
+    PASS();
+}
 
 /* A fully validated staged graph must be able to recover from a definitely
  * non-SQLite destination without deleting evidence or overwriting an earlier
@@ -14198,10 +18687,17 @@ TEST(pipeline_go_method_caller_keeps_lsp_join) {
  * twins). pad_files > 0 adds filler Go files to push the index over
  * MIN_FILES_FOR_PARALLEL, because the guard is wired into both resolvers
  * (pass_calls.c and pass_parallel.c) and each needs its own probe. */
+static int go_edges_between(cbm_store_t *s, const char *project, const char *edge_type,
+                            const char *caller_suffix, const char *callee_suffix);
+
 static void write_go_receiver_fixture(const char *tmp, int pad_files) {
     /* go.mod makes project imports resolvable — real Go repos always have one,
      * and import reachability (the unique_name penalty) depends on it. */
     write_temp_file(tmp, "go.mod", "module example.com/myapp\n\ngo 1.22\n");
+    /* This file sorts before records.go and creates a receiver placeholder. */
+    write_temp_file(tmp, "storage/a_record_methods.go",
+                    "package storage\n"
+                    "func (r *Record) Failed() bool { return false }\n");
     /* The lone project symbol named "Close" — a real method. */
     write_temp_file(tmp, "storage/storage.go",
                     "package storage\n"
@@ -14218,12 +18714,64 @@ static void write_go_receiver_fixture(const char *tmp, int pad_files) {
                     "\ts := NewStorage()\n"
                     "\ts.Close()\n"
                     "}\n");
+    write_temp_file(tmp, "storage/typed.go",
+                    "package storage\n"
+                    "import \"time\"\n"
+                    "var held struct { Conn *Storage }\n"
+                    "func UsesAnonymous() { held.Conn.Close() }\n"
+                    "func UsesTypedCallback(open func() *Storage) { open().Close() }\n"
+                    "var hooks struct { Make func() *Storage }\n"
+                    "func Make() *Storage { return nil }\n"
+                    "func UsesFieldCallback() { hooks.Make().Close() }\n"
+                    "var embedded struct { *Storage }\n"
+                    "func UsesEmbedded() { embedded.Close() }\n"
+                    "func UsesEmbeddedField() { embedded.Storage.Close() }\n"
+                    "type Left struct { *Storage }\n"
+                    "type Right struct { *Storage }\n"
+                    "var ambiguous struct { Left; Right }\n"
+                    "func UsesAmbiguous() { ambiguous.Close() }\n"
+                    "var shadow struct { *Storage; Close func() }\n"
+                    "func UsesShadow() { shadow.Close() }\n"
+                    "func storages() []*Storage { return nil }\n"
+                    "func UsesRange() { for _, s := range storages() { s.Close() } }\n"
+                    "func UsesRecord(r *Row) { r.Conn.Close() }\n"
+                    "func UsesRecordDiamond(r *Diamond) { r.Conn.Close() }\n"
+                    "func visitRecords(visit func(*Row)) {}\n"
+                    "func UsesRecordTime(t time.Time) {\n"
+                    "  visitRecords(func(r *Row) { r.Time.Before(t) })\n"
+                    "}\n");
+    write_temp_file(tmp, "storage/records.go",
+                    "package storage\n"
+                    "import (\"sync\"; \"time\"; \"example.com/myapp/util\")\n"
+                    "type Record struct { Conn *Storage; Time time.Time }\n"
+                    "type Row struct { Record }\n"
+                    "type PtrRow struct { *Record }\n"
+                    "type RecordLeft struct { Record }\n"
+                    "type RecordRight struct { *Record }\n"
+                    "type Diamond struct { RecordLeft; RecordRight }\n"
+                    "type Mutex struct {}\n"
+                    "type External struct { sync.Mutex }\n"
+                    "type Imported struct { util.Token }\n");
+    write_temp_file(tmp, "storage/multi.go",
+                    "package storage\n"
+                    "type Other struct{}\n"
+                    "func (s *Storage) Apply() {}\n"
+                    "func (o *Other) Apply() {}\n"
+                    "func UsesMultiple() {\n"
+                    "  a, b := &Storage{}, &Other{}\n"
+                    "  a.Apply(); b.Apply()\n"
+                    "}\n"
+                    "func UsesVarMultiple() {\n"
+                    "  var a, b = &Storage{}, &Other{}\n"
+                    "  a.Apply(); b.Apply()\n"
+                    "}\n");
     /* Cross-package control target: imported by hash.go, so the caller file
      * has a non-empty import map (like any real Go file) and unreachable
      * unique_name candidates get the import penalty. */
     write_temp_file(tmp, "util/util.go",
                     "package util\n"
                     "\n"
+                    "type Token struct {}\n"
                     "func Tag() string { return \"t\" }\n");
     /* Stdlib receiver: `f.Close()` closes an *os.File, NOT the project method.
      * The Go LSP cannot bind it to a project symbol → the registry would guess
@@ -14290,6 +18838,44 @@ static void write_go_receiver_fixture(const char *tmp, int pad_files) {
     }
 }
 
+static bool call_diagnostic_exists(cbm_store_t *s, const char *project, const char *path,
+                                   const char *target, int line, const char *expected_category,
+                                   const char *expected_reason) {
+    cbm_coverage_row_t *rows = NULL;
+    int count = 0;
+    if (cbm_store_coverage_get_path(s, project, path, &rows, &count) != CBM_STORE_OK) {
+        return false;
+    }
+    bool found = false;
+    for (int i = 0; i < count; i++) {
+        if (strcmp(rows[i].kind, "unresolved_calls") != 0)
+            continue;
+        yyjson_doc *doc = yyjson_read(rows[i].detail, strlen(rows[i].detail), 0);
+        if (!doc)
+            continue;
+        size_t idx, len;
+        yyjson_val *site;
+        yyjson_arr_foreach(yyjson_doc_get_root(doc), idx, len, site) {
+            const char *callee = yyjson_get_str(yyjson_obj_get(site, "callee"));
+            const char *category = yyjson_get_str(yyjson_obj_get(site, "category"));
+            const char *reason = yyjson_get_str(yyjson_obj_get(site, "reason"));
+            found |= callee && strcmp(callee, target) == 0 && category &&
+                     strcmp(category, expected_category) == 0 && reason &&
+                     strcmp(reason, expected_reason) == 0 &&
+                     yyjson_get_int(yyjson_obj_get(site, "line")) == line;
+        }
+        yyjson_doc_free(doc);
+    }
+    cbm_store_free_coverage(rows, count);
+    return found;
+}
+
+static bool go_stdlib_diagnostic_exists(cbm_store_t *s, const char *project, const char *path,
+                                        const char *target, int line) {
+    return call_diagnostic_exists(s, project, path, target, line, "external_dependency",
+                                  "external_symbol_not_indexed");
+}
+
 TEST(pipeline_go_receiver_suppresses_weak_method_edge) {
     char tmp[256];
     snprintf(tmp, sizeof(tmp), "/tmp/cbm_go_recv_XXXXXX");
@@ -14310,6 +18896,8 @@ TEST(pipeline_go_receiver_suppresses_weak_method_edge) {
 
     /* (1) The false edge is suppressed (reproduce-first: RED before the fix). */
     ASSERT_FALSE(cross_file_call_exists(s, project, "FileLen", "Close"));
+    ASSERT_TRUE(go_stdlib_diagnostic_exists(s, project, "hash/hash.go", "os.File.Close", 14));
+    ASSERT_TRUE(go_stdlib_diagnostic_exists(s, project, "storage/typed.go", "time.Time.Before", 24));
     /* (2) The same-package typed-receiver call survives (LSP / same_module —
      * both outside the weak drop-list). */
     ASSERT_TRUE(cross_file_call_exists(s, project, "Boot", "Close"));
@@ -14320,6 +18908,36 @@ TEST(pipeline_go_receiver_suppresses_weak_method_edge) {
     ASSERT_TRUE(cross_file_call_exists(s, project, "UsesUtil", "Tag"));
     /* (5) F-G9: the stdlib *testing.T Run binds no project Run. */
     ASSERT_FALSE(cross_file_call_exists(s, project, "TestSubRun", "Run"));
+    ASSERT_EQ(go_calls_between(s, project, ".storage.UsesAnonymous", ".storage.Storage.Close",
+                                "\"strategy\":\"lsp_"), 1);
+    ASSERT_EQ(go_calls_between(s, project, ".storage.UsesTypedCallback", ".storage.Storage.Close",
+                                "\"strategy\":\"lsp_"), 1);
+    ASSERT_EQ(go_calls_between(s, project, ".storage.UsesFieldCallback", ".storage.Storage.Close",
+                                "\"strategy\":\"lsp_"), 1);
+    ASSERT_FALSE(cross_file_call_exists(s, project, "UsesFieldCallback", "Make"));
+    ASSERT_EQ(go_calls_between(s, project, ".storage.UsesEmbedded", ".storage.Storage.Close",
+                                "\"strategy\":\"lsp_embed_dispatch\""), 1);
+    ASSERT_EQ(go_calls_between(s, project, ".storage.UsesEmbeddedField", ".storage.Storage.Close",
+                                "\"strategy\":\"lsp_"), 1);
+    ASSERT_EQ(go_calls_between(s, project, ".storage.UsesRange", ".storage.Storage.Close",
+                                "\"strategy\":\"lsp_"), 1);
+    ASSERT_FALSE(cross_file_call_exists(s, project, "UsesAmbiguous", "Close"));
+    ASSERT_FALSE(cross_file_call_exists(s, project, "UsesShadow", "Close"));
+    ASSERT_EQ(go_calls_between(s, project, ".storage.UsesRecord", ".storage.Storage.Close",
+                                "\"strategy\":\"lsp_"), 1);
+    ASSERT_FALSE(cross_file_call_exists(s, project, "UsesRecordDiamond", "Close"));
+    ASSERT_EQ(go_calls_between(s, project, ".storage.UsesMultiple", ".storage.Storage.Apply",
+                                "\"strategy\":\"lsp_"), 1);
+    ASSERT_EQ(go_calls_between(s, project, ".storage.UsesMultiple", ".storage.Other.Apply",
+                                "\"strategy\":\"lsp_"), 1);
+    ASSERT_EQ(go_calls_between(s, project, ".storage.UsesVarMultiple", ".storage.Storage.Apply",
+                                "\"strategy\":\"lsp_"), 1);
+    ASSERT_EQ(go_calls_between(s, project, ".storage.UsesVarMultiple", ".storage.Other.Apply",
+                                "\"strategy\":\"lsp_"), 1);
+    ASSERT_EQ(go_edges_between(s, project, "INHERITS", ".storage.Row", ".storage.Record"), 1);
+    ASSERT_EQ(go_edges_between(s, project, "INHERITS", ".storage.PtrRow", ".storage.Record"), 1);
+    ASSERT_EQ(go_edges_between(s, project, "INHERITS", ".storage.External", ".storage.Mutex"), 0);
+    ASSERT_EQ(go_edges_between(s, project, "INHERITS", ".storage.Imported", ".util.Token"), 1);
 
     cbm_store_close(s);
     cbm_pipeline_free(p);
@@ -14358,6 +18976,8 @@ TEST(pipeline_go_receiver_parallel_suppresses_weak_method_edge) {
 
     /* NEGATIVE: the stdlib *os.File Close must not bind the project method. */
     ASSERT_FALSE(cross_file_call_exists(s, project, "FileLen", "Close"));
+    ASSERT_TRUE(go_stdlib_diagnostic_exists(s, project, "hash/hash.go", "os.File.Close", 14));
+    ASSERT_TRUE(go_stdlib_diagnostic_exists(s, project, "storage/typed.go", "time.Time.Before", 24));
     /* POSITIVE: typed same-package, bare local and import-qualified calls
      * survive the parallel resolver too. */
     ASSERT_TRUE(cross_file_call_exists(s, project, "Boot", "Close"));
@@ -14365,6 +18985,36 @@ TEST(pipeline_go_receiver_parallel_suppresses_weak_method_edge) {
     ASSERT_TRUE(cross_file_call_exists(s, project, "UsesUtil", "Tag"));
     /* F-G9: the parallel-only field-type hint must not bind `t.Run` either. */
     ASSERT_FALSE(cross_file_call_exists(s, project, "TestSubRun", "Run"));
+    ASSERT_EQ(go_calls_between(s, project, ".storage.UsesAnonymous", ".storage.Storage.Close",
+                                "\"strategy\":\"lsp_"), 1);
+    ASSERT_EQ(go_calls_between(s, project, ".storage.UsesTypedCallback", ".storage.Storage.Close",
+                                "\"strategy\":\"lsp_"), 1);
+    ASSERT_EQ(go_calls_between(s, project, ".storage.UsesFieldCallback", ".storage.Storage.Close",
+                                "\"strategy\":\"lsp_"), 1);
+    ASSERT_FALSE(cross_file_call_exists(s, project, "UsesFieldCallback", "Make"));
+    ASSERT_EQ(go_calls_between(s, project, ".storage.UsesEmbedded", ".storage.Storage.Close",
+                                "\"strategy\":\"lsp_embed_dispatch\""), 1);
+    ASSERT_EQ(go_calls_between(s, project, ".storage.UsesEmbeddedField", ".storage.Storage.Close",
+                                "\"strategy\":\"lsp_"), 1);
+    ASSERT_EQ(go_calls_between(s, project, ".storage.UsesRange", ".storage.Storage.Close",
+                                "\"strategy\":\"lsp_"), 1);
+    ASSERT_FALSE(cross_file_call_exists(s, project, "UsesAmbiguous", "Close"));
+    ASSERT_FALSE(cross_file_call_exists(s, project, "UsesShadow", "Close"));
+    ASSERT_EQ(go_calls_between(s, project, ".storage.UsesRecord", ".storage.Storage.Close",
+                                "\"strategy\":\"lsp_"), 1);
+    ASSERT_FALSE(cross_file_call_exists(s, project, "UsesRecordDiamond", "Close"));
+    ASSERT_EQ(go_calls_between(s, project, ".storage.UsesMultiple", ".storage.Storage.Apply",
+                                "\"strategy\":\"lsp_"), 1);
+    ASSERT_EQ(go_calls_between(s, project, ".storage.UsesMultiple", ".storage.Other.Apply",
+                                "\"strategy\":\"lsp_"), 1);
+    ASSERT_EQ(go_calls_between(s, project, ".storage.UsesVarMultiple", ".storage.Storage.Apply",
+                                "\"strategy\":\"lsp_"), 1);
+    ASSERT_EQ(go_calls_between(s, project, ".storage.UsesVarMultiple", ".storage.Other.Apply",
+                                "\"strategy\":\"lsp_"), 1);
+    ASSERT_EQ(go_edges_between(s, project, "INHERITS", ".storage.Row", ".storage.Record"), 1);
+    ASSERT_EQ(go_edges_between(s, project, "INHERITS", ".storage.PtrRow", ".storage.Record"), 1);
+    ASSERT_EQ(go_edges_between(s, project, "INHERITS", ".storage.External", ".storage.Mutex"), 0);
+    ASSERT_EQ(go_edges_between(s, project, "INHERITS", ".storage.Imported", ".util.Token"), 1);
 
     cbm_store_close(s);
     cbm_pipeline_free(p);
@@ -15263,15 +19913,17 @@ static void write_go_multi_return_fixture(const char *tmp, int pad_files) {
     write_temp_file(tmp, "samples/samples.go",
                     "package samples\n"
                     "\n"
-                    "type Sample interface{ TS() int64 }\n"
+                    "type Sample struct{}\n"
                     "\n"
-                    "type sample struct{}\n"
+                    "func (Sample) TS() int64 { return 0 }\n"
                     "\n"
-                    "func (sample) TS() int64 { return 0 }\n"
+                    "func Generate() []Sample { return []Sample{Sample{}} }\n"
                     "\n"
-                    "func Generate() []Sample { return []Sample{sample{}} }\n"
+                    "func List() ([]Sample, error) { return []Sample{Sample{}}, nil }\n"
                     "\n"
-                    "func List() ([]Sample, error) { return []Sample{sample{}}, nil }\n");
+                    "type DynamicSample interface{ TS() int64 }\n"
+                    "\n"
+                    "func GenerateDynamic() []DynamicSample { return []DynamicSample{Sample{}} }\n");
     write_temp_file(tmp, "diag/diag.go",
                     "package diag\n"
                     "\n"
@@ -15309,6 +19961,11 @@ static void write_go_multi_return_fixture(const char *tmp, int pad_files) {
                     "func UseTupleSlice() int64 {\n"
                     "\tys, _ := samples.List()\n"
                     "\treturn ys[0].TS()\n"
+                    "}\n"
+                    "\n"
+                    "func UseInterface() int64 {\n"
+                    "\txs := samples.GenerateDynamic()\n"
+                    "\treturn xs[0].TS()\n"
                     "}\n"
                     "\n"
                     "func UseGrouped() int {\n"
@@ -15421,6 +20078,26 @@ static int go_multi_return_case(int pad_files) {
             FAIL("multi-value / named-result receiver not typed");
         }
     }
+    ASSERT_EQ(named_edge_to_file_count(s, project, "CALLS", "UseInterface", "TS",
+                                      "samples/samples.go"),
+              0);
+    ASSERT_EQ(named_edge_to_file_count(s, project, "CALLS", "UseInterface", "TS",
+                                      "decoy/decoy.go"),
+              0);
+    sqlite3_stmt *dynamic = NULL;
+    ASSERT_EQ(sqlite3_prepare_v2(
+                  cbm_store_get_db(s),
+                  "SELECT count(*) FROM call_sites WHERE project=?1 AND rel_path='app/app.go' "
+                  "AND caller_qn LIKE '%.UseInterface' AND leaf='TS' "
+                  "AND category='dynamic_callable' AND target_qn='' "
+                  "AND strategy='lsp_interface_dispatch'",
+                  -1, &dynamic, NULL),
+              SQLITE_OK);
+    ASSERT_EQ(sqlite3_bind_text(dynamic, 1, project, -1, SQLITE_TRANSIENT), SQLITE_OK);
+    ASSERT_EQ(sqlite3_step(dynamic), SQLITE_ROW);
+    int dynamic_sites = sqlite3_column_int(dynamic, 0);
+    sqlite3_finalize(dynamic);
+    ASSERT_EQ(dynamic_sites, 1);
 
     cbm_store_close(s);
     cbm_pipeline_free(p);
@@ -15549,9 +20226,9 @@ static int go_local_shadows_import_case(int pad_files) {
     write_temp_file(tmp, "pkg/metav1/object.go",
                     "package metav1\n"
                     "\n"
-                    "type Object interface {\n"
-                    "\tSetNamespace(ns string)\n"
-                    "}\n");
+                    "type Object struct{}\n"
+                    "func (Object) SetNamespace(ns string) {}\n"
+                    "type Setter interface { SetNamespace(ns string) }\n");
     write_temp_file(tmp, "pkg/meta/meta.go",
                     "package meta\n"
                     "\n"
@@ -15562,8 +20239,9 @@ static int go_local_shadows_import_case(int pad_files) {
                     "}\n"
                     "\n"
                     "func Accessor(obj any) (metav1.Object, error) {\n"
-                    "\treturn nil, nil\n"
+                    "\treturn metav1.Object{}, nil\n"
                     "}\n"
+                    "func Dynamic() metav1.Setter { return nil }\n"
                     "\n"
                     "func Other() {}\n"
                     "\n"
@@ -15590,6 +20268,10 @@ static int go_local_shadows_import_case(int pad_files) {
                     "func SetObjectMeta(obj any) {\n"
                     "\tmeta, err := meta.Accessor(obj)\n"
                     "\t_ = err\n"
+                    "\tmeta.SetNamespace(\"ns\")\n"
+                    "}\n"
+                    "func DynamicShadow() {\n"
+                    "\tmeta := meta.Dynamic()\n"
                     "\tmeta.SetNamespace(\"ns\")\n"
                     "}\n"
                     "\n"
@@ -15663,6 +20345,7 @@ static int go_local_shadows_import_case(int pad_files) {
         const char *decoy_file;
     } cases[] = {
         {"SetObjectMeta", "Accessor", "pkg/meta/meta.go", NULL},
+        {"DynamicShadow", "Dynamic", "pkg/meta/meta.go", NULL},
         {"SetObjectMeta", "SetNamespace", "pkg/metav1/object.go", "pkg/meta/meta.go"},
         {"IfInitShadow", "Accessor", "pkg/meta/meta.go", NULL},
         {"IfInitShadow", "SetNamespace", "pkg/metav1/object.go", "pkg/meta/meta.go"},
@@ -15693,9 +20376,245 @@ static int go_local_shadows_import_case(int pad_files) {
             FAIL("local shadowing imported package name resolved wrongly");
         }
     }
+    /* An interface proves the declaration, not the runtime implementation. */
+    ASSERT_EQ(named_edge_to_file_count(s, project, "CALLS", "DynamicShadow", "SetNamespace",
+                                       "pkg/metav1/object.go"), 0);
+    ASSERT_EQ(named_edge_to_file_count(s, project, "CALLS", "DynamicShadow", "SetNamespace",
+                                       "pkg/meta/meta.go"), 0);
+    sqlite3_stmt *site = NULL;
+    ASSERT_EQ(sqlite3_prepare_v2(cbm_store_get_db(s),
+                                "SELECT 1 FROM call_sites WHERE caller_qn LIKE '%.DynamicShadow' "
+                                "AND leaf='SetNamespace' AND category='dynamic_callable' "
+                                "AND target_qn='' AND strategy='lsp_interface_dispatch'",
+                                -1, &site, NULL), SQLITE_OK);
+    int step = sqlite3_step(site);
+    sqlite3_finalize(site);
+    ASSERT_EQ(step, SQLITE_ROW);
 
     cbm_store_close(s);
     cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    PASS();
+}
+
+/* Named function/container types must survive both cross-file registries and
+ * restoration of the unchanged type file's persisted incremental surface. */
+static int go_crossfile_named_function_table_case(int pad_files, bool spill) {
+    char tmp[256] = "/tmp/cbm_go_named_table_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "go.mod", "module example.com/table\n\ngo 1.22\n");
+    write_temp_file(tmp, "signatures/types.go",
+                    "package signatures\n"
+                    "type Callback func(int)\n"
+                    "type Table []Callback\n");
+    static const char type_source[] =
+        "package table\n"
+        "import (\n"
+        "  origin \"example.com/table/signatures\"\n"
+        "  clock \"time\"\n"
+        ")\n"
+        "type Mark func(int)\n"
+        "type Alias = Mark\n"
+        "type Table []Alias\n"
+        "type Array [2]Alias\n"
+        "type Dict map[int]Alias\n"
+        "type ImportedMark origin.Callback\n"
+        "type ImportedTable []ImportedMark\n"
+        "type QualifiedTable origin.Table\n"
+        "type TimedMark func(clock.Time)\n"
+        "type Box[T any] func(T)\n"
+        "func Target(v int) {}\n";
+    write_temp_file(tmp, "table/a_types.go", type_source);
+    static const char caller_source[] =
+        "package table\n"
+        "import (\n"
+        "  caller \"example.com/table/signatures\"\n"
+        "  instant \"time\"\n"
+        ")\n"
+        "func Inspect(xs Table, i int, v int) { xs[i](v) }\n"
+        "func InspectArray(xs Array, i int, v int) { xs[i](v) }\n"
+        "func InspectMap(xs Dict, i int, v int) { xs[i](v) }\n"
+        "func InspectImported(xs ImportedTable, i int, v int) { xs[i](v) }\n"
+        "func InspectContainer(xs QualifiedTable, i int, v int) { xs[i](v) }\n"
+        "func InspectQualified(xs []caller.Callback, i int, v int) { xs[i](v) }\n"
+        "func InspectTimed(xs []TimedMark, i int, v instant.Time) { xs[i](v) }\n"
+        "func InspectAlias(fn Alias, v int) { fn(v) }\n"
+        "func Convert(fn func(int), v int) {\n"
+        "  _ = Box[int](fn)\n"
+        "  Box[int](fn)(v)\n"
+        "  Target(v)\n"
+        "}\n";
+    write_temp_file(tmp, "table/b_use.go", caller_source);
+    for (int i = 0; i < pad_files; i++) {
+        char name[64], source[128];
+        snprintf(name, sizeof(name), "filler/filler%d.go", i);
+        snprintf(source, sizeof(source), "package filler\nfunc Filler%d() {}\n", i);
+        write_temp_file(tmp, name, source);
+    }
+    char db_path[512], type_surface_sha[65] = {0};
+    snprintf(db_path, sizeof(db_path), "%s/table.db", tmp);
+    for (int round = 0; round < 3; round++) {
+        if (round == 1) {
+            char edited[sizeof(caller_source) + 64];
+            snprintf(edited, sizeof(edited), "%s// caller-only incremental edit\n", caller_source);
+            write_temp_file(tmp, "table/b_use.go", edited);
+        } else if (round == 2) {
+            /* This probe lacks graph imports and may conservatively rebuild;
+             * its final published declaration surface must still be identical. */
+            char edited[sizeof(type_source) + 64];
+            const char *body = strstr(type_source, "func Target");
+            ASSERT_NOT_NULL(body);
+            snprintf(edited, sizeof(edited), "%.*sfunc Target(v int) { _ = v }\n",
+                     (int)(body - type_source), type_source);
+            write_temp_file(tmp, "table/a_types.go", edited);
+        }
+        const char *env_names[] = {"CBM_INDEX_SINGLE_THREAD", "CBM_WORKERS", "CBM_MEM_SPILL"};
+        char *saved_env[3] = {0};
+        for (size_t i = 0; i < 3; i++)
+            saved_env[i] = cbm_env_dup(env_names[i]);
+        cbm_setenv("CBM_INDEX_SINGLE_THREAD", pad_files ? "0" : "1", 1);
+        cbm_setenv("CBM_WORKERS", pad_files ? "4" : "1", 1);
+        cbm_setenv("CBM_MEM_SPILL", spill ? "1" : "0", 1);
+        cbm_pipeline_incremental_test_reset_faults();
+        cbm_pipeline_worker_count_test_reset();
+        cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+        int run_rc = p ? cbm_pipeline_run(p) : -1;
+        int workers = cbm_pipeline_worker_count_test_last();
+        cbm_incremental_route_t route = cbm_pipeline_incremental_test_last_route();
+        for (size_t i = 0; i < 3; i++) {
+            if (saved_env[i])
+                cbm_setenv(env_names[i], saved_env[i], 1);
+            else
+                cbm_unsetenv(env_names[i]);
+            cbm_free(CBM_MEM_CLASS_OTHER, saved_env[i]);
+        }
+        ASSERT_NOT_NULL(p);
+        ASSERT_EQ(run_rc, 0);
+        if (pad_files && !round)
+            ASSERT_GT(workers, 1);
+        if (round == 1)
+            ASSERT_EQ(route, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+        const char *project = cbm_pipeline_project_name(p);
+        cbm_store_t *s = cbm_store_open_path(db_path);
+        ASSERT_NOT_NULL(s);
+        ASSERT_EQ(fixture_node_count(s, project, "table/b_use.go", "Inspect", "Function"), 1);
+        ASSERT_TRUE(cross_file_call_exists(s, project, "Convert", "Target"));
+        ASSERT_EQ(cbm_store_count_edges_by_type(s, project, "CALLS"), 1);
+
+        sqlite3_stmt *sites = NULL;
+        ASSERT_EQ(sqlite3_prepare_v2(
+                      cbm_store_get_db(s),
+                      "SELECT category,target_qn,caller_qn FROM call_sites WHERE project=?1 "
+                      "AND rel_path='table/b_use.go' AND start_byte=?2 AND end_byte=?3",
+                      -1, &sites, NULL),
+                  SQLITE_OK);
+        const char *dynamic[] = {"xs[i](v)", "xs[i](v)", "xs[i](v)", "xs[i](v)", "xs[i](v)",
+                                 "xs[i](v)", "xs[i](v)", "fn(v)", "Box[int](fn)(v)"};
+        const char *owners[] = {".Inspect", ".InspectArray", ".InspectMap", ".InspectImported",
+                                ".InspectContainer", ".InspectQualified", ".InspectTimed",
+                                ".InspectAlias", ".Convert"};
+        const char *cursor = caller_source;
+        for (size_t i = 0; i < sizeof(dynamic) / sizeof(dynamic[0]); i++) {
+            const char *position = strstr(cursor, dynamic[i]);
+            ASSERT_NOT_NULL(position);
+            ASSERT_EQ(sqlite3_reset(sites), SQLITE_OK);
+            ASSERT_EQ(sqlite3_bind_text(sites, 1, project, -1, SQLITE_TRANSIENT), SQLITE_OK);
+            ASSERT_EQ(sqlite3_bind_int64(sites, 2, position - caller_source), SQLITE_OK);
+            ASSERT_EQ(sqlite3_bind_int64(sites, 3,
+                                        position - caller_source + strlen(dynamic[i])),
+                      SQLITE_OK);
+            ASSERT_EQ(sqlite3_step(sites), SQLITE_ROW);
+            ASSERT_STR_EQ((const char *)sqlite3_column_text(sites, 0), "dynamic_callable");
+            ASSERT_STR_EQ((const char *)sqlite3_column_text(sites, 1), "");
+            const char *owner = (const char *)sqlite3_column_text(sites, 2);
+            ASSERT_NOT_NULL(owner);
+            size_t owner_len = strlen(owner), suffix_len = strlen(owners[i]);
+            ASSERT_TRUE(owner_len >= suffix_len);
+            ASSERT_STR_EQ(owner + owner_len - suffix_len, owners[i]);
+            ASSERT_EQ(sqlite3_step(sites), SQLITE_DONE);
+            cursor = position + strlen(dynamic[i]);
+        }
+        cursor = caller_source;
+        while ((cursor = strstr(cursor, "Box[int](fn)")) != NULL) {
+            ASSERT_EQ(sqlite3_reset(sites), SQLITE_OK);
+            ASSERT_EQ(sqlite3_bind_int64(sites, 2, cursor - caller_source), SQLITE_OK);
+            ASSERT_EQ(sqlite3_bind_int64(sites, 3,
+                                        cursor - caller_source + strlen("Box[int](fn)")),
+                      SQLITE_OK);
+            /* Both conversions retain their source spans as unclassified sites. */
+            ASSERT_EQ(sqlite3_step(sites), SQLITE_ROW);
+            ASSERT_STR_EQ((const char *)sqlite3_column_text(sites, 0), "unclassified");
+            ASSERT_STR_EQ((const char *)sqlite3_column_text(sites, 1), "");
+            ASSERT_EQ(sqlite3_step(sites), SQLITE_DONE);
+            cursor += strlen("Box[int](fn)");
+        }
+        sqlite3_finalize(sites);
+
+        cbm_lsp_surface_row_t *surfaces = NULL;
+        int surface_count = 0;
+        ASSERT_EQ(cbm_store_get_lsp_surfaces(s, project, &surfaces, &surface_count), CBM_STORE_OK);
+        int type_files = 0;
+        for (int i = 0; i < surface_count; i++) {
+            if (strcmp(surfaces[i].rel_path, "table/a_types.go") != 0)
+                continue;
+            type_files++;
+            ASSERT_NOT_NULL(surfaces[i].surface_sha);
+            printf("  named-table surface: padding=%d spill=%d round=%d bytes=%zu\n",
+                   pad_files, spill, round, strlen(surfaces[i].defs_json));
+            if (!round)
+                snprintf(type_surface_sha, sizeof(type_surface_sha), "%s", surfaces[i].surface_sha);
+            else
+                ASSERT_STR_EQ(surfaces[i].surface_sha, type_surface_sha);
+            CBMArena arena;
+            cbm_arena_init(&arena);
+            CBMLSPDef *defs = NULL;
+            int def_count = cbm_lsp_surface_defs_from_json(&arena, surfaces[i].defs_json, &defs);
+            ASSERT_GT(def_count, 0);
+            int underlying = 0;
+            for (int d = 0; d < def_count; d++) {
+                if (strcmp(defs[d].short_name, "Mark") == 0) {
+                    ASSERT_STR_EQ(defs[d].go_underlying_type, "func(int)");
+                    ASSERT_NULL(defs[d].go_type_import_names);
+                    ASSERT_NULL(defs[d].go_type_import_qns);
+                    underlying++;
+                } else if (strcmp(defs[d].short_name, "Table") == 0) {
+                    ASSERT_STR_EQ(defs[d].go_underlying_type, "[]Alias");
+                    ASSERT_NULL(defs[d].go_type_import_names);
+                    ASSERT_NULL(defs[d].go_type_import_qns);
+                    underlying++;
+                } else if (strcmp(defs[d].short_name, "ImportedMark") == 0) {
+                    ASSERT_STR_EQ(defs[d].go_underlying_type, "origin.Callback");
+                    underlying++;
+                } else if (strcmp(defs[d].short_name, "QualifiedTable") == 0) {
+                    ASSERT_STR_EQ(defs[d].go_underlying_type, "origin.Table");
+                    underlying++;
+                } else if (strcmp(defs[d].short_name, "TimedMark") == 0) {
+                    ASSERT_STR_EQ(defs[d].go_underlying_type, "func(clock.Time)");
+                    underlying++;
+                }
+                if (defs[d].go_underlying_type && strchr(defs[d].go_underlying_type, '.')) {
+                    ASSERT_NOT_NULL(defs[d].go_type_import_names);
+                    ASSERT_NOT_NULL(defs[d].go_type_import_qns);
+                    ASSERT_STR_EQ(defs[d].go_type_import_names[0], "clock");
+                    ASSERT_STR_EQ(defs[d].go_type_import_qns[0], "time");
+                    ASSERT_STR_EQ(defs[d].go_type_import_names[1], "origin");
+                    const char *qn = defs[d].go_type_import_qns[1];
+                    ASSERT_NOT_NULL(qn);
+                    size_t qn_len = strlen(qn), suffix_len = strlen(".signatures");
+                    ASSERT_TRUE(qn_len >= suffix_len);
+                    ASSERT_STR_EQ(qn + qn_len - suffix_len, ".signatures");
+                    ASSERT_NULL(defs[d].go_type_import_names[2]);
+                    ASSERT_NULL(defs[d].go_type_import_qns[2]);
+                }
+            }
+            ASSERT_EQ(underlying, 5);
+            cbm_arena_destroy(&arena);
+        }
+        ASSERT_EQ(type_files, 1);
+        cbm_store_free_lsp_surfaces(surfaces, surface_count);
+        cbm_store_close(s);
+        cbm_pipeline_free(p);
+    }
     th_rmtree(tmp);
     PASS();
 }
@@ -15706,6 +20625,205 @@ TEST(pipeline_go_local_shadows_import) {
 
 TEST(pipeline_go_local_shadows_import_parallel) {
     return go_local_shadows_import_case(52);
+}
+
+TEST(pipeline_go_crossfile_named_function_tables) {
+    return go_crossfile_named_function_table_case(0, false);
+}
+
+TEST(pipeline_go_crossfile_named_function_tables_parallel) {
+    return go_crossfile_named_function_table_case(52, false);
+}
+
+TEST(pipeline_go_crossfile_named_function_tables_spill) {
+    return go_crossfile_named_function_table_case(52, true);
+}
+
+static int go_generic_declarations_case(int pad_files, bool spill) {
+    char tmp[256] = "/tmp/cbm_go_generic_surface_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "go.mod", "module example.com/generic\n\ngo 1.24\n");
+    write_temp_file(tmp, "model/item.go",
+                    "package model\ntype Item struct{}\nfunc (Item) Mark() {}\n");
+    static const char declarations[] =
+        "package generic\n"
+        "import origin \"example.com/generic/model\"\n"
+        "type Box[T any] struct { Value T }\n"
+        "func (b Box[U]) Get() U { return b.Value }\n"
+        "type Alias[T any] = Box[T]\n"
+        "type Wrapped[T any] struct { Box[T] }\n"
+        "type Getter[T any] interface { Get() T }\n"
+        "func Make[T any](v T) Box[T] { return Box[T]{Value:v} }\n"
+        "func Nested[T any](v T) map[string][]T { return nil }\n"
+        "func Fixed[T any](v T) origin.Item { return origin.Item{} }\n"
+        "func Body[T any](v T) T { return v }\n";
+    static const char caller[] =
+        "package app\n"
+        "import (\n"
+        "  gen \"example.com/generic/generic\"\n"
+        "  local \"example.com/generic/model\"\n"
+        ")\n"
+        "func Use() {\n"
+        "  box := gen.Make(local.Item{}); box.Value.Mark(); box.Get().Mark()\n"
+        "  var alias gen.Alias[local.Item]; alias.Value.Mark()\n"
+        "  var wrapped gen.Wrapped[local.Item]; wrapped.Get().Mark()\n"
+        "  nested := gen.Nested(local.Item{}); nested[\"key\"][0].Mark()\n"
+        "  fixed := gen.Fixed(0); fixed.Mark()\n"
+        "  var contract gen.Getter[local.Item]; contract.Get().Mark()\n"
+        "}\n";
+    write_temp_file(tmp, "generic/types.go", declarations);
+    write_temp_file(tmp, "app/use.go", caller);
+    for (int i = 0; i < pad_files; i++) {
+        char name[64], source[128];
+        snprintf(name, sizeof(name), "filler/filler%d.go", i);
+        snprintf(source, sizeof(source), "package filler\nfunc Filler%d() {}\n", i);
+        write_temp_file(tmp, name, source);
+    }
+    const char *env_names[] = {"CBM_INDEX_SINGLE_THREAD", "CBM_WORKERS", "CBM_MEM_SPILL",
+                               "CBM_GO_FACTS_HELPER", "CBM_TS_FACTS_HELPER"};
+    char *saved_env[5] = {0};
+    for (size_t i = 0; i < 5; i++)
+        saved_env[i] = cbm_env_dup(env_names[i]);
+    char db_path[512], baseline[65] = {0};
+    snprintf(db_path, sizeof(db_path), "%s/generic.db", tmp);
+    for (int round = 0; round < 5; round++) {
+        if (round == 2) {
+            char edited[sizeof(caller) + 32];
+            snprintf(edited, sizeof(edited), "%s// caller edit\n", caller);
+            write_temp_file(tmp, "app/use.go", edited);
+        } else if (round >= 3) {
+            const char *body = strstr(declarations, "func Body");
+            ASSERT_NOT_NULL(body);
+            char edited[sizeof(declarations) + 64];
+            snprintf(edited, sizeof(edited), "%.*sfunc Body[T %s](v T) T "
+                                             "{ _ = v; return v }\n",
+                     (int)(body - declarations), declarations,
+                     round == 4 ? "interface{}" : "any");
+            write_temp_file(tmp, "generic/types.go", edited);
+        }
+        cbm_setenv(env_names[0], pad_files ? "0" : "1", 1);
+        cbm_setenv(env_names[1], pad_files ? "4" : "1", 1);
+        cbm_setenv(env_names[2], spill ? "1" : "0", 1);
+        cbm_setenv(env_names[3], "", 1);
+        cbm_setenv(env_names[4], "", 1);
+        cbm_pipeline_incremental_test_reset_faults();
+        cbm_pipeline_worker_count_test_reset();
+        cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+        int run_rc = p ? cbm_pipeline_run(p) : -1;
+        int workers = cbm_pipeline_worker_count_test_last();
+        cbm_incremental_route_t route = cbm_pipeline_incremental_test_last_route();
+        for (size_t i = 0; i < 5; i++) {
+            if (saved_env[i])
+                cbm_setenv(env_names[i], saved_env[i], 1);
+            else
+                cbm_unsetenv(env_names[i]);
+        }
+        ASSERT_NOT_NULL(p);
+        ASSERT_EQ(run_rc, 0);
+        if (!round && pad_files)
+            ASSERT_GT(workers, 1);
+        if (round == 1)
+            ASSERT_EQ(route, CBM_INCREMENTAL_ROUTE_NOOP);
+        if (round == 2)
+            ASSERT_EQ(route, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+        const char *project = cbm_pipeline_project_name(p);
+        cbm_store_t *s = cbm_store_open_path(db_path);
+        ASSERT_NOT_NULL(s);
+        const char *sites[] = {"box.Value.Mark()", "box.Get().Mark()", "alias.Value.Mark()",
+                               "wrapped.Get().Mark()", "nested[\"key\"][0].Mark()",
+                               "fixed.Mark()", "contract.Get().Mark()"};
+        sqlite3_stmt *query = NULL;
+        ASSERT_EQ(sqlite3_prepare_v2(
+                      cbm_store_get_db(s),
+                      "SELECT category,target_qn,caller_qn FROM call_sites WHERE project=?1 "
+                      "AND rel_path='app/use.go' AND start_byte=?2 AND end_byte=?3",
+                      -1, &query, NULL), SQLITE_OK);
+        for (size_t i = 0; i < sizeof(sites) / sizeof(sites[0]); i++) {
+            const char *position = strstr(caller, sites[i]);
+            ASSERT_NOT_NULL(position);
+            ASSERT_EQ(sqlite3_reset(query), SQLITE_OK);
+            ASSERT_EQ(sqlite3_bind_text(query, 1, project, -1, SQLITE_TRANSIENT), SQLITE_OK);
+            ASSERT_EQ(sqlite3_bind_int64(query, 2, position - caller), SQLITE_OK);
+            ASSERT_EQ(sqlite3_bind_int64(query, 3, position - caller + strlen(sites[i])),
+                      SQLITE_OK);
+            ASSERT_EQ(sqlite3_step(query), SQLITE_ROW);
+            ASSERT_STR_EQ((const char *)sqlite3_column_text(query, 0), "internal_resolved");
+            const char *target = (const char *)sqlite3_column_text(query, 1);
+            const char *owner = (const char *)sqlite3_column_text(query, 2);
+            ASSERT_NOT_NULL(target);
+            ASSERT_NOT_NULL(owner);
+            const char *suffix = ".model.Item.Mark";
+            ASSERT_TRUE(strlen(target) >= strlen(suffix));
+            ASSERT_STR_EQ(target + strlen(target) - strlen(suffix), suffix);
+            suffix = ".app.Use";
+            ASSERT_TRUE(strlen(owner) >= strlen(suffix));
+            ASSERT_STR_EQ(owner + strlen(owner) - strlen(suffix), suffix);
+            ASSERT_EQ(sqlite3_step(query), SQLITE_DONE);
+        }
+        sqlite3_finalize(query);
+        cbm_lsp_surface_row_t *rows = NULL;
+        int count = 0, found = 0;
+        ASSERT_EQ(cbm_store_get_lsp_surfaces(s, project, &rows, &count), CBM_STORE_OK);
+        for (int i = 0; i < count; i++) {
+            if (strcmp(rows[i].rel_path, "generic/types.go") != 0)
+                continue;
+            found++;
+            ASSERT_TRUE(strstr(rows[i].defs_json, "\"v\":11") != NULL);
+            if (!round)
+                snprintf(baseline, sizeof(baseline), "%s", rows[i].surface_sha);
+            else if (round < 4)
+                ASSERT_STR_EQ(rows[i].surface_sha, baseline);
+            else
+                ASSERT_TRUE(strcmp(rows[i].surface_sha, baseline) != 0);
+            CBMArena arena;
+            cbm_arena_init(&arena);
+            CBMLSPDef *defs = NULL;
+            int def_count = cbm_lsp_surface_defs_from_json(&arena, rows[i].defs_json, &defs);
+            ASSERT_GT(def_count, 0);
+            int generic_count = 0;
+            for (int j = 0; j < def_count; j++) {
+                if (!defs[j].go_generic_declaration)
+                    continue;
+                generic_count++;
+                ASSERT_TRUE(strstr(defs[j].go_generic_declaration, "return") == NULL);
+                if (strcmp(defs[j].short_name, "Fixed") == 0) {
+                    ASSERT_NOT_NULL(defs[j].go_type_import_names);
+                    ASSERT_NOT_NULL(defs[j].go_type_import_qns);
+                    ASSERT_STR_EQ(defs[j].go_type_import_names[0], "origin");
+                    const char *qn = defs[j].go_type_import_qns[0];
+                    ASSERT_NOT_NULL(qn);
+                    ASSERT_TRUE(strlen(qn) >= strlen(".model"));
+                    ASSERT_STR_EQ(qn + strlen(qn) - strlen(".model"), ".model");
+                } else if (strcmp(defs[j].short_name, "Get") == 0 &&
+                           defs[j].receiver_type && strstr(defs[j].receiver_type, ".Box")) {
+                    ASSERT_STR_EQ(defs[j].go_generic_declaration, "func (b Box[U]) Get() U ");
+                }
+            }
+            ASSERT_EQ(generic_count, 9);
+            cbm_arena_destroy(&arena);
+        }
+        ASSERT_EQ(found, 1);
+        cbm_store_free_lsp_surfaces(rows, count);
+        cbm_store_close(s);
+        cbm_pipeline_free(p);
+    }
+    for (size_t i = 0; i < 5; i++) {
+        cbm_free(CBM_MEM_CLASS_OTHER, saved_env[i]);
+    }
+    th_rmtree(tmp);
+    PASS();
+}
+
+TEST(pipeline_go_generic_declarations_sequential) {
+    return go_generic_declarations_case(0, false);
+}
+
+TEST(pipeline_go_generic_declarations_parallel) {
+    return go_generic_declarations_case(52, false);
+}
+
+TEST(pipeline_go_generic_declarations_spill) {
+    return go_generic_declarations_case(52, true);
 }
 
 TEST(pipeline_go_rw_usage_never_cross_into_c) {
@@ -16058,6 +21176,257 @@ TEST(pipeline_rust_assoc_call_never_binds_free_namesake_parallel) {
     return rust_assoc_call_free_namesake_case(52);
 }
 
+static int rust_self_split_impls_case(int pad_files) {
+    char tmp[256] = "/tmp/cbm_rust_self_impls_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n");
+    write_temp_file(tmp, "src/lib.rs",
+                    "mod blanket;\nmod decoy;\nmod foreign_impl;\nmod home;\nmod store;\n"
+                    "mod direct;\nmod visible;\nmod imported;\n");
+    /* No reference or unresolved site to trigger the parallel cross pass. */
+    write_temp_file(tmp, "src/direct.rs",
+                    "pub struct Direct;\n"
+                    "trait Local { fn pick_direct() -> u32; }\n"
+                    "impl Local for Direct { fn pick_direct() -> u32 { 1 } }\n"
+                    "impl Direct { fn direct_only() -> u32 { Self::pick_direct() } }\n");
+    write_temp_file(tmp, "src/visible.rs",
+                    "mod child { use crate::foreign_impl::Hidden; }\n"
+                    "pub struct View;\n"
+                    "trait Visible { fn pick_visible() -> u32 { 1 }\n"
+                    "    fn via_default() -> u32 { Self::pick_visible() } }\n"
+                    "impl Visible for View {}\n"
+                    "impl View { fn via_trait() -> u32 { Self::pick_visible() } }\n");
+    write_temp_file(tmp, "src/imported.rs",
+                    "use crate::home::Factory as Build;\n"
+                    "struct Item;\n"
+                    "impl Build for Item { fn make_item() -> u32 { 7 } }\n"
+                    "impl Item { fn via_build() -> u32 { Self::make_item() }\n"
+                    "    fn via_build_default() -> u32 { Self::preset() } }\n");
+    write_temp_file(tmp, "src/store.rs",
+                    "mod restore;\n"
+                    "mod settings;\n"
+                    "pub struct Marker;\n"
+                    "#[derive(Default)]\n"
+                    "pub struct Store;\n"
+                    "impl Store {\n"
+                    "    fn load_profiles() {}\n"
+                    "    fn make<T>() -> Self { Self }\n"
+                    "    fn finish(self) {}\n"
+                    "    fn decode_profile(_: Marker) -> u32 { 1 }\n"
+                    "    fn load_settings() { Self::read_settings(); }\n"
+                    "    fn open_default() -> Self { Self::default() }\n"
+                    "}\n");
+    write_temp_file(
+        tmp, "src/store/restore.rs",
+        "use super::{Marker, Store};\n"
+        "impl Store {\n"
+        "    fn validate_restore(_: Marker) {}\n"
+        "    fn restore_backup() {\n"
+        "        Self::load_profiles();\n"
+        "        Self::read_settings();\n"
+        "        Self::validate_restore(Marker);\n"
+        "    }\n"
+        "    fn wrapped_call() { (Self :: make::<u32>)().finish(); }\n"
+        "    fn via_alias() { let build = Self::make::<u32>; build(); }\n"
+        "    fn factory() -> Store { run((Self::make::<u32>)) }\n"
+        "    fn decode_backup() -> Option<u32> { Some(Marker).map(Self::decode_profile) }\n"
+        "}\n"
+        "fn run(f: fn() -> Store) -> Store { f() }\n");
+    write_temp_file(tmp, "src/store/settings.rs",
+                    "use super::Store;\n"
+                    "impl Store { pub(super) fn read_settings() {} }\n");
+    write_temp_file(tmp, "src/decoy.rs",
+                    "pub struct Other;\n"
+                    "impl Other {\n"
+                    "    fn default() -> Self { Self }\n"
+                    "    fn load_profiles() {}\n"
+                    "}\n"
+                    "fn open_other() -> Other { Other::default() }\n"
+                    "pub struct Receiver;\n"
+                    "impl Receiver { pub fn chosen() -> u32 { 2 } }\n"
+                    "pub struct T;\n"
+                    "impl T { pub fn pick() -> u32 { 2 } }\n");
+    write_temp_file(tmp, "src/home.rs",
+                    "mod inherent;\n"
+                    "pub trait Factory { fn make_item() -> u32; fn preset() -> u32 { 2 } }\n"
+                    "pub struct Receiver;\n"
+                    "impl Receiver { pub fn chosen() -> u32 { 1 } }\n"
+                    "pub struct Thing;\n"
+                    "pub trait Sample { fn choose() -> u32; }\n"
+                    "impl Sample for Thing { fn choose() -> u32 { 0 } }\n"
+                    "impl Thing {\n"
+                    "    fn near_trait() -> u32 { Self::choose() }\n"
+                    "    fn alias_near_trait() -> u32 { let pick = Self::choose; pick() }\n"
+                    "    fn ref_near_trait() -> u32 { run_choice(Self::choose) }\n"
+                    "}\n"
+                    "fn run_choice(f: fn() -> u32) -> u32 { f() }\n");
+    write_temp_file(tmp, "src/home/inherent.rs",
+                    "use super::{Sample, Thing};\n"
+                    "impl Thing {\n"
+                    "    pub(super) fn choose() -> u32 { 3 }\n"
+                    "    fn direct_choose() -> u32 { Self::choose() }\n"
+                    "    fn reference_choose() -> u32 { apply(Self::choose) }\n"
+                    "}\n"
+                    "fn apply(f: fn() -> u32) -> u32 { f() }\n");
+    write_temp_file(tmp, "src/foreign_impl.rs",
+                    "use crate::decoy::Receiver;\n"
+                    "use crate::home as h;\n"
+                    "use crate::direct::Direct;\n"
+                    "impl Direct { pub fn pick_direct() -> u32 { 2 } }\n"
+                    "use crate::visible::View;\n"
+                    "pub(crate) trait Hidden { fn pick_visible() -> u32; }\n"
+                    "impl Hidden for View { fn pick_visible() -> u32 { 2 } }\n"
+                    "impl crate::home::Receiver {\n"
+                    "    fn from_explicit() -> u32 { Self::chosen() }\n"
+                    "}\n"
+                    "impl h::Receiver {\n"
+                    "    fn from_aliased_module() -> u32 { Self::chosen() }\n"
+                    "}\n");
+    write_temp_file(tmp, "src/blanket.rs",
+                    "use crate::decoy::T;\n"
+                    "struct U;\n"
+                    "impl U { fn fallback() -> u32 { 2 } }\n"
+                    "trait Fallback { fn fallback() -> u32 { 1 } fn call_default() -> u32; }\n"
+                    "impl<U> Fallback for U { fn call_default() -> u32 { Self::fallback() } }\n"
+                    "trait Action { fn pick() -> u32; fn call() -> u32; }\n"
+                    "impl<T> Action for T {\n"
+                    "    fn pick() -> u32 { 1 }\n"
+                    "    fn call() -> u32 { Self::pick() }\n"
+                    "}\n");
+
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = rust_fixture_run(tmp, pad_files, "rust_self.db", &p);
+    ASSERT_NOT_NULL(s);
+    const char *project = cbm_pipeline_project_name(p);
+
+    ASSERT_EQ(named_edge_to_file_count(s, project, "CALLS", "restore_backup", "load_profiles",
+                                       "src/store.rs"),
+              1);
+    ASSERT_EQ(named_edge_to_file_count(s, project, "CALLS", "restore_backup", "load_profiles",
+                                       "src/decoy.rs"),
+              0);
+    ASSERT_EQ(named_edge_to_file_count(s, project, "CALLS", "restore_backup", "read_settings",
+                                       "src/store/settings.rs"),
+              1);
+    ASSERT_EQ(named_edge_to_file_count(s, project, "CALLS", "restore_backup", "validate_restore",
+                                       "src/store/restore.rs"),
+              1);
+    ASSERT_EQ(named_edge_to_file_count(s, project, "CALLS", "load_settings", "read_settings",
+                                       "src/store/settings.rs"),
+              1);
+    ASSERT_EQ(
+        named_edge_to_file_count(s, project, "CALLS", "open_default", "default", "src/decoy.rs"),
+        0);
+    ASSERT_EQ(
+        named_edge_to_file_count(s, project, "CALLS", "open_other", "default", "src/decoy.rs"), 1);
+    ASSERT_EQ(go_edges_between(s, project, "CALL_REFERENCE",
+                               ".src.store.restore.Store.decode_backup",
+                               ".src.store.Store.decode_profile"),
+              1);
+    ASSERT_EQ(named_edge_count(s, project, "CALLS", "decode_backup", "decode_profile"), 0);
+    ASSERT_EQ(named_edge_to_file_count(s, project, "CALLS", "wrapped_call", "make", "src/store.rs"),
+              1);
+    ASSERT_EQ(
+        named_edge_to_file_count(s, project, "CALLS", "wrapped_call", "finish", "src/store.rs"), 1);
+    ASSERT_EQ(named_edge_to_file_count(s, project, "CALLS", "via_alias", "make", "src/store.rs"),
+              1);
+    ASSERT_EQ(
+        named_edge_to_file_count(s, project, "CALL_REFERENCE", "factory", "make", "src/store.rs"),
+        1);
+    ASSERT_EQ(named_edge_count(s, project, "CALLS", "factory", "make"), 0);
+
+    ASSERT_EQ(go_edges_between(s, project, "CALLS",
+                               ".src.foreign_impl.crate::home::Receiver.from_explicit",
+                               ".src.home.Receiver.chosen"),
+              1);
+    ASSERT_EQ(named_edge_count(s, project, "CALLS", "from_explicit", "chosen"), 1);
+    ASSERT_EQ(go_edges_between(s, project, "CALLS",
+                               ".src.foreign_impl.h::Receiver.from_aliased_module",
+                               ".src.home.Receiver.chosen"),
+              1);
+    ASSERT_EQ(named_edge_count(s, project, "CALLS", "from_aliased_module", "chosen"), 1);
+    ASSERT_EQ(go_edges_between(s, project, "CALLS", ".src.blanket.T.call", ".src.blanket.T.pick"),
+              1);
+    ASSERT_EQ(named_edge_count(s, project, "CALLS", "call", "pick"), 1);
+    ASSERT_EQ(go_edges_between(s, project, "CALLS", ".src.blanket.U.call_default",
+                               ".src.blanket.Fallback.fallback"),
+              1);
+    ASSERT_EQ(named_edge_count(s, project, "CALLS", "call_default", "fallback"), 1);
+    ASSERT_EQ(go_edges_between(s, project, "CALLS", ".src.imported.Item.via_build",
+                               ".src.imported.Item.make_item"),
+              1);
+    ASSERT_EQ(go_edges_between(s, project, "CALLS", ".src.imported.Item.via_build_default",
+                               ".src.home.Factory.preset"),
+              1);
+
+    ASSERT_EQ(go_edges_between(s, project, "CALLS", ".src.home.inherent.Thing.direct_choose",
+                               ".src.home.inherent.Thing.choose"),
+              1);
+    ASSERT_EQ(named_edge_count(s, project, "CALLS", "direct_choose", "choose"), 1);
+    ASSERT_EQ(go_edges_between(s, project, "CALL_REFERENCE",
+                               ".src.home.inherent.Thing.reference_choose",
+                               ".src.home.inherent.Thing.choose"),
+              1);
+    ASSERT_EQ(named_edge_count(s, project, "CALL_REFERENCE", "reference_choose", "choose"), 1);
+    ASSERT_EQ(named_edge_count(s, project, "CALLS", "reference_choose", "choose"), 0);
+    ASSERT_EQ(go_edges_between(s, project, "CALLS", ".src.home.Thing.near_trait",
+                               ".src.home.inherent.Thing.choose"),
+              1);
+    ASSERT_EQ(named_edge_count(s, project, "CALLS", "near_trait", "choose"), 1);
+    ASSERT_EQ(go_edges_between(s, project, "CALL_REFERENCE", ".src.home.Thing.ref_near_trait",
+                               ".src.home.inherent.Thing.choose"),
+              1);
+    ASSERT_EQ(named_edge_count(s, project, "CALL_REFERENCE", "ref_near_trait", "choose"), 1);
+    ASSERT_EQ(go_edges_between(s, project, "CALLS", ".src.home.Thing.alias_near_trait",
+                               ".src.home.inherent.Thing.choose"),
+              1);
+    ASSERT_EQ(go_edges_between(s, project, "CALLS", ".src.direct.Direct.direct_only",
+                               ".src.foreign_impl.Direct.pick_direct"),
+              1);
+    ASSERT_EQ(go_edges_between(s, project, "CALLS", ".src.visible.View.via_trait",
+                               ".src.visible.Visible.pick_visible"),
+              1);
+    ASSERT_EQ(go_edges_between(s, project, "CALLS", ".src.visible.Visible.via_default",
+                               ".src.visible.Visible.pick_visible"),
+              1);
+    ASSERT_EQ(named_edge_count(s, project, "CALLS", "via_trait", "pick_visible"), 1);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+#if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
+    /* The stored receiver follows the import, but the source-only probe
+     * must agree on the surface when just a method body changes. */
+    if (!pad_files) {
+        write_temp_file(
+            tmp, "src/store/settings.rs",
+            "use super::Store;\n"
+            "impl Store { pub(super) fn read_settings() { Self::load_profiles(); } }\n");
+        cbm_pipeline_incremental_test_reset_faults();
+        s = rust_fixture_run(tmp, 0, "rust_self.db", &p);
+        ASSERT_NOT_NULL(s);
+        cbm_incremental_closure_plan_t plan = cbm_pipeline_incremental_test_last_closure_plan();
+        ASSERT_EQ(plan.files, 1);
+        ASSERT_EQ(plan.surface_changed, 0);
+        ASSERT_EQ(plan.dependents, 0);
+        ASSERT_EQ(named_edge_to_file_count(s, cbm_pipeline_project_name(p), "CALLS",
+                                           "read_settings", "load_profiles", "src/store.rs"),
+                  1);
+        cbm_store_close(s);
+        cbm_pipeline_free(p);
+    }
+#endif
+    th_rmtree(tmp);
+    PASS();
+}
+
+TEST(pipeline_rust_self_resolves_split_impls) {
+    return rust_self_split_impls_case(0);
+}
+
+TEST(pipeline_rust_self_resolves_split_impls_parallel) {
+    return rust_self_split_impls_case(52);
+}
+
 /* F-R4 (#763, Rust): calls inside a method of a generic impl (`impl<T> Gen<T>`,
  * `impl<'a> Life<'a>`) were sourced from the File node: the call scope kept the
  * generic arguments the def side strips. Each method must be the source of its
@@ -16243,7 +21612,21 @@ static void write_rust_std_receiver_fixture(const char *tmp, int pad_files) {
                     "\n"
                     "pub fn std_map_lookup(m: &HashMap<String, u8>, k: &str) -> Option<u8> {\n"
                     "    m.get(k).copied()\n"
-                    "}\n");
+                    "}\n"
+                    "struct Case { filter: String, position: usize }\n"
+                    "struct Local;\n"
+                    "impl Local { fn filter(&self, n: i64) -> bool { n > 0 } }\n"
+                    "fn project_filter(x: Local) -> bool { x.filter(1) }\n"
+                    "fn sorted(active: bool, delay: i32) -> i64 {\n"
+                    "    let fallback = if active {\n"
+                    "        let maximum = 5_i64;\n"
+                    "        Some(maximum.checked_add(10).unwrap())\n"
+                    "    } else { None };\n"
+                    "    (1..10).map(|rank| fallback.filter(|_| delay <= 0)\n"
+                    "        .unwrap_or(rank * 10)).sum()\n"
+                    "}\n"
+                    "fn selected(xs: &[i64]) -> usize { xs.iter().filter(|x| **x > 0).count() }\n"
+                    "fn find(text: &str) -> Option<usize> { text.chars().position(|x| x == 'a') }\n");
     for (int i = 0; i < pad_files; i++) {
         char name[64];
         char body[128];
@@ -16279,6 +21662,19 @@ static int run_rust_std_receiver_probe(int pad_files, const char *tag) {
     ASSERT_EQ(named_edge_count(s, project, "CALLS", "std_map_lookup", "std_map_lookup"), 0);
     /* POSITIVE: the typed project call keeps its edge. */
     ASSERT_EQ(named_edge_count(s, project, "CALLS", "real_caller", "join"), 1);
+    ASSERT_EQ(named_edge_count(s, project, "CALLS", "sorted", "filter"), 0);
+    ASSERT_EQ(named_edge_count(s, project, "CALLS", "selected", "filter"), 0);
+    ASSERT_EQ(named_edge_count(s, project, "CALLS", "find", "position"), 0);
+    const char *values[] = {project};
+    ASSERT_EQ(ts514_pipeline_count(
+                  s, "SELECT count(DISTINCT target_qn) FROM call_sites WHERE project=?1 "
+                     "AND rel_path='src/lib.rs' AND leaf='filter' AND category='external_dependency' "
+                     "AND target_qn IN ('core.option.Option.filter','core.iter.Iterator.filter')",
+                  values, 1),
+              2);
+    ASSERT_EQ(go_edges_between(s, project, "CALLS", ".src.lib.project_filter",
+                               ".src.lib.Local.filter"),
+              1);
     /* POSITIVE: an untyped receiver still reaches the registry fallback. */
     ASSERT_EQ(named_edge_count(s, project, "CALLS", "untyped_receiver", "recalibrate_gauge"), 1);
 
@@ -16294,6 +21690,373 @@ TEST(pipeline_rust_std_receiver_never_binds_project_method) {
 
 TEST(pipeline_rust_std_receiver_never_binds_project_method_parallel) {
     return run_rust_std_receiver_probe(52, "par");
+}
+
+static int rust_closure_receiver_binding_case(int pad_files) {
+    char tmp[256] = "/tmp/cbm_rs_closure_receiver_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "Cargo.toml",
+                    "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"
+                    "[patch.crates-io]\nlocal_dep = { path = \"local\" }\n"
+                    "[dependencies]\nslint = \"1\"\nlocal_dep = \"1\"\n");
+    write_temp_file(tmp, "local/Cargo.toml",
+                    "[package]\nname = \"local_dep\"\nversion = \"1.0.1\"\nedition = \"2021\"\n");
+    write_temp_file(tmp, "local/src/lib.rs",
+                    "pub struct Device; impl Device { pub fn patched(&self) {} }\n");
+    write_temp_file(tmp, "src/lib.rs",
+                    "mod broker_pipe;\nmod guard;\nmod node_import;\nmod target;\n");
+    write_temp_file(tmp, "src/node_import.rs",
+                    "use crate::target::{self, Target};\n"
+                    "fn setup_move_node_to_group() {\n"
+                    "    let move_to_group = move |target: slint::SharedString| {\n"
+                    "        let target = if target.is_empty() {\n"
+                    "            None\n"
+                    "        } else if let Ok(id) = target.parse() {\n"
+                    "            Some(id)\n"
+                    "        } else {\n"
+                    "            return;\n"
+                    "        };\n"
+                    "        let _: Option<i32> = target;\n"
+                    "    };\n"
+                    "    let _ = move_to_group;\n"
+                    "}\n"
+                    "fn parse_shadowed(target: slint::SharedString) {\n"
+                    "    if let Ok(target) = target.parse::<u32>() { let _ = target; }\n"
+                    "    else { let _ = target.parse::<i32>(); }\n"
+                    "}\n"
+                    "fn parse_project_target() -> Target { Target::parse(None) }\n"
+                    "fn use_patch(d: local_dep::Device) { d.patched(); }\n"
+                    "fn parse_project_text() -> Option<i32> { target::parse(\"1\") }\n");
+    write_temp_file(tmp, "src/target.rs",
+                    "pub struct Target;\n"
+                    "impl Target { pub fn parse(_: Option<&str>) -> Self { Self } }\n"
+                    "pub fn parse(text: &str) -> Option<i32> { text.parse().ok() }\n");
+    write_temp_file(
+        tmp, "src/broker_pipe.rs",
+        "use std::io;\n"
+        "pub struct BrokerPipe;\n"
+        "impl BrokerPipe {\n"
+        "    pub fn new(_: &str, _: u32) -> io::Result<Self> { Ok(Self) }\n"
+        "    pub fn poll(&mut self, mut handler: impl FnMut(u8) -> u8) -> io::Result<()> {\n"
+        "        handler(0);\n"
+        "        Ok(())\n"
+        "    }\n"
+        "}\n");
+    write_temp_file(tmp, "src/guard.rs",
+                    "use crate::broker_pipe::BrokerPipe;\n"
+                    "use std::{env, io};\n"
+                    "const WAIT_TIMEOUT: u32 = 258;\n"
+                    "struct Broker { pipe: BrokerPipe }\n"
+                    "impl Broker {\n"
+                    "    fn new(name: &str, pid: u32) -> io::Result<Self> {\n"
+                    "        Ok(Self { pipe: BrokerPipe::new(name, pid)? })\n"
+                    "    }\n"
+                    "    fn poll(&mut self, stopping: bool) -> io::Result<()> {\n"
+                    "        self.pipe.poll(|_| u8::from(stopping))\n"
+                    "    }\n"
+                    "}\n"
+                    "fn guard_loop(core_pid: u32, event: u32) -> bool {\n"
+                    "    let mut broker = match env::var(\"BROKER_PIPE\") {\n"
+                    "        Ok(name) => match Broker::new(&name, core_pid) {\n"
+                    "            Ok(opened) => Some(opened),\n"
+                    "            Err(_) => return false,\n"
+                    "        },\n"
+                    "        Err(env::VarError::NotPresent) => None,\n"
+                    "        Err(_) => return false,\n"
+                    "    };\n"
+                    "    match event {\n"
+                    "        WAIT_TIMEOUT if broker.as_mut().is_some_and(|handle| {\n"
+                    "            handle.poll(false).is_ok()\n"
+                    "        }) => true,\n"
+                    "        _ => false,\n"
+                    "    }\n"
+                    "}\n"
+                    "enum Choice<T, U> { Err(T), Other(U) }\n"
+                    "fn project_other(input: Choice<BrokerPipe, Broker>) {\n"
+                    "    let mut b = match input { Choice::Other(b) => b, _ => return };\n"
+                    "    let _ = b.poll(false);\n"
+                    "}\n"
+                    "fn project_err(input: Choice<Broker, BrokerPipe>) {\n"
+                    "    if let Choice::Err(mut b) = input { let _ = b.poll(false); }\n"
+                    "}\n"
+                    "use std::result::Result::Err as Failure;\n"
+                    "fn std_err(input: Result<BrokerPipe, Broker>) -> bool {\n"
+                    "    let v = match input { Ok(_) => None, Failure(b) => Some(b) };\n"
+                    "    v.is_some_and(/* check */ (|mut b| b.poll(false).is_ok()))\n"
+                    "}\n"
+                    "fn shadow_arm(input: Option<BrokerPipe>, replacement: Broker) {\n"
+                    "    let mut v = match input {\n"
+                    "        Some(x) => { let x = replacement; x }, None => return,\n"
+                    "    };\n"
+                    "    let _ = v.poll(false);\n"
+                    "}\n");
+
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = rust_fixture_run(tmp, pad_files, "rust_closure.db", &p);
+    ASSERT_NOT_NULL(s);
+    const char *project = cbm_pipeline_project_name(p);
+
+    ASSERT_EQ(named_edge_count(s, project, "CALLS", "setup_move_node_to_group", "parse"), 0);
+    ASSERT_EQ(named_edge_count(s, project, "CALLS", "use_patch", "patched"), 1);
+    const char *values[] = {project};
+    ASSERT_EQ(ts514_pipeline_count(
+                  s,
+                  "SELECT count(*) FROM call_sites WHERE project=?1 "
+                  "AND rel_path='src/node_import.rs' AND leaf='parse' "
+                  "AND category='external_dependency' AND target_qn='slint.SharedString.parse' "
+                  "AND strategy='rust_external_receiver'",
+                  values, 1),
+              3);
+    ASSERT_EQ(go_edges_between(s, project, "CALLS", ".src.node_import.parse_project_target",
+                               ".src.target.Target.parse"),
+              1);
+    ASSERT_EQ(go_edges_between(s, project, "CALLS", ".src.node_import.parse_project_text",
+                               ".src.target.parse"),
+              1);
+
+    ASSERT_EQ(
+        go_edges_between(s, project, "CALLS", ".src.guard.guard_loop", ".src.guard.Broker.poll"),
+        1);
+    ASSERT_EQ(named_edge_count(s, project, "CALLS", "guard_loop", "poll"), 1);
+    ASSERT_EQ(
+        ts514_pipeline_count(
+            s,
+            "SELECT count(*) FROM edges e JOIN nodes c ON c.id=e.source_id "
+            "JOIN nodes t ON t.id=e.target_id WHERE e.project=?1 AND e.type='CALLS' "
+            "AND c.name IN ('guard_loop','project_err','project_other','std_err','shadow_arm') "
+            "AND t.qualified_name LIKE '%.src.guard.Broker.poll' "
+            "AND json_extract(e.properties,'$.strategy')='lsp_method_dispatch'",
+            values, 1),
+        5);
+    ASSERT_EQ(go_edges_between(s, project, "CALLS", ".src.guard.Broker.poll",
+                               ".src.broker_pipe.BrokerPipe.poll"),
+              1);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    PASS();
+}
+
+TEST(pipeline_rust_closure_receiver_binding) {
+    return rust_closure_receiver_binding_case(0);
+}
+
+TEST(pipeline_rust_closure_receiver_binding_parallel) {
+    return rust_closure_receiver_binding_case(52);
+}
+
+static int rust_unknown_closure_receiver_case(int pad_files) {
+    static const char source[] =
+        "mod pipe;\n"
+        "mod custom;\n"
+        "mod wrappers;\n"
+        "mod other;\n"
+        "use crate::other::Maker;\n"
+        "use crate::custom::Factory;\n"
+        "use crate::pipe::{Pipe};\n"
+        "struct Broker;\n"
+        "impl Broker { fn poll(&self) -> bool { true } }\n"
+        "fn with_pipe(f: impl Fn(Pipe) -> bool) -> bool { f(Pipe) }\n"
+        "fn with_array(f: impl Fn([Pipe; 1]) -> bool) -> bool { f([Pipe]) }\n"
+        "fn with_ref(f: impl Fn(&Pipe) -> bool) -> bool { f(&Pipe) }\n"
+        "struct Holder { pipe: Pipe }\n"
+        "fn with_holder(f: impl Fn(Holder) -> bool) -> bool { f(Holder { pipe: Pipe }) }\n"
+        "fn wrap(f: impl Fn(Pipe) -> bool) -> impl Fn(Broker) -> bool { move |_| f(Pipe) }\n"
+        "fn unknown_polls(b: Option<Broker>) {\n"
+        "    with_pipe(|handle| handle.poll());\n"
+        "    b.is_some_and(wrap(|handle| handle.poll()));\n"
+        "    with_holder(|x| x.pipe.poll());\n"
+        "    with_array(|x| x[0].poll());\n"
+        "    with_pipe(|x| x.borrowed().poll());\n"
+        "    with_pipe(|x| { let handle = &x; handle.poll() });\n"
+        "}\n"
+        "fn known_callbacks(mut pipes: Vec<Pipe>, b: Option<Broker>) {\n"
+        "    pipes.retain_mut(|handle| handle.poll());\n"
+        "    b.is_none_or(|handle| handle.poll());\n"
+        "    let _ = Pipe::open().and_then(|handle| Ok(handle.poll()));\n"
+        "    let r: Result<Pipe, Broker> = Ok(Pipe);\n"
+        "    r.map_or_else(|handle| handle.poll(), /* ok */ |handle| handle.poll());\n"
+        "    let _ = Pipe::open().and_then::<bool, _>(|/* item */ handle| Ok(handle.poll()));\n"
+        "    Factory::open().and_then(|handle| handle.poll());\n"
+        "    Maker::open().and_then(|handle| handle.poll());\n"
+        "    let _ = serde_json::from_str::<Vec<Pipe>>(\"[]\").unwrap().into_iter()\n"
+        "        .map(|handle| handle.poll());\n"
+        "}\n"
+        "fn first() {}\n"
+        "fn shadowed() { let r#pick = first; let r#pick = || {}; r#pick(); }\n"
+        "fn called() { let r#pick = first; pick(); }\n"
+        "fn slice_rest(mut xs: Vec<[Pipe; 2]>) {\n"
+        "    xs.retain_mut(|[rest @ ..]| rest.len() > 0);\n"
+        "}\n"
+        "fn mixed_polls(b: Option<Broker>, handle: Broker) {\n"
+        "    with_pipe(|handle: Pipe| handle.poll());\n"
+        "    with_pipe(|r#handle| handle.poll());\n"
+        "    with_array(|[handle]| handle.poll());\n"
+        "    with_pipe(|handle @ _| handle.poll());\n"
+        "    with_pipe(|handle: _| handle.poll());\n"
+        "    with_ref(|handle: &_| handle.poll());\n"
+        "    b.as_ref().is_some_and(|handle: &_| handle.poll());\n"
+        "    b.as_ref().map_or_else(|| false, |handle| handle.poll());\n"
+        "    let r: Result<Pipe, ()> = Ok(Pipe);\n"
+        "    let _ = r.and_then(|handle| Ok(handle.poll()));\n"
+        "    b.is_some_and(|handle| handle.poll());\n"
+        "    with_pipe(|handle| handle.poll());\n"
+        "    with_pipe(|handle| { let handle = Broker; handle.poll() });\n"
+        "    handle.poll();\n"
+        "}\n";
+    char tmp[256] = "/tmp/cbm_rs_unknown_closure_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "Cargo.toml",
+                    "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"
+                    "[dependencies]\nserde_json = \"1\"\n"
+                    "serde = { version = \"1\", features = [\"derive\"] }\n");
+    write_temp_file(tmp, "src/lib.rs", source);
+    write_temp_file(tmp, "src/pipe.rs",
+                    "#[derive(serde::Deserialize)]\npub struct Pipe;\nimpl Pipe {\n"
+                    "    pub fn open() -> Result<Self, ()> { Ok(Self) }\n"
+                    "    pub fn borrowed(&self) -> &Self { self }\n"
+                    "    pub fn len(&self) -> usize { 0 }\n"
+                    "    pub fn poll(&self) -> bool { false }\n"
+                    "}\n");
+    write_temp_file(tmp, "src/custom.rs",
+                    "pub struct Factory;\n"
+                    "pub struct Result<T, E>(pub T, pub E);\n"
+                    "impl<T, E> Result<T, E> {\n"
+                    "    pub fn and_then(self, f: impl Fn(E) -> bool) -> bool { f(self.1) }\n"
+                    "}\n"
+                    "impl Factory { pub fn open() -> Result<Factory, crate::Broker> {\n"
+                    "    Result(Factory, crate::Broker)\n"
+                    "} pub fn poll(&self) -> bool { false } }\n");
+    write_temp_file(tmp, "src/wrappers.rs", "pub use crate::custom::Result;\n");
+    write_temp_file(tmp, "src/other.rs",
+                    "use crate::wrappers::*;\n"
+                    "pub struct Maker;\n"
+                    "impl Maker { pub fn open() -> Result<Maker, crate::Broker> {\n"
+                    "    Result(Maker, crate::Broker)\n"
+                    "} pub fn poll(&self) -> bool { false } }\n");
+
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = rust_fixture_run(tmp, pad_files, "rust_unknown_closure.db", &p);
+    ASSERT_NOT_NULL(s);
+    const char *project = cbm_pipeline_project_name(p);
+
+    ASSERT_EQ(named_edge_count(s, project, "CALLS", "unknown_polls", "poll"), 0);
+    ASSERT_EQ(named_edge_count(s, project, "CALLS", "shadowed", "first"), 0);
+    ASSERT_EQ(named_edge_count(s, project, "CALLS", "called", "first"), 1);
+    ASSERT_EQ(named_edge_count(s, project, "CALLS", "slice_rest", "len"), 0);
+    const char *values[] = {project};
+    ASSERT_EQ(
+        ts514_pipeline_count(s,
+                             "SELECT count(*) FROM call_sites WHERE project=?1 "
+                             "AND caller_qn LIKE '%.unknown_polls' AND leaf='poll' "
+                             "AND category='unresolved' AND reason='unknown_closure_receiver'",
+                             values, 1),
+        6);
+    ASSERT_EQ(named_edge_count(s, project, "CALLS", "mixed_polls", "poll"), 2);
+    ASSERT_EQ(go_edges_between(s, project, "CALLS", ".src.lib.mixed_polls", ".src.lib.Broker.poll"),
+              1);
+    ASSERT_EQ(go_edges_between(s, project, "CALLS", ".src.lib.mixed_polls", ".src.pipe.Pipe.poll"),
+              1);
+
+    /* Edges merge repeated calls to the same target. Check each occurrence
+     * separately so a missing diagnostic or mistaken use of an outer
+     * binding cannot be hidden by a sound edge elsewhere in the function. */
+    static const char callee[] = "handle.poll()";
+    static const char *const targets[] = {
+        NULL,
+        NULL,
+        NULL,
+        ".src.pipe.Pipe.poll",
+        ".src.lib.Broker.poll",
+        ".src.pipe.Pipe.poll",
+        ".src.lib.Broker.poll",
+        ".src.pipe.Pipe.poll",
+        ".src.pipe.Pipe.poll",
+        NULL,
+        NULL,
+        ".src.pipe.Pipe.poll",
+        ".src.pipe.Pipe.poll",
+        NULL,
+        NULL,
+        NULL,
+        NULL,
+        NULL,
+        ".src.lib.Broker.poll",
+        ".src.lib.Broker.poll",
+        ".src.pipe.Pipe.poll",
+        ".src.lib.Broker.poll",
+        NULL,
+        ".src.lib.Broker.poll",
+        ".src.lib.Broker.poll",
+    };
+    static const char site_sql[] =
+        "SELECT count(*) FROM call_sites WHERE project=?1 AND rel_path='src/lib.rs' "
+        "AND is_reference=0 AND leaf='poll' AND start_byte=?2 AND end_byte=?3 "
+        "AND (CASE WHEN ?4='' THEN category='unresolved' "
+        "AND reason='unknown_closure_receiver' AND strategy='lsp_unresolved' "
+        "ELSE category='internal_resolved' AND target_qn=?1||?4 END)";
+    const char *site = source;
+    for (size_t i = 0; i < sizeof(targets) / sizeof(targets[0]); i++) {
+        site = strstr(site, callee);
+        ASSERT_NOT_NULL(site);
+        size_t start = (size_t)(site - source);
+        char sb[32], eb[32];
+        snprintf(sb, sizeof(sb), "%zu", start);
+        snprintf(eb, sizeof(eb), "%zu", start + sizeof(callee) - 1);
+        const char *values[] = {project, sb, eb, targets[i] ? targets[i] : ""};
+        ASSERT_EQ(ts514_pipeline_count(s, site_sql, values, 4), 1);
+        site += sizeof(callee) - 1;
+    }
+    ASSERT_NULL(strstr(site, callee));
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    PASS();
+}
+
+TEST(pipeline_rust_unknown_closure_receiver_never_guesses) {
+    return rust_unknown_closure_receiver_case(0);
+}
+
+TEST(pipeline_rust_unknown_closure_receiver_never_guesses_parallel) {
+    return rust_unknown_closure_receiver_case(52);
+}
+
+TEST(pipeline_rust_closure_evidence_is_site_specific) {
+    CBMCall call = {.enclosing_func_qn = "p.run",
+                    .callee_name = "x.poll",
+                    .site_start_byte = 10,
+                    .site_end_byte = 18};
+    CBMResolvedCall row = {.kind = CBM_RESOLVED_INVOCATION,
+                           .caller_qn = "p.run",
+                           .callee_qn = "x.poll",
+                           .strategy = "lsp_unresolved",
+                           .reason = "unknown_closure_receiver",
+                           .site_start_byte = 10,
+                           .site_end_byte = 18};
+    CBMResolvedCallArray rows = {.items = &row, .count = 1, .cap = 1};
+    cbm_pipeline_lsp_index_t idx;
+    cbm_pipeline_lsp_index_build(&idx, &rows, NULL, NULL, false);
+    ASSERT_NULL(cbm_pipeline_lsp_index_find(&idx, &rows, &call, false, NULL, NULL));
+    ASSERT_TRUE(cbm_pipeline_rust_closure_veto(&idx, &rows, &call, "suffix_match"));
+    ASSERT_FALSE(cbm_pipeline_rust_closure_veto(&idx, &rows, &call, "unique_name"));
+    call.enclosing_func_qn = "other.run";
+    ASSERT_FALSE(cbm_pipeline_rust_closure_veto(&idx, &rows, &call, "suffix_match"));
+    call.enclosing_func_qn = "p.run";
+    call.callee_name = "x.other";
+    ASSERT_FALSE(cbm_pipeline_rust_closure_veto(&idx, &rows, &call, "suffix_match"));
+    call.callee_name = "x.poll";
+    call.site_end_byte++;
+    ASSERT_FALSE(cbm_pipeline_rust_closure_veto(&idx, &rows, &call, "suffix_match"));
+    call.site_end_byte--;
+    idx.site_complete = false;
+    ASSERT_TRUE(cbm_pipeline_rust_closure_veto(&idx, &rows, &call, "suffix_match"));
+    row.reason = "unknown_receiver_type";
+    ASSERT_FALSE(cbm_pipeline_rust_closure_veto(&idx, &rows, &call, "suffix_match"));
+    cbm_pipeline_lsp_index_free(&idx);
+    PASS();
 }
 
 /* IMPORTS edges from the file at src_file whose local_name is local and whose
@@ -18080,11 +23843,15 @@ static int count_nodes_named(cbm_store_t *s, const char *project, const char *na
  * keeps. One file per language the guard covers (the four JS/TS languages and
  * the four <script> hosts), plus CommonJS and AMD in JavaScript. NEGATIVE: an
  * ES-imported receiver, a builtin global, a CommonJS require and an AMD
- * dependency bind nothing. POSITIVE controls that keep their edge: an
- * object-literal method (`context.push()`, the vuejs/core codegen shape), a self
- * receiver (`this.get()`) and CommonJS / AMD `exports.get()`. The parallel twin
- * pads past MIN_FILES_FOR_PARALLEL and pins CBM_WORKERS so pass_parallel.c's
- * resolver is the one exercised. */
+ * dependency bind nothing. JS/TS/TSX positive controls keep a typed instance
+ * (`context.push()`) and class self receiver (`this.get()`). CommonJS / AMD keep
+ * their unassigned exports member calls as negatives, with a const alias /
+ * bare local call as positive controls. Original object shorthand and free-
+ * function `this` sites remain in every fixture: JS/TS/TSX record exact
+ * diagnostics for their missing method identity, while the other hosts retain
+ * their existing checks. The
+ * parallel twin pads past MIN_FILES_FOR_PARALLEL and pins CBM_WORKERS so
+ * pass_parallel.c's resolver is the one exercised. */
 enum { SMR_LANGS = 8, SMR_PAD_FILES = 52 };
 
 /* CALLS edges whose source and target qualified names end in `.caller` and
@@ -18135,6 +23902,15 @@ static int check_same_module_bound_receiver(bool parallel) {
                                     "  return context.push(item);\n"
                                     "}\n"
                                     "function selfCall(key) { return this.get(key); }\n";
+    static const char *const typed_body = "class Context {\n"
+                                          "  get(key) { return key; }\n"
+                                          "  push(item) { return item; }\n"
+                                          "  selfCall(key) { return this.get(key); }\n"
+                                          "}\n"
+                                          "function instanceCall(item) {\n"
+                                          "  const context = new Context();\n"
+                                          "  return context.push(item);\n"
+                                          "}\n";
     static const struct {
         const char *path;
         const char *stem;
@@ -18160,14 +23936,31 @@ static int check_same_module_bound_receiver(bool parallel) {
     }
     for (int i = 0; i < SMR_LANGS; i++) {
         char content[1024];
-        snprintf(content, sizeof(content), "%s%s%s", langs[i].open, body, langs[i].close);
+        snprintf(content, sizeof(content), "%s%s%s%s", langs[i].open, body,
+                 i < 3 ? typed_body : "", langs[i].close);
         write_temp_file(tmp, langs[i].path, content);
     }
-    write_temp_file(tmp, "src/smr_cjs.js",
-                    "const db = require('./database');\n"
-                    "function getObject(key) { return key; }\n"
-                    "function cjsCall(key) { return db.getObject(key); }\n"
-                    "function exportsCall(key) { return exports.getObject(key); }\n");
+    static const char cjs_body[] =
+        "const db = require('./database');\n"
+        "function getObject(key) { return key; }\n"
+        "function cjsCall(key) { return db.getObject(key); }\n"
+        "function exportsCall(key) { return exports.getObject(key); }\n"
+        "const getObjectAlias = getObject;\n"
+        "function cjsAliasCall(key) { return getObjectAlias(key); }\n";
+    static const char amd_body[] =
+        "define('forum/smr', ['api', 'exports'], function (api, exports) {\n"
+        "  function get(url) { return url; }\n"
+        "  function set(url) { return url; }\n"
+        "  function amdCall(url) { return api.get(url); }\n"
+        "  function amdExports(url) { return exports.get(url); }\n"
+        "  function amdDirectCall(url) { return get(url); }\n"
+        "  function amdSetCall(url) { return set(url); }\n"
+        "  return { amdCall, amdExports };\n"
+        "});\n";
+    write_temp_file(tmp, "src/smr_cjs.js", cjs_body);
+    write_temp_file(tmp, "src/smr_amd.js", amd_body);
+    write_temp_file(tmp, "src/smr_orphan.js",
+                    "function orphanSet(url) { return set(url); }\n");
     /* #3445: no instance-independent definition of keyFor. */
     write_temp_file(tmp, "src/box.js",
                     "class Box {\n"
@@ -18181,13 +23974,6 @@ static int check_same_module_bound_receiver(bool parallel) {
                     "const plain = new Box();\n"
                     "plain.keyFor('a');\n"
                     "const other = new Box({keyFor: x => x.id});\n");
-    write_temp_file(tmp, "src/smr_amd.js",
-                    "define('forum/smr', ['api', 'exports'], function (api, exports) {\n"
-                    "  function get(url) { return url; }\n"
-                    "  function amdCall(url) { return api.get(url); }\n"
-                    "  function amdExports(url) { return exports.get(url); }\n"
-                    "  return { amdCall, amdExports };\n"
-                    "});\n");
     for (int i = 0; parallel && i < SMR_PAD_FILES; i++) {
         char name[64];
         char pad[128];
@@ -18221,10 +24007,15 @@ static int check_same_module_bound_receiver(bool parallel) {
     int remote[SMR_LANGS];
     int builtin[SMR_LANGS];
     int literal[SMR_LANGS];
+    int free_self[SMR_LANGS];
+    int instance[SMR_LANGS];
     int self_recv[SMR_LANGS];
+    int unknown[3][2] = {{0}};
     int cjs_callers = -1;
     int cjs = -1;
     int cjs_exports = -1;
+    int cjs_target = -1;
+    int cjs_alias = -1;
     int option_defs = -1;
     int from_self = -1;
     int from_plain = -1;
@@ -18232,8 +24023,15 @@ static int check_same_module_bound_receiver(bool parallel) {
     int amd_callers = -1;
     int amd = -1;
     int amd_exports = -1;
+    int amd_target = -1;
+    int amd_direct = -1;
+    int amd_set = -1;
+    int orphan_target = -1;
+    int orphan_set = -1;
+    int exports_unknown[2] = {0};
     for (int i = 0; i < SMR_LANGS; i++) {
-        callers[i] = remote[i] = builtin[i] = literal[i] = self_recv[i] = -1;
+        callers[i] = remote[i] = builtin[i] = literal[i] = free_self[i] =
+            instance[i] = self_recv[i] = -1;
     }
     if (s) {
         const char *project = cbm_pipeline_project_name(p);
@@ -18245,6 +24043,9 @@ static int check_same_module_bound_receiver(bool parallel) {
             snprintf(caller, sizeof(caller), "%s.remoteCall", langs[i].stem);
             remote[i] = smr_calls(s, project, caller, target);
             snprintf(caller, sizeof(caller), "%s.selfCall", langs[i].stem);
+            free_self[i] = smr_calls(s, project, caller, target);
+            snprintf(target, sizeof(target), "%s.Context.get", langs[i].stem);
+            snprintf(caller, sizeof(caller), "%s.Context.selfCall", langs[i].stem);
             self_recv[i] = smr_calls(s, project, caller, target);
             snprintf(target, sizeof(target), "%s.log", langs[i].stem);
             snprintf(caller, sizeof(caller), "%s.builtinCall", langs[i].stem);
@@ -18252,10 +24053,54 @@ static int check_same_module_bound_receiver(bool parallel) {
             snprintf(target, sizeof(target), "%s.push", langs[i].stem);
             snprintf(caller, sizeof(caller), "%s.literalCall", langs[i].stem);
             literal[i] = smr_calls(s, project, caller, target);
+            snprintf(target, sizeof(target), "%s.Context.push", langs[i].stem);
+            snprintf(caller, sizeof(caller), "%s.instanceCall", langs[i].stem);
+            instance[i] = smr_calls(s, project, caller, target);
+            if (i < 3) {
+                cbm_coverage_row_t *rows = NULL;
+                int count = 0;
+                cbm_store_coverage_get_path(s, project, langs[i].path, &rows, &count);
+                for (int r = 0; r < count; r++) {
+                    if (strcmp(rows[r].kind, "unresolved_calls") != 0)
+                        continue;
+                    yyjson_doc *doc = yyjson_read(rows[r].detail, strlen(rows[r].detail), 0);
+                    if (!doc)
+                        continue;
+                    size_t idx, len;
+                    yyjson_val *site;
+                    yyjson_arr_foreach(yyjson_doc_get_root(doc), idx, len, site) {
+                        const char *callee = yyjson_get_str(yyjson_obj_get(site, "callee"));
+                        const char *reason = yyjson_get_str(yyjson_obj_get(site, "reason"));
+                        const char *owner = yyjson_get_str(yyjson_obj_get(site, "caller"));
+                        const char *texts[] = {"context.push(item)", "this.get(key)"};
+                        const char *callees[] = {"context.push", "this.get"};
+                        const char *owners[] = {"literalCall", "selfCall"};
+                        for (int k = 0; k < 2; k++) {
+                            const char *position = strstr(body, texts[k]);
+                            snprintf(caller, sizeof(caller), ".%s.%s", langs[i].stem, owners[k]);
+                            size_t owner_len = owner ? strlen(owner) : 0;
+                            size_t tail_len = strlen(caller);
+                            if (callee && strcmp(callee, callees[k]) == 0 && reason &&
+                                strcmp(reason, "method_not_in_registry") == 0 &&
+                                owner_len >= tail_len &&
+                                strcmp(owner + owner_len - tail_len, caller) == 0 &&
+                                yyjson_get_uint(yyjson_obj_get(site, "start_byte")) ==
+                                    (uint64_t)(position - body) &&
+                                yyjson_get_uint(yyjson_obj_get(site, "end_byte")) ==
+                                    (uint64_t)(position - body + strlen(texts[k])))
+                                unknown[i][k]++;
+                        }
+                    }
+                    yyjson_doc_free(doc);
+                }
+                cbm_store_free_coverage(rows, count);
+            }
         }
         cjs_callers = fixture_node_count(s, project, "src/smr_cjs.js", "cjsCall", "Function");
         cjs = smr_calls(s, project, "smr_cjs.cjsCall", "smr_cjs.getObject");
         cjs_exports = smr_calls(s, project, "smr_cjs.exportsCall", "smr_cjs.getObject");
+        cjs_target = fixture_node_count(s, project, "src/smr_cjs.js", "getObject", "Function");
+        cjs_alias = smr_calls(s, project, "smr_cjs.cjsAliasCall", "smr_cjs.getObject");
         option_defs = fixture_node_count(s, project, "src/example.js", "keyFor", "Function");
         from_self = smr_calls(s, project, "box.Box.read", "example.keyFor");
         from_plain = smr_calls(s, project, "example", "example.keyFor");
@@ -18263,6 +24108,49 @@ static int check_same_module_bound_receiver(bool parallel) {
         amd_callers = fixture_node_count(s, project, "src/smr_amd.js", "amdCall", "Function");
         amd = smr_calls(s, project, "smr_amd.amdCall", "smr_amd.get");
         amd_exports = smr_calls(s, project, "smr_amd.amdExports", "smr_amd.get");
+        amd_target = fixture_node_count(s, project, "src/smr_amd.js", "get", "Function");
+        amd_direct = smr_calls(s, project, "smr_amd.amdDirectCall", "smr_amd.get");
+        amd_set = smr_calls(s, project, "smr_amd.amdSetCall", "smr_amd.set");
+        orphan_target = fixture_node_count(s, project, "src/smr_amd.js", "set", "Function");
+        orphan_set = smr_calls(s, project, "smr_orphan.orphanSet", "smr_amd.set");
+        const char *export_paths[] = {"src/smr_cjs.js", "src/smr_amd.js"};
+        const char *export_sources[] = {cjs_body, amd_body};
+        const char *export_texts[] = {"exports.getObject(key)", "exports.get(url)"};
+        const char *export_callees[] = {"exports.getObject", "exports.get"};
+        const char *export_owners[] = {".smr_cjs.exportsCall", ".smr_amd.amdExports"};
+        for (int i = 0; i < 2; i++) {
+            cbm_coverage_row_t *rows = NULL;
+            int count = 0;
+            cbm_store_coverage_get_path(s, project, export_paths[i], &rows, &count);
+            const char *position = strstr(export_sources[i], export_texts[i]);
+            for (int r = 0; r < count; r++) {
+                if (strcmp(rows[r].kind, "unresolved_calls") != 0)
+                    continue;
+                yyjson_doc *doc = yyjson_read(rows[r].detail, strlen(rows[r].detail), 0);
+                if (!doc)
+                    continue;
+                size_t idx, len;
+                yyjson_val *site;
+                yyjson_arr_foreach(yyjson_doc_get_root(doc), idx, len, site) {
+                    const char *callee = yyjson_get_str(yyjson_obj_get(site, "callee"));
+                    const char *reason = yyjson_get_str(yyjson_obj_get(site, "reason"));
+                    const char *owner = yyjson_get_str(yyjson_obj_get(site, "caller"));
+                    size_t owner_len = owner ? strlen(owner) : 0;
+                    size_t tail_len = strlen(export_owners[i]);
+                    if (position && callee && strcmp(callee, export_callees[i]) == 0 &&
+                        reason && strcmp(reason, "method_not_in_registry") == 0 &&
+                        owner_len >= tail_len &&
+                        strcmp(owner + owner_len - tail_len, export_owners[i]) == 0 &&
+                        yyjson_get_uint(yyjson_obj_get(site, "start_byte")) ==
+                            (uint64_t)(position - export_sources[i]) &&
+                        yyjson_get_uint(yyjson_obj_get(site, "end_byte")) ==
+                            (uint64_t)(position - export_sources[i] + strlen(export_texts[i])))
+                        exports_unknown[i]++;
+                }
+                yyjson_doc_free(doc);
+            }
+            cbm_store_free_coverage(rows, count);
+        }
         cbm_store_close(s);
     }
 
@@ -18282,29 +24170,46 @@ static int check_same_module_bound_receiver(bool parallel) {
     ASSERT_EQ(run_rc, 0);
     ASSERT_TRUE(store_opened);
     for (int i = 0; i < SMR_LANGS; i++) {
-        if (callers[i] != 1 || remote[i] != 0 || builtin[i] != 0 || literal[i] != 1 ||
-            self_recv[i] != 1) {
-            printf("  %s: callers=%d remote=%d builtin=%d literal=%d self=%d\n", langs[i].path,
-                   callers[i], remote[i], builtin[i], literal[i], self_recv[i]);
+        int fallback = i < 3 ? 0 : 1;
+        if (callers[i] != 1 || remote[i] != 0 || builtin[i] != 0 || literal[i] != fallback ||
+            free_self[i] != fallback || (i < 3 && (instance[i] != 1 || self_recv[i] != 1))) {
+            printf("  %s: callers=%d remote=%d builtin=%d literal=%d free_self=%d "
+                   "instance=%d self=%d\n", langs[i].path, callers[i], remote[i], builtin[i],
+                   literal[i], free_self[i], instance[i], self_recv[i]);
         }
     }
     for (int i = 0; i < SMR_LANGS; i++) {
         ASSERT_EQ(callers[i], 1);   /* the negatives below are not vacuous */
         ASSERT_EQ(remote[i], 0);    /* axios.get(): ES-imported receiver, no edge */
         ASSERT_EQ(builtin[i], 0);   /* console.log(): builtin global, no edge */
-        ASSERT_EQ(literal[i], 1);   /* context.push(): object-literal method, kept */
-        ASSERT_EQ(self_recv[i], 1); /* this.get(): kept */
+        ASSERT_EQ(literal[i], i < 3 ? 0 : 1); /* TS lacks property callable identity. */
+        ASSERT_EQ(free_self[i], i < 3 ? 0 : 1); /* A free `this` has no proven class. */
+        if (i < 3) {
+            ASSERT_EQ(instance[i], 1);  /* context.push(): known class method, kept */
+            ASSERT_EQ(self_recv[i], 1); /* this.get(): known class receiver, kept */
+            ASSERT_EQ(unknown[i][0], 1);
+            ASSERT_EQ(unknown[i][1], 1);
+        }
     }
     ASSERT_EQ(cjs_callers, 1);
     ASSERT_EQ(cjs, 0);         /* db.getObject(): CommonJS require receiver, no edge */
-    ASSERT_EQ(cjs_exports, 1); /* exports.getObject(): this module, kept */
+    ASSERT_EQ(cjs_exports, 0); /* No exports.getObject assignment proves this target. */
+    ASSERT_EQ(exports_unknown[0], 1);
+    ASSERT_EQ(cjs_target, 1);
+    ASSERT_EQ(cjs_alias, 1);   /* An immutable alias preserves callable identity. */
     ASSERT_EQ(option_defs, 1);
     ASSERT_EQ(from_self, 0);  /* this.keyFor: no unique_name guess */
     ASSERT_EQ(from_plain, 0); /* plain.keyFor: no same_module guess */
     ASSERT_EQ(own_method, 1);
     ASSERT_EQ(amd_callers, 1);
     ASSERT_EQ(amd, 0);         /* api.get(): AMD dependency receiver, no edge */
-    ASSERT_EQ(amd_exports, 1); /* exports.get(): the AMD `exports` pseudo-dependency, kept */
+    ASSERT_EQ(amd_exports, 0); /* The exports pseudo-dependency does not assign get. */
+    ASSERT_EQ(exports_unknown[1], 1);
+    ASSERT_EQ(amd_target, 1);
+    ASSERT_EQ(amd_direct, 1);  /* The nested get declaration remains directly callable. */
+    ASSERT_EQ(amd_set, 1);
+    ASSERT_EQ(orphan_target, 1);
+    ASSERT_EQ(orphan_set, 0); /* No binding imports the other file's sole set declaration. */
     PASS();
 }
 
@@ -18514,9 +24419,7 @@ static void write_local_binding_shadow_fixture(const char *dir, int pad_files) {
                     "  onDone();\n"
                     "  logDone();\n"
                     "}\n");
-    /* A local that is an alias of a real function keeps the name guess: the
-     * guess lands on the aliased function (vuejs/core Teleport.spec.ts,
-     * prisma where-unique.test.ts). */
+    /* Compare a direct import alias with a conditional and a cast bound method. */
     write_temp_file(dir, "src/render.ts",
                     "export function h(tag: string) {\n"
                     "  return tag;\n"
@@ -18553,8 +24456,7 @@ static void write_local_binding_shadow_fixture(const char *dir, int pad_files) {
                     "export function callsUnbound() {\n"
                     "  return submitForm('y');\n"
                     "}\n");
-    /* An object-pattern key names a member that a definition does declare, so
-     * its name guess is kept. */
+    /* A destructured hook member shares a name with a declared function. */
     write_temp_file(dir, "src/useStore.ts",
                     "export function useStore() {\n"
                     "  return { removeItem: (id: number) => id };\n"
@@ -18617,28 +24519,29 @@ static int assert_local_binding_shadow_contract(const char *dir, const char *db_
                     cross_file_call_exists(s, project, "jsCaller", "onDone"))) {
         rc = 12;
     }
-    /* (2) an arrow-valued local is a real definition and keeps its edge. */
-    if (rc == 0 && !cross_file_call_exists(s, project, "go", "localStep")) {
-        rc = 7;
-    }
-    /* (3) a bare call of a name the caller never binds keeps its edge. */
+    /* An unbound name retains its fallback. A direct import alias has a target. */
     if (rc == 0 && !cross_file_call_exists(s, project, "callsUnbound", "submitForm")) {
         rc = 8;
     }
-    /* (4) a destructured hook member keeps its edge. */
-    if (rc == 0 && !cross_file_call_exists(s, project, "ListPage", "removeItem")) {
-        rc = 9;
-    }
-    /* (5) a local that aliases a real function keeps its guess: a plain
-     * identifier, a parenthesised conditional, and a cast `x.bind(...)`. */
     if (rc == 0 && !cross_file_call_exists(s, project, "mountPlain", "h")) {
         rc = 13;
     }
-    if (rc == 0 && !cross_file_call_exists(s, project, "mountDeferred", "h")) {
-        rc = 14;
-    }
-    if (rc == 0 && !cross_file_call_exists(s, project, "findPost", "whereUnique")) {
-        rc = 15;
+    /* TS resolution marks these sites dynamic. Require the exact diagnostics
+     * and reject any short-name edge that contradicts them. */
+    static const struct {
+        const char *path, *caller, *callee;
+        int line;
+    } dynamic[] = {
+        {"src/Caller.tsx", "go", "localStep", 10},
+        {"src/ListPage.tsx", "ListPage", "removeItem", 5},
+        {"src/teleport.spec.ts", "mountDeferred", "h", 10},
+        {"src/where.test.ts", "findPost", "whereUnique", 6},
+    };
+    for (size_t i = 0; rc == 0 && i < sizeof(dynamic) / sizeof(dynamic[0]); i++) {
+        if (cross_file_call_exists(s, project, dynamic[i].caller, dynamic[i].callee) ||
+            !call_diagnostic_exists(s, project, dynamic[i].path, dynamic[i].callee, dynamic[i].line,
+                                    "dynamic_callable", "dynamic_callable_target_unknown"))
+            rc = 14 + (int)i;
     }
     cbm_store_close(s);
     cbm_pipeline_free(p);
@@ -18686,10 +24589,8 @@ TEST(pipeline_tsx_local_binding_not_bound_to_homonym_issue1355) {
     PASS();
 }
 
-/* #1355 / #1732: the same tree, but the bare specifier now names a WORKSPACE
- * package that the repository itself ships. `main` deliberately points at a
- * build artifact that is not checked in — the shape every real monorepo has,
- * and the reason an entry-file lookup cannot answer this question. */
+/* A workspace manifest proves package ownership, while its entry must still
+ * identify indexed source before a call can acquire an internal target. */
 static void write_workspace_shadow_fixture(const char *dir, int pad_files) {
     /* One directory level only: write_temp_file's mkdir is documented as
      * "simple version, one level", and a deeper path fails silently — which
@@ -18722,7 +24623,8 @@ static void write_workspace_shadow_fixture(const char *dir, int pad_files) {
     }
 }
 
-static int assert_workspace_shadow_contract(const char *dir, const char *db_name) {
+static int assert_workspace_shadow_contract(const char *dir, const char *db_name,
+                                             bool indexed_entry) {
     char db_path[512];
     snprintf(db_path, sizeof(db_path), "%s/%s", dir, db_name);
     cbm_pipeline_t *p = cbm_pipeline_new(dir, db_path, CBM_MODE_FULL);
@@ -18740,12 +24642,14 @@ static int assert_workspace_shadow_contract(const char *dir, const char *db_name
         return 3;
     }
     int rc = 0;
-    /* (1) the workspace sibling: the tree declares @fixture/lib, so the bare
-     * specifier is in-project and the fallback keeps its chance. RED without
-     * the package-map check — this is the 1377-edge class measured on
-     * drizzle-team/drizzle-orm. */
-    if (!cross_file_call_exists(s, project, "wsBuild", "wsEq")) {
+    /* The absent dist entry must not guess wsEq by its globally unique name;
+     * an explicit source entry resolves the same package's exact export. */
+    if (cross_file_call_exists(s, project, "wsBuild", "wsEq") != indexed_entry) {
         rc = 4;
+    }
+    if (rc == 0 && indexed_entry &&
+        !cross_file_call_has_strategy(s, project, "wsBuild", "wsEq", "lsp_ts_import")) {
+        rc = 6;
     }
     /* (2) a genuine third-party package in the very same file is still cut:
      * the check must not disarm the guard wholesale. */
@@ -18769,13 +24673,33 @@ TEST(pipeline_external_import_shadow_keeps_workspace_sibling_issue1355) {
     char *saved_workers = old_workers ? strdup(old_workers) : NULL;
     const char *old_single = getenv("CBM_INDEX_SINGLE_THREAD");
     char *saved_single = old_single ? strdup(old_single) : NULL;
+    const char *old_spill = getenv("CBM_MEM_SPILL");
+    char *saved_spill = old_spill ? strdup(old_spill) : NULL;
+    cbm_setenv("CBM_MEM_SPILL", "0", 1);
 
     cbm_setenv("CBM_INDEX_SINGLE_THREAD", "1", 1);
-    int sequential = assert_workspace_shadow_contract(tmp, "ws-sequential.db");
+    int sequential_missing =
+        assert_workspace_shadow_contract(tmp, "ws-sequential-missing.db", false);
 
     cbm_unsetenv("CBM_INDEX_SINGLE_THREAD");
     cbm_setenv("CBM_WORKERS", "4", 1);
-    int parallel = assert_workspace_shadow_contract(tmp, "ws-parallel.db");
+    int parallel_missing = assert_workspace_shadow_contract(tmp, "ws-parallel-missing.db", false);
+
+    write_temp_file(tmp, "lib/package.json",
+                    "{\n  \"name\": \"@fixture/lib\",\n  \"main\": \"./index.ts\"\n}\n");
+    cbm_setenv("CBM_INDEX_SINGLE_THREAD", "1", 1);
+    int sequential = assert_workspace_shadow_contract(tmp, "ws-sequential.db", true);
+    cbm_unsetenv("CBM_INDEX_SINGLE_THREAD");
+    int parallel = assert_workspace_shadow_contract(tmp, "ws-parallel.db", true);
+    cbm_setenv("CBM_MEM_SPILL", "1", 1);
+    int spill = assert_workspace_shadow_contract(tmp, "ws-spill.db", true);
+
+    if (saved_spill) {
+        cbm_setenv("CBM_MEM_SPILL", saved_spill, 1);
+        free(saved_spill);
+    } else {
+        cbm_unsetenv("CBM_MEM_SPILL");
+    }
 
     if (saved_workers) {
         cbm_setenv("CBM_WORKERS", saved_workers, 1);
@@ -18791,8 +24715,11 @@ TEST(pipeline_external_import_shadow_keeps_workspace_sibling_issue1355) {
     }
     th_rmtree(tmp);
 
+    ASSERT_EQ(sequential_missing, 0);
+    ASSERT_EQ(parallel_missing, 0);
     ASSERT_EQ(sequential, 0);
     ASSERT_EQ(parallel, 0);
+    ASSERT_EQ(spill, 0);
     PASS();
 }
 
@@ -18922,16 +24849,11 @@ TEST(pipeline_external_import_shadow_keeps_declared_package_issue1355) {
     PASS();
 }
 
-/* #1355: the guard must suppress ONLY the plain-CALLS fall-through, never the
- * route/HTTP/CONFIG classification that runs inside the emitters. A bare call
- * bound by a package import is exactly the shape a route registration takes
- * when the router is a dependency, and dropping it before classification costs
- * the Route node and every HANDLES edge downstream of it. Same reasoning, and
- * the same drop_plain_call seam, as the #592/#606 member guard. */
+/* External-call suppression preserves routes evidenced by the source, while
+ * a rejected same-name project function cannot establish an external route. */
 static void write_route_shadow_fixture(const char *dir, int pad_files) {
-    /* The project symbols the guess would bind to. The file name puts "express"
-     * in their qualified names, which is what makes the resolved QN classify as
-     * a route registration — the same substring match main uses on real trees. */
+    /* The misleading framework name must not turn vendor-router.regGet into
+     * a route registration through a rejected project-wide name match. */
     write_temp_file(dir, "app/express-routes.ts",
                     "export function regGet(path: string, handler: unknown): string {\n"
                     "  return path;\n"
@@ -18939,13 +24861,13 @@ static void write_route_shadow_fixture(const char *dir, int pad_files) {
                     "export function regSpec(label: string): string {\n"
                     "  return label;\n"
                     "}\n");
-    /* Both names come from a package outside the tree. `regGet` carries a
-     * path-shaped first argument, so it is a route registration; `regSpec` is
-     * an ordinary fabricated edge and must still go. */
     write_temp_file(dir, "app/server.ts",
                     "import { regGet, regSpec } from 'vendor-router';\n"
+                    "import express from 'express';\n"
+                    "const app = express();\n"
                     "export function boot(): string {\n"
-                    "  return regGet('/orders', () => 'ok') + regSpec('case');\n"
+                    "  app.get('/orders', () => 'ok');\n"
+                    "  return regGet('/fabricated', () => 'ok') + regSpec('case');\n"
                     "}\n");
     for (int i = 0; i < pad_files; i++) {
         char name[64];
@@ -18975,16 +24897,16 @@ static int assert_route_shadow_contract(const char *dir, const char *db_name) {
         return 3;
     }
     int rc = 0;
-    /* (1) the Route node survives the guard. RED when the guard returns before
-     * the emitter: main mints __route__ANY__/orders here and the published
-     * guard lost it, together with every HANDLES edge that hangs off it. */
+    /* The source-backed route survives external-call suppression. */
     if (count_nodes_named(s, project, "/orders") < 1) {
         rc = 4;
     }
-    /* (2) the fabricated plain-CALLS edge in the same file is still removed, so
-     * (1) cannot pass by the guard having been disarmed. */
-    if (rc == 0 && cross_file_call_exists(s, project, "boot", "regSpec")) {
+    if (rc == 0 && (cross_file_call_exists(s, project, "boot", "regSpec") ||
+                    cross_file_call_exists(s, project, "boot", "regGet"))) {
         rc = 5;
+    }
+    if (rc == 0 && count_nodes_named(s, project, "/fabricated") != 0) {
+        rc = 6;
     }
     cbm_store_close(s);
     cbm_pipeline_free(p);
@@ -20476,6 +26398,106 @@ TEST(pipeline_native_fetch_classified_as_http_calls) {
     PASS();
 }
 
+TEST(pipeline_playwright_page_fetch_isolated_from_host) {
+    char tmp[256] = "/tmp/cbm_page_fetch_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "src/api.ts",
+                    "import { chromium } from 'playwright';\n"
+                    "function fetch(url: string) { return url; }\n"
+                    "export async function run() {\n"
+                    "  const browser = await chromium.launch();\n"
+                    "  const page = await (await browser.newContext()).newPage();\n"
+                    "  fetch('/host');\n"
+                    "  await page.evaluate((selector) => {\n"
+                    "    document.querySelector(selector);\n"
+                    "    return fetch('/browser');\n"
+                    "  }, '#result');\n"
+                    "  await page.evaluate(() => {\n"
+                    "    const fetch = (url: string) => url;\n"
+                    "    const inPageOnly = (value: { hostOnly: string }) => value.hostOnly;\n"
+                    "    return inPageOnly(JSON.parse(fetch('/shadow')));\n"
+                    "  });\n"
+                    "  await page.evaluate(() => {\n"
+                    "    const fetch = (url: string) => url.toUpperCase();\n"
+                    "    const inPageOnly = (value: string) => value.trim();\n"
+                    "    return inPageOnly(fetch('/other-shadow'));\n"
+                    "  });\n"
+                    "}\n");
+    write_temp_file(tmp, "src/decoy.ts", "export const selector = '#decoy';\n");
+    write_temp_file(tmp, "src/other.ts",
+                    "export function fromOther(input: { inPageOnly: string }) {\n"
+                    "  return input.inPageOnly;\n"
+                    "}\n");
+    write_temp_file(tmp, "src/host.ts", "export const hostOnly = 'host';\n");
+    for (int i = 0; i < 52; i++) {
+        char name[64];
+        snprintf(name, sizeof(name), "src/spare%d.ts", i);
+        write_temp_file(tmp, name, "// separate worker input\n");
+    }
+
+    const char *old_workers = getenv("CBM_WORKERS");
+    char *saved_workers = old_workers ? strdup(old_workers) : NULL;
+    const char *old_single = getenv("CBM_INDEX_SINGLE_THREAD");
+    char *saved_single = old_single ? strdup(old_single) : NULL;
+    bool correct[2] = {false, false};
+    for (int workers = 1; workers <= 4; workers += 3) {
+        cbm_setenv("CBM_WORKERS", workers == 1 ? "1" : "4", 1);
+        if (workers == 1)
+            cbm_setenv("CBM_INDEX_SINGLE_THREAD", "1", 1);
+        else
+            cbm_unsetenv("CBM_INDEX_SINGLE_THREAD");
+        char db_path[512];
+        snprintf(db_path, sizeof(db_path), "%s/page%d.db", tmp, workers);
+        cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+        cbm_store_t *s = p && cbm_pipeline_run(p) == 0 ? cbm_store_open_path(db_path) : NULL;
+        if (s) {
+            const char *project = cbm_pipeline_project_name(p);
+            const char *values[] = {project};
+            int fetch_sites = ts514_pipeline_count(
+                s, "SELECT count(DISTINCT target_qn) FROM call_sites "
+                   "WHERE project=?1 AND rel_path='src/api.ts' "
+                   "AND leaf='fetch' AND category='internal_resolved'", values, 1);
+            int browser_sites = ts514_pipeline_count(
+                s, "SELECT count(*) FROM call_sites WHERE project=?1 AND rel_path='src/api.ts' "
+                   "AND leaf='fetch' AND category='external_dependency' AND target_qn='Window.fetch'",
+                values, 1);
+            int leaking_usages = ts514_pipeline_count(
+                s, "SELECT count(*) FROM edges e JOIN nodes src ON src.id=e.source_id "
+                   "JOIN nodes tgt ON tgt.id=e.target_id WHERE src.project=?1 "
+                   "AND src.file_path='src/other.ts' AND e.type='USAGE' "
+                   "AND tgt.name='inPageOnly'", values, 1);
+            int callback_sites = ts514_pipeline_count(
+                s, "SELECT count(DISTINCT target_qn) FROM call_sites "
+                   "WHERE project=?1 AND rel_path='src/api.ts' AND leaf='inPageOnly' "
+                   "AND category='internal_resolved'", values, 1);
+            correct[workers == 4] =
+                cbm_store_count_edges_by_type(s, project, "HTTP_CALLS") == 1 &&
+                cbm_store_count_edges_by_type(s, project, "USAGE") == 0 &&
+                http_calls_to_route(s, project, "run", "__route__ANY__/browser") == 1 &&
+                fetch_sites == 3 && browser_sites == 1 && leaking_usages == 0 &&
+                callback_sites == 2;
+            cbm_store_close(s);
+        }
+        cbm_pipeline_free(p);
+    }
+    if (saved_workers) {
+        cbm_setenv("CBM_WORKERS", saved_workers, 1);
+        free(saved_workers);
+    } else {
+        cbm_unsetenv("CBM_WORKERS");
+    }
+    if (saved_single) {
+        cbm_setenv("CBM_INDEX_SINGLE_THREAD", saved_single, 1);
+        free(saved_single);
+    } else {
+        cbm_unsetenv("CBM_INDEX_SINGLE_THREAD");
+    }
+    th_rmtree(tmp);
+    ASSERT_TRUE(correct[0]);
+    ASSERT_TRUE(correct[1]);
+    PASS();
+}
+
 TEST(pipeline_native_fetch_template_base_url_makes_route) {
     char tmp[256];
     snprintf(tmp, sizeof(tmp), "/tmp/cbm_fetch_template_base_XXXXXX");
@@ -20926,6 +26948,12 @@ TEST(pipeline_go_servemux_method_patterns_issue2537) {
                     "func fetchRemote(c *http.Client) {\n"
                     "\t_, _ = c.Get(\"https://api.example.com/v1/x\")\n"
                     "}\n"
+                    "func postRemote(base string) {\n"
+                    "\t_, _ = http.Post(base + \"/v1/dynamic\", \"text/plain\", nil)\n"
+                    "}\n"
+                    "func registerDynamic(mux *http.ServeMux, method, prefix string) {\n"
+                    "\tmux.HandleFunc(method + \" \" + prefix + \"/{path...}\", createPayment)\n"
+                    "}\n"
                     "\n"
                     "func main() {\n"
                     "\tmux := http.NewServeMux()\n"
@@ -20934,6 +26962,10 @@ TEST(pipeline_go_servemux_method_patterns_issue2537) {
                     "\tmux.HandleFunc(\"api.example.com/v1/hosted\", hostOnly)\n"
                     "\tmux.HandleFunc(\"/v1/legacy\", legacyList)\n"
                     "\t_ = http.ListenAndServe(\":8080\", mux)\n"
+                    "}\n"
+                    "func shadow(mux *http.ServeMux) {\n"
+                    "\tcreatePayment := (func(http.ResponseWriter, *http.Request) {})\n"
+                    "\tmux.HandleFunc(\"/v1/shadowed\", createPayment)\n"
                     "}\n");
     write_temp_file(tmp, "web/site.py",
                     "from flask import Flask\n"
@@ -20962,6 +26994,8 @@ TEST(pipeline_go_servemux_method_patterns_issue2537) {
     int any_post[2] = {-1, -1};
     int host[2] = {-1, -1};
     int legacy[2] = {-1, -1};
+    int shadowed[2] = {-1, -1};
+    int shadow_registers[2] = {-1, -1};
     int py_any[2] = {-1, -1};
     int py_get[2] = {-1, -1};
     int store_calls[2] = {-1, -1};
@@ -20969,6 +27003,10 @@ TEST(pipeline_go_servemux_method_patterns_issue2537) {
     int lookup_reg[2] = {-1, -1};
     int remote_route[2] = {-1, -1};
     int remote_reg[2] = {-1, -1};
+    int remote_http[2] = {-1, -1};
+    int dynamic_route[2] = {-1, -1};
+    int dynamic_mux_route[2] = {-1, -1};
+    int dynamic_mux_target[2] = {-1, -1};
     for (int mode = 0; mode < 2; mode++) {
         if (mode == 0) {
             cbm_setenv("CBM_INDEX_SINGLE_THREAD", "1", 1);
@@ -20992,6 +27030,8 @@ TEST(pipeline_go_servemux_method_patterns_issue2537) {
                 handles_to_route(s, project, "createPayment", "__route__ANY__/v1/payments");
             host[mode] = handles_to_route(s, project, "hostOnly", "__route__ANY__/v1/hosted");
             legacy[mode] = handles_to_route(s, project, "legacyList", "__route__ANY__/v1/legacy");
+            shadowed[mode] = handles_to_route(s, project, NULL, "__route__ANY__/v1/shadowed");
+            shadow_registers[mode] = calls_into_route_count(s, project, "shadow");
             py_any[mode] = handles_to_route(s, project, "py_view", "__route__ANY__/py");
             py_get[mode] = handles_to_route(s, project, "py_view", "__route__GET__/py");
             store_calls[mode] = named_edge_count(s, project, "CALLS", "lookup", "Get");
@@ -20999,6 +27039,16 @@ TEST(pipeline_go_servemux_method_patterns_issue2537) {
             lookup_reg[mode] = calls_into_route_count(s, project, "lookup");
             remote_route[mode] = route_nodes_containing(s, project, "//api.example.com");
             remote_reg[mode] = calls_into_route_count(s, project, "fetchRemote");
+            remote_http[mode] = named_edge_count(s, project, "HTTP_CALLS", "fetchRemote",
+                                                 "https://api.example.com/v1/x");
+            dynamic_route[mode] = route_nodes_containing(s, project, "/v1/dynamic");
+            dynamic_mux_route[mode] = route_nodes_containing(s, project, "__route__ANY__/{}");
+            const char *values[] = {project};
+            dynamic_mux_target[mode] = ts514_pipeline_count(
+                s, "SELECT count(*) FROM call_sites WHERE project=?1 AND rel_path='main.go' "
+                   "AND caller_qn LIKE '%.registerDynamic' AND leaf='HandleFunc' "
+                   "AND category='external_dependency' AND target_qn='net/http.ServeMux.HandleFunc'",
+                values, 1);
         }
         if (s) {
             cbm_store_close(s);
@@ -21029,6 +27079,8 @@ TEST(pipeline_go_servemux_method_patterns_issue2537) {
         ASSERT_EQ(host[mode], 1);
         /* control: a plain path is unchanged */
         ASSERT_EQ(legacy[mode], 1);
+        ASSERT_EQ(shadowed[mode], 0);
+        ASSERT_EQ(shadow_registers[mode], 1);
         /* another language's "GET /py" is not read as a ServeMux pattern */
         ASSERT_EQ(py_any[mode], 0);
         ASSERT_EQ(py_get[mode], 0);
@@ -21037,9 +27089,13 @@ TEST(pipeline_go_servemux_method_patterns_issue2537) {
         ASSERT_EQ(store_calls[mode], 1);
         ASSERT_EQ(store_route[mode], 0);
         ASSERT_EQ(lookup_reg[mode], 0);
-        /* a client Get on a URL registers no route: "https:" is no host */
-        ASSERT_EQ(remote_route[mode], 0);
+        /* A literal URL has one HTTP target, not a route registration. */
+        ASSERT_EQ(remote_route[mode], 1);
         ASSERT_EQ(remote_reg[mode], 0);
+        ASSERT_EQ(remote_http[mode], 1);
+        ASSERT_EQ(dynamic_route[mode], 0);
+        ASSERT_EQ(dynamic_mux_target[mode], 1);
+        ASSERT_EQ(dynamic_mux_route[mode], 0);
     }
     PASS();
 }
@@ -22907,7 +28963,7 @@ TEST(pipeline_native_fetch_parallel_classified_as_http_calls) {
  * unique-name fallback means a local `fetch` anywhere in a project can
  * legitimately capture bare `fetch()` calls project-wide, so this must not
  * share a project with the genuine-native-fetch test above. */
-TEST(pipeline_local_fetch_shadow_not_classified_as_http) {
+static int local_fetch_shadow_case(int fillers) {
     char tmp[256];
     snprintf(tmp, sizeof(tmp), "/tmp/cbm_fetch_shadow_XXXXXX");
     if (!cbm_mkdtemp(tmp)) {
@@ -22921,6 +28977,16 @@ TEST(pipeline_local_fetch_shadow_not_classified_as_http) {
                     "export function useLocalFetch(): string {\n"
                     "  return fetch('/api/data');\n"
                     "}\n");
+    for (int i = 0; i < fillers; i++) {
+        char name[64];
+        char body[128];
+        snprintf(name, sizeof(name), "src/filler%d.ts", i);
+        snprintf(body, sizeof(body), "export function filler%d(): number { return %d; }\n", i, i);
+        write_temp_file(tmp, name, body);
+    }
+    char *old_workers = getenv("CBM_WORKERS");
+    char *saved = old_workers ? strdup(old_workers) : NULL;
+    cbm_setenv("CBM_WORKERS", "4", 1);
 
     char db_path[512];
     snprintf(db_path, sizeof(db_path), "%s/fetch_shadow.db", tmp);
@@ -22937,6 +29003,12 @@ TEST(pipeline_local_fetch_shadow_not_classified_as_http) {
 
     cbm_store_close(s);
     cbm_pipeline_free(p);
+    if (saved) {
+        cbm_setenv("CBM_WORKERS", saved, 1);
+        free(saved);
+    } else {
+        cbm_unsetenv("CBM_WORKERS");
+    }
     th_rmtree(tmp);
     PASS();
 }
@@ -23109,6 +29181,14 @@ TEST(pipeline_local_fetch_with_options_method_resolves_locally_issue1611) {
     PASS();
 }
 
+TEST(pipeline_local_fetch_shadow_not_classified_as_http) {
+    return local_fetch_shadow_case(0);
+}
+
+TEST(pipeline_local_fetch_shadow_parallel_not_classified_as_http) {
+    return local_fetch_shadow_case(52);
+}
+
 /* A call the HTTP service patterns classify (axios, an axios.create instance)
  * gets exactly ONE HTTP_CALLS edge, typed with the verb its callee names. The
  * arg-URL heuristic (detect_url_in_args, via=arg_url) exists for calls the
@@ -23180,11 +29260,7 @@ static int typed_http_no_url_twin_case(int fillers) {
         ASSERT_EQ(http_calls_to_route(s, project, typed[i].caller, "__route__ANY__"), 0);
         ASSERT_EQ(http_calls_to_route(s, project, typed[i].caller, "__route__"), 1);
     }
-    if (fillers > 0) {
-        /* Control: the heuristic still covers the call no pattern knows. The
-         * sequential resolver has no arg-URL heuristic yet (#2235). */
-        ASSERT_EQ(http_calls_to_route(s, project, "listOrders", "__route__ANY__"), 1);
-    }
+    ASSERT_EQ(http_calls_to_route(s, project, "listOrders", "__route__ANY__"), 1);
 
     cbm_store_close(s);
     cbm_pipeline_free(p);
@@ -25196,6 +31272,20 @@ TEST(implements_creates_override) {
     ASSERT_GT(fr_read_id, 0);
     ASSERT_GT(fr_close_id, 0);
 
+    /* Physical methods can be inserted before or after the logical node. */
+    int64_t physical_read = cbm_gbuf_upsert_node(
+        gb, "Method", "Read", "pkg.FileReader.Read.@go:variant", "pkg/filereader_windows.go",
+        2, 4, "{\"go_physical_decl\":1,\"go_logical_qn\":\"pkg.FileReader.Read\"}");
+    int64_t physical_close = cbm_gbuf_upsert_node(
+        gb, "Method", "Close", "pkg.FileReader.Close.@go:variant", "pkg/filereader_windows.go",
+        5, 7, "{\"go_physical_decl\":1,\"go_logical_qn\":\"pkg.FileReader.Close\"}");
+    ASSERT_GT(physical_read, 0);
+    ASSERT_GT(physical_close, 0);
+    cbm_gbuf_insert_edge(gb, class_id, physical_read, "DEFINES_METHOD", "{}");
+    cbm_gbuf_insert_edge(gb, class_id, fr_read_id, "DEFINES_METHOD", "{}");
+    cbm_gbuf_insert_edge(gb, class_id, fr_close_id, "DEFINES_METHOD", "{}");
+    cbm_gbuf_insert_edge(gb, class_id, physical_close, "DEFINES_METHOD", "{}");
+
     /* Run Go-style implements detection */
     atomic_int cancelled = 0;
     cbm_pipeline_ctx_t ctx = {
@@ -25234,6 +31324,7 @@ TEST(implements_creates_override) {
     ASSERT_EQ(rc, 0);
     ASSERT_EQ(close_override_count, 1);
     ASSERT_EQ(close_overrides[0]->target_id, close_method_id);
+    ASSERT_EQ(cbm_gbuf_edge_count_by_type(gb, "OVERRIDE"), 2);
 
     cbm_gbuf_free(gb);
     PASS();
@@ -26601,6 +32692,65 @@ TEST(pipeline_go_init_dispatch_fallback_names_init_caller) {
     PASS();
 }
 
+TEST(pipeline_go_cross_supersedes_only_matching_occurrences) {
+    const char *source = "package main\n"
+                         "import \"myapp/svc\"\n"
+                         "func handler(b svc.Binder) {\n"
+                         "    b.Bind(\"alpha\")\n"
+                         "    b.Bind(\"beta\")\n"
+                         "}\n";
+    CBMLSPDef iface = {.qualified_name = "myapp/svc.Binder",
+                       .short_name = "Binder",
+                       .label = "Interface",
+                       .def_module_qn = "myapp/svc",
+                       .is_interface = true,
+                       .lang = CBM_LANG_GO};
+    const char *imp_names[] = {"svc"};
+    const char *imp_qns[] = {"myapp/svc"};
+    /* Replacements must keep the prior row order, not the cross LSP order. */
+    const char *sites[] = {"b.Bind(\"beta\")", "b.Bind(\"alpha\")"};
+    CBMFileResult result = {0};
+    cbm_arena_init(&result.arena);
+    CBMResolvedCall prior = {.caller_qn = "test.main.handler",
+                             .callee_qn = "b.Bind",
+                             .strategy = "lsp_unresolved",
+                             .kind = CBM_RESOLVED_INVOCATION};
+    uint32_t starts[2];
+    uint32_t ends[2];
+    for (int i = 0; i < 2; i++) {
+        starts[i] = (uint32_t)(strstr(source, sites[i]) - source);
+        ends[i] = starts[i] + (uint32_t)strlen(sites[i]);
+        prior.site_start_byte = starts[i];
+        prior.site_end_byte = ends[i];
+        cbm_resolvedcall_push(&result.resolved_calls, &result.arena, prior);
+    }
+    prior.callee_qn = "test.main.DefaultBinder.Bind";
+    cbm_resolvedcall_push(&result.resolved_calls, &result.arena, prior);
+    prior.kind = CBM_RESOLVED_CALL_REFERENCE;
+    cbm_resolvedcall_push(&result.resolved_calls, &result.arena, prior);
+    prior.kind = CBM_RESOLVED_INVOCATION;
+    prior.source_origin = CBM_SOURCE_ORIGIN_PREPROCESSED;
+    cbm_resolvedcall_push(&result.resolved_calls, &result.arena, prior);
+
+    cbm_pxc_run_one(CBM_LANG_GO, &result, source, (int)strlen(source), "test.main", &iface, 1,
+                    imp_names, imp_qns, 1);
+
+    ASSERT_EQ(result.resolved_calls.count, 4);
+    const CBMResolvedCall *rows = result.resolved_calls.items;
+    for (int i = 0; i < 2; i++) {
+        ASSERT_STR_EQ(rows[i].callee_qn, "myapp/svc.Binder.Bind");
+        ASSERT_STR_EQ(rows[i].strategy, "lsp_interface_dispatch");
+        ASSERT_EQ(rows[i].site_start_byte, starts[i]);
+        ASSERT_EQ(rows[i].site_end_byte, ends[i]);
+    }
+    ASSERT_STR_EQ(rows[2].callee_qn, prior.callee_qn);
+    ASSERT_EQ(rows[2].kind, CBM_RESOLVED_CALL_REFERENCE);
+    ASSERT_STR_EQ(rows[3].callee_qn, prior.callee_qn);
+    ASSERT_EQ(rows[3].source_origin, CBM_SOURCE_ORIGIN_PREPROCESSED);
+    cbm_arena_destroy(&result.arena);
+    PASS();
+}
+
 /* #1277: typed instance fields of a Python class imported from another file.
  * Counts CALLS edges caller -> callee (QN suffixes) whose properties name an
  * LSP strategy. */
@@ -26775,6 +32925,13 @@ static int check_python_type_checking_typed_field_issue1277(bool parallel) {
                        "    trainer.strategies.process_batch()\n\n"
                        "def bad():\n"
                        "    return Trainer()\n";
+    const char *guard_alias = "from typing import TYPE_CHECKING as TC\n"
+                              "from contracts import Contract\n\n"
+                              "if TC:\n"
+                              "    guarded_contract = Contract()\n"
+                              "    guarded_contract.process_batch()\n\n"
+                              "def live(contract: Contract):\n"
+                              "    contract.process_batch()\n";
     if (setup_usages_repo("contracts.py", contracts, "trainer.py", trainer) != 0) {
         FAIL("failed to create temp dir");
     }
@@ -26783,6 +32940,11 @@ static int check_python_type_checking_typed_field_issue1277(bool parallel) {
     if (th_write_file(path, loop) != 0) {
         teardown_usages_repo();
         FAIL("failed to write loop.py");
+    }
+    snprintf(path, sizeof(path), "%s/guard_alias.py", g_usages_tmpdir);
+    if (th_write_file(path, guard_alias) != 0) {
+        teardown_usages_repo();
+        FAIL("failed to write guard_alias.py");
     }
     if (parallel) {
         for (int i = 0; i < 50; i++) {
@@ -26816,12 +32978,16 @@ static int check_python_type_checking_typed_field_issue1277(bool parallel) {
     cbm_store_t *s = run_rc == 0 ? cbm_store_open_path(db_path) : NULL;
     bool store_opened = s != NULL;
     int via_field = -1, runtime_import = -1, runtime_lsp = -1;
+    int guarded_method = -1, live_method = -1;
     if (s) {
         const char *project = cbm_pipeline_project_name(p);
         via_field = count_lsp_calls(s, project, "loop.run", "contracts.Contract.process_batch");
         runtime_import = count_calls_with(s, project, "loop.bad", "trainer.Trainer",
                                           "\"strategy\":\"import_map");
         runtime_lsp = count_lsp_calls(s, project, "loop.bad", "trainer.Trainer");
+        guarded_method = count_calls_with(s, project, "guard_alias",
+                                          "contracts.Contract.process_batch", NULL);
+        live_method = count_lsp_calls(s, project, "guard_alias.live", "contracts.Contract.process_batch");
         cbm_store_close(s);
     }
 
@@ -26843,6 +33009,8 @@ static int check_python_type_checking_typed_field_issue1277(bool parallel) {
     ASSERT_EQ(via_field, 1);      /* annotation through TYPE_CHECKING imports */
     ASSERT_EQ(runtime_import, 0); /* control: no CALLS import map binds the name */
     ASSERT_EQ(runtime_lsp, 0);    /* control: the LSP binds it for annotations only */
+    ASSERT_EQ(guarded_method, 0);
+    ASSERT_EQ(live_method, 1);
     PASS();
 }
 
@@ -29404,7 +35572,7 @@ static bool pyo_rewrite(const char *db_path, const char *rel, const char *from, 
     sqlite3_stmt *st = NULL;
     bool ok = sqlite3_prepare_v2(cbm_store_get_db(s),
                                  "UPDATE lsp_surface SET defs_json = json_set(replace(defs_json, ?2, "
-                                 "?3), '$.v', 6) WHERE rel_path = ?1",
+                                 "?3), '$.v', 7) WHERE rel_path = ?1",
                                  -1, &st, NULL) == SQLITE_OK;
     if (ok) {
         sqlite3_bind_text(st, 1, rel, -1, SQLITE_STATIC);
@@ -30046,8 +36214,8 @@ TEST(pipeline_python_old_codec_surface_not_reused) {
     snprintf(full_db, sizeof(full_db), "%s/full.db", tmp);
     char project[256] = "";
     int rc0 = pyb_index(tmp, incr_db, NULL, project, sizeof(project));
-    /* The previous binary's rows: IsEmpty's second base the module's own
-     * Transform, typing's Generic the bare name. */
+    /* The local version-7 rows gave IsEmpty the module's own Transform and
+     * kept the bare name for typing's Generic. */
     char old_bases[768];
     snprintf(old_bases, sizeof(old_bases), ".functions.GeoFuncMixin|%s.pkg.functions.Transform\"",
              project);
@@ -32554,14 +38722,15 @@ TEST(pipeline_imports_multi_symbol_edges) {
 
 TEST(pipeline_go_cross_package_call) {
     /* Port of TestGoCrossPackageCallViaImport */
-    const char *files[] = {"main.go", "svc/handler.go"};
+    const char *files[] = {"go.mod", "main.go", "svc/handler.go"};
     const char *contents[] = {
-        "package main\n\nimport \"example.com/myapp/svc\"\n\n"
-        "func run() {\n\tsvc.ProcessOrder(\"123\")\n}\n",
+        "module example.com/myapp\n\ngo 1.22\n",
+        ("package main\n\nimport \"example.com/myapp/svc\"\n\n"
+         "func run() {\n\tsvc.ProcessOrder(\"123\")\n}\n"),
 
         "package svc\n\nfunc ProcessOrder(id string) error {\n\treturn nil\n}\n"};
 
-    if (setup_lang_repo(files, contents, 2) != 0)
+    if (setup_lang_repo(files, contents, 3) != 0)
         FAIL("tmpdir");
     char db[512];
     snprintf(db, sizeof(db), "%s/test.db", g_lang_tmpdir);
@@ -34243,8 +40412,7 @@ TEST(pipeline_git_context_change_forces_full_and_refreshes_branch) {
     int stale_branch_matches = store ? branch_head_match_count(store, project, source_head) : -1;
     cbm_file_hash_t git_input = {0};
     int git_input_rc =
-        store ? cbm_store_get_file_hash(
-                    store, project, ".codebase-memory/.semantic-input/git-context-v1", &git_input)
+        store ? cbm_store_get_file_hash(store, project, CBM_SEMANTIC_INPUT_GIT_CONTEXT, &git_input)
               : CBM_STORE_NOT_FOUND;
     cbm_store_clear_file_hash(&git_input);
     if (store) {
@@ -37324,6 +43492,56 @@ static bool sqlite_artifacts_absent(const char *db_path) {
     return stat(sidecar, &st) != 0;
 }
 
+static void write_to_stage_before_publish(cbm_pipeline_t *p, const char *staging_path, void *ctx) {
+    (void)p;
+    bool *written = ctx;
+    /* A writable store opens the stage in WAL mode. */
+    cbm_store_t *store = cbm_store_open_path_existing(staging_path);
+    if (store) {
+        *written = cbm_store_meta_put(store, "publish_probe", "after_seal") == CBM_STORE_OK;
+        cbm_store_close(store);
+    }
+}
+
+TEST(publish_reseals_after_before_publish_hook_writes) {
+    ASSERT_EQ(setup_incremental_repo(), 0);
+    char final_path[512];
+    snprintf(final_path, sizeof(final_path), "%s/with-hook.db", g_incr_tmpdir);
+    cbm_pipeline_t *p = cbm_pipeline_new(g_incr_tmpdir, final_path, CBM_MODE_FULL);
+    bool written = false;
+    int rc = CBM_PIPELINE_PERSIST_FAILED;
+    if (p) {
+        cbm_pipeline_set_before_publish_hook_for_tests(p, write_to_stage_before_publish, &written);
+        rc = cbm_pipeline_run(p);
+        cbm_pipeline_free(p);
+    }
+    bool standalone = false;
+    bool preserved = false;
+    cbm_store_t *store = cbm_store_open_path_query(final_path);
+    if (store) {
+        sqlite3_stmt *stmt = NULL;
+        if (sqlite3_prepare_v2(cbm_store_get_db(store), "PRAGMA journal_mode;", -1, &stmt, NULL) ==
+                SQLITE_OK &&
+            sqlite3_step(stmt) == SQLITE_ROW) {
+            const char *mode = (const char *)sqlite3_column_text(stmt, 0);
+            standalone = mode && strcmp(mode, "delete") == 0;
+        }
+        sqlite3_finalize(stmt);
+        char *probe = NULL;
+        preserved = cbm_store_meta_get(store, "publish_probe", &probe) == CBM_STORE_OK &&
+                    probe && strcmp(probe, "after_seal") == 0;
+        free(probe);
+        cbm_store_close(store);
+    }
+    (void)cbm_unlink(final_path);
+    cleanup_incremental_repo();
+    ASSERT_EQ(rc, 0);
+    ASSERT_TRUE(written);
+    ASSERT_TRUE(standalone);
+    ASSERT_TRUE(preserved);
+    PASS();
+}
+
 static bool write_go_file(const char *dir, const char *name, const char *source) {
     char path[512];
     snprintf(path, sizeof(path), "%s/%s", dir, name);
@@ -37564,6 +43782,156 @@ TEST(incremental_detects_deleted_file) {
     PASS();
 }
 
+TEST(incremental_git_untracked_files_are_purged_and_can_be_readded) {
+    char *root = th_mktempdir("cbm_git_scope");
+    ASSERT_NOT_NULL(root);
+    /* Shell has no doc-link scope, so deleting its file exercises closure repair. */
+    ASSERT_EQ(th_write_file(TH_PATH(root, "main.sh"), "#!/bin/sh\nCaller() {\n    Target\n}\n"), 0);
+    ASSERT_EQ(th_write_file(TH_PATH(root, "gone.sh"), "#!/bin/sh\nTarget() {\n    return 0\n}\n"),
+              0);
+    static const char cargo_source[] = "[package]\nname = \"git-scope\"\nversion = \"0.1.0\"\n";
+    ASSERT_EQ(th_write_file(TH_PATH(root, "Cargo.toml"), cargo_source), 0);
+    char cargo_digest[CBM_SHA256_HEX_LEN + 1];
+    cbm_sha256_hex(cargo_source, strlen(cargo_source), cargo_digest);
+    char db_path[1024];
+    snprintf(db_path, sizeof(db_path), "%s/graph.db", root);
+#ifdef _WIN32
+    const char *git = "C:/Program Files/Git/cmd/git.exe";
+#else
+    const char *git = "git";
+#endif
+    const char *commands[][9] = {
+        {git, "-C", root, "init", "-q", NULL},
+        {git, "-C", root, "add", "-f", "main.sh", "gone.sh", "Cargo.toml", NULL},
+        {git, "-C", root, "rm", "--cached", "gone.sh", NULL},
+        {git, "-C", root, "add", "-f", "gone.sh", NULL},
+        {git, "-C", root, "rm", "--cached", "Cargo.toml", NULL},
+        {git, "-C", root, "add", "-f", "Cargo.toml", NULL},
+        {git, "-C", root, "rm", "--cached", "main.sh", "gone.sh", "Cargo.toml", NULL},
+    };
+    for (int step = 0; step < 7; step++) {
+        /* Per-clone ignores do not force a full rebuild via a control-file delta. */
+        if (step == 2)
+            ASSERT_EQ(th_write_file(TH_PATH(root, ".git/info/exclude"), "gone.sh\n"), 0);
+        cbm_proc_opts_t opts = {
+            .bin = git,
+            .argv = commands[step],
+            .strip_git_repo_env = true,
+            .quiet_timeout_ms = 10000,
+        };
+        cbm_proc_result_t result = {0};
+        ASSERT_EQ(cbm_subprocess_run(&opts, &result), 0);
+        ASSERT_EQ(result.outcome, CBM_PROC_CLEAN);
+        ASSERT_EQ(result.exit_code, 0);
+        if (step == 0)
+            continue;
+
+        cbm_pipeline_incremental_test_reset_faults();
+        if (step == 2) {
+            cbm_pipeline_t *failed = cbm_pipeline_new(root, db_path, CBM_MODE_FULL);
+            ASSERT_NOT_NULL(failed);
+            const char *project = cbm_pipeline_project_name(failed);
+            cbm_store_t *before = cbm_store_open_path(db_path);
+            ASSERT_NOT_NULL(before);
+            int nodes_before = cbm_store_count_nodes(before, project);
+            int edges_before = cbm_store_count_edges(before, project);
+            cbm_store_close(before);
+
+            cbm_pipeline_incremental_test_fail_deleted_set_alloc_once();
+            ASSERT_EQ(cbm_pipeline_run(failed), CBM_PIPELINE_ABORT_PRESERVE_DB);
+            ASSERT_EQ(cbm_pipeline_incremental_test_last_route(),
+                      CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+            cbm_store_t *preserved = cbm_store_open_path(db_path);
+            ASSERT_NOT_NULL(preserved);
+            ASSERT_EQ(cbm_store_count_nodes(preserved, project), nodes_before);
+            ASSERT_EQ(cbm_store_count_edges(preserved, project), edges_before);
+            ASSERT_EQ(fixture_node_count(preserved, project, "gone.sh", "Target", "Function"), 1);
+            ASSERT_EQ(fixture_node_count(preserved, project, "main.sh", "Caller", "Function"), 1);
+            ASSERT_EQ(
+                named_edge_to_file_count(preserved, project, "CALLS", "Caller", "Target", "gone.sh"),
+                1);
+            cbm_file_hash_t old_hash = {0};
+            ASSERT_EQ(cbm_store_get_file_hash(preserved, project, "gone.sh", &old_hash),
+                      CBM_STORE_OK);
+            cbm_store_clear_file_hash(&old_hash);
+            cbm_store_close(preserved);
+            cbm_pipeline_free(failed);
+        }
+        cbm_pipeline_t *p = cbm_pipeline_new(root, db_path, CBM_MODE_FULL);
+        ASSERT_NOT_NULL(p);
+        ASSERT_EQ(cbm_pipeline_run(p), 0);
+        if (step == 2)
+            ASSERT_EQ(cbm_pipeline_incremental_test_last_route(),
+                      CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+        const char *project = cbm_pipeline_project_name(p);
+        cbm_store_t *store = cbm_store_open_path(db_path);
+        ASSERT_NOT_NULL(store);
+        bool has_target = step == 1 || (step >= 3 && step <= 5);
+        bool has_caller = step != 6;
+        bool has_manifest = step != 4 && step != 6;
+        const char *values[] = {project};
+        ASSERT_EQ(
+            ts514_pipeline_count(
+                store, "SELECT count(*) FROM nodes WHERE project=?1 AND label='File'", values, 1),
+            (int)has_target + (int)has_caller + (int)has_manifest);
+        const char *manifest_values[] = {project, "Cargo.toml"};
+        ASSERT_EQ(
+            ts514_pipeline_count(store,
+                                 "SELECT count(*) FROM nodes WHERE project=?1 AND file_path=?2 "
+                                 "AND label='File'",
+                                 manifest_values, 2),
+            (int)has_manifest);
+        ASSERT_EQ(
+            ts514_pipeline_count(store,
+                                 "SELECT count(*) FROM nodes WHERE project=?1 AND file_path=?2 "
+                                 "AND label='Module'",
+                                 manifest_values, 2),
+            (int)has_manifest);
+        if (!has_manifest)
+            ASSERT_EQ(ts514_pipeline_count(
+                          store, "SELECT count(*) FROM nodes WHERE project=?1 AND file_path=?2",
+                          manifest_values, 2),
+                      0);
+        ASSERT_EQ(fixture_node_count(store, project, "gone.sh", "Target", "Function"),
+                  (int)has_target);
+        ASSERT_EQ(fixture_node_count(store, project, "main.sh", "Caller", "Function"),
+                  (int)has_caller);
+        ASSERT_EQ(named_edge_to_file_count(store, project, "CALLS", "Caller", "Target", "gone.sh"),
+                  (int)has_target);
+        ASSERT_EQ(ts514_pipeline_count(
+                      store,
+                      "SELECT count(*) FROM edges e LEFT JOIN nodes t ON t.id=e.target_id "
+                      "LEFT JOIN nodes s ON s.id=e.source_id WHERE t.id IS NULL OR s.id IS NULL",
+                      NULL, 0),
+                  0);
+        const char *paths[] = {"gone.sh", "main.sh"};
+        const bool expected[] = {has_target, has_caller};
+        for (int i = 0; i < 2; i++) {
+            cbm_file_hash_t hash = {0};
+            ASSERT_EQ(cbm_store_get_file_hash(store, project, paths[i], &hash),
+                      expected[i] ? CBM_STORE_OK : CBM_STORE_NOT_FOUND);
+            cbm_store_clear_file_hash(&hash);
+            ASSERT_TRUE(cbm_file_size(TH_PATH(root, paths[i])) > 0);
+        }
+        /* Control inputs keep their content hash without retaining graph membership. */
+        cbm_file_hash_t cargo_hash = {0};
+        ASSERT_EQ(cbm_store_get_file_hash(store, project, "Cargo.toml", &cargo_hash), CBM_STORE_OK);
+        ASSERT_STR_EQ(cargo_hash.sha256, cargo_digest);
+        cbm_store_clear_file_hash(&cargo_hash);
+        ASSERT_EQ(cbm_store_get_file_hash(store, project,
+                                          CBM_SEMANTIC_INPUT_PREFIX "control-only/Cargo.toml",
+                                          &cargo_hash),
+                  has_manifest ? CBM_STORE_NOT_FOUND : CBM_STORE_OK);
+        cbm_store_clear_file_hash(&cargo_hash);
+        ASSERT_TRUE(cbm_file_size(TH_PATH(root, "Cargo.toml")) > 0);
+        cbm_store_close(store);
+        cbm_pipeline_free(p);
+    }
+    cbm_pipeline_incremental_test_reset_faults();
+    th_cleanup(root);
+    PASS();
+}
+
 TEST(incremental_new_file_added) {
     /* Full index, add a new file, re-index → new file's nodes appear */
     if (setup_incremental_repo() != 0) {
@@ -37801,6 +44169,140 @@ TEST(publish_gate_decides_before_the_committed_db_is_touched) {
     ASSERT_EQ(allowed.calls, 1);
     ASSERT_EQ(allowed_rc, 0);
     ASSERT_GT(allowed_candidates, 0);
+    PASS();
+}
+
+static int migration_edge_count(cbm_store_t *store, const char *child_source) {
+    static const char sql[] =
+        "SELECT count(*) FROM edges e JOIN nodes src ON src.id=e.source_id "
+        "JOIN nodes dst ON dst.id=e.target_id "
+        "WHERE e.type='USAGE' AND src.label='Field' AND dst.label='Field' "
+        "AND src.file_path='002_child.sql' AND src.name='pid' "
+        "AND dst.file_path='001_parent.sql' AND dst.name='id' "
+        "AND json_extract(e.properties,'$.sql_migration_db')='state' "
+        "AND json_extract(e.properties,'$.sql_migration_sites[0][0]')=?1 "
+        "AND json_extract(e.properties,'$.sql_migration_sites[0][1]')=?1+2 "
+        "AND json_extract(e.properties,'$.sql_migration_sites[0][2]')=0";
+    sqlite3_stmt *stmt = NULL;
+    int start = (int)(strstr(child_source, "(id)") - child_source) + 1;
+    int count = -1;
+    if (sqlite3_prepare_v2(cbm_store_get_db(store), sql, -1, &stmt, NULL) == SQLITE_OK &&
+        sqlite3_bind_int(stmt, 1, start) == SQLITE_OK && sqlite3_step(stmt) == SQLITE_ROW)
+        count = sqlite3_column_int(stmt, 0);
+    sqlite3_finalize(stmt);
+    return count;
+}
+
+typedef struct {
+    const char *path;
+    const char *source;
+    int calls, staged_edges;
+    bool rewrote_source;
+} migration_publish_hook_t;
+
+static void modify_migration_before_publish(cbm_pipeline_t *p, const char *staging_path, void *arg) {
+    (void)p;
+    migration_publish_hook_t *hook = arg;
+    hook->calls++;
+    cbm_store_t *staging = cbm_store_open_path_existing(staging_path);
+    if (staging) {
+        hook->staged_edges = migration_edge_count(staging, hook->source);
+        cbm_store_close(staging);
+    }
+    hook->rewrote_source = th_write_file(hook->path,
+        "PRAGMA foreign_keys=ON; BEGIN; CREATE TABLE child(pid INTEGER REFERENCES parent(unknown));"
+        " COMMIT;\n") == 0;
+}
+
+TEST(sqlite_migration_source_change_at_publish_preserves_previous_graph) {
+    const char *repo = th_mktempdir("cbm_sqlite_migration");
+    ASSERT_NOT_NULL(repo);
+    char db_path[512];
+    char child_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/graph.db", repo);
+    snprintf(child_path, sizeof(child_path), "%s/002_child.sql", repo);
+    static const char outside_python[] = "def outside():\n    return 1\n";
+    static const char child_sql[] =
+        "PRAGMA foreign_keys=ON; BEGIN; CREATE TABLE child(pid INTEGER REFERENCES parent(id));"
+        " COMMIT;\n";
+    ASSERT_EQ(th_write_file(TH_PATH(repo, ".codebase-memory.json"),
+        "{\"sqlite_migrations\":{\"state\":[\"001_parent.sql\",\"002_child.sql\"]}}"), 0);
+    ASSERT_EQ(th_write_file(TH_PATH(repo, "001_parent.sql"),
+        "PRAGMA foreign_keys=ON; BEGIN; CREATE TABLE parent(id INTEGER PRIMARY KEY); COMMIT;\n"), 0);
+    ASSERT_EQ(th_write_file(child_path, child_sql), 0);
+    ASSERT_EQ(th_write_file(TH_PATH(repo, "outside.py"), outside_python), 0);
+
+    /* A test temp root can live below an ancestor Git ignore. */
+#ifdef _WIN32
+    const char *git = "C:/Program Files/Git/cmd/git.exe";
+#else
+    const char *git = "git";
+#endif
+    const char *commands[][12] = {
+        {git, "-C", repo, "init", "-q", NULL},
+        {git, "-C", repo, "-c", "core.autocrlf=false", "add", "-f", "--",
+         "001_parent.sql", "002_child.sql", "outside.py", NULL},
+    };
+    for (size_t i = 0; i < sizeof(commands) / sizeof(commands[0]); i++) {
+        cbm_proc_opts_t opts = {
+            .bin = git,
+            .argv = commands[i],
+            .strip_git_repo_env = true,
+            .quiet_timeout_ms = 10000,
+        };
+        cbm_proc_result_t result = {0};
+        ASSERT_EQ(cbm_subprocess_run(&opts, &result), 0);
+        ASSERT_EQ(result.outcome, CBM_PROC_CLEAN);
+    }
+
+    cbm_pipeline_t *p = cbm_pipeline_new(repo, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    int first = cbm_pipeline_run(p);
+    char *project = strdup(cbm_pipeline_project_name(p));
+    cbm_pipeline_free(p);
+    ASSERT_EQ(first, 0);
+    ASSERT_NOT_NULL(project);
+    char before[CBM_GRAPH_COMPARE_GENERATION_SIZE] = {0};
+    cbm_store_t *live = cbm_store_open_path_existing(db_path);
+    ASSERT_NOT_NULL(live);
+    int first_edges = migration_edge_count(live, child_sql);
+    int before_rc = cbm_store_generation(live, before, sizeof(before));
+    cbm_store_close(live);
+
+    ASSERT_EQ(th_write_file(TH_PATH(repo, "outside.py"), "def outside():\n    return 22\n"), 0);
+    migration_publish_hook_t hook = {.path = child_path, .source = child_sql};
+    p = cbm_pipeline_new(repo, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    cbm_pipeline_set_before_publish_hook_for_tests(p, modify_migration_before_publish, &hook);
+    int second = cbm_pipeline_run(p);
+    cbm_pipeline_free(p);
+
+    char after[CBM_GRAPH_COMPARE_GENERATION_SIZE] = {0};
+    live = cbm_store_open_path_existing(db_path);
+    int after_rc = live ? cbm_store_generation(live, after, sizeof(after)) : CBM_STORE_ERR;
+    int final_edges = live ? migration_edge_count(live, child_sql) : -1;
+    cbm_file_hash_t outside_hash = {0};
+    int hash_rc = live ? cbm_store_get_file_hash(live, project, "outside.py", &outside_hash)
+                       : CBM_STORE_ERR;
+    char expected_hash[CBM_SHA256_HEX_LEN + 1];
+    cbm_sha256_hex(outside_python, strlen(outside_python), expected_hash);
+    bool old_hash_preserved = outside_hash.sha256 && strcmp(outside_hash.sha256, expected_hash) == 0;
+    cbm_store_clear_file_hash(&outside_hash);
+    cbm_store_close(live);
+    free(project);
+    th_rmtree(repo);
+
+    ASSERT_EQ(first_edges, 1);
+    ASSERT_EQ(before_rc, CBM_STORE_OK);
+    ASSERT_EQ(hook.calls, 1);
+    ASSERT_EQ(hook.staged_edges, 1);
+    ASSERT_TRUE(hook.rewrote_source);
+    ASSERT_EQ(second, CBM_PIPELINE_ABORT_PRESERVE_DB);
+    ASSERT_EQ(after_rc, CBM_STORE_OK);
+    ASSERT_STR_EQ(before, after);
+    ASSERT_EQ(final_edges, 1);
+    ASSERT_EQ(hash_rc, CBM_STORE_OK);
+    ASSERT_TRUE(old_hash_preserved);
     PASS();
 }
 
@@ -39407,7 +45909,7 @@ TEST(pipeline_python_namespace_change_admission) {
     }
     int body = -9, signature = -9, alias = -9, order = -9;
     int empty = -9, literal = -9, unknown = -9, deletion = -9, transition = -9;
-    const char *non_python = "{\"v\":10,\"lang\":0,\"lsp\":[],\"reg\":[],\"py\":null}";
+    const char *non_python = "{\"v\":11,\"lang\":0,\"lsp\":[],\"reg\":[],\"py\":null}";
     if (complete) {
         body = cbm_lsp_surface_python_change(json[0], json[1]);
         signature = cbm_lsp_surface_python_change(json[0], json[2]);
@@ -39538,24 +46040,31 @@ TEST(pipeline_python_namespace_codec_rejects_non_authoritative_rows) {
      * it re-extracts in full. */
     const char *bad[] = {
         "{\"v\":1,\"lsp\":[]}",
-        "{\"v\":10,\"lang\":1,\"lsp\":[]}",
-        "{\"v\":10,\"lang\":1,\"lsp\":[],\"py\":null}",
-        "{\"v\":10,\"lang\":1.0,\"lsp\":[],\"py\":null}",
-        "{\"v\":10,\"v\":10,\"lang\":0,\"lsp\":[],\"py\":null}",
-        "{\"v\":10,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":4,\"lang\":0,\"lsp\":[],\"reg\":[],\"py\":null}",
+        "{\"v\":5,\"lang\":0,\"lsp\":[],\"reg\":[],\"py\":null}",
+        "{\"v\":6,\"lang\":0,\"lsp\":[],\"reg\":[],\"py\":null}",
+        "{\"v\":7,\"lang\":0,\"lsp\":[],\"reg\":[],\"py\":null}",
+        "{\"v\":8,\"lang\":0,\"lsp\":[],\"reg\":[],\"py\":null}",
+        "{\"v\":9,\"lang\":0,\"lsp\":[],\"reg\":[],\"py\":null}",
+        "{\"v\":10,\"lang\":0,\"lsp\":[],\"reg\":[],\"py\":null}",
+        "{\"v\":11,\"lang\":1,\"lsp\":[]}",
+        "{\"v\":11,\"lang\":1,\"lsp\":[],\"py\":null}",
+        "{\"v\":11,\"lang\":1.0,\"lsp\":[],\"py\":null}",
+        "{\"v\":11,\"v\":11,\"lang\":0,\"lsp\":[],\"py\":null}",
+        "{\"v\":11,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":3,\"failure\":2,\"events\":[]}}",
-        "{\"v\":10,\"lang\":1,\"lsp\":[],\"py\":{\"v\":1,\"lang\":1,"
+        "{\"v\":11,\"lang\":1,\"lsp\":[],\"py\":{\"v\":1,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":[]}}",
-        "{\"v\":10,\"lang\":1,\"lsp\":[],\"py\":{\"v\":99,\"lang\":1,"
+        "{\"v\":11,\"lang\":1,\"lsp\":[],\"py\":{\"v\":119,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":[]}}",
-        "{\"v\":10,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":11,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\\u0000suffix\",\"status\":2,"
         "\"failure\":0,\"events\":[]}}",
-        "{\"v\":10,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":11,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":["
         "{\"k\":999,\"d\":0,\"s\":0,\"r\":0,\"f\":0,\"l\":0,"
         "\"n\":null,\"m\":null,\"i\":null,\"a\":[]}]}}",
-        "{\"v\":10,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":11,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":["
         "{\"k\":8,\"d\":0,\"s\":1,\"r\":0,\"f\":0,\"l\":4294967296,"
         "\"n\":null,\"m\":null,\"i\":null,\"a\":[]}]}}",
@@ -39575,7 +46084,7 @@ TEST(pipeline_python_namespace_codec_rejects_non_authoritative_rows) {
         cbm_arena_destroy(&arena);
     }
     const char *unknown =
-        "{\"v\":10,\"lang\":1,\"lsp\":[],\"reg\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":11,\"lang\":1,\"lsp\":[],\"reg\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":["
         "{\"k\":7,\"d\":0,\"s\":0,\"r\":7,\"f\":0,\"l\":0,"
         "\"n\":null,\"m\":null,\"i\":null,\"a\":[]}]}}";
@@ -39596,6 +46105,106 @@ TEST(pipeline_python_namespace_codec_rejects_non_authoritative_rows) {
     PASS();
 }
 
+TEST(pipeline_go_underlying_surface_codec_preserves_import_context) {
+    const char *good[] = {
+        ("\"gd\":null,\"gu\":\"func(origin.Item)\",\"gin\":[\"clock\",\"origin\"],"
+         "\"giq\":[\"time\",\"fixture.signatures\"]"),
+        "\"gd\":null,\"gu\":null,\"gin\":null,\"giq\":null",
+        "\"gd\":null,\"gu\":\"func(int)\",\"gin\":[],\"giq\":[]",
+        ("\"gd\":\"type Mark[T any] func(origin.Item, T)\",\"gu\":null,"
+         "\"gin\":[\"origin\"],\"giq\":[\"fixture.signatures\"]"),
+        ("\"gd\":null,\"gu\":null,\"fd\":\"Mu:*lock.Mutex\","
+         "\"gin\":[\"lock\"],\"giq\":[\"sync\"]"),
+    };
+    const char *bad[] = {
+        "\"gu\":\"origin.Mark\",\"gin\":[\"origin\"],\"giq\":[]",
+        "\"gu\":\"origin.Mark\",\"gin\":null,\"giq\":[\"fixture.signatures\"]",
+        "\"gu\":\"origin.Mark\",\"gin\":[\"origin\"],\"giq\":null",
+        "\"gu\":\"origin.Mark\",\"gin\":\"origin\",\"giq\":[\"fixture.signatures\"]",
+        "\"gu\":\"origin.Mark\",\"gin\":[1],\"giq\":[\"fixture.signatures\"]",
+        "\"gu\":\"origin.Mark\",\"gin\":[\"origin\"],\"giq\":[false]",
+        "\"gu\":\"origin.Mark\",\"gin\":[\"\"],\"giq\":[\"fixture.signatures\"]",
+        "\"gu\":\"origin.Mark\",\"gin\":[\"origin\"],\"giq\":[\"fixture\\u0000suffix\"]",
+        "\"gu\":\"origin.Mark\",\"gin\":null,\"gin\":null,\"giq\":null",
+        "\"gu\":\"dep.Mark\",\"gin\":[\"dep\",\"dep\"],\"giq\":[\"p.Funcs\",\"p.Ints\"]",
+        "\"gu\":\"dep.Mark\",\"gin\":[\"dep\",\"dep\"],\"giq\":[\"p.Funcs\",\"p.Funcs\"]",
+        "\"gu\":\"origin\\u0000.Mark\",\"gin\":null,\"giq\":null",
+        "\"gu\":false,\"gin\":null,\"giq\":null",
+        "\"gu\":\"func(int)\",\"giq\":null",
+        "\"gu\":null,\"gin\":[],\"giq\":[]",
+        "\"lg\":1,\"gu\":\"origin.Mark\",\"gin\":null,\"giq\":null",
+        "\"gd\":false,\"gu\":null,\"gin\":null,\"giq\":null",
+        "\"gd\":\"\",\"gu\":null,\"gin\":null,\"giq\":null",
+        "\"gd\":\"type Mark[T any] T\\u0000x\",\"gu\":null,\"gin\":null,\"giq\":null",
+        "\"gd\":null,\"gd\":null,\"gu\":null,\"gin\":null,\"giq\":null",
+        "\"lg\":1,\"gd\":\"type Mark[T any] T\",\"gu\":null,\"gin\":null,\"giq\":null",
+    };
+    for (int accepted = 0; accepted < 2; accepted++) {
+        const char *const *fields = accepted ? good : bad;
+        size_t count = accepted ? sizeof(good) / sizeof(good[0]) : sizeof(bad) / sizeof(bad[0]);
+        for (size_t i = 0; i < count; i++) {
+            char json[512];
+            snprintf(json, sizeof(json),
+                     "{\"v\":11,\"lang\":0,\"py\":null,\"lsp\":[{\"qn\":\"p.Mark\","
+                     "\"sn\":\"Mark\",\"lb\":\"Type\",%s%s}]}",
+                     accepted || strstr(fields[i], "\"gd\"") ? "" : "\"gd\":null,",
+                     fields[i]);
+            CBMArena arena;
+            cbm_arena_init(&arena);
+            CBMLSPDef *defs = NULL;
+            int decoded = cbm_lsp_surface_defs_from_json(&arena, json, &defs);
+            if (accepted) {
+                ASSERT_EQ(decoded, 1);
+                ASSERT_NOT_NULL(defs);
+                if (i == 0) {
+                    ASSERT_STR_EQ(defs[0].go_underlying_type, "func(origin.Item)");
+                    ASSERT_STR_EQ(defs[0].go_type_import_names[0], "clock");
+                    ASSERT_STR_EQ(defs[0].go_type_import_names[1], "origin");
+                    ASSERT_NULL(defs[0].go_type_import_names[2]);
+                    ASSERT_STR_EQ(defs[0].go_type_import_qns[0], "time");
+                    ASSERT_STR_EQ(defs[0].go_type_import_qns[1], "fixture.signatures");
+                    ASSERT_NULL(defs[0].go_type_import_qns[2]);
+                } else if (i == 1) {
+                    ASSERT_NULL(defs[0].go_underlying_type);
+                    ASSERT_NULL(defs[0].go_type_import_names);
+                    ASSERT_NULL(defs[0].go_type_import_qns);
+                } else if (i == 2) {
+                    ASSERT_STR_EQ(defs[0].go_underlying_type, "func(int)");
+                    ASSERT_NOT_NULL(defs[0].go_type_import_names);
+                    ASSERT_NOT_NULL(defs[0].go_type_import_qns);
+                    ASSERT_NULL(defs[0].go_type_import_names[0]);
+                    ASSERT_NULL(defs[0].go_type_import_qns[0]);
+                } else if (i == 3) {
+                    ASSERT_STR_EQ(defs[0].go_generic_declaration,
+                                  "type Mark[T any] func(origin.Item, T)");
+                    ASSERT_NULL(defs[0].go_underlying_type);
+                    ASSERT_STR_EQ(defs[0].go_type_import_names[0], "origin");
+                    ASSERT_STR_EQ(defs[0].go_type_import_qns[0], "fixture.signatures");
+                } else {
+                    ASSERT_STR_EQ(defs[0].field_defs, "Mu:*lock.Mutex");
+                    ASSERT_STR_EQ(defs[0].go_type_import_names[0], "lock");
+                    ASSERT_STR_EQ(defs[0].go_type_import_qns[0], "sync");
+                }
+            } else {
+                ASSERT_EQ(decoded, -1);
+                ASSERT_NULL(defs);
+            }
+            cbm_arena_destroy(&arena);
+        }
+    }
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMLSPDef *defs = NULL;
+    ASSERT_EQ(cbm_lsp_surface_defs_from_json(
+                  &arena, "{\"v\":6,\"lang\":0,\"py\":null,\"lsp\":[]}", &defs), -1);
+    ASSERT_EQ(cbm_lsp_surface_defs_from_json(
+                  &arena, "{\"v\":11,\"lang\":0,\"py\":null,\"lsp\":[{\"qn\":\"p.Mark\","
+                          "\"sn\":\"Mark\",\"lb\":\"Type\",\"gu\":null,"
+                          "\"gin\":null,\"giq\":null}]}", &defs), -1);
+    cbm_arena_destroy(&arena);
+    PASS();
+}
+
 /* Object arrays are non-flat in yyjson. Exercise ordered decoding and arena
  * ownership across a large surface, including nested string arrays. */
 TEST(pipeline_lsp_surface_large_object_array_decode) {
@@ -39603,11 +46212,12 @@ TEST(pipeline_lsp_surface_large_object_array_decode) {
     const size_t capacity = (size_t)count * 192 + 64;
     char *json = malloc(capacity);
     ASSERT_NOT_NULL(json);
-    size_t used = (size_t)snprintf(json, capacity, "{\"v\":10,\"lang\":0,\"py\":null,\"lsp\":[");
+    size_t used = (size_t)snprintf(json, capacity, "{\"v\":11,\"lang\":0,\"py\":null,\"lsp\":[");
     for (int i = 0; i < count; i++) {
         int n = snprintf(json + used, capacity - used,
                          "%s{\"qn\":\"pkg.f%d\",\"sn\":\"f%d\",\"lb\":\"Function\","
-                         "\"spt\":[\"str\",\"int\"],\"dec\":[\"first\",\"second\"]}",
+                         "\"spt\":[\"str\",\"int\"],\"dec\":[\"first\",\"second\"],"
+                         "\"gu\":null,\"gd\":null,\"gin\":null,\"giq\":null}",
                          i ? "," : "", i, i);
         ASSERT_TRUE(n > 0 && (size_t)n < capacity - used);
         used += (size_t)n;
@@ -39615,11 +46225,22 @@ TEST(pipeline_lsp_surface_large_object_array_decode) {
     snprintf(json + used, capacity - used, "]}");
     CBMArena arena;
     cbm_arena_init(&arena);
-    CBMLSPDef *defs = NULL;
-    int decoded = cbm_lsp_surface_defs_from_json(&arena, json, &defs);
+    CBMArena arrays = {0};
+    CBMLSPDef *row = NULL;
+    /* A failed row allocation must leave nothing for the merger to consume. */
+    ASSERT_EQ(cbm_lsp_surface_decode_row(&arena, &arrays, json, &row), -1);
+    ASSERT_NULL(row);
+    cbm_arena_init(&arrays);
+    int decoded = cbm_lsp_surface_decode_row(&arena, &arrays, json, &row);
     free(json);
     ASSERT_EQ(decoded, count);
+    ASSERT_NOT_NULL(row);
+    /* The closure resolver copies a row once, then discards the array before
+     * using its names, argument types and decorators. */
+    CBMLSPDef *defs = cbm_arena_alloc(&arena, (size_t)decoded * sizeof(*defs));
     ASSERT_NOT_NULL(defs);
+    memcpy(defs, row, (size_t)decoded * sizeof(*defs));
+    cbm_arena_destroy(&arrays);
     for (int i = 0; i < count; i++) {
         char expected[64];
         snprintf(expected, sizeof(expected), "pkg.f%d", i);
@@ -39693,10 +46314,10 @@ TEST(pipeline_lsp_surface_persisted_and_body_edit_invariant) {
         ASSERT_TRUE(row_a->surface_sha && row_a->surface_sha[0]);
         if (round == 0) {
             snprintf(sha_baseline, sizeof(sha_baseline), "%s", row_a->surface_sha);
-            /* The row is the versioned codec envelope (codec version 10) with
+            /* The row is the versioned codec envelope (codec version 11) with
              * the def present. */
             snprintf(json_probe, sizeof(json_probe), "%.20s", row_a->defs_json);
-            ASSERT_TRUE(strstr(row_a->defs_json, "\"v\":10") != NULL);
+            ASSERT_TRUE(strstr(row_a->defs_json, "\"v\":11") != NULL);
             ASSERT_TRUE(strstr(row_a->defs_json, "surface_probe") != NULL);
         } else if (round == 1) {
             ASSERT_STR_EQ(row_a->surface_sha, sha_baseline);
@@ -40136,7 +46757,7 @@ static int iris_cls_calls(cbm_store_t *s, const char *project, const char *func,
     return n;
 }
 
-TEST(pipeline_python_iris_cls_class_aware_calls) {
+static int pipeline_python_iris_cls_case(int padding, bool spill) {
     /* The #1260 repro: two ObjectScript classes share a method name. Python
      * callers must reach the class named in iris.cls("<literal>"), and a call
      * that names no indexed class must not borrow an edge from one that does. */
@@ -40146,12 +46767,14 @@ TEST(pipeline_python_iris_cls_class_aware_calls) {
                            "ClassMethod Run(x As %String) As %String\n"
                            "{\n"
                            "    Quit x\n"
-                           "}\n"
                            "}\n";
-    char cls[256];
-    snprintf(cls, sizeof(cls), "Class Pkg.A Extends %%RegisteredObject\n%s", run_body);
+    char cls[512];
+    snprintf(cls, sizeof(cls), "Class Pkg.A Extends %%RegisteredObject\n%s}\n", run_body);
     write_temp_file(tmp, "A.cls", cls);
-    snprintf(cls, sizeof(cls), "Class Pkg.B Extends %%RegisteredObject\n%s", run_body);
+    snprintf(cls, sizeof(cls),
+             "Class Pkg.B Extends %%RegisteredObject\n%s"
+             "ClassMethod Solo(x As %%String) As %%String\n{\n    Quit x\n}\n}\n",
+             run_body);
     write_temp_file(tmp, "B.cls", cls);
     /* A third, unrelated Run: a bare "Run" callee could weak-match it. */
     write_temp_file(tmp, "util.py",
@@ -40164,6 +46787,12 @@ TEST(pipeline_python_iris_cls_class_aware_calls) {
                     "    def Run(self, x):\n"
                     "        return x\n"
                     "\n"
+                    /* A typed LSP answer still must preserve the literal
+                     * class identity. The nonliteral call below is its control. */
+                    "class Iris:\n"
+                    "    def cls(self, name) -> Helper:\n"
+                    "        return Helper()\n"
+                    "\n"
                     "def want_a():\n"
                     "    return iris.cls(\"Pkg.A\").Run(\"x\")\n"
                     "\n"
@@ -40173,6 +46802,21 @@ TEST(pipeline_python_iris_cls_class_aware_calls) {
                     "def want_nonexistent():\n"
                     "    return iris.cls(\"Pkg.DoesNotExist\").Run(\"x\")\n"
                     "\n"
+                    "def want_single():\n"
+                    "    return iris.cls(\"Pkg.B\").Solo(\"x\")\n"
+                    "\n"
+                    "def want_wrong_class():\n"
+                    "    return iris.cls(\"Pkg.A\").Solo(\"x\")\n"
+                    "\n"
+                    "def typed_literal(iris: Iris):\n"
+                    "    return iris.cls(\"Pkg.A\").Run(\"x\")\n"
+                    "\n"
+                    "def typed_literal_missing(iris: Iris):\n"
+                    "    return iris.cls(\"Pkg.DoesNotExist\").Run(\"x\")\n"
+                    "\n"
+                    "def typed_nonliteral(iris: Iris, name):\n"
+                    "    return iris.cls(name).Run(\"x\")\n"
+                    "\n"
                     "def unrelated_receiver():\n"
                     "    return some_random_thing.Run(\"x\")\n"
                     "\n"
@@ -40180,13 +46824,56 @@ TEST(pipeline_python_iris_cls_class_aware_calls) {
                     "    return db.classMethodValue(\"Pkg.B\", \"Run\", \"x\")\n"
                     "\n"
                     "def via_invoke(db):\n"
-                    "    return db.invokeClassMethod(\"Pkg.A\", \"Run\", \"x\")\n");
+                    "    return db.invokeClassMethod(\"Pkg.A\", \"Run\", \"x\")\n"
+                    "\n"
+                    "def via_classmethodvalue_missing(db):\n"
+                    "    return db.classMethodValue(\"Pkg.DoesNotExist\", \"Run\", \"x\")\n"
+                    "\n"
+                    "def via_invoke_missing(db):\n"
+                    "    return db.invokeClassMethod(\"Pkg.DoesNotExist\", \"Run\", \"x\")\n"
+                    "\n"
+                    "def via_classmethodvalue_single(db):\n"
+                    "    return db.classMethodValue(\"Pkg.B\", \"Solo\", \"x\")\n"
+                    "\n"
+                    "def via_invoke_single(db):\n"
+                    "    return db.invokeClassMethod(\"Pkg.B\", \"Solo\", \"x\")\n"
+                    "\n"
+                    "def via_classmethodvalue_wrong(db):\n"
+                    "    return db.classMethodValue(\"Pkg.A\", \"Solo\", \"x\")\n"
+                    "\n"
+                    "def via_invoke_wrong(db):\n"
+                    "    return db.invokeClassMethod(\"Pkg.A\", \"Solo\", \"x\")\n");
+    for (int i = 0; i < padding; i++) {
+        char name[64], source[128];
+        snprintf(name, sizeof(name), "pad%d.py", i);
+        snprintf(source, sizeof(source), "def pad%d():\n    pass\n", i);
+        write_temp_file(tmp, name, source);
+    }
 
     char db_path[512];
     snprintf(db_path, sizeof(db_path), "%s/iris_cls.db", tmp);
+    const char *env_names[] = {"CBM_INDEX_SINGLE_THREAD", "CBM_WORKERS", "CBM_MEM_SPILL"};
+    char *saved_env[3] = {0};
+    for (size_t i = 0; i < 3; i++)
+        saved_env[i] = cbm_env_dup(env_names[i]);
+    cbm_setenv("CBM_INDEX_SINGLE_THREAD", padding ? "0" : "1", 1);
+    cbm_setenv("CBM_WORKERS", padding ? "4" : "1", 1);
+    cbm_setenv("CBM_MEM_SPILL", spill ? "1" : "0", 1);
+    cbm_pipeline_worker_count_test_reset();
     cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    int run_rc = p ? cbm_pipeline_run(p) : -1;
+    int workers = cbm_pipeline_worker_count_test_last();
+    for (size_t i = 0; i < 3; i++) {
+        if (saved_env[i])
+            cbm_setenv(env_names[i], saved_env[i], 1);
+        else
+            cbm_unsetenv(env_names[i]);
+        cbm_free(CBM_MEM_CLASS_OTHER, saved_env[i]);
+    }
     ASSERT_NOT_NULL(p);
-    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    ASSERT_EQ(run_rc, 0);
+    if (padding)
+        ASSERT_GT(workers, 1);
     cbm_store_t *s = cbm_store_open_path(db_path);
     ASSERT_NOT_NULL(s);
     const char *project = cbm_pipeline_project_name(p);
@@ -40200,14 +46887,44 @@ TEST(pipeline_python_iris_cls_class_aware_calls) {
     ASSERT_EQ(iris_cls_calls(s, project, "want_a", "Helper.Run"), 0);
     ASSERT_EQ(iris_cls_calls(s, project, "want_b", "Helper.Run"), 0);
     ASSERT_EQ(iris_cls_calls(s, project, "want_nonexistent", NULL), 0);
+    ASSERT_EQ(iris_cls_calls(s, project, "want_single", "Pkg.B.Solo"), 1);
+    ASSERT_EQ(iris_cls_calls(s, project, "want_wrong_class", "Pkg.B.Solo"), 0);
+    ASSERT_EQ(iris_cls_calls(s, project, "typed_literal", "Pkg.A.Run"), 1);
+    ASSERT_EQ(iris_cls_calls(s, project, "typed_literal", NULL), 1);
+    ASSERT_EQ(iris_cls_calls(s, project, "typed_literal", "caller.Helper.Run"), 0);
+    ASSERT_EQ(iris_cls_calls(s, project, "typed_literal_missing", NULL), 0);
+    ASSERT_EQ(iris_cls_calls(s, project, "typed_nonliteral", "caller.Helper.Run"), 1);
+    ASSERT_EQ(iris_cls_calls(s, project, "typed_nonliteral", NULL), 1);
     ASSERT_EQ(iris_cls_calls(s, project, "unrelated_receiver", NULL), 0);
     ASSERT_EQ(iris_cls_calls(s, project, "via_classmethodvalue", "Pkg.B.Run"), 1);
+    ASSERT_EQ(iris_cls_calls(s, project, "via_classmethodvalue", NULL), 1);
     ASSERT_EQ(iris_cls_calls(s, project, "via_invoke", "Pkg.A.Run"), 1);
     ASSERT_EQ(iris_cls_calls(s, project, "via_invoke", NULL), 1);
+    ASSERT_EQ(iris_cls_calls(s, project, "via_classmethodvalue_missing", NULL), 0);
+    ASSERT_EQ(iris_cls_calls(s, project, "via_invoke_missing", NULL), 0);
+    ASSERT_EQ(iris_cls_calls(s, project, "via_classmethodvalue_single", "Pkg.B.Solo"), 1);
+    ASSERT_EQ(iris_cls_calls(s, project, "via_invoke_single", "Pkg.B.Solo"), 1);
+    ASSERT_EQ(iris_cls_calls(s, project, "via_classmethodvalue_wrong", "Pkg.B.Solo"), 0);
+    ASSERT_EQ(iris_cls_calls(s, project, "via_invoke_wrong", "Pkg.B.Solo"), 0);
 
     cbm_store_close(s);
     cbm_pipeline_free(p);
     th_rmtree(tmp);
+    PASS();
+}
+
+TEST(pipeline_python_iris_cls_class_aware_calls) {
+    CBMCall call = {.callee_name = "Pkg.A.Run", .callee_has_string_identity = true};
+    ASSERT_TRUE(cbm_call_string_identity_matches(&call, "Pkg.A.Run"));
+    ASSERT_TRUE(cbm_call_string_identity_matches(&call, "project.file.Pkg.A.Run"));
+    ASSERT_FALSE(cbm_call_string_identity_matches(&call, "project.OtherPkg.A.Run"));
+    ASSERT_FALSE(cbm_call_string_identity_matches(&call, "project.Pkg.B.Run"));
+    ASSERT_FALSE(cbm_call_string_identity_matches(&call, "project.Helper.Run"));
+    call.callee_has_string_identity = false;
+    ASSERT_TRUE(cbm_call_string_identity_matches(&call, "project.Helper.Run"));
+    ASSERT_EQ(pipeline_python_iris_cls_case(0, false), 0);
+    ASSERT_EQ(pipeline_python_iris_cls_case(60, false), 0);
+    ASSERT_EQ(pipeline_python_iris_cls_case(60, true), 0);
     PASS();
 }
 
@@ -40234,7 +46951,12 @@ TEST(pipeline_delta_patch_indexes_docstring_into_fts_body) {
                            .label = "Function",
                            .name = "alreadyThere",
                            .qualified_name = "deltafts.main.alreadyThere",
-                           .file_path = "main.c"};
+                           .file_path = "main.c",
+                           .properties_json =
+                               "{\"name_start_byte\":14,\"name_end_byte\":26,"
+                               "\"name_source_origin\":0,\"source_sha256\":"
+                               "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\","
+                               "\"decl_ambiguous\":true}"};
     ASSERT_TRUE(cbm_store_upsert_node(store, &existing) > 0);
     ASSERT_EQ(cbm_store_fts_rebuild(store, NULL, 0), CBM_STORE_OK);
 
@@ -40244,6 +46966,18 @@ TEST(pipeline_delta_patch_indexes_docstring_into_fts_body) {
     ASSERT_NOT_NULL(gb);
     int64_t max_db_id = cbm_delta_preseed(store, proj, gb);
     ASSERT_TRUE(max_db_id > 0);
+    const cbm_gbuf_node_t *seeded = cbm_gbuf_find_by_qn(gb, existing.qualified_name);
+    ASSERT_NOT_NULL(seeded);
+    yyjson_doc *identity = yyjson_read(seeded->properties_json, strlen(seeded->properties_json), 0);
+    ASSERT_NOT_NULL(identity);
+    yyjson_val *properties = yyjson_doc_get_root(identity);
+    ASSERT_EQ(yyjson_get_uint(yyjson_obj_get(properties, "name_start_byte")), 14);
+    ASSERT_EQ(yyjson_get_uint(yyjson_obj_get(properties, "name_end_byte")), 26);
+    ASSERT_TRUE(yyjson_is_uint(yyjson_obj_get(properties, "name_source_origin")));
+    ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(properties, "source_sha256")),
+                  "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    ASSERT_TRUE(yyjson_is_true(yyjson_obj_get(properties, "decl_ambiguous")));
+    yyjson_doc_free(identity);
     int64_t new_id = cbm_gbuf_upsert_node(
         gb, "Section", "Upgrading", "deltafts.README.Upgrading", "README.md", 1, 9,
         "{\"docstring\":\"migrates the retention ledger before the cutover\"}");
@@ -40496,6 +47230,60 @@ TEST(pipeline_semantic_batched_matches_unbatched) {
     cbm_store_close(sp);
     cbm_store_close(sb);
     th_rmtree(tmp);
+    PASS();
+}
+
+TEST(pipeline_semantic_vector_batches_keep_the_tail) {
+    enum { FUNCTIONS = 4101 };
+    static const char *const families[] = {"readArchive", "sendPacket", "renewCache"};
+    char tmp[] = "/tmp/cbm_semvector_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    char source[512];
+    char db_plain[512];
+    char db_batched[512];
+    snprintf(source, sizeof(source), "%s/generated.go", tmp);
+    snprintf(db_plain, sizeof(db_plain), "%s/plain.db", tmp);
+    snprintf(db_batched, sizeof(db_batched), "%s/batched.db", tmp);
+    FILE *f = cbm_fopen(source, "w");
+    ASSERT_NOT_NULL(f);
+    fputs("package generated\n", f);
+    for (int i = 0; i < FUNCTIONS; i++) {
+        fprintf(f, "func %s%d() int { return %d }\n", families[i % 3], i, i);
+    }
+    ASSERT_EQ(fclose(f), 0);
+
+    /* FAST with doc candidates enabled builds vectors without pair scoring. */
+    cbm_unsetenv("CBM_SEM_BATCH");
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_plain, CBM_MODE_FAST);
+    ASSERT_NOT_NULL(p);
+    cbm_pipeline_set_doc_candidates_enabled(p, true);
+    int plain_rc = cbm_pipeline_run(p);
+    cbm_pipeline_free(p);
+    ASSERT_EQ(plain_rc, 0);
+
+    p = cbm_pipeline_new(tmp, db_batched, CBM_MODE_FAST);
+    ASSERT_NOT_NULL(p);
+    cbm_pipeline_set_doc_candidates_enabled(p, true);
+    cbm_setenv("CBM_SEM_BATCH", "2048", 1);
+    int batched_rc = cbm_pipeline_run(p);
+    cbm_unsetenv("CBM_SEM_BATCH");
+    cbm_pipeline_free(p);
+    ASSERT_EQ(batched_rc, 0);
+
+    cbm_store_t *plain = cbm_store_open_path(db_plain);
+    cbm_store_t *batched = cbm_store_open_path(db_batched);
+    ASSERT_NOT_NULL(plain);
+    ASSERT_NOT_NULL(batched);
+    int rows = 0;
+    bool same = sem_same_rows(cbm_store_get_db(plain), cbm_store_get_db(batched),
+                              "SELECT n.qualified_name, hex(v.vector) FROM node_vectors v "
+                              "JOIN nodes n ON n.id = v.node_id ORDER BY n.qualified_name",
+                              &rows);
+    cbm_store_close(plain);
+    cbm_store_close(batched);
+    th_rmtree(tmp);
+    ASSERT_TRUE(same);
+    ASSERT_EQ(rows, FUNCTIONS);
     PASS();
 }
 
@@ -43686,6 +50474,42 @@ TEST(pipeline_lsp_index_own_caller_disagreement_ends_the_lookup) {
     PASS();
 }
 
+TEST(pipeline_lsp_index_checks_go_variant_spelling_before_disagreement) {
+    CBMCall call = {.enclosing_func_qn = "p.caller", .callee_name = "x.f",
+                    .site_start_byte = 10, .site_end_byte = 20};
+    CBMResolvedCall rows[] = {
+        {.caller_qn = "p.caller", .callee_qn = "p.variant.f", .reason = "f",
+         .strategy = "lsp_go_same_file", .confidence = 0.9f, .kind = CBM_RESOLVED_INVOCATION,
+         .site_start_byte = 10, .site_end_byte = 20},
+        {.caller_qn = "p.caller", .callee_qn = "p.receiver.f", .strategy = "lsp_type_dispatch",
+         .confidence = 0.9f, .kind = CBM_RESOLVED_INVOCATION,
+         .site_start_byte = 10, .site_end_byte = 20},
+        {.caller_qn = "p.caller", .callee_qn = "p.legacy.f", .strategy = "lsp_direct",
+         .confidence = 0.9f, .kind = CBM_RESOLVED_INVOCATION},
+    };
+    CBMResolvedCallArray arr = {.items = rows, .count = 3, .cap = 3};
+    cbm_pipeline_lsp_index_t idx;
+    cbm_pipeline_lsp_index_build(&idx, &arr, NULL, NULL, false);
+    ASSERT_TRUE(cbm_pipeline_find_lsp_resolution_in_graph(&arr, &call, false, NULL, NULL) ==
+                &rows[1]);
+    ASSERT_TRUE(cbm_pipeline_lsp_index_find(&idx, &arr, &call, false, NULL, NULL) == &rows[1]);
+
+    call.callee_name = "f";
+    ASSERT_NULL(cbm_pipeline_find_lsp_resolution_in_graph(&arr, &call, false, NULL, NULL));
+    ASSERT_NULL(cbm_pipeline_lsp_index_find(&idx, &arr, &call, false, NULL, NULL));
+    cbm_pipeline_lsp_index_free(&idx);
+
+    call.callee_name = "x.f";
+    rows[1].strategy = "lsp_go_test_variant";
+    rows[1].reason = "f";
+    cbm_pipeline_lsp_index_build(&idx, &arr, NULL, NULL, false);
+    ASSERT_TRUE(cbm_pipeline_find_lsp_resolution_in_graph(&arr, &call, false, NULL, NULL) ==
+                &rows[2]);
+    ASSERT_TRUE(cbm_pipeline_lsp_index_find(&idx, &arr, &call, false, NULL, NULL) == &rows[2]);
+    cbm_pipeline_lsp_index_free(&idx);
+    PASS();
+}
+
 /* One engine row whose leaf is empty must not switch the file's index off.
  * The C engine writes such a row for a call through a project `operator->`
  * (the callee ends in a separator). With it in the file, a call without a
@@ -44374,6 +51198,7 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_python_init_import_filter_precedence);
     RUN_TEST(pipeline_python_init_import_probe_failure_falls_back);
     RUN_TEST(pipeline_go_init_dispatch_fallback_names_init_caller);
+    RUN_TEST(pipeline_go_cross_supersedes_only_matching_occurrences);
     RUN_TEST(pipeline_issue1527_python_raw_memo_failure_sequential);
     RUN_TEST(pipeline_issue1527_python_raw_memo_failure_parallel);
     RUN_TEST(pipeline_issue1527_python_cross_memo_failure_sequential);
@@ -44402,6 +51227,7 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_python_namespace_change_admission);
     RUN_TEST(pipeline_python_namespace_codec_owns_ordered_facts);
     RUN_TEST(pipeline_python_namespace_codec_rejects_non_authoritative_rows);
+    RUN_TEST(pipeline_go_underlying_surface_codec_preserves_import_context);
     RUN_TEST(pipeline_lsp_surface_large_object_array_decode);
     RUN_TEST(pipeline_lsp_surface_persisted_and_body_edit_invariant);
     /* Index lock */
@@ -44420,6 +51246,7 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_null_repo);
     RUN_TEST(pipeline_free_null);
     RUN_TEST(pipeline_cancel);
+    RUN_TEST(pipeline_cancel_after_parallel_resolve_skips_tail);
     RUN_TEST(pipeline_cancel_null);
     RUN_TEST(pipeline_run_null);
     RUN_TEST(pipeline_discovery_limit_returns_exact_violation_without_publishing);
@@ -44448,6 +51275,12 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_records_unresolved_injected_call_sites);
     RUN_TEST(pipeline_unresolved_review_sequential);
     RUN_TEST(pipeline_unresolved_capture_bounds_count_and_json_bytes);
+    RUN_TEST(pipeline_call_summary_joins_final_evidence_and_keeps_unknowns);
+    RUN_TEST(pipeline_call_summary_counts_proven_compiler_self_without_edges);
+    RUN_TEST(pipeline_call_summary_import_alias_occurrence_boundaries);
+    RUN_TEST(pipeline_unresolved_preserves_target_and_diagnostic_category);
+    RUN_TEST(pipeline_unresolved_captures_positive_go_stdlib_targets);
+    RUN_TEST(pipeline_go_ambiguity_prefers_exact_dispatch_evidence);
     RUN_TEST(pipeline_unresolved_review_parallel);
     RUN_TEST(pipeline_ts_imported_class_static_call_sequential);
     RUN_TEST(pipeline_ts_imported_class_static_call_parallel);
@@ -44469,6 +51302,20 @@ SUITE(pipeline) {
     /* Calls pass */
     RUN_TEST(pipeline_calls_resolution);
     RUN_TEST(pipeline_nix_scoped_binding_calls_resolve);
+    RUN_TEST(pipeline_js_window_functions_resolve_across_dynamic_imports);
+    RUN_TEST(pipeline_js_using_member_callback_resolves_imported_target);
+    RUN_TEST(pipeline_go_conversions_keep_exact_calls_sequential);
+    RUN_TEST(pipeline_go_conversions_keep_exact_calls_parallel);
+    RUN_TEST(pipeline_go_conversions_keep_exact_calls_spill);
+    RUN_TEST(pipeline_js_exact_and_dynamic_calls_sequential);
+    RUN_TEST(pipeline_js_exact_and_dynamic_calls_parallel);
+    RUN_TEST(pipeline_js_exact_and_dynamic_calls_spill);
+    RUN_TEST(pipeline_esm_bare_call_scope_sequential);
+    RUN_TEST(pipeline_esm_bare_call_scope_parallel);
+    RUN_TEST(pipeline_js_callback_budget_coverage_sequential);
+    RUN_TEST(pipeline_js_callback_budget_coverage_parallel);
+    RUN_TEST(pipeline_js_callback_budget_coverage_spill);
+    RUN_TEST(pipeline_plan9_direct_calls_keep_file_scope);
     RUN_TEST(pipeline_php_inline_html_calls_resolve_issue2000);
     RUN_TEST(pipeline_hcl_block_reference_resolves_to_its_block);
     RUN_TEST(pipeline_incremental_preserves_cross_file_calls);
@@ -44497,6 +51344,7 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_lsp_index_find_agrees_with_the_matcher);
     RUN_TEST(pipeline_lsp_index_built_without_tail_asks_the_matcher);
     RUN_TEST(pipeline_lsp_index_own_caller_disagreement_ends_the_lookup);
+    RUN_TEST(pipeline_lsp_index_checks_go_variant_spelling_before_disagreement);
     RUN_TEST(pipeline_lsp_index_empty_leaf_row_keeps_the_index_complete);
     RUN_TEST(pipeline_php_receiver_check_work_grows_linearly);
     RUN_TEST(pipeline_lsp_index_php_receiver_check_agrees_with_the_scan);
@@ -44552,6 +51400,12 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_go_crossfile_type_alias_method_parallel);
     RUN_TEST(pipeline_go_local_shadows_import);
     RUN_TEST(pipeline_go_local_shadows_import_parallel);
+    RUN_TEST(pipeline_go_crossfile_named_function_tables);
+    RUN_TEST(pipeline_go_crossfile_named_function_tables_parallel);
+    RUN_TEST(pipeline_go_crossfile_named_function_tables_spill);
+    RUN_TEST(pipeline_go_generic_declarations_sequential);
+    RUN_TEST(pipeline_go_generic_declarations_parallel);
+    RUN_TEST(pipeline_go_generic_declarations_spill);
     RUN_TEST(pipeline_go_rw_usage_never_cross_into_c);
     RUN_TEST(pipeline_go_rw_usage_never_cross_into_c_parallel);
     RUN_TEST(pipeline_rust_call_never_binds_another_language);
@@ -44560,10 +51414,17 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_rust_grouped_import_resolves_assoc_call_issue2922);
     RUN_TEST(pipeline_rust_assoc_call_never_binds_free_namesake);
     RUN_TEST(pipeline_rust_assoc_call_never_binds_free_namesake_parallel);
+    RUN_TEST(pipeline_rust_self_resolves_split_impls);
+    RUN_TEST(pipeline_rust_self_resolves_split_impls_parallel);
     RUN_TEST(pipeline_rust_generic_impl_method_sources_its_calls);
     RUN_TEST(pipeline_rust_generic_impl_method_sources_its_calls_parallel);
     RUN_TEST(pipeline_rust_std_receiver_never_binds_project_method);
     RUN_TEST(pipeline_rust_std_receiver_never_binds_project_method_parallel);
+    RUN_TEST(pipeline_rust_closure_receiver_binding);
+    RUN_TEST(pipeline_rust_closure_receiver_binding_parallel);
+    RUN_TEST(pipeline_rust_unknown_closure_receiver_never_guesses);
+    RUN_TEST(pipeline_rust_unknown_closure_receiver_never_guesses_parallel);
+    RUN_TEST(pipeline_rust_closure_evidence_is_site_specific);
     RUN_TEST(pipeline_rust_workspace_relative_import_stays_in_crate);
     RUN_TEST(pipeline_rust_workspace_relative_import_stays_in_crate_parallel);
     RUN_TEST(pipeline_rust_reexport_of_two_candidates_is_no_import_target);
@@ -44609,6 +51470,7 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_ts_config_object_url_http_calls_issue2235);
     RUN_TEST(pipeline_arg_url_rejects_document_file_paths);
     RUN_TEST(pipeline_native_fetch_classified_as_http_calls);
+    RUN_TEST(pipeline_playwright_page_fetch_isolated_from_host);
     RUN_TEST(pipeline_native_fetch_template_base_url_makes_route);
     RUN_TEST(pipeline_rust_axum_qualified_handler_handles_edge_issue2883);
     RUN_TEST(pipeline_go_factory_handler_handles_edge_issue2883);
@@ -44655,6 +51517,7 @@ SUITE(pipeline_b) {
     RUN_TEST(pipeline_go_servemux_method_patterns_issue2537);
     RUN_TEST(pipeline_native_fetch_parallel_classified_as_http_calls);
     RUN_TEST(pipeline_local_fetch_shadow_not_classified_as_http);
+    RUN_TEST(pipeline_local_fetch_shadow_parallel_not_classified_as_http);
     RUN_TEST(pipeline_js_fetch_axios_options_method_issue1611);
     RUN_TEST(pipeline_js_fetch_axios_options_method_parallel_issue1611);
     RUN_TEST(pipeline_local_fetch_with_options_method_resolves_locally_issue1611);
@@ -44929,10 +51792,13 @@ SUITE(pipeline_c) {
     RUN_TEST(incremental_detects_changed_file);
     RUN_TEST(full_reindex_recovers_when_previous_coverage_is_unreadable);
     RUN_TEST(incremental_detects_deleted_file);
+    RUN_TEST(incremental_git_untracked_files_are_purged_and_can_be_readded);
     RUN_TEST(incremental_new_file_added);
     RUN_TEST(cancelled_full_reindex_preserves_committed_db);
     RUN_TEST(cancelled_incremental_reindex_preserves_committed_db);
+    RUN_TEST(publish_reseals_after_before_publish_hook_writes);
     RUN_TEST(publish_gate_decides_before_the_committed_db_is_touched);
+    RUN_TEST(sqlite_migration_source_change_at_publish_preserves_previous_graph);
     RUN_TEST(backup_failed_publish_failure_preserves_final_sidecars);
     RUN_TEST(backup_failed_rename_failure_preserves_corrupt_main);
 #ifdef __linux__
@@ -45008,6 +51874,7 @@ SUITE(pipeline_c) {
     RUN_TEST(pipeline_markdown_and_config_prose_reaches_fts_body);
     RUN_TEST(pipeline_semantic_edges_no_functions);
     RUN_TEST(pipeline_semantic_batched_matches_unbatched);
+    RUN_TEST(pipeline_semantic_vector_batches_keep_the_tail);
     RUN_TEST(pipeline_semantic_pair_signals_never_change_the_graph);
     RUN_TEST(pipeline_semantic_edges_carry_p);
     RUN_TEST(pipeline_doc_candidates_published_and_kept_by_delta);
@@ -45134,10 +52001,34 @@ SUITE(pipeline_semantic_manifest_repro_b) {
     RUN_TEST(incremental_dockerfile_edit_keeps_docker_build_edges);
     RUN_TEST(incremental_second_build_declarer_keeps_the_edge);
     RUN_TEST(pipeline_sql_lineage_and_relation_isolation);
+    RUN_TEST(pipeline_sql_lineage_respects_cte_scope_and_relation_aliases);
+    RUN_TEST(pipeline_sqlite_bracketed_view_tracks_exact_table_spans);
+    RUN_TEST(pipeline_sqlite_index_and_insert_targets_sequential);
+    RUN_TEST(pipeline_sqlite_index_and_insert_targets_parallel);
+    RUN_TEST(pipeline_sqlite_table_constraint_spans_sequential);
+    RUN_TEST(pipeline_sqlite_table_constraint_spans_parallel);
+    RUN_TEST(pipeline_sqlite_mixed_schema_transaction_preserves_bindings);
+    RUN_TEST(pipeline_sqlite_literal_inserts_require_committed_schema);
+    RUN_TEST(pipeline_sqlite_explicit_commits_require_replay_with_foreign_keys_on);
+    RUN_TEST(pipeline_sqlite_trigger_scopes_sequential);
+    RUN_TEST(pipeline_sqlite_trigger_scopes_parallel);
+    RUN_TEST(pipeline_sqlite_foreign_columns_sequential);
+    RUN_TEST(pipeline_sqlite_foreign_columns_parallel);
+    RUN_TEST(pipeline_sqlite_foreign_columns_follow_alter_order);
+    RUN_TEST(pipeline_sqlite_transaction_uses_preceding_schema);
+    RUN_TEST(pipeline_sqlite_column_alters_require_valid_foreign_keys);
+    RUN_TEST(pipeline_sqlite_quoted_schema_bindings_sequential);
+    RUN_TEST(pipeline_sqlite_quoted_schema_bindings_parallel);
+    RUN_TEST(pipeline_sqlite_trigger_columns_sequential);
+    RUN_TEST(pipeline_sqlite_trigger_columns_parallel);
+    RUN_TEST(pipeline_sqlite_trigger_update_set_columns);
+    RUN_TEST(pipeline_sqlite_top_level_add_binds_trigger_columns);
+    RUN_TEST(pipeline_sqlite_add_column_check_preserves_calls);
     RUN_TEST(pipeline_incremental_sql_table_rename_drops_stale_lineage);
     RUN_TEST(pipeline_dbt_jinja_lineage);
     RUN_TEST(pipeline_parallel_manifest_is_byte_stable_above_threshold);
     RUN_TEST(pipeline_closure_repair_body_edit_converges_with_fresh_full);
+    RUN_TEST(pipeline_closure_repair_similarity_matches_fresh_full);
     RUN_TEST(pipeline_incremental_root_path_refreshed_across_directories);
     RUN_TEST(pipeline_closure_repair_removed_def_drops_dependent_edge);
     RUN_TEST(pipeline_closure_repair_added_name_declines_to_full);
@@ -45167,13 +52058,107 @@ SUITE(pipeline_semantic_manifest_repro_b) {
     RUN_TEST(pipeline_exact_inputs_migrate_coverage_metadata_and_index_mode);
     RUN_TEST(pipeline_semantic_version_8_index_is_rebuilt_once);
     RUN_TEST(pipeline_semantic_version_10_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_14_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_15_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_16_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_17_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_18_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_19_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_20_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_21_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_22_index_is_rebuilt_once);
     RUN_TEST(pipeline_semantic_version_23_index_is_rebuilt_once);
-    RUN_TEST(pipeline_semantic_version_25_index_is_rebuilt_once);
     RUN_TEST(pipeline_semantic_version_23_dart_index_is_rebuilt_once);
     RUN_TEST(pipeline_java_record_pattern_rebuilt_once);
     RUN_TEST(pipeline_java_grammar_preserves_non_java_index);
+    RUN_TEST(pipeline_semantic_version_24_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_25_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_26_index_is_rebuilt_once);
+    RUN_TEST(pipeline_legacy_version_28_index_is_rebuilt_once);
+    RUN_TEST(pipeline_legacy_version_30_index_is_rebuilt_once);
+    RUN_TEST(pipeline_legacy_version_32_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_354_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_31_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_33_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_34_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_35_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_36_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_37_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_38_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_39_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_40_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_41_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_42_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_46_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_89_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_90_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_91_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_92_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_93_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_94_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_95_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_96_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_97_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_98_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_99_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_101_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_102_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_103_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_104_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_105_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_106_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_107_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_108_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_109_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_110_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_111_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_112_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_113_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_114_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_115_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_117_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_118_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_119_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_120_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_121_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_122_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_123_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_124_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_125_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_235_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_245_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_246_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_247_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_248_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_249_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_250_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_251_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_261_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_262_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_263_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_264_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_265_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_266_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_267_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_268_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_269_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_270_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_271_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_272_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_273_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_274_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_275_index_is_rebuilt_once);
     RUN_TEST(pipeline_capture_failure_preserves_general_coverage_and_rebuilds);
     RUN_TEST(pipeline_non_utf8_source_keeps_surfaces_and_unresolved_capture);
+    RUN_TEST(pipeline_skipped_source_marks_call_capture_incomplete);
+    RUN_TEST(pipeline_call_summary_closure_matches_full);
+    RUN_TEST(pipeline_call_summary_legacy_matches_full);
+    RUN_TEST(pipeline_call_summary_empty_closure_matches_full);
+    RUN_TEST(pipeline_call_summary_empty_legacy_matches_full);
+    RUN_TEST(pipeline_ambiguous_declarations_refresh);
+    RUN_TEST(pipeline_ambiguous_declarations_refresh_legacy);
+    RUN_TEST(pipeline_go_receiver_collision_closure_matches_full);
+    RUN_TEST(pipeline_go_receiver_collision_legacy_matches_full);
     RUN_TEST(pipeline_existing_artifact_refreshes_after_default_forced_full_reindex);
     RUN_TEST(pipeline_full_cancel_after_predump_preserves_previous_generation);
     RUN_TEST(pipeline_full_cancel_after_destination_prepare_preserves_previous_generation);
@@ -45195,6 +52180,7 @@ SUITE(pipeline_semantic_manifest_repro_b) {
     RUN_TEST(pipeline_semantic_manifest_skips_nul_device_file_issue2646);
     RUN_TEST(pipeline_full_index_survives_nul_device_file_issue2646);
 #endif
+    RUN_TEST(pipeline_semantic_manifest_filters_control_walk);
     RUN_TEST(pipeline_full_reindex_quarantines_corrupt_destination_without_overwrite);
     RUN_TEST(pipeline_full_reindex_replaces_legacy_schema_without_quarantine);
     RUN_TEST(pipeline_incremental_legacy_purge_single_pass_issue1172);
