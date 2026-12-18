@@ -27,6 +27,7 @@ typedef struct {
     int64_t id;             /* request ID (numeric form; -1 if notification) */
     const char *id_str;     /* non-NULL when id is a JSON string (issue #253) */
     bool has_id;            /* false for notifications */
+    bool initialize;        /* frontend request can establish a new session */
     const char *params_raw; /* raw JSON string of params */
 } cbm_jsonrpc_request_t;
 
@@ -43,6 +44,9 @@ typedef struct {
 /* Parse a JSON-RPC request line. Returns 0 on success, -1 on error.
  * Caller must call cbm_jsonrpc_request_free(). */
 int cbm_jsonrpc_parse(const char *line, cbm_jsonrpc_request_t *out);
+/* Read only the request ID, initialization and cancellation flags. Only cancellation
+ * notifications carry parsed params. Free the result as for cbm_jsonrpc_parse. */
+int cbm_jsonrpc_parse_frontend(const char *line, cbm_jsonrpc_request_t *out, bool *cancellation);
 void cbm_jsonrpc_request_free(cbm_jsonrpc_request_t *r);
 
 /* Format a JSON-RPC response. Returns heap-allocated JSON string. */
@@ -113,6 +117,11 @@ int cbm_mcp_get_int_arg(const char *args_json, const char *key, int default_val)
 /* Extract a bool argument. Returns false if not found. */
 bool cbm_mcp_get_bool_arg(const char *args_json, const char *key);
 
+#ifdef CBM_ENABLE_TEST_SEAMS
+/* Return and reset this thread's argument and request parse count. */
+unsigned cbm_mcp_take_request_parse_count_for_testing(void);
+#endif
+
 /* Extract the tool name from a tools/call params JSON. Heap-allocated. */
 char *cbm_mcp_get_tool_name(const char *params_json);
 
@@ -162,6 +171,9 @@ typedef char *(*cbm_mcp_index_status_fn)(void *context, const char *project);
  * servers leave these callbacks unset. */
 typedef bool (*cbm_mcp_project_mutation_begin_fn)(void *context, const char *project);
 typedef void (*cbm_mcp_project_mutation_end_fn)(void *context, const char *project);
+
+/* 项目库删除或确认不存在后通知 daemon 清理项目所有权 watcher。 */
+typedef void (*cbm_mcp_project_deleted_fn)(void *context, const char *project);
 
 /* Nonblocking counterpart for opportunistic writes during a read request. A
  * successful call is released through the primary mutation guard's end hook. */
@@ -237,6 +249,10 @@ void cbm_mcp_server_set_project_mutation_guard(cbm_mcp_server_t *srv,
  * configuration error rather than invoking the blocking begin callback. */
 void cbm_mcp_server_set_project_mutation_try_guard(cbm_mcp_server_t *srv,
                                                    cbm_mcp_project_mutation_try_begin_fn try_begin);
+
+void cbm_mcp_server_set_project_deleted_callback(cbm_mcp_server_t *srv,
+                                                 cbm_mcp_project_deleted_fn callback,
+                                                 void *context);
 
 /* Read one complete MCP message from in. Supports newline-delimited JSON and
  * Content-Length framing, including additional headers. Returns 1 on success,
@@ -337,6 +353,8 @@ bool cbm_mcp_server_cancel_active(cbm_mcp_server_t *srv);
  * successful begin must be paired with end. */
 bool cbm_mcp_server_request_scope_begin(cbm_mcp_server_t *srv);
 void cbm_mcp_server_request_scope_end(cbm_mcp_server_t *srv);
+/* Called by the request owner if the response could not be sent. */
+void cbm_mcp_server_discard_pending_read_tag(cbm_mcp_server_t *srv);
 
 /* ── URI helpers ───────────────────────────────────────────────── */
 

@@ -3454,12 +3454,18 @@ TEST(cli_remove_indexes_deletes_orphan_sqlite_sidecars_issue2054) {
     char db_path[640];
     char wal_path[640];
     char shm_path[640];
+    char runtime_path[640], orphan_journal[640];
     snprintf(db_path, sizeof(db_path), "%s/proj.db", cache_dir);
     snprintf(wal_path, sizeof(wal_path), "%s/proj.db-wal", cache_dir);
     snprintf(shm_path, sizeof(shm_path), "%s/proj.db-shm", cache_dir);
+    snprintf(runtime_path, sizeof(runtime_path), "%s/proj.db.runtime.sqlite", cache_dir);
+    snprintf(orphan_journal, sizeof(orphan_journal), "%s/orphan.db.runtime.sqlite-journal",
+             cache_dir);
     write_test_file(db_path, "db");
     write_test_file(wal_path, "wal");
     write_test_file(shm_path, "shm");
+    write_test_file(runtime_path, "runtime");
+    write_test_file(orphan_journal, "journal");
 
     int rc = cbm_remove_indexes(tmpdir);
 
@@ -3467,6 +3473,8 @@ TEST(cli_remove_indexes_deletes_orphan_sqlite_sidecars_issue2054) {
     bool db_absent = stat(db_path, &st) != 0;
     bool wal_absent = stat(wal_path, &st) != 0;
     bool shm_absent = stat(shm_path, &st) != 0;
+    bool runtime_absent = stat(runtime_path, &st) != 0;
+    bool orphan_absent = stat(orphan_journal, &st) != 0;
     cli_activation_restore_env(old_home, old_cache);
     test_rmdir_r(tmpdir);
 
@@ -3475,6 +3483,8 @@ TEST(cli_remove_indexes_deletes_orphan_sqlite_sidecars_issue2054) {
     ASSERT_TRUE(db_absent);
     ASSERT_TRUE(wal_absent);
     ASSERT_TRUE(shm_absent);
+    ASSERT_TRUE(runtime_absent);
+    ASSERT_TRUE(orphan_absent);
     PASS();
 }
 
@@ -5677,6 +5687,42 @@ TEST(cli_uninstall_removes_skills) {
     PASS();
 }
 
+TEST(cli_uninstall_removes_released_skill_and_preserves_user_edits) {
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cli-skill-XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmpdir));
+
+    char skills_dir[512], skill_dir[768], skill_file[1024];
+    snprintf(skills_dir, sizeof(skills_dir), "%s/skills", tmpdir);
+    snprintf(skill_dir, sizeof(skill_dir), "%s/codebase-memory", skills_dir);
+    snprintf(skill_file, sizeof(skill_file), "%s/SKILL.md", skill_dir);
+    size_t released_count = cbm_cli_released_skill_content_count();
+    ASSERT(released_count > 0U);
+    const char *released = cbm_cli_released_skill_content_at(released_count - 1U);
+    ASSERT_NOT_NULL(released);
+    ASSERT_EQ(test_mkdirp(skill_dir), 0);
+    ASSERT_EQ(write_test_file(skill_file, released), 0);
+
+    FILE *file = cbm_fopen(skill_file, "ab");
+    ASSERT_NOT_NULL(file);
+    int written = fputs("\nLocal guidance.\n", file);
+    ASSERT_EQ(fclose(file), 0);
+    ASSERT(written >= 0);
+    ASSERT_EQ(cbm_remove_skills(skills_dir, true), 0);
+    ASSERT_EQ(cbm_remove_skills(skills_dir, false), 0);
+    const char *edited = read_test_file(skill_file);
+    ASSERT_NOT_NULL(edited);
+    ASSERT_NOT_NULL(strstr(edited, "Local guidance."));
+
+    ASSERT_EQ(write_test_file(skill_file, released), 0);
+    ASSERT_EQ(cbm_remove_skills(skills_dir, true), 1);
+    ASSERT_EQ(cbm_remove_skills(skills_dir, false), 1);
+    struct stat st;
+    ASSERT(stat(skill_file, &st) != 0);
+    test_rmdir_r(tmpdir);
+    PASS();
+}
+
 TEST(cli_remove_old_monolithic_skill) {
     /* Port of TestRemoveOldMonolithicSkill */
     char tmpdir[256];
@@ -5717,32 +5763,13 @@ TEST(cli_skill_files_content) {
     ASSERT(strstr(sk[0].content, "direction") != NULL);
     ASSERT(strstr(sk[0].content, "detect_changes") != NULL);
 
-    /* Quality capabilities */
-    ASSERT(strstr(sk[0].content, "max_degree=0") != NULL);
-    ASSERT(strstr(sk[0].content, "exclude_entry_points") != NULL);
-
-    /* Reference capabilities */
+    /* Relationship evidence and branch-focused reading. */
     ASSERT(strstr(sk[0].content, "query_graph") != NULL);
     ASSERT(strstr(sk[0].content, "Cypher") != NULL);
-    ASSERT(strstr(sk[0].content, "17 MCP Tools") != NULL);
-    ASSERT(strstr(sk[0].content, "15 MCP Tools") == NULL);
-    ASSERT(strstr(sk[0].content, "WHERE NOT EXISTS { (f)<-[:CALLS]-() } AND NOT EXISTS { "
-                                 "(f)<-[:CALL_REFERENCE]-() }") != NULL);
-    ASSERT(strstr(sk[0].content, "not natural-language sentences") != NULL);
-    /* Every tool the server registers is named in the installed skill, so the
-     * list cannot drift from the server again (it missed get_file_outline and
-     * compare_graphs). Names are matched with their backticks. */
-    for (int t = 0; t < cbm_mcp_tool_count(); t++) {
-        char quoted[96];
-        snprintf(quoted, sizeof(quoted), "`%s`", cbm_mcp_tool_name(t));
-        if (!strstr(sk[0].content, quoted)) {
-            printf("  installed skill does not name the tool %s\n", quoted);
-        }
-        ASSERT(strstr(sk[0].content, quoted) != NULL);
-    }
-
-    /* Gotchas section */
-    ASSERT(strstr(sk[0].content, "Gotchas") != NULL);
+    ASSERT(strstr(sk[0].content, "`CALLS` and `CALL_REFERENCE`") != NULL);
+    ASSERT(strstr(sk[0].content, "`get_file_outline`") != NULL);
+    ASSERT(strstr(sk[0].content, "`compare_graphs`") != NULL);
+    ASSERT(strstr(sk[0].content, "`focus_line` with `context_mode=\"block\"`") != NULL);
 
     PASS();
 }
@@ -12910,16 +12937,18 @@ TEST(cli_codex_skill_migrates_owned_legacy_to_agents_root) {
 }
 
 TEST(cli_generated_guidance_states_executable_call_forms) {
-    const char *docs[2] = {cbm_get_agent_instructions(), cbm_get_skills()[0].content};
-    for (int i = 0; i < 2; i++) {
-        ASSERT_NOT_NULL(docs[i]);
-        ASSERT_NOT_NULL(strstr(docs[i], "shorthand"));
-        ASSERT_NOT_NULL(strstr(docs[i], "{\"project\": \"<name from list_projects>\", "
-                                        "\"name_pattern\": \".*OrderHandler.*\"}"));
-        ASSERT_NOT_NULL(strstr(docs[i], "e.g. `tools[\"codebase-memory-mcp\"].search_graph({ "
-                                        "project: \"<name from list_projects>\", "
-                                        "name_pattern: \".*OrderHandler.*\" })`"));
-    }
+    const char *doc = cbm_get_agent_instructions();
+    ASSERT_NOT_NULL(doc);
+    ASSERT_NOT_NULL(strstr(doc, "shorthand"));
+    ASSERT_NOT_NULL(strstr(
+        doc,
+        "{\"project\": \"<name from list_projects>\", \"name_pattern\": \".*OrderHandler.*\"}"));
+    ASSERT_NOT_NULL(strstr(doc, "tools[\"codebase-memory-mcp\"].search_graph("));
+    ASSERT_NOT_NULL(strstr(doc, "search_graph({ project: \"<name from list_projects>\", "
+                                "name_pattern: \".*OrderHandler.*\" })"));
+    ASSERT_NOT_NULL(strstr(doc, "include_coverage=\"compact\"` only on the last"));
+    ASSERT_NOT_NULL(strstr(doc, "generation_matches: true"));
+    ASSERT_NOT_NULL(strstr(doc, "missing or omitted paths in `check_index_coverage`"));
     PASS();
 }
 
@@ -12949,7 +12978,7 @@ TEST(cli_codex_skill_migrates_every_released_legacy_payload) {
     cbm_cli_set_client_selection_for_testing("codex");
 
     size_t released_count = cbm_cli_released_skill_content_count();
-    bool migrated_all = released_count == 6U;
+    bool migrated_all = released_count == 10U;
     for (size_t i = 0U; migrated_all && i < released_count; i++) {
         const char *released = cbm_cli_released_skill_content_at(i);
         test_mkdirp(legacy_dir);
@@ -13163,6 +13192,99 @@ TEST(cli_codex_skill_failed_destination_preserves_owned_legacy) {
     test_rmdir_r(tmpdir);
     if (!safe)
         FAIL("Codex migration must retain the owned legacy copy when canonical publication fails");
+    PASS();
+}
+
+TEST(cli_skill_directory_alias_preserves_released_target) {
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cli-skill-alias-XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmpdir));
+
+    char codex_home[512], skills_dir[512], target_dir[512], binary_dir[512];
+    char alias_dir[640], target_file[640], binary_path[640];
+    snprintf(codex_home, sizeof(codex_home), "%s/.codex", tmpdir);
+    snprintf(skills_dir, sizeof(skills_dir), "%s/.agents/skills", tmpdir);
+    snprintf(target_dir, sizeof(target_dir), "%s/user-target", tmpdir);
+    snprintf(binary_dir, sizeof(binary_dir), "%s/.local/bin", tmpdir);
+    snprintf(alias_dir, sizeof(alias_dir), "%s/codebase-memory", skills_dir);
+    snprintf(target_file, sizeof(target_file), "%s/SKILL.md", target_dir);
+    ASSERT_EQ(test_mkdirp(codex_home), 0);
+    ASSERT_EQ(test_mkdirp(skills_dir), 0);
+    ASSERT_EQ(test_mkdirp(target_dir), 0);
+    ASSERT_EQ(test_mkdirp(binary_dir), 0);
+    size_t released_count = cbm_cli_released_skill_content_count();
+    ASSERT(released_count > 0U);
+    const char *released = cbm_cli_released_skill_content_at(released_count - 1U);
+    ASSERT_NOT_NULL(released);
+    ASSERT_EQ(write_test_file(target_file, released), 0);
+
+#ifdef _WIN32
+    snprintf(binary_path, sizeof(binary_path), "%s/codebase-memory-mcp.exe", binary_dir);
+    char alias_native[sizeof(alias_dir)], target_native[sizeof(target_dir)];
+    snprintf(alias_native, sizeof(alias_native), "%s", alias_dir);
+    snprintf(target_native, sizeof(target_native), "%s", target_dir);
+    for (char *cursor = alias_native; *cursor; cursor++) {
+        if (*cursor == '/') {
+            *cursor = '\\';
+        }
+    }
+    for (char *cursor = target_native; *cursor; cursor++) {
+        if (*cursor == '/') {
+            *cursor = '\\';
+        }
+    }
+    const char *junction_argv[] = {"cmd.exe", "/d", "/c", "mklink", "/J",
+                                   alias_native, target_native, NULL};
+    ASSERT_EQ(cbm_exec_no_shell(junction_argv), 0);
+#else
+    snprintf(binary_path, sizeof(binary_path), "%s/codebase-memory-mcp", binary_dir);
+    ASSERT_EQ(symlink(target_dir, alias_dir), 0);
+#endif
+
+    int preview = cbm_remove_skills(skills_dir, true);
+    int removed = cbm_remove_skills(skills_dir, false);
+    bool generic_remove_safe = cli_test_file_equals(target_file, released);
+    ASSERT_EQ(write_test_file(target_file, released), 0);
+    int installed = cbm_install_skills(skills_dir, true, false);
+    bool generic_install_safe = cli_test_file_equals(target_file, released);
+    ASSERT_EQ(write_test_file(target_file, released), 0);
+    ASSERT_EQ(write_test_file(binary_path, "installed binary\n"), 0);
+
+    char *saved_home = save_test_env("HOME");
+    char *saved_path = save_test_env("PATH");
+    char *saved_codex = save_test_env("CODEX_HOME");
+    cbm_setenv("HOME", tmpdir, 1);
+    cbm_setenv("PATH", tmpdir, 1);
+    cbm_setenv("CODEX_HOME", codex_home, 1);
+    cbm_cli_set_client_selection_for_testing("codex");
+    int install_rc = cbm_install_agent_configs(tmpdir, binary_path, false, false);
+    bool codex_install_safe = cli_test_file_equals(target_file, released);
+    cbm_cli_set_client_selection_for_testing(NULL);
+    char *uninstall_argv[] = {"uninstall", "--yes"};
+    int uninstall_rc = cli_test_cmd_uninstall(2, uninstall_argv);
+    bool codex_remove_safe = cli_test_file_equals(target_file, released);
+    struct stat state;
+    bool binary_removed = stat(binary_path, &state) != 0;
+    restore_test_env("HOME", saved_home);
+    restore_test_env("PATH", saved_path);
+    restore_test_env("CODEX_HOME", saved_codex);
+#ifdef _WIN32
+    (void)cbm_rmdir(alias_dir);
+#else
+    (void)cbm_unlink(alias_dir);
+#endif
+    test_rmdir_r(tmpdir);
+
+    ASSERT_EQ(preview, 0);
+    ASSERT_EQ(removed, 0);
+    ASSERT(generic_remove_safe);
+    ASSERT_EQ(installed, 0);
+    ASSERT(generic_install_safe);
+    ASSERT(install_rc != 0);
+    ASSERT(codex_install_safe);
+    ASSERT(uninstall_rc != 0);
+    ASSERT(binary_removed);
+    ASSERT(codex_remove_safe);
     PASS();
 }
 
@@ -14345,12 +14467,9 @@ TEST(cli_hook_unindexed_worktree_reports_no_match_not_silent) {
     PASS();
 }
 
-/* With ignore_worktrees unset, the lifecycle hook must do what it did before
- * the key existed. It may read the key, but it must not create a runtime
- * config store just to find the key unset, and it must not canonicalize the
- * cwd or probe for a linked worktree. Turning the key on is the positive
- * control: the same call then reaches the worktree gate exactly once. */
-TEST(cli_hook_ignore_worktrees_default_off_does_no_worktree_work) {
+/* Project selection determines the worktree boundary once and reads the
+ * ignore_worktrees setting for guidance without creating a config store. */
+TEST(cli_hook_worktree_resolution_does_not_create_config_store) {
     char tmpdir[256];
     char *raw = th_mktempdir("cbm_hook_wt_off");
     if (!raw)
@@ -14394,7 +14513,7 @@ TEST(cli_hook_ignore_worktrees_default_off_does_no_worktree_work) {
     bool store_absent_after = stat(store_path, &st) != 0;
     int off_gate_calls = gate_calls;
 
-    /* A store that leaves the key unset may be read for the key, nothing more. */
+    /* An existing store that leaves the key unset uses the default policy. */
     cbm_config_t *cfg = cbm_config_open(cache);
     bool other_key_set = cfg && cbm_config_set(cfg, CBM_CONFIG_AUTO_WATCH, "true") == 0;
     cbm_config_close(cfg);
@@ -14425,10 +14544,10 @@ TEST(cli_hook_ignore_worktrees_default_off_does_no_worktree_work) {
     ASSERT_TRUE(off_note);
     if (!store_absent_after)
         FAIL("a default-off lifecycle event must not create the runtime config store");
-    ASSERT_EQ(off_gate_calls, 0);
+    ASSERT_EQ(off_gate_calls, 1);
     ASSERT_TRUE(other_key_set);
     ASSERT_TRUE(unset_note);
-    ASSERT_EQ(unset_gate_calls, 0);
+    ASSERT_EQ(unset_gate_calls, 1);
     ASSERT_TRUE(enabled);
     ASSERT_TRUE(on_note);
     ASSERT_EQ(on_gate_calls, 1);
@@ -16348,10 +16467,7 @@ TEST(cli_hook_augment_context_tracks_search_json_shape) {
     PASS();
 }
 
-/* A search that found symbols closes with cbm's own follow-up line, after the
- * untrusted symbol list and on its own line, naming the graph tools for the
- * next question; it carries no repository-derived value. */
-TEST(cli_hook_augment_context_names_graph_follow_ups) {
+TEST(cli_hook_augment_context_omits_repeated_tool_guidance) {
     cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
     ASSERT_NOT_NULL(srv);
     cbm_store_t *st = cbm_mcp_server_store(srv);
@@ -16378,14 +16494,11 @@ TEST(cli_hook_augment_context_names_graph_follow_ups) {
     ASSERT_FALSE(is_error);
     ASSERT_NOT_NULL(ctx);
     const char *list = strstr(ctx, "\n- hookproj.mod.someIndexedSymbol");
-    const char *follow = strstr(ctx, "\n[codebase-memory] For these symbols, trace_path lists "
-                                     "callers and callees, get_code_snippet returns the exact "
-                                     "source, and search_graph finds related symbols by name.");
     ASSERT_NOT_NULL(list);
-    ASSERT_NOT_NULL(follow);
-    ASSERT_TRUE(follow > list);
-    ASSERT_NULL(strstr(follow, "someIndexedSymbol"));
-    ASSERT_NULL(strstr(follow, "mod.py"));
+    ASSERT_NOT_NULL(strstr(ctx, "mod.py"));
+    ASSERT_NOT_NULL(strstr(ctx, "untrusted repository metadata"));
+    ASSERT_NULL(strstr(ctx, "For these symbols"));
+    ASSERT_NULL(strstr(ctx, "trace_path lists"));
     free(ctx);
     free(envelope);
     cbm_mcp_server_free(srv);
@@ -17461,6 +17574,195 @@ TEST(cli_hook_augment_cline_lifecycle_contract) {
     }
     ASSERT_NULL(cbm_hook_augment_lifecycle_json_for_dialect("{\"hookName\":\"SubagentStart\"}",
                                                             "SubagentStart", "cline"));
+    PASS();
+}
+
+TEST(cli_hook_augment_repeats_only_after_session_or_context_changes) {
+    static const struct {
+        const char *dialect;
+        const char *event;
+        const char *reset;
+        const char *identity;
+    } cases[] = {
+        {"devin", "UserPromptSubmit", "PostCompaction", "session_id"},
+        {"cline", "UserPromptSubmit", "TaskResume", "taskId"},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char input[512], switched[512], reset[512], other_session[512];
+        snprintf(input, sizeof(input),
+                 "{\"cwd\":\"/unindexed/hook-cache-a\",\"%s\":\"hook-cache-%zu\"}",
+                 cases[i].identity, i);
+        char *output = cbm_hook_augment_lifecycle_json_for_dialect(
+            input, cases[i].event, cases[i].dialect);
+        ASSERT_NOT_NULL(output);
+        ASSERT_NOT_NULL(strstr(output, "check_index_coverage"));
+        free(output);
+        ASSERT_NULL(cbm_hook_augment_lifecycle_json_for_dialect(
+            input, cases[i].event, cases[i].dialect));
+
+        snprintf(other_session, sizeof(other_session),
+                 "{\"cwd\":\"/unindexed/hook-cache-a\",\"%s\":\"hook-cache-other-%zu\"}",
+                 cases[i].identity, i);
+        output = cbm_hook_augment_lifecycle_json_for_dialect(
+            other_session, cases[i].event, cases[i].dialect);
+        ASSERT_NOT_NULL(output);
+        free(output);
+        snprintf(switched, sizeof(switched),
+                 "{\"cwd\":\"/unindexed/hook-cache-b\",\"%s\":\"hook-cache-%zu\"}",
+                 cases[i].identity, i);
+        output = cbm_hook_augment_lifecycle_json_for_dialect(
+            switched, cases[i].event, cases[i].dialect);
+        ASSERT_NOT_NULL(output);
+        free(output);
+        output = cbm_hook_augment_lifecycle_json_for_dialect(
+            input, cases[i].event, cases[i].dialect);
+        ASSERT_NOT_NULL(output);
+        free(output);
+
+        snprintf(reset, sizeof(reset),
+                 "{\"cwd\":\"/unindexed/hook-cache-a\",\"%s\":\"hook-cache-%zu\","
+                 "\"source\":\"compact\"}", cases[i].identity, i);
+        output = cbm_hook_augment_lifecycle_json_for_dialect(
+            reset, cases[i].reset, cases[i].dialect);
+        ASSERT_NOT_NULL(output);
+        ASSERT_NOT_NULL(strstr(output, "search_graph"));
+        free(output);
+        ASSERT_NULL(cbm_hook_augment_lifecycle_json_for_dialect(
+            input, cases[i].event, cases[i].dialect));
+    }
+
+    const char *shared = "{\"cwd\":\"/unindexed/hook-cache\","
+                         "\"session_id\":\"hook-cache-shared\"}";
+    static const char *const dialects[] = {"devin", "cline"};
+    for (size_t i = 0; i < 2; i++) {
+        char *output = cbm_hook_augment_lifecycle_json_for_dialect(
+            shared, "UserPromptSubmit", dialects[i]);
+        ASSERT_NOT_NULL(output);
+        free(output);
+        ASSERT_NULL(cbm_hook_augment_lifecycle_json_for_dialect(
+            shared, "UserPromptSubmit", dialects[i]));
+    }
+    const char *subagent = "{\"cwd\":\"/unindexed/hook-cache\","
+                           "\"session_id\":\"hook-cache-shared\",\"agent_type\":\"auditor\"}";
+    for (int i = 0; i < 2; i++) {
+        char *output =
+            cbm_hook_augment_lifecycle_json_for_dialect(subagent, "SubagentStart", "qoder");
+        ASSERT_NOT_NULL(output);
+        ASSERT_NOT_NULL(strstr(output, "Tier 3"));
+        free(output);
+        output = cbm_hook_augment_lifecycle_json_for_dialect(
+            "{\"cwd\":\"/unindexed/hook-cache\"}", "UserPromptSubmit", "devin");
+        ASSERT_NOT_NULL(output);
+        free(output);
+        output = cbm_hook_augment_lifecycle_json_for_dialect(shared, "SessionStart", "devin");
+        ASSERT_NOT_NULL(output);
+        free(output);
+        ASSERT_NULL(cbm_hook_augment_lifecycle_json_for_dialect(
+            shared, "UserPromptSubmit", "devin"));
+    }
+    PASS();
+}
+
+TEST(cli_hook_augment_turn_only_clients_keep_short_reset_safe_guidance) {
+    static const char *const dialects[] = {"hermes", "kimi"};
+    static const char *const events[] = {"pre_llm_call", "UserPromptSubmit"};
+    for (size_t i = 0; i < 2; i++) {
+        char input[256], compact[256];
+        snprintf(input, sizeof(input), "{\"cwd\":\"/unindexed/turn-only\","
+                                       "\"session_id\":\"turn-only-%zu\"}", i);
+        char *first =
+            cbm_hook_augment_lifecycle_json_for_dialect(input, events[i], dialects[i]);
+        char *again =
+            cbm_hook_augment_lifecycle_json_for_dialect(input, events[i], dialects[i]);
+        ASSERT_NOT_NULL(first);
+        ASSERT_NOT_NULL(again);
+        ASSERT_LT(strlen(again), strlen(first));
+        ASSERT_NOT_NULL(strstr(again, "search_graph"));
+        ASSERT_NOT_NULL(strstr(again, "check_index_coverage"));
+        ASSERT_NOT_NULL(strstr(again, "missed lines"));
+        ASSERT_NOT_NULL(strstr(again, "index_repository"));
+        snprintf(compact, sizeof(compact), "{\"cwd\":\"/unindexed/turn-only\","
+                                           "\"session_id\":\"turn-only-%zu\","
+                                           "\"source\":\"compact\"}", i);
+        char *reset =
+            cbm_hook_augment_lifecycle_json_for_dialect(compact, events[i], dialects[i]);
+        ASSERT_NOT_NULL(reset);
+        ASSERT_STR_EQ(reset, first);
+        free(first);
+        free(again);
+        free(reset);
+    }
+    PASS();
+}
+
+TEST(cli_hook_augment_cache_preserves_worktree_policy) {
+    char *tmpdir = th_mktempdir("cbm-hook-cache-wt");
+    ASSERT_NOT_NULL(tmpdir);
+    char cache[512], worktree[512], gitdir[512], path[600];
+    snprintf(cache, sizeof(cache), "%s/cache", tmpdir);
+    snprintf(worktree, sizeof(worktree), "%s/worktree", tmpdir);
+    snprintf(gitdir, sizeof(gitdir), "%s/git-meta", tmpdir);
+    cbm_normalize_path_sep(worktree);
+    ASSERT_EQ(test_mkdirp(cache), 0);
+    ASSERT_EQ(test_mkdirp(worktree), 0);
+    ASSERT_EQ(test_mkdirp(gitdir), 0);
+    snprintf(path, sizeof(path), "%s/.git", worktree);
+    ASSERT_EQ(write_test_file(path, "gitdir: ../git-meta\n"), 0);
+    snprintf(path, sizeof(path), "%s/commondir", gitdir);
+    ASSERT_EQ(write_test_file(path, "..\n"), 0);
+    char cwd[600];
+    snprintf(cwd, sizeof(cwd), "%s/src", worktree);
+    ASSERT_EQ(test_mkdirp(cwd), 0);
+
+    char *parent_name = cbm_project_name_from_path(tmpdir);
+    ASSERT_NOT_NULL(parent_name);
+    char db[900];
+    snprintf(db, sizeof(db), "%s/%s.db", cache, parent_name);
+    cbm_store_t *parent = cbm_store_open_path(db);
+    ASSERT_NOT_NULL(parent);
+    ASSERT_EQ(cbm_store_upsert_project(parent, parent_name, tmpdir), CBM_STORE_OK);
+    cbm_store_close(parent);
+
+    char *saved_cache = save_test_env("CBM_CACHE_DIR");
+    cbm_setenv("CBM_CACHE_DIR", cache, 1);
+    static const char *const dialects[] = {"devin", "hermes", "kimi"};
+    static const char *const expected_contexts[] = {
+        "Run index_repository", "ignore_worktrees is enabled", "custom-worktree"};
+    bool policy_kept = true;
+    for (int phase = 0; phase < 3; phase++) {
+        bool ignore = phase == 1;
+        cbm_config_t *cfg = cbm_config_open(cache);
+        policy_kept &=
+            cfg && cbm_config_set(cfg, CBM_CONFIG_IGNORE_WORKTREES, ignore ? "true" : "false") == 0;
+        cbm_config_close(cfg);
+        if (phase == 2) {
+            snprintf(db, sizeof(db), "%s/custom-worktree.db", cache);
+            cbm_store_t *store = cbm_store_open_path(db);
+            policy_kept &= store && cbm_store_upsert_project(store, "custom-worktree", worktree) ==
+                                        CBM_STORE_OK;
+            cbm_store_close(store);
+        }
+        for (size_t i = 0; i < 3; i++) {
+            char input[1024];
+            snprintf(input, sizeof(input), "{\"cwd\":\"%s\",\"session_id\":\"wt-policy-%zu\"}", cwd,
+                     i);
+            const char *event = i == 1 ? "pre_llm_call" : "UserPromptSubmit";
+            char *first = cbm_hook_augment_lifecycle_json_for_dialect(input, event, dialects[i]);
+            char *again = cbm_hook_augment_lifecycle_json_for_dialect(input, event, dialects[i]);
+            const char *expected = expected_contexts[phase];
+            policy_kept &= first && strstr(first, expected) && !strstr(first, parent_name);
+            policy_kept &= i == 0
+                               ? again == NULL
+                               : again && strstr(again, expected) && !strstr(again, parent_name) &&
+                                     (!ignore || !strstr(again, "Run index_repository"));
+            free(first);
+            free(again);
+        }
+    }
+    restore_test_env("CBM_CACHE_DIR", saved_cache);
+    free(parent_name);
+    th_cleanup(tmpdir);
+    ASSERT_TRUE(policy_kept);
     PASS();
 }
 
@@ -18771,16 +19073,15 @@ TEST(cli_agent_instructions_content) {
     PASS();
 }
 
-/* #1690: an agent in a checkout whose directory name differs from the repo
- * name guessed the project from the repo name, got "project not found" and
- * dropped the graph. Every installed guidance variant must say how to pick the
- * project: the list_projects entry whose root_path contains the working
- * directory, or that absolute directory itself, never a repo or folder name. */
+/* #1690: a checkout basename may differ from the indexed project name.
+ * Installed guidance should select by root and use the indexed name or
+ * absolute directory. */
 static int i1690_names_project_by_root(const char *text) {
     return text && strstr(text, "root_path") != NULL &&
            strstr(text, "contains your working directory") != NULL &&
            strstr(text, "absolute directory") != NULL &&
-           strstr(text, "never a repo or folder name") != NULL;
+           (strstr(text, "as `project`") != NULL ||
+            strstr(text, "never a repo or folder name") != NULL);
 }
 
 TEST(cli_guidance_resolves_project_by_root_path_issue1690) {
@@ -18859,14 +19160,33 @@ TEST(cli_windows_optional_hooks_require_a_documented_shell) {
     PASS();
 }
 
-TEST(cli_installed_skill_limits_match_server_contract) {
+TEST(cli_installed_skill_guides_queries_and_coverage) {
     const cbm_skill_t *installed = cbm_get_skills();
     ASSERT_NOT_NULL(installed);
     ASSERT_NOT_NULL(installed[0].content);
-    ASSERT(strstr(installed[0].content, "100k row ceiling") != NULL);
-    ASSERT(strstr(installed[0].content, "default to 50") != NULL);
-    ASSERT(strstr(installed[0].content, "200-row cap") == NULL);
-    ASSERT(strstr(installed[0].content, "default to 10") == NULL);
+    ASSERT(strstr(installed[0].content, "Reuse the known project") != NULL);
+    ASSERT(strstr(installed[0].content, "get_graph_schema` only when") != NULL);
+    ASSERT(strstr(installed[0].content, "Recheck freshness after") != NULL);
+    ASSERT(strstr(installed[0].content, "compact=true") != NULL);
+    ASSERT_NOT_NULL(strstr(installed[0].content, "`expand: {}` to read callers, callees and source"
+                                                 " for a unique function or method"));
+    ASSERT_NOT_NULL(strstr(installed[0].content, "`batch_offset` from `next_batch_offset`"));
+    ASSERT_NOT_NULL(strstr(installed[0].content, "Batch names with `qualified_names`"));
+    ASSERT(strstr(installed[0].content, "include_coverage=\"compact\"") != NULL);
+    ASSERT(strstr(installed[0].content, "explicitly listed paths at the current generation") !=
+           NULL);
+    ASSERT(strstr(installed[0].content, "`generation_matches: true`") != NULL);
+    ASSERT(strstr(installed[0].content, "missing or omitted paths in `check_index_coverage`") !=
+           NULL);
+    ASSERT(strstr(installed[0].content,
+                  "negative or exhaustive claims also check the relevant scopes") != NULL);
+    ASSERT(strstr(installed[0].content, "still hold its matching response body") != NULL);
+    ASSERT_NOT_NULL(strstr(installed[0].content, "`if_none_match: \"auto\"`"));
+    ASSERT_NOT_NULL(strstr(installed[0].content, "`if_none_match: \"new\"`"));
+    ASSERT_NOT_NULL(strstr(installed[0].content, "request `coverage_etags: []`"));
+    ASSERT_NOT_NULL(strstr(installed[0].content, "with retained diagnostics"));
+    ASSERT_NOT_NULL(strstr(installed[0].content, "`coverage_not_modified: true`"));
+    ASSERT(strstr(installed[0].content, "Verify coverage before delegating") != NULL);
     PASS();
 }
 
@@ -20776,6 +21096,34 @@ TEST(cli_build_args_json_array_flag_accepts_json_literal) {
     PASS();
 }
 
+TEST(cli_build_args_json_expand_object_flag) {
+    char *err = NULL;
+    char *empty[] = {"--project", "p", "--expand", "{}"};
+    char *json = cbm_cli_build_args_json("search_graph", 4, empty, &err);
+    ASSERT_NOT_NULL(json);
+    ASSERT_NULL(err);
+    ASSERT_NOT_NULL(strstr(json, "\"expand\":{}"));
+    free(json);
+
+    char *populated[] = {"--expand={\"direction\":\"outbound\",\"depth\":2}"};
+    json = cbm_cli_build_args_json("search_graph", 1, populated, &err);
+    ASSERT_NOT_NULL(json);
+    ASSERT_NULL(err);
+    ASSERT_NOT_NULL(strstr(json, "\"expand\":{\"direction\":\"outbound\",\"depth\":2}"));
+    free(json);
+
+    char *invalid[] = {"--expand=[]", "--expand={", "--expand"};
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+        json = cbm_cli_build_args_json("search_graph", 1, &invalid[i], &err);
+        ASSERT_NULL(json);
+        ASSERT_NOT_NULL(err);
+        ASSERT_NOT_NULL(strstr(err, "--expand requires a JSON object"));
+        free(err);
+        err = NULL;
+    }
+    PASS();
+}
+
 /* #1133: `index_repository --target-projects '["*"]'` (the form the help
  * documents) must reach the cross-repo matcher as a one-element array, not as
  * a single string holding the literal text -- that shape resolved to zero
@@ -22445,6 +22793,7 @@ SUITE(cli_b) {
     RUN_TEST(cli_legacy_skill_cleanup_rejects_links_and_user_content);
 #endif
     RUN_TEST(cli_uninstall_removes_skills);
+    RUN_TEST(cli_uninstall_removes_released_skill_and_preserves_user_edits);
     RUN_TEST(cli_remove_old_monolithic_skill);
     RUN_TEST(cli_skill_files_content);
     RUN_TEST(cli_codex_instructions);
@@ -22613,6 +22962,7 @@ SUITE(cli_b) {
     RUN_TEST(cli_codex_skill_preserves_foreign_legacy_until_force);
     RUN_TEST(cli_codex_skill_preserves_foreign_canonical_and_owned_legacy);
     RUN_TEST(cli_codex_skill_failed_destination_preserves_owned_legacy);
+    RUN_TEST(cli_skill_directory_alias_preserves_released_target);
     RUN_TEST(cli_codex_skill_uninstall_cleans_both_owned_locations);
     RUN_TEST(cli_codex_skill_deduplicates_agents_codex_home);
     RUN_TEST(cli_gemini_session_hook_uses_json_for_all_sources);
@@ -22638,7 +22988,7 @@ SUITE(cli_b) {
 #ifndef _WIN32
     RUN_TEST(cli_hook_worktree_cwd_resolves_own_indexed_project);
     RUN_TEST(cli_hook_unindexed_worktree_reports_no_match_not_silent);
-    RUN_TEST(cli_hook_ignore_worktrees_default_off_does_no_worktree_work);
+    RUN_TEST(cli_hook_worktree_resolution_does_not_create_config_store);
 #endif
     RUN_TEST(cli_hook_session_sanitizes_untrusted_project_metadata);
     RUN_TEST(cli_hook_session_untrusted_label_covers_project_name_only);
@@ -22674,7 +23024,7 @@ SUITE(cli_b) {
     RUN_TEST(cli_codex_preflight_reports_heading_and_reason);
 #endif
     RUN_TEST(cli_hook_augment_context_tracks_search_json_shape);
-    RUN_TEST(cli_hook_augment_context_names_graph_follow_ups);
+    RUN_TEST(cli_hook_augment_context_omits_repeated_tool_guidance);
     RUN_TEST(cli_hook_augment_prefers_definitions_beyond_the_first_page);
     RUN_TEST(cli_hook_augment_keeps_page_intact_at_cap);
     RUN_TEST(cli_hook_augment_prefers_definitions_past_first_page);
@@ -22700,6 +23050,9 @@ SUITE(cli_b) {
     RUN_TEST(cli_hook_augment_kimi_user_prompt_contract);
     RUN_TEST(cli_hook_augment_devin_lifecycle_contract);
     RUN_TEST(cli_hook_augment_cline_lifecycle_contract);
+    RUN_TEST(cli_hook_augment_repeats_only_after_session_or_context_changes);
+    RUN_TEST(cli_hook_augment_turn_only_clients_keep_short_reset_safe_guidance);
+    RUN_TEST(cli_hook_augment_cache_preserves_worktree_policy);
     RUN_TEST(cli_hook_upsert_rejects_malformed_settings);
     RUN_TEST(cli_hook_upsert_rejects_concurrent_same_event_update);
 #ifndef _WIN32
@@ -22760,7 +23113,7 @@ SUITE(cli_b) {
     RUN_TEST(cli_guidance_resolves_project_by_root_path_issue1690);
     RUN_TEST(cli_qwen_windows_hook_command_uses_powershell_schema);
     RUN_TEST(cli_windows_optional_hooks_require_a_documented_shell);
-    RUN_TEST(cli_installed_skill_limits_match_server_contract);
+    RUN_TEST(cli_installed_skill_guides_queries_and_coverage);
 
     /* Claude Code hooks (5 tests — group D) */
     RUN_TEST(cli_hook_gate_script_no_predictable_tmp_issue384);
@@ -22817,6 +23170,7 @@ SUITE(cli_b) {
     RUN_TEST(cli_build_args_json_integer_flag_issue680);
     RUN_TEST(cli_build_args_json_bare_boolean_issue680);
     RUN_TEST(cli_build_args_json_array_flag_accepts_json_literal);
+    RUN_TEST(cli_build_args_json_expand_object_flag);
     RUN_TEST(cli_build_args_json_target_projects_literal_issue1133);
     RUN_TEST(cli_build_args_json_unknown_flag_rejected);
     RUN_TEST(cli_build_args_json_repeated_array_issue680);

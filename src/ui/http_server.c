@@ -21,6 +21,7 @@
 #include "ui/layout3d.h"
 #include "ui/atlas.h"
 #include "mcp/mcp.h"
+#include "store/runtime_observations.h"
 #include "store/store.h"
 #include "pipeline/pass_cross_repo.h"
 #include "watcher/watcher.h"
@@ -396,6 +397,8 @@ struct cbm_http_server {
     cbm_http_project_mutation_begin_fn mutation_begin;
     cbm_http_project_mutation_end_fn mutation_end;
     void *mutation_context;
+    cbm_http_project_deleted_fn project_deleted;
+    void *project_deleted_context;
     index_job_t index_jobs[MAX_INDEX_JOBS];
     atomic_int stop_flag;
     atomic_int run_state;
@@ -560,13 +563,11 @@ static void handle_repo_info(cbm_http_conn_t *c, const cbm_http_req_t *req) {
         return;
     }
 
-    char root_path[1024] = {0};
-    cbm_project_t proj;
-    memset(&proj, 0, sizeof(proj));
-    if (cbm_store_get_project(store, project, &proj) == CBM_STORE_OK && proj.root_path) {
-        snprintf(root_path, sizeof(root_path), "%s", proj.root_path);
-    }
-    cbm_project_free_fields(&proj);
+    cbm_project_t proj = {0};
+    const char *root_path =
+        cbm_store_get_project(store, project, &proj) == CBM_STORE_OK && proj.root_path
+            ? proj.root_path
+            : "";
     cbm_store_close(store);
 
     char branch[256] = {0};
@@ -588,19 +589,26 @@ static void handle_repo_info(cbm_http_conn_t *c, const cbm_http_req_t *req) {
         snprintf(blob_base, sizeof(blob_base), "%s/blob/%s", web_base, branch);
     }
 
-    /* JSON-escape the free-form fields. */
-    char esc_root[2048], esc_branch[512], esc_remote[2048], esc_web[2048], esc_blob[2304];
-    cbm_json_escape(esc_root, (int)sizeof(esc_root), root_path);
-    cbm_json_escape(esc_branch, (int)sizeof(esc_branch), branch);
-    cbm_json_escape(esc_remote, (int)sizeof(esc_remote), remote_safe ? remote_safe : "");
-    cbm_json_escape(esc_web, (int)sizeof(esc_web), web_base ? web_base : "");
-    cbm_json_escape(esc_blob, (int)sizeof(esc_blob), blob_base);
-
-    cbm_http_replyf(c, 200, g_cors_json,
-                    "{\"root_path\":\"%s\",\"branch\":\"%s\",\"remote_url\":\"%s\","
-                    "\"web_base\":\"%s\",\"blob_base\":\"%s\"}",
-                    esc_root, esc_branch, esc_remote, esc_web, esc_blob);
-
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *response = doc ? yyjson_mut_obj(doc) : NULL;
+    size_t length = 0;
+    char *json = NULL;
+    if (response && yyjson_mut_obj_add_str(doc, response, "root_path", root_path) &&
+        yyjson_mut_obj_add_str(doc, response, "branch", branch) &&
+        yyjson_mut_obj_add_str(doc, response, "remote_url", remote_safe ? remote_safe : "") &&
+        yyjson_mut_obj_add_str(doc, response, "web_base", web_base ? web_base : "") &&
+        yyjson_mut_obj_add_str(doc, response, "blob_base", blob_base)) {
+        yyjson_mut_doc_set_root(doc, response);
+        json = yyjson_mut_write(doc, 0, &length);
+    }
+    if (json) {
+        cbm_http_reply_buf(c, 200, g_cors_json, json, length);
+        free(json);
+    } else {
+        cbm_http_replyf(c, 500, g_cors_json, "{\"error\":\"JSON serialization failed\"}");
+    }
+    yyjson_mut_doc_free(doc);
+    cbm_project_free_fields(&proj);
     free(remote);
     free(remote_safe);
     cbm_free(CBM_MEM_CLASS_OTHER, web_base);
@@ -654,17 +662,19 @@ static sqlite3 *activity_db_locked(void) {
     if (!cache || !*cache || n < 0 || (size_t)n >= sizeof(path))
         return NULL;
     if (strcmp(path, g_activity_path)) {
-        sqlite3_close(g_activity_db);
+        /* Retire the old connection even if a statement is still outstanding. */
+        sqlite3_close_v2(g_activity_db);
         g_activity_db = NULL;
         snprintf(g_activity_path, sizeof(g_activity_path), "%s", path);
     }
     if (!g_activity_db) {
         cbm_mkdir_p(cache, 0700);
-        g_activity_db = cbm_activity_open(path);
-        if (g_activity_db && !ui_log_import_legacy(g_activity_db, cache)) {
-            sqlite3_close(g_activity_db);
-            g_activity_db = NULL;
+        sqlite3 *db = cbm_activity_open(path);
+        if (db && !ui_log_import_legacy(db, cache)) {
+            sqlite3_close_v2(db);
+            return NULL;
         }
+        g_activity_db = db;
     }
     return g_activity_db;
 }
@@ -1384,9 +1394,9 @@ static void handle_processes(cbm_http_conn_t *c) {
         (double)ru.ru_stime.tv_sec + (double)ru.ru_stime.tv_usec / 1e6,
         self_memory_available ? "true" : "false");
 
-    FILE *fp = popen("LC_ALL=C ps -eo pid,pcpu,rss,etime,comm 2>/dev/null"
-                     " | grep '[c]odebase-memory-mcp'",
-                     "r");
+    FILE *fp = cbm_popen("LC_ALL=C ps -eo pid,pcpu,rss,etime,comm 2>/dev/null"
+                         " | grep '[c]odebase-memory-mcp'",
+                         "r");
     int proc_count = 0;
     if (fp) {
         char line[1024];
@@ -1411,7 +1421,7 @@ static void handle_processes(cbm_http_conn_t *c) {
                 proc_count++;
             }
         }
-        pclose(fp);
+        cbm_pclose(fp);
     }
     http_appendf(buf, sizeof(buf), &pos, "]}");
 #endif
@@ -1941,6 +1951,7 @@ static void handle_index_start(cbm_http_server_t *server, cbm_http_conn_t *c,
     index_job_t *job = &server->index_jobs[slot];
     if (job->thread_started) {
         if (cbm_thread_join(&job->thread) != 0) {
+            yyjson_doc_free(doc);
             cbm_http_replyf(c, 503, g_cors_json, "{\"error\":\"index worker unavailable\"}");
             return;
         }
@@ -2028,12 +2039,14 @@ static void handle_index_status(cbm_http_server_t *server, cbm_http_conn_t *c) {
 }
 
 static void unwatch_project(cbm_http_server_t *srv, const char *name) {
-    if (srv && srv->watcher) {
+    if (srv && srv->project_deleted) {
+        srv->project_deleted(srv->project_deleted_context, name);
+    } else if (srv && srv->watcher) {
         cbm_watcher_unwatch(srv->watcher, name);
     }
 }
 
-/* DELETE /api/project?name=X — deletes the .db file */
+/* DELETE /api/project?name=X — deletes the index and runtime archive. */
 static void handle_delete_project(cbm_http_server_t *srv, cbm_http_conn_t *c,
                                   const cbm_http_req_t *req) {
     char name[256] = {0};
@@ -2058,6 +2071,9 @@ static void handle_delete_project(cbm_http_server_t *srv, cbm_http_conn_t *c,
 
     if (unlink(db_path) != 0) {
         if (errno == ENOENT) {
+            if (cbm_runtime_observations_delete(db_path) != CBM_STORE_OK) {
+                cbm_log_warn("ui.project.runtime_archive_delete_failed", "name", name);
+            }
             unwatch_project(srv, name);
             if (mutation_held) {
                 srv->mutation_end(srv->mutation_context, name);
@@ -2079,12 +2095,17 @@ static void handle_delete_project(cbm_http_server_t *srv, cbm_http_conn_t *c,
     (void)unlink(wal_path);
     (void)unlink(shm_path);
 
+    bool archive_removed = cbm_runtime_observations_delete(db_path) == CBM_STORE_OK;
     unwatch_project(srv, name);
     cbm_log_info("ui.project.deleted", "name", name);
     if (mutation_held) {
         srv->mutation_end(srv->mutation_context, name);
     }
-    cbm_http_replyf(c, 200, g_cors_json, "{\"deleted\":true}");
+    if (archive_removed) {
+        cbm_http_replyf(c, 200, g_cors_json, "{\"deleted\":true}");
+    } else {
+        cbm_http_replyf(c, 500, g_cors_json, "{\"error\":\"failed to delete runtime archive\"}");
+    }
 }
 
 /* GET /api/project-health?name=X — database and live watcher state */
@@ -3817,6 +3838,19 @@ void cbm_http_server_set_recv_deadline_ms(cbm_http_server_t *srv, int ms) {
 void cbm_http_server_set_watcher(cbm_http_server_t *srv, struct cbm_watcher *watcher) {
     if (srv) {
         srv->watcher = watcher;
+        /* HTTP API 与 /rpc 共用同一份 watcher 生命周期。 */
+        cbm_mcp_server_set_watcher(srv->mcp, watcher);
+    }
+}
+
+void cbm_http_server_set_project_deleted_callback(cbm_http_server_t *srv,
+                                                  cbm_http_project_deleted_fn callback,
+                                                  void *context) {
+    if (srv) {
+        srv->project_deleted = callback;
+        srv->project_deleted_context = callback ? context : NULL;
+        /* /rpc 的 delete_project 必须通知 daemon，而不是只清理 HTTP API 状态。 */
+        cbm_mcp_server_set_project_deleted_callback(srv->mcp, callback, callback ? context : NULL);
     }
 }
 

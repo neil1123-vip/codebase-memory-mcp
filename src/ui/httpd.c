@@ -131,13 +131,32 @@ static bool socket_would_block(void) {
 #endif
 }
 
-static bool socket_set_nonblocking(cbm_sock_t fd) {
+/* Linux and FreeBSD can set both flags when creating the socket. */
+static cbm_sock_t socket_open(cbm_sock_t listener) {
+#if defined(__linux__) || defined(__FreeBSD__)
+    int flags = SOCK_CLOEXEC | SOCK_NONBLOCK;
+    return listener == CBM_SOCK_BAD ? socket(AF_INET, SOCK_STREAM | flags, 0)
+                                    : accept4(listener, NULL, NULL, flags);
+#else
+    cbm_sock_t fd =
+        listener == CBM_SOCK_BAD ? socket(AF_INET, SOCK_STREAM, 0) : accept(listener, NULL, NULL);
+    if (fd == CBM_SOCK_BAD)
+        return fd;
 #ifdef _WIN32
     u_long enabled = 1;
-    return ioctlsocket(fd, FIONBIO, &enabled) == 0;
+    bool configured = ioctlsocket(fd, FIONBIO, &enabled) == 0;
 #else
-    int flags = fcntl(fd, F_GETFL, 0);
-    return flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
+    int fd_flags = fcntl(fd, F_GETFD);
+    int status_flags = fcntl(fd, F_GETFL);
+    bool configured = fd_flags >= 0 && status_flags >= 0 &&
+                      fcntl(fd, F_SETFD, fd_flags | FD_CLOEXEC) == 0 &&
+                      fcntl(fd, F_SETFL, status_flags | O_NONBLOCK) == 0;
+#endif
+    if (!configured) {
+        cbm_sock_close(fd);
+        return CBM_SOCK_BAD;
+    }
+    return fd;
 #endif
 }
 
@@ -226,7 +245,7 @@ cbm_httpd_t *cbm_httpd_listen(int port) {
     }
 #endif
 
-    cbm_sock_t fd = socket(AF_INET, SOCK_STREAM, 0);
+    cbm_sock_t fd = socket_open(CBM_SOCK_BAD);
     if (fd == CBM_SOCK_BAD)
         return NULL;
 
@@ -247,8 +266,7 @@ cbm_httpd_t *cbm_httpd_listen(int port) {
     addr.sin_port = htons((unsigned short)port);
     addr.sin_addr.s_addr = htonl(0x7F000001); /* 127.0.0.1 */
 
-    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(fd, 16) != 0 ||
-        !socket_set_nonblocking(fd)) {
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(fd, 16) != 0) {
         cbm_sock_close(fd);
         return NULL;
     }
@@ -276,6 +294,19 @@ cbm_httpd_t *cbm_httpd_listen(int port) {
 int cbm_httpd_port(const cbm_httpd_t *d) {
     return d ? d->port : -1;
 }
+
+#if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS && !defined(_WIN32)
+static bool socket_has_lifecycle_flags(cbm_sock_t fd) {
+    int fd_flags = fcntl(fd, F_GETFD);
+    int status_flags = fcntl(fd, F_GETFL);
+    return fd_flags >= 0 && (fd_flags & FD_CLOEXEC) && status_flags >= 0 &&
+           (status_flags & O_NONBLOCK);
+}
+
+bool cbm_httpd_socket_flags_for_test(const cbm_httpd_t *d, const cbm_http_conn_t *c) {
+    return socket_has_lifecycle_flags(d->fd) && socket_has_lifecycle_flags(c->fd);
+}
+#endif
 
 void cbm_httpd_set_recv_deadline_ms(cbm_httpd_t *d, int ms) {
     if (d && ms > 0) {
@@ -364,7 +395,7 @@ cbm_http_conn_t *cbm_httpd_accept(cbm_httpd_t *d, int timeout_ms) {
     if (wait_readable(d->fd, timeout_ms) != 1)
         return NULL;
 
-    cbm_sock_t cfd = accept(d->fd, NULL, NULL);
+    cbm_sock_t cfd = socket_open(d->fd);
     if (cfd == CBM_SOCK_BAD)
         return NULL;
 
@@ -378,11 +409,6 @@ cbm_http_conn_t *cbm_httpd_accept(cbm_httpd_t *d, int timeout_ms) {
 #ifdef SO_NOSIGPIPE
     setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif
-
-    if (!socket_set_nonblocking(cfd)) {
-        cbm_sock_close(cfd);
-        return NULL;
-    }
 
     cbm_http_conn_t *c = calloc(1, sizeof(*c));
     if (!c) {

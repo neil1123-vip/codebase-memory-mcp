@@ -38,7 +38,7 @@ typedef struct {
 #define REF(k, l, d, p) \
     {k, l, d, "Reference", "string", NULL, 0, 0, NULL, p, "launch", SET_REFERENCE}
 static const setting_t settings[] = {
-    CFG("auto_index", "Automatic indexing", "Index a project when an MCP session connects.",
+    CFG("auto_index", "Automatic indexing", "Index Git roots when an MCP session connects.",
         "boolean", "false", 0, 0, NULL, "src/mcp/mcp.c", "next-session"),
     CFG("auto_index_limit", "Automatic indexing file limit",
         "Maximum discovered files for automatic indexing of a new project.", "integer", "50000", 1,

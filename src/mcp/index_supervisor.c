@@ -1187,6 +1187,9 @@ static int worker_start_internal(const char *args_json, size_t memory_budget_byt
     options.quiet_timeout_ms = worker_quiet_timeout_ms();
     options.memory_limit_bytes = cbm_index_worker_job_memory_limit(memory_budget_bytes);
     options.delete_log_on_exit = false;
+#if defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__)
+    options.posix_session = true;
+#endif
     if (cbm_subprocess_spawn(&options, &handle->process) != 0) {
         (void)cbm_unlink(handle->response_path);
         (void)cbm_unlink(handle->log_path);
