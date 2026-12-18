@@ -1,18 +1,21 @@
 /*
  * watcher.h — File change watcher for auto-reindexing.
  *
- * Polls indexed projects for git changes (HEAD movement or dirty working tree)
- * and triggers re-indexing via a callback. Uses adaptive polling intervals
- * based on project size (5s base + 1s per 500 files, capped at 60s).
- * Non-git roots are not polled unless cbm_watcher_set_poll_non_git() opts in.
+ * The daemon polls Git projects for HEAD and worktree changes. It watches
+ * non-Git directories for independent Git repositories to register.
+ * Uses adaptive polling intervals based on project size
+ * (5s base + 1s per 500 files, capped at 60s).
  *
- * Depends on: foundation, store (for project metadata)
+ * Depends on: foundation, store (for project metadata), discover
  */
 #ifndef CBM_WATCHER_H
 #define CBM_WATCHER_H
 
 #include <stdbool.h>
 #include <stdint.h>
+#if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS
+#include <stdio.h>
+#endif
 
 /* Forward declarations */
 typedef struct cbm_store cbm_store_t;
@@ -23,23 +26,27 @@ typedef struct cbm_watcher cbm_watcher_t;
 
 /* ── Index callback ─────────────────────────────────────────────── */
 
-/* Called when file changes are detected. Return 0 on success, a POSITIVE
- * value when the reindex was skipped and should be retried on the next poll
- * (e.g. another pipeline holds the lock), negative on error. Only a 0 return
- * commits the watcher's change baselines — a skipped or failed reindex keeps
- * the change pending so it is retried, never silently lost (#937).
+enum { CBM_WATCHER_INDEX_PENDING = 2 };
+
+/* Called when file changes are detected. Return 0 on success, negative on
+ * error, CBM_WATCHER_INDEX_PENDING when this invocation admitted async work
+ * (or that same work is still running), and any other positive value on skip.
+ * PENDING freezes the observed baselines until a later callback returns a
+ * terminal result; only success commits them. A skipped or failed reindex
+ * leaves the committed baseline untouched and the next poll samples again.
  * project_name: project identifier
- * root_path: absolute path to the repository root */
+ * root_path: absolute path to the indexed project root (possibly a container
+ * of multiple Git repositories) */
 typedef int (*cbm_index_fn)(const char *project_name, const char *root_path, void *user_data);
 
-/* Optional daemon coordination for destructive stale-root pruning. begin is
- * non-blocking: a false result preserves the watch and retries on a later
- * poll. A successful begin is paired with end. pruned is called after the
- * physical watch and cached DB have been removed so the daemon can invalidate
- * its logical subscriptions. All callbacks use the same borrowed context. */
+/* daemon 用于协调 root 缺失后的物理 watcher 卸载。begin 非阻塞失败时保留 watcher 并重试；
+ * 成功 begin 必须配对 end。pruned 在物理 watcher 移除后、项目锁释放前调用。 */
 typedef bool (*cbm_watcher_project_mutation_begin_fn)(void *context, const char *project);
 typedef void (*cbm_watcher_project_mutation_end_fn)(void *context, const char *project);
 typedef void (*cbm_watcher_project_pruned_fn)(void *context, const char *project);
+/* 发现新的子 Git 仓库时登记独立项目；返回 false 表示稍后重试。 */
+typedef bool (*cbm_watcher_repository_discovered_fn)(const char *enclosing_project,
+                                                     const char *repository_root, void *context);
 
 /* ── Lifecycle ──────────────────────────────────────────────────── */
 
@@ -47,6 +54,11 @@ typedef void (*cbm_watcher_project_pruned_fn)(void *context, const char *project
  * index_fn is called when file changes are detected.
  * user_data is passed to index_fn. */
 cbm_watcher_t *cbm_watcher_new(cbm_store_t *store, cbm_index_fn index_fn, void *user_data);
+
+/* Restrict automatic reindexing to Git project roots outside temporary trees.
+ * Non-Git directories remain eligible for child repository discovery. Set this
+ * before registering projects or starting the poll loop. */
+void cbm_watcher_require_git_roots(cbm_watcher_t *w);
 
 /* Free the watcher and all per-project state. NULL-safe.
  * Precondition: cbm_watcher_stop() + thread join must have completed. */
@@ -60,10 +72,16 @@ void cbm_watcher_set_project_mutation_guard(cbm_watcher_t *w,
                                             cbm_watcher_project_mutation_end_fn end,
                                             cbm_watcher_project_pruned_fn pruned, void *context);
 
-/* Opt in to polling NON-GIT project roots (#1948; default off — non-git roots
- * are not watched). When on, a non-git root is polled on the same adaptive
- * cadence by a tree signature: the indexer's own discovery walk (same skip
- * lists, .gitignore and .cbmignore rules), folded over each file's (relative
+/* 安装子仓库登记回调；daemon 在 watcher 开始轮询前设置。 */
+void cbm_watcher_set_repository_discovered_fn(cbm_watcher_t *w,
+                                              cbm_watcher_repository_discovered_fn discovered,
+                                              void *context);
+
+/* Opt in to polling ordinary files in non-Git project roots (#1948).
+ * Applies only when Git roots are not required. When on, a non-Git root
+ * is polled on the same adaptive cadence by a tree signature: the indexer's
+ * own discovery walk (same skip lists, .gitignore and .cbmignore rules),
+ * folded over each file's (relative
  * path, size, mtime). A changed signature triggers index_fn; the first poll
  * after baseline reindexes once, since nothing records which tree state the
  * index holds. Paths discovery skips — including cbm's own .codebase-memory
@@ -85,8 +103,16 @@ bool cbm_watcher_watch(cbm_watcher_t *w, const char *project_name, const char *r
  * current poll snapshot is invalidated before this function returns. */
 void cbm_watcher_unwatch(cbm_watcher_t *w, const char *project_name);
 
-/* Refresh a project's timestamp (resets adaptive backoff). */
+/* Check the originating registration while holding the lock that serializes
+ * daemon watch admission and removal. Direct calls outside this watcher's
+ * index callback are valid. */
+bool cbm_watcher_index_callback_is_current(const cbm_watcher_t *w);
+
+/* Reset adaptive backoff and request child repository discovery on next poll. */
 void cbm_watcher_touch(cbm_watcher_t *w, const char *project_name);
+
+/* 安排一次不依赖文件变更的后台刷新，通常用于 daemon 重启恢复 watcher。 */
+void cbm_watcher_schedule_refresh(cbm_watcher_t *w, const char *project_name);
 
 /* ── Polling ────────────────────────────────────────────────────── */
 
@@ -163,6 +189,9 @@ int cbm_watcher_index_failure_count(cbm_watcher_t *w, const char *project_name);
  * that stopped draining would neither crash nor leak. Test builds only. */
 int cbm_watcher_test_pending_free_count(cbm_watcher_t *w);
 
+/* Test seam: finish a Git output read and consume its stream. */
+bool cbm_watcher_test_close_git_output(FILE *file);
+
 /* Test seam: freeze the watcher's monotonic scheduling clock at `ns`
  * (nonzero), or restore the real clock (0). Process-global; single-threaded
  * tests only. Lets a test advance time inside index_fn without sleeping. */
@@ -171,13 +200,19 @@ void cbm_watcher_test_set_clock_ns(int64_t ns);
 /* Test seam: a project's scheduled next poll (monotonic ns), read under
  * projects_lock; -1 when it is not watched. */
 int64_t cbm_watcher_test_next_poll_ns(cbm_watcher_t *w, const char *project);
+#ifdef _WIN32
+bool cbm_watcher_test_delay_notification(cbm_watcher_t *w, const char *project);
+unsigned cbm_watcher_test_directory_count(void);
+int64_t cbm_watcher_test_notification_deadline(cbm_watcher_t *w, const char *project);
+unsigned cbm_watcher_test_git_samples(cbm_watcher_t *w, const char *project);
+#endif
 #endif
 
 /* Per-project watch status, for index_status (#2167). */
 typedef enum {
     CBM_WATCHER_STRATEGY_PENDING = 0, /* registered; first poll not done yet */
     CBM_WATCHER_STRATEGY_GIT = 1,     /* git HEAD + dirty-state polling */
-    CBM_WATCHER_STRATEGY_NONE = 2,    /* not a git project: never polled */
+    CBM_WATCHER_STRATEGY_NONE = 2,    /* no file polling; may discover Git children */
     CBM_WATCHER_STRATEGY_TREE = 3,    /* not a git project: file-tree polling (watch_non_git) */
 } cbm_watcher_strategy_t;
 
@@ -237,5 +272,8 @@ int cbm_watcher_success_delay_ms(int interval_ms, int64_t index_elapsed_ms);
  * DB holds user-authored data and is unrecoverable once pruned. Exposed
  * for direct unit testing with injected errno values. */
 bool cbm_watcher_root_missing_errno(int err);
+
+/* Shared by active watches and roots already absent at daemon startup. */
+bool cbm_watcher_root_prune_due(int misses, uint64_t first_ms, uint64_t now_ms);
 
 #endif /* CBM_WATCHER_H */
