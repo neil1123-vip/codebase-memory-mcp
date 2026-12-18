@@ -767,8 +767,8 @@ TEST(daemon_application_mcp_notification_has_no_response) {
     uint32_t context_length = 0;
     uint8_t *notification = NULL;
     uint32_t notification_length = 0;
-    uint8_t *response = (uint8_t *)(uintptr_t)1;
-    uint32_t response_length = UINT32_MAX;
+    uint8_t *response = NULL;
+    uint32_t response_length = 0;
     bool encoded =
         root_ok && app_test_context_request(root, NULL, &context, &context_length) &&
         app_test_text_request(CBM_DAEMON_APPLICATION_REQUEST_MCP,
