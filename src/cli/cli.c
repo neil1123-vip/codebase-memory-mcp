@@ -31,6 +31,7 @@
 #include "cli/client_adapter.h"
 #include "mcp/mcp.h" // cbm_mcp_tool_input_schema — CLI flag parser + per-tool --help
 #include "mcp/index_supervisor.h"
+#include "store/runtime_observations.h"
 
 /* CLI buffer size constants. */
 enum {
@@ -1864,12 +1865,13 @@ static const char released_skill_content_v0_12_1[] =
     "## Exploration Workflow\n"
     /* #1690: a guessed repo or folder name misses the project whenever the
      * checkout directory differs from it; the root_path is what identifies it. */
-    "1. `list_projects` — pick the project whose `root_path` contains your working directory; "
+    "1. Reuse the known project; otherwise `list_projects` — pick the project whose `root_path` "
+    "contains your working directory; "
     "pass its `name` (or the absolute directory itself) as `project`, never a repo or folder "
     "name\n"
-    "2. `get_graph_schema` — understand node/edge types\n"
-    "3. `search_graph(label=\"Function\", name_pattern=\".*Pattern.*\")` — find code\n"
-    "4. `get_code_snippet(qualified_name=\"project.path.FuncName\")` — read source\n"
+    "2. `search_graph(label=\"Function\", name_pattern=\".*Pattern.*\")` — find code\n"
+    "3. `get_code_snippet(qualified_name=\"project.path.FuncName\")` — read source\n"
+    "Use `get_graph_schema` only when a Cypher query needs unfamiliar labels or properties.\n"
     "\n"
     "## Tracing Workflow\n"
     "1. `search_graph(name_pattern=\".*FuncName.*\")` — discover exact name\n"
@@ -1893,8 +1895,10 @@ static const char released_skill_content_v0_12_1[] =
     "the graph.\n"
     "\n"
     "## Sessions and Subagents\n"
-    "- At session start or after compaction, call `list_projects`/`index_status` before "
-    "structural exploration, then choose Scout, Verify, or Auditor for the task.\n"
+    "- At session start or after compaction, confirm the project and current generation before "
+    "structural exploration; reuse verified hook/session context and call "
+    "`list_projects`/`index_status` only for missing information. Recheck freshness after "
+    "source/index changes or a project switch, then choose Scout, Verify, or Auditor.\n"
     "- Before delegating, query the graph and coverage in the parent. Pass the tier, exact "
     "project, "
     "generation/freshness, bounded scope, queries and pagination state, qualified symbols, paths, "
@@ -1949,7 +1953,7 @@ static const char released_skill_content_v0_12_1[] =
     "`direction=\"both\"`.\n"
     "5. `search_graph` results default to 50 per page — check `has_more` and use `offset`.\n";
 
-static const char skill_content[] =
+static const char released_skill_content_v0_13_0[] =
     "---\n"
     "name: codebase-memory\n"
     /* #1554: the value contains "Triggers on: " — a colon-space, which YAML
@@ -2095,6 +2099,255 @@ static const char skill_content[] =
     "4. `direction=\"outbound\"` misses cross-service callers — use "
     "`direction=\"both\"`.\n"
     "5. `search_graph` results default to 50 per page — check `has_more` and use `offset`.\n";
+
+static const char released_skill_content_compact_coverage[] =
+    "---\n"
+    "name: codebase-memory\n"
+    "description: \"Use the code knowledge graph for structural exploration. Triggers on: "
+    "definitions, callers, callees, call chains, architecture, dependencies, change impact, "
+    "dead-code candidates, fan-in, fan-out, and Cypher.\"\n"
+    "---\n"
+    "\n"
+    "# Codebase Memory\n"
+    "\n"
+    "Reuse the known project and generation. Confirm both at session start or after compaction "
+    "from verified context or with `index_status` (`project=<absolute working directory>`, "
+    "`compact=true`). "
+    "On older servers or unresolved paths, use `list_projects` and pick the deepest indexed "
+    "`root_path` that contains your working directory. Pass its `name` or the absolute directory "
+    "as `project`. Use the indexed name if roots tie. Recheck freshness after source or index "
+    "changes and project switches.\n"
+    "\n"
+    "- Find definitions with `search_graph`. Anchor known names like `^OrderHandler$`. "
+    "Read exact symbols with `get_code_snippet` and file declarations with `get_file_outline`.\n"
+    "- Start `trace_path` at depth 1. Use `direction=\"inbound\"` for callers, "
+    "`\"outbound\"` for callees, `\"both\"` for cross-service calls, and `risk_labels=true` "
+    "for uncertain edges.\n"
+    "- Use `get_architecture` for an overview, `detect_changes` for a diff, `compare_graphs` "
+    "for two indexes, and Cypher in `query_graph` for relationships. Use `get_graph_schema` "
+    "only when labels, edge types, or properties are unfamiliar.\n"
+    "- Use grep or direct reads for literals, errors, configs, and non-code files. "
+    "Use `search_code` for text matches with graph context.\n"
+    "\n"
+    "## Evidence\n"
+    "\n"
+    "- **Scout (Tier 1)** uses provisional positive lookups and targeted source checks. "
+    "Escalate absence, exhaustive, dead-code, and complete-impact claims.\n"
+    "- **Verify (Tier 2, default)** follows relevant trace directions and pages, "
+    "with exact source for material claims.\n"
+    "- **Auditor (Tier 3)** bounds the scope, confirms the generation, pages through results, "
+    "checks both directions and broader relationships when material, and reports limitations.\n"
+    "\n"
+    "Check every evidence path. Request `include_coverage=\"compact\"` only on the last "
+    "`search_graph`, `trace_path`, or `get_code_snippet` call for a path. Reuse `index_coverage` "
+    "only for paths it explicitly covers at the current generation with "
+    "`generation_matches: true`. "
+    "Batch missing or omitted paths in `check_index_coverage`. For negative or exhaustive claims "
+    "also check the relevant scopes. A clean check means no recorded gap and cannot establish "
+    "completeness. For partial, skipped, excluded, stale, pending, or unknown coverage, read "
+    "the reported ranges or scope before relying on the graph.\n"
+    "\n"
+    "Before delegating, verify graph coverage. Send the tier, project, generation, freshness, "
+    "scope, queries and pagination, qualified symbols, paths, call chains, gaps and reasons, "
+    "source checked, and open questions in the delegated context. In Hermes, use "
+    "`delegate_task` `context`. A child without MCP access uses that evidence and reads "
+    "flagged source ranges.\n"
+    "\n"
+    "## Gotchas\n"
+    "\n"
+    "- `search_graph` results default to 50. Follow `has_more` with `offset`. "
+    "Use Cypher `LIMIT` to stay below the 100k row ceiling.\n"
+    "- Degree filters select nodes. Use `min_degree=10, relationship=\"CALLS\"` and "
+    "the relevant direction for high fan-in or fan-out. "
+    "`max_degree=0, exclude_entry_points=true` finds isolated symbols.\n"
+    "- Find candidates with no indexed callers using "
+    "`MATCH (f:Function) WHERE NOT EXISTS { (f)<-[:CALLS]-() } AND NOT EXISTS { "
+    "(f)<-[:CALL_REFERENCE]-() } RETURN f.name, f.file_path`. "
+    "Repeat for `Method` if needed. Check coverage, entry points, callbacks, and dynamic "
+    "dispatch before removing code.\n"
+    "- `semantic_query` takes individual keywords, not natural-language sentences. "
+    "Use `query` for BM25. Choose one per call.\n"
+    "\n"
+    "`tool(param=...)` is shorthand. Call `search_graph` with `{\"project\": \"<indexed name>\", "
+    "\"name_pattern\": \".*OrderHandler.*\"}`. In a code-execution harness use "
+    "`tools[\"codebase-memory-mcp\"].search_graph({ project: "
+    "\"<indexed name>\", name_pattern: \".*OrderHandler.*\" })`.\n"
+    "\n"
+    "## 17 MCP Tools\n"
+    "Discover the available tools and arguments from the server. Other tools include "
+    "`index_repository`, `delete_project`, `manage_adr`, and `ingest_traces`.\n";
+
+/* Freeze the installed text for byte-exact ownership checks during upgrades. */
+static const char released_skill_content_role_guidance[] =
+    "---\n"
+    "name: codebase-memory\n"
+    "description: \"Use the code knowledge graph for structural exploration. Triggers on: "
+    "definitions, callers, callees, call chains, architecture, dependencies, change impact, "
+    "dead-code candidates, fan-in, fan-out, and Cypher.\"\n"
+    "---\n"
+    "\n"
+    "# Codebase Memory\n"
+    "\n"
+    "Reuse the known project and generation. Confirm them at session start or after compaction "
+    "with verified context or `index_status` (`compact=true`, absolute working directory). "
+    "If unresolved, use `list_projects` and pick the deepest indexed `root_path` that "
+    "contains your working directory. Pass its indexed name or the absolute directory as "
+    "`project`. Use the indexed name if roots tie. Recheck freshness after source, index "
+    "or project changes.\n"
+    "\n"
+    "- Anchor known names in `search_graph`, follow continuation markers, and read exact "
+    "symbols with `get_code_snippet`. Use `get_file_outline` for declarations in a file. "
+    "For a known branch, try `focus_line` with `context_mode=\"block\"`. Expand the "
+    "snippet when the answer needs more context.\n"
+    "- Start `trace_path` at depth 1. Set `direction` to inbound for callers, outbound for "
+    "callees or both for cross-service calls. Use `risk_labels` for uncertain edges.\n"
+    "- Use `get_architecture` for an overview, `detect_changes` for a diff, and "
+    "`compare_graphs` across indexes. Use `query_graph` for Cypher joins and "
+    "`get_graph_schema` only when the labels or relationships are unfamiliar. Check "
+    "`CALLS` and `CALL_REFERENCE` plus entry points, callbacks and dynamic dispatch "
+    "before treating a symbol as unused. Use `search_code` for graph-ranked text "
+    "or grep for literals.\n"
+    "\n"
+    "## Evidence\n"
+    "\n"
+    "- **Scout (Tier 1)** checks positive leads provisionally. Escalate absence, exhaustive, "
+    "dead-code and complete-impact claims.\n"
+    "- **Verify (Tier 2, default)** follows relevant directions and pages, with exact source "
+    "for material claims.\n"
+    "- **Auditor (Tier 3)** bounds scope, confirms generation, pages through results, follows "
+    "both directions where material and reports limitations.\n"
+    "\n"
+    "Check every evidence path. Request `include_coverage=\"compact\"` on the last supporting "
+    "search_graph, trace_path or get_code_snippet call. Reuse inline coverage for "
+    "explicitly listed paths at the current generation with "
+    "`generation_matches: true`. Batch missing or omitted paths in `check_index_coverage`. "
+    "For negative or exhaustive claims also check the relevant scopes. A clean check means "
+    "no recorded gap. Read reported ranges or scope for incomplete or stale coverage and "
+    "qualify conclusions. Reuse an ETag only while you still hold its matching response body.\n"
+    "\n"
+    "## Sessions and Subagents\n"
+    "\n"
+    "Verify coverage before delegating. Pass tier, project, generation, freshness, scope, queries, "
+    "pages, qualified symbols, paths, call chains, gaps, source checked and open questions. "
+    "Use Hermes `delegate_task`'s `context`. A child without graph access uses that "
+    "evidence and reads flagged ranges.\n";
+
+static const char released_skill_content_batched_source[] =
+    "---\n"
+    "name: codebase-memory\n"
+    "description: \"Use the code knowledge graph for structural exploration. Triggers on: "
+    "definitions, callers, callees, call chains, architecture, dependencies, change impact, "
+    "dead-code candidates, fan-in, fan-out, and Cypher.\"\n"
+    "---\n"
+    "\n"
+    "# Codebase Memory\n"
+    "\n"
+    "Reuse the known project and generation. Confirm them at session start or after compaction "
+    "with verified context or `index_status` (`compact=true`, absolute working directory). "
+    "If unresolved, use `list_projects` and pick the deepest indexed `root_path` that "
+    "contains your working directory. Pass its indexed name or the absolute directory as "
+    "`project`. Use the indexed name if roots tie. Recheck freshness after source, index "
+    "or project changes.\n"
+    "\n"
+    "- Anchor known names in `search_graph`, follow continuation markers, and read exact "
+    "symbols with `get_code_snippet`. Batch names with `qualified_names` and resume with "
+    "`batch_offset` from `next_batch_offset`. Use `get_file_outline` for declarations in a file. "
+    "For a known branch, try `focus_line` with `context_mode=\"block\"`. Expand the "
+    "snippet when the answer needs more context.\n"
+    "- Start `trace_path` at depth 1. Set `direction` to inbound for callers, outbound for "
+    "callees or both for cross-service calls. Use `risk_labels` for uncertain edges.\n"
+    "- Use `get_architecture` for an overview, `detect_changes` for a diff, and "
+    "`compare_graphs` across indexes. Use `query_graph` for Cypher joins and "
+    "`get_graph_schema` only when the labels or relationships are unfamiliar. Check "
+    "`CALLS` and `CALL_REFERENCE` plus entry points, callbacks and dynamic dispatch "
+    "before treating a symbol as unused. Use `search_code` for graph-ranked text "
+    "or grep for literals.\n"
+    "\n"
+    "## Evidence\n"
+    "\n"
+    "- **Scout (Tier 1)** checks positive leads provisionally. Escalate absence, exhaustive, "
+    "dead-code and complete-impact claims.\n"
+    "- **Verify (Tier 2, default)** follows relevant directions and pages, with exact source "
+    "for material claims.\n"
+    "- **Auditor (Tier 3)** bounds scope, confirms generation, pages through results, follows "
+    "both directions where material and reports limitations.\n"
+    "\n"
+    "Check every evidence path. Request `include_coverage=\"compact\"` on the last supporting "
+    "search_graph, trace_path or get_code_snippet call. Reuse inline coverage for "
+    "explicitly listed paths at the current generation with "
+    "`generation_matches: true`. Batch missing or omitted paths in `check_index_coverage`. "
+    "For negative or exhaustive claims also check the relevant scopes. A clean check means "
+    "no recorded gap. Read reported ranges or scope for incomplete or stale coverage and "
+    "qualify conclusions. Reuse an ETag only while you still hold its matching response body.\n"
+    "For repeated compact path checks, request `coverage_etags: []`. Send saved tags only "
+    "with retained diagnostics and reuse those diagnostics on `coverage_not_modified: true`.\n"
+    "\n"
+    "## Sessions and Subagents\n"
+    "\n"
+    "Verify coverage before delegating. Pass tier, project, generation, freshness, scope, queries, "
+    "pages, qualified symbols, paths, call chains, gaps, source checked and open questions. "
+    "Use Hermes `delegate_task`'s `context`. A child without graph access uses that "
+    "evidence and reads flagged ranges.\n";
+
+static const char skill_content[] =
+    "---\n"
+    "name: codebase-memory\n"
+    "description: \"Use the code knowledge graph for structural exploration. Triggers on: "
+    "definitions, callers, callees, call chains, architecture, dependencies, change impact, "
+    "dead-code candidates, fan-in, fan-out, and Cypher.\"\n"
+    "---\n"
+    "\n"
+    "# Codebase Memory\n"
+    "\n"
+    "Reuse the known project and generation. Confirm them at session start or after compaction "
+    "with verified context or `index_status` (`compact=true`, absolute working directory). "
+    "If unresolved, use `list_projects` and pick the deepest indexed `root_path` that "
+    "contains your working directory. Pass its indexed name or the absolute directory as "
+    "`project`. Use the indexed name if roots tie. Recheck freshness after source, index "
+    "or project changes.\n"
+    "\n"
+    "- Anchor known names in `search_graph`. Use `expand: {}` to read callers, callees and "
+    "source for a unique function or method. Follow continuation markers. Read exact symbols "
+    "with `get_code_snippet`. Batch names with `qualified_names` and resume with "
+    "`batch_offset` from `next_batch_offset`. Use `get_file_outline` for declarations in a file. "
+    "For a known branch, try `focus_line` with `context_mode=\"block\"`. Expand the "
+    "snippet when the answer needs more context.\n"
+    "- Start `trace_path` at depth 1. Set `direction` to inbound for callers, outbound for "
+    "callees or both for cross-service calls. Use `risk_labels` for uncertain edges.\n"
+    "- Use `get_architecture` for an overview, `detect_changes` for a diff, and "
+    "`compare_graphs` across indexes. Use `query_graph` for Cypher joins and "
+    "`get_graph_schema` only when the labels or relationships are unfamiliar. Check "
+    "`CALLS` and `CALL_REFERENCE` plus entry points, callbacks and dynamic dispatch "
+    "before treating a symbol as unused. Use `search_code` for graph-ranked text "
+    "or grep for literals.\n"
+    "\n"
+    "## Evidence\n"
+    "\n"
+    "- **Scout (Tier 1)** checks positive leads provisionally. Escalate absence, exhaustive, "
+    "dead-code and complete-impact claims.\n"
+    "- **Verify (Tier 2, default)** follows relevant directions and pages, with exact source "
+    "for material claims.\n"
+    "- **Auditor (Tier 3)** bounds scope, confirms generation, pages through results, follows "
+    "both directions where material and reports limitations.\n"
+    "\n"
+    "Check every evidence path. Request `include_coverage=\"compact\"` on the last supporting "
+    "search_graph, trace_path or get_code_snippet call. Reuse inline coverage for "
+    "explicitly listed paths at the current generation with "
+    "`generation_matches: true`. Batch missing or omitted paths in `check_index_coverage`. "
+    "For negative or exhaustive claims also check the relevant scopes. A clean check means "
+    "no recorded gap. Read reported ranges or scope for incomplete or stale coverage and "
+    "qualify conclusions. Reuse an ETag only while you still hold its matching response body. "
+    "Use `if_none_match: \"auto\"` for identical reads in a persistent MCP session. "
+    "Use `if_none_match: \"new\"` if you need the body again.\n"
+    "For repeated compact path checks, request `coverage_etags: []`. Send saved tags only "
+    "with retained diagnostics and reuse those diagnostics on `coverage_not_modified: true`.\n"
+    "\n"
+    "## Sessions and Subagents\n"
+    "\n"
+    "Verify coverage before delegating. Pass tier, project, generation, freshness, scope, queries, "
+    "pages, qualified symbols, paths, call chains, gaps, source checked and open questions. "
+    "Use Hermes `delegate_task`'s `context`. A child without graph access uses that "
+    "evidence and reads flagged ranges.\n";
 
 static const char released_skill_content_v0_12_2_rc1[] =
     "---\n"
@@ -2248,8 +2501,17 @@ static const char *const released_skill_contents[] = {
     released_skill_content_v0_12_1,
     /* v0.12.2-rc.1 */
     released_skill_content_v0_12_2_rc1,
+    /* v0.13.0 before compact graph evidence. */
+    released_skill_content_v0_13_0,
+    /* Compact graph evidence before splitting the guidance by responsibility. */
+    released_skill_content_compact_coverage,
+    /* Guidance before batched source reads and cross-tool coverage tags. */
+    released_skill_content_role_guidance,
+    /* Guidance before automatic query ETags and combined graph lookup. */
+    released_skill_content_batched_source,
 };
-enum { RELEASED_SKILL_CONTENT_COUNT = 6 };
+enum { RELEASED_SKILL_CONTENT_COUNT = sizeof(released_skill_contents) /
+                                       sizeof(released_skill_contents[0]) };
 
 static const char codex_instructions_content[] =
     "For structural codebase exploration, use the installed `codebase-memory` skill.\n";
@@ -2295,17 +2557,11 @@ static int mkdirp(const char *path, int mode) {
     return (int)cbm_mkdir_p_ex(path, mode, CBM_MKDIR_FOLLOW_OWNED) ? 0 : CLI_ERR;
 }
 
-/* Legacy migration may remove an empty directory, but never recursively
- * delete a tree it cannot prove it owns. POSIX lstat prevents following a
- * directory symlink; on Windows cbm_rmdir removes only an empty directory or
- * the directory link itself and never traverses its target. */
+/* Legacy migration may remove an empty directory. Leave directory links in place. */
 static bool cbm_remove_empty_directory(const char *path, bool dry_run) {
-    struct stat state;
-#ifndef _WIN32
-    if (lstat(path, &state) != 0 || !S_ISDIR(state.st_mode)) {
-#else
-    if (stat(path, &state) != 0 || !S_ISDIR(state.st_mode)) {
-#endif
+    cbm_path_info_t state;
+    if (cbm_path_info_utf8(path, &state) != CBM_PATH_INFO_OK || !state.is_directory ||
+        state.is_symlink) {
         return false;
     }
     cbm_dir_t *directory = cbm_opendir(path);
@@ -2346,16 +2602,12 @@ int cbm_install_skills(const char *skills_dir, bool force, bool dry_run) {
         char file_path[CLI_BUF_1K];
         snprintf(file_path, sizeof(file_path), "%s/SKILL.md", skill_path);
 
-        struct stat skill_state;
-#ifndef _WIN32
-        if (lstat(skill_path, &skill_state) == 0 && !S_ISDIR(skill_state.st_mode)) {
+        cbm_path_info_t state;
+        int status = cbm_path_info_utf8(skill_path, &state);
+        if (status != CBM_PATH_INFO_ABSENT &&
+            (status != CBM_PATH_INFO_OK || !state.is_directory || state.is_symlink)) {
             continue;
         }
-#else
-        if (stat(skill_path, &skill_state) == 0 && !S_ISDIR(skill_state.st_mode)) {
-            continue;
-        }
-#endif
 
         /* Check if already exists */
         if (!force) {
@@ -2399,26 +2651,27 @@ int cbm_remove_skills(const char *skills_dir, bool dry_run) {
         snprintf(skill_path, sizeof(skill_path), "%s/%s", skills_dir, skills[i].name);
         char file_path[CLI_BUF_1K];
         snprintf(file_path, sizeof(file_path), "%s/SKILL.md", skill_path);
-        struct stat st;
-#ifndef _WIN32
-        if (lstat(skill_path, &st) != 0 || !S_ISDIR(st.st_mode)) {
-#else
-        if (stat(skill_path, &st) != 0 || !S_ISDIR(st.st_mode)) {
-#endif
+        cbm_path_info_t state;
+        if (cbm_path_info_utf8(skill_path, &state) != CBM_PATH_INFO_OK || !state.is_directory ||
+            state.is_symlink) {
             continue;
         }
 
-        struct stat file_state;
-        if (stat(file_path, &file_state) != 0) {
+        if (cbm_path_info_utf8(file_path, &state) != CBM_PATH_INFO_OK || !state.is_regular) {
             continue;
         }
 
         if (dry_run) {
-            count++;
+            if (cbm_text_owned_document_status(file_path, skills[i].content,
+                                               released_skill_contents,
+                                               RELEASED_SKILL_CONTENT_COUNT) == CLI_OK) {
+                count++;
+            }
             continue;
         }
 
-        if (cbm_text_remove_owned_document(file_path, skills[i].content) == 0) {
+        if (cbm_text_remove_owned_document_any(file_path, skills[i].content, released_skill_contents,
+                                               RELEASED_SKILL_CONTENT_COUNT) == 0) {
             (void)cbm_rmdir(skill_path); /* only succeeds when no user files remain */
             count++;
         }
@@ -4001,64 +4254,51 @@ static const char agent_instructions_content[] =
     "\n"
     "## Codebase Knowledge Graph (codebase-memory-mcp)\n"
     "\n"
-    "This project uses codebase-memory-mcp to maintain a knowledge graph of the codebase.\n"
-    "ALWAYS prefer MCP graph tools over grep/glob/file-search for code discovery.\n"
-    "\n"
-    "### Priority Order\n"
-    "1. `search_graph` — find functions, classes, routes, variables by pattern\n"
-    "2. `trace_path` — trace who calls a function or what it calls\n"
-    "3. `get_code_snippet` — read specific function/class source code\n"
-    "4. `check_index_coverage` — validate candidate paths and missed ranges before claims\n"
-    "5. `query_graph` — run Cypher queries for complex patterns\n"
-    "6. `get_architecture` — high-level project summary\n"
+    "Use `search_graph` to find definitions, `trace_path` for call chains, "
+    "and `get_code_snippet` for exact source. Use `query_graph` for Cypher and "
+    "`get_architecture` for an overview. Use grep or direct reads for literals, errors, "
+    "configs, non-code files, and gaps in graph results.\n"
     "\n"
     "### Evidence tiers\n"
-    "- **Scout (Tier 1):** quick positive lookup with few calls and targeted source checks. Mark "
-    "it "
-    "provisional; do not make negative or exhaustive claims.\n"
-    "- **Verify (Tier 2, default):** task-directed graph evidence, relevant trace directions, "
-    "exact "
-    "snippets for material claims, and relevant pagination.\n"
-    "- **Auditor (Tier 3):** bounded-scope full verification with current generation, complete "
-    "relevant pagination, both call directions and broader relationships when material, and every "
-    "limitation disclosed.\n"
-    "- After candidate paths are known in any tier, call `check_index_coverage` once with every "
-    "evidence path. Add relevant scopes for negative or exhaustive claims. A clean result means no "
-    "recorded gap, not proof of completeness. For partial, skipped, excluded, stale, pending, or "
-    "unknown coverage, read/grep the reported ranges or scope before relying on graph results.\n"
+    "- **Scout (Tier 1)** uses provisional positive lookups and targeted source checks. "
+    "Escalate absence, exhaustive, dead-code, and complete-impact claims.\n"
+    "- **Verify (Tier 2, default)** follows relevant trace directions and pages, "
+    "with exact source for material claims.\n"
+    "- **Auditor (Tier 3)** bounds the scope, confirms the generation, pages through results, "
+    "checks both directions and broader relationships when material, and reports limitations.\n"
     "\n"
-    "### When to fall back to grep/glob\n"
-    "- Searching for string literals, error messages, config values\n"
-    "- Searching non-code files (Dockerfiles, shell scripts, configs)\n"
-    "- When MCP tools return insufficient results\n"
+    "Check every evidence path. Request `include_coverage=\"compact\"` only on the last "
+    "`search_graph`, `trace_path`, or `get_code_snippet` call for a path. Reuse `index_coverage` "
+    "only for paths it explicitly covers at the current generation with `generation_matches: true`. "
+    "Batch missing or omitted paths in `check_index_coverage`. For negative or exhaustive claims "
+    "also check the relevant scopes. A clean check means no recorded gap and cannot establish "
+    "completeness. For partial, skipped, excluded, stale, pending, or unknown coverage, read "
+    "the reported ranges or scope before relying on the graph.\n"
     "\n"
     "### Calling tools\n"
-    "`tool(param=...)` here is shorthand for a tool name plus its parameters, not literal "
-    "syntax. Native MCP call: tool `search_graph` with arguments "
+    "`tool(param=...)` is shorthand. Call `search_graph` with "
     "`{\"project\": \"<name from list_projects>\", \"name_pattern\": \".*OrderHandler.*\"}`. "
-    "Code-execution harness: e.g. `tools[\"codebase-memory-mcp\"].search_graph({ project: "
+    "In a code-execution harness use `tools[\"codebase-memory-mcp\"].search_graph({ project: "
     "\"<name from list_projects>\", name_pattern: \".*OrderHandler.*\" })`. "
     "List the server's tools before assuming one is missing.\n"
     "\n"
     "### Examples (shorthand)\n"
-    "- Find a handler: `search_graph(name_pattern=\".*OrderHandler.*\")`\n"
-    "- Who calls it: `trace_path(function_name=\"OrderHandler\", direction=\"inbound\")`\n"
-    "- Read source: `get_code_snippet(qualified_name=\"pkg/orders.OrderHandler\")`\n"
+    "- Find callers with `trace_path(function_name=\"OrderHandler\", direction=\"inbound\")`.\n"
+    "- Read source with `get_code_snippet(qualified_name=\"pkg/orders.OrderHandler\")`.\n"
     "\n"
     "### Session resets and subagents\n"
-    "- At session start or after compaction, confirm the nearest graph project and generation with "
-    "`list_projects` or `index_status`, then choose Scout, Verify, or Auditor.\n"
-    "- The graph project is the `list_projects` entry whose `root_path` contains your working "
-    "directory; pass its `name` (or the absolute directory itself) as `project`, never a repo or "
-    "folder name.\n"
-    "- Before spawning a subagent, query the graph and coverage in the parent. Pass the tier, "
-    "project, generation/freshness, bounded scope, queries and pagination state, qualified "
-    "symbols, "
-    "paths, call-chain findings, coverage evidence with ranges/reasons, source fallback already "
-    "performed, and unresolved questions in the delegated task context.\n"
-    "- Do not assume subagents inherit MCP access or the parent conversation. If a child lacks "
-    "MCP tools, it must not call or claim MCP access. It should use the supplied evidence and "
-    "read/grep exact source, especially every reported missed-coverage range.\n";
+    "Confirm project and generation at session start or after compaction from verified context "
+    "or `index_status(project=<absolute working directory>, compact=true)`. On older servers "
+    "or unresolved paths use `list_projects` and pick the deepest indexed `root_path` that "
+    "contains your working directory. Pass its `name` or the absolute directory as `project`. "
+    "Use the indexed name if roots tie. Recheck freshness after source or index changes and "
+    "project switches.\n"
+    "\n"
+    "Before delegating, verify graph coverage. Send the tier, project, generation, freshness, "
+    "scope, queries and pagination, qualified symbols, paths, call chains, gaps and reasons, "
+    "source checked, and open questions in the delegated context. A child without MCP tools "
+    "must not call or claim MCP access. It uses that evidence and reads each missed-coverage "
+    "range directly.\n";
 
 static const char legacy_augment_verify_agent_content[] =
     "---\n"
@@ -8120,6 +8360,23 @@ static bool cli_is_adr_sidecar(const char *name, size_t len) {
     return len >= ext && strcmp(name + len - ext, ".adr.db") == 0;
 }
 
+static bool cli_is_runtime_sidecar(const char *name) {
+    static const char *const suffixes[] = {
+        ".db" CBM_RUNTIME_OBSERVATION_SUFFIX,
+        ".db" CBM_RUNTIME_OBSERVATION_SUFFIX "-wal",
+        ".db" CBM_RUNTIME_OBSERVATION_SUFFIX "-shm",
+        ".db" CBM_RUNTIME_OBSERVATION_SUFFIX "-journal",
+    };
+    size_t name_len = strlen(name);
+    for (size_t i = 0; i < sizeof(suffixes) / sizeof(*suffixes); i++) {
+        size_t len = strlen(suffixes[i]);
+        if (name_len > len && strcmp(name + name_len - len, suffixes[i]) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 int cbm_list_indexes(const char *home_dir) {
     const char *cache_dir = get_cache_dir(home_dir);
     if (!cache_dir) {
@@ -8164,7 +8421,7 @@ int cbm_remove_indexes(const char *home_dir) {
          * is already gone) — otherwise the next re-index of that name inherits a
          * stale ADR. It appears as its own dirent, so remove it directly. */
         bool is_adr = cli_is_adr_sidecar(ent->name, strlen(ent->name));
-        if (!is_index && !is_adr) {
+        if (!is_index && !is_adr && !cli_is_runtime_sidecar(ent->name)) {
             continue;
         }
         char path[CLI_BUF_1K];
@@ -8184,8 +8441,7 @@ int cbm_remove_indexes(const char *home_dir) {
             cbm_remove_db_sidecars(path);
             cbm_remove_db_sidecars(tmp_path);
         } else {
-            /* ADR sidecar: remove it and its own -wal/-shm/-journal; not an
-             * index, so count is unchanged. */
+            /* The ADR and runtime sidecars can outlive their graph. */
             cbm_unlink(path);
             cbm_remove_db_sidecars(path);
         }
@@ -8358,7 +8614,7 @@ bool cbm_config_watcher_enabled(cbm_config_t *cfg) {
     return cbm_config_get_bool(cfg, CBM_CONFIG_WATCHER_ENABLED, true);
 }
 
-/* Opt-in tree polling of non-git roots (#1948); see cli.h. */
+/* Legacy preference for embedders. The daemon always requires Git roots. */
 bool cbm_config_watch_non_git(cbm_config_t *cfg) {
     return cbm_config_get_bool(cfg, CBM_CONFIG_WATCH_NON_GIT, false);
 }
@@ -8398,7 +8654,7 @@ typedef struct {
 } config_key_def_t;
 
 static const config_key_def_t CONFIG_KEYS[] = {
-    {CBM_CONFIG_AUTO_INDEX, "false", "Enable auto-indexing on MCP session start"},
+    {CBM_CONFIG_AUTO_INDEX, "false", "Auto-index Git roots on MCP session start"},
     {CBM_CONFIG_AUTO_INDEX_LIMIT, "50000", "Max files for auto-indexing new projects"},
     {CBM_CONFIG_AUTO_WATCH, "true", "Register background git watcher on session connect"},
     {CBM_CONFIG_IGNORE_WORKTREES, "false", "Skip linked git worktrees when indexing automatically"},
@@ -8408,7 +8664,7 @@ static const config_key_def_t CONFIG_KEYS[] = {
     {CBM_CONFIG_WATCHER_ENABLED, "true",
      "Run the background watcher thread (auto-reindex); false to disable"},
     {CBM_CONFIG_WATCH_NON_GIT, "false",
-     "Also poll non-git project roots for changes (file-tree scan); off by default"},
+     "Legacy setting. The daemon only discovers Git repositories under non-Git roots."},
     {CBM_CONFIG_INSTALL_HOOKS, "true", "Install managed client hooks"},
     {CBM_CONFIG_UI_LANG, "auto", "Pin graph UI language: en, zh, or auto"},
     {CBM_CONFIG_UI_ENABLED, "false", "Serve the graph UI on a loopback HTTP port"},
@@ -9833,30 +10089,20 @@ static cbm_codex_skill_state_t cbm_codex_skill_state(const char *skills_dir,
         return CBM_CODEX_SKILL_UNSAFE;
     }
 
-    struct stat state;
-    errno = 0;
-#ifndef _WIN32
-    int result = lstat(skill_dir, &state);
-#else
-    int result = stat(skill_dir, &state);
-#endif
-    if (result != 0) {
-        return errno == ENOENT ? CBM_CODEX_SKILL_ABSENT : CBM_CODEX_SKILL_UNSAFE;
+    cbm_path_info_t state;
+    int result = cbm_path_info_utf8(skill_dir, &state);
+    if (result == CBM_PATH_INFO_ABSENT) {
+        return CBM_CODEX_SKILL_ABSENT;
     }
-    if (!S_ISDIR(state.st_mode)) {
+    if (result != CBM_PATH_INFO_OK || !state.is_directory || state.is_symlink) {
         return CBM_CODEX_SKILL_UNSAFE;
     }
 
-    errno = 0;
-#ifndef _WIN32
-    result = lstat(skill_file, &state);
-#else
-    result = stat(skill_file, &state);
-#endif
-    if (result != 0) {
-        return errno == ENOENT ? CBM_CODEX_SKILL_ABSENT : CBM_CODEX_SKILL_UNSAFE;
+    result = cbm_path_info_utf8(skill_file, &state);
+    if (result == CBM_PATH_INFO_ABSENT) {
+        return CBM_CODEX_SKILL_ABSENT;
     }
-    if (!S_ISREG(state.st_mode)) {
+    if (result != CBM_PATH_INFO_OK || !state.is_regular) {
         return CBM_CODEX_SKILL_UNSAFE;
     }
 
@@ -15568,9 +15814,8 @@ static bool cli_schema_required_has(yyjson_val *required, const char *key) {
     return false;
 }
 
-/* Look up a property's JSON-schema "type" string (string/integer/number/
- * boolean/array). Returns NULL when the schema or property is unknown — the
- * caller then treats the value as a plain string. */
+/* Look up a property's JSON-schema "type" string. Returns NULL if the schema
+ * or property is unknown. */
 static const char *cli_schema_type(yyjson_val *props, const char *key) {
     if (!props || !yyjson_is_obj(props)) {
         return NULL;
@@ -15583,9 +15828,9 @@ static const char *cli_schema_type(yyjson_val *props, const char *key) {
     return (t && yyjson_is_str(t)) ? yyjson_get_str(t) : NULL;
 }
 
-/* Append a typed value to the output object under `key`. For array-typed
- * properties, repeated flags accumulate into a single JSON array. */
-static void cli_add_typed(yyjson_mut_doc *out, yyjson_mut_val *obj, const char *key,
+/* Append a typed value to the output object under `key`. Repeated array flags
+ * accumulate. Object flags require a JSON object literal. */
+static bool cli_add_typed(yyjson_mut_doc *out, yyjson_mut_val *obj, const char *key,
                           const char *type, const char *value, bool have_value) {
     if (type && strcmp(type, "array") == 0) {
         yyjson_mut_val *arr = yyjson_mut_obj_get(obj, key);
@@ -15613,14 +15858,14 @@ static void cli_add_typed(yyjson_mut_doc *out, yyjson_mut_val *obj, const char *
                     }
                 }
                 yyjson_doc_free(lit);
-                return;
+                return true;
             }
             if (lit) {
                 yyjson_doc_free(lit);
             }
         }
         yyjson_mut_arr_add_strcpy(out, arr, have_value ? value : "");
-        return;
+        return true;
     }
 
     yyjson_mut_val *vv;
@@ -15640,11 +15885,20 @@ static void cli_add_typed(yyjson_mut_doc *out, yyjson_mut_val *obj, const char *
         double d = strtod(v, &endp);
         vv = (endp && endp != v && *endp == '\0') ? yyjson_mut_real(out, d)
                                                   : yyjson_mut_strcpy(out, v);
+    } else if (type && strcmp(type, "object") == 0) {
+        yyjson_doc *lit = have_value ? yyjson_read(value, strlen(value), 0) : NULL;
+        yyjson_val *root = lit ? yyjson_doc_get_root(lit) : NULL;
+        vv = yyjson_is_obj(root) ? yyjson_val_mut_copy(out, root) : NULL;
+        yyjson_doc_free(lit);
+        if (!vv) {
+            return false;
+        }
     } else {
         /* string or unknown type */
         vv = yyjson_mut_strcpy(out, have_value ? value : "");
     }
     yyjson_mut_obj_add(obj, yyjson_mut_strcpy(out, key), vv);
+    return true;
 }
 
 static bool cli_stdin_allowed_for_schema(const char *schema_str, cbm_cli_stdin_kind_t stdin_kind);
@@ -15845,7 +16099,12 @@ char *cbm_cli_build_args_json(const char *tool_name, int argc, char **argv, char
             break;
         }
 
-        cli_add_typed(out, obj, key, type, value, have_value);
+        if (!cli_add_typed(out, obj, key, type, value, have_value)) {
+            if (err_out) {
+                *err_out = cli_heap_msgf("flag --%s requires a JSON object", key);
+            }
+            ok = false;
+        }
     }
 
     char *result = NULL;

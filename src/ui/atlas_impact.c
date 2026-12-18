@@ -590,7 +590,9 @@ char *cbm_atlas_impact_analysis_json(cbm_store_t *store, const char *project, co
     sqlite3_progress_handler(db, 10000, ia_deadline, &deadline);
     if (sqlite3_prepare_v2(
             db,
-            "SELECT kind,count(*) FROM index_coverage WHERE project=?1 GROUP BY kind ORDER BY kind",
+            "SELECT kind,count(*) FROM index_coverage WHERE project=?1 "
+            "AND kind NOT IN ('call_summary','compiler_facts') "
+            "GROUP BY kind ORDER BY kind",
             -1, &st, NULL) == SQLITE_OK) {
         sqlite3_bind_text(st, 1, project, -1, SQLITE_STATIC);
         int coverage_rc;
@@ -655,7 +657,7 @@ static void *ia_worker(void *unused) {
 
 static void ia_clear_completed_locked(void) {
     if (ia_job.started)
-        cbm_thread_join(&ia_job.thread);
+        cbm_thread_join_required(&ia_job.thread);
     cbm_free(CBM_MEM_CLASS_OTHER, ia_job.key);
     cbm_free(CBM_MEM_CLASS_OTHER, ia_job.json);
     cbm_free(CBM_MEM_CLASS_OTHER, ia_job.db_path);
@@ -731,7 +733,7 @@ void cbm_atlas_impact_analysis_shutdown(void) {
     bool running = ia_job.running, started = ia_job.started;
     pthread_mutex_unlock(&ia_mu);
     if (running && started) {
-        cbm_thread_join(&ia_job.thread);
+        cbm_thread_join_required(&ia_job.thread);
         pthread_mutex_lock(&ia_mu);
         ia_job.started = false;
         pthread_mutex_unlock(&ia_mu);

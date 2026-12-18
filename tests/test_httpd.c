@@ -582,10 +582,16 @@ TEST(httpd_close_refuses_while_connection_owns_listener) {
     cbm_http_conn_t *connection = cbm_httpd_accept(listener, 1000);
     ASSERT_NOT_NULL(connection);
 
+#if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS && !defined(_WIN32)
+    bool socket_flags_set = cbm_httpd_socket_flags_for_test(listener, connection);
+#endif
     ASSERT_FALSE(cbm_httpd_close(listener));
     cbm_httpd_conn_close(connection);
     th_sock_close(client);
     ASSERT_TRUE(cbm_httpd_close(listener));
+#if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS && !defined(_WIN32)
+    ASSERT_TRUE(socket_flags_set);
+#endif
     PASS();
 }
 
@@ -870,6 +876,22 @@ static bool ui_adr_equals(const ui_delete_fixture_t *fx, const char *project,
         cbm_store_adr_free(&adr);
     cbm_store_close(store);
     return equal;
+}
+
+typedef struct {
+    cbm_watcher_t *watcher;
+    const char *db_path;
+    int calls;
+    bool database_deleted;
+    char project[256];
+} ui_delete_callback_ctx_t;
+
+static void ui_delete_project_callback(void *opaque, const char *project) {
+    ui_delete_callback_ctx_t *ctx = opaque;
+    ctx->calls++;
+    (void)snprintf(ctx->project, sizeof(ctx->project), "%s", project);
+    ctx->database_deleted = !cbm_file_exists(ctx->db_path);
+    cbm_watcher_unwatch(ctx->watcher, project);
 }
 
 TEST(ui_server_readiness_proof_is_exact_and_generation_bound) {
@@ -1548,6 +1570,142 @@ TEST(ui_log_legacy_import_is_once_and_preserves_unknown_provenance_and_time) {
     ASSERT_NOT_NULL(strstr(response, "\"total\":0"));
     th_server_stop(&ts);
     ui_delete_fixture_cleanup(&fx);
+    PASS();
+}
+
+typedef struct {
+    sqlite3 *pending;
+    sqlite3_stmt *statement;
+} activity_close_probe_t;
+
+static _Thread_local activity_close_probe_t *activity_close_probe;
+
+static void activity_close_probe_retired(void *context) {
+    activity_close_probe_t *probe = context;
+    probe->pending = NULL;
+}
+
+static int activity_close_probe_extension(sqlite3 *db, char **error,
+                                          const sqlite3_api_routines *api) {
+    (void)error;
+    (void)api;
+    activity_close_probe_t *probe = activity_close_probe;
+    const char *path = sqlite3_db_filename(db, "main");
+    size_t len = path ? strlen(path) : 0;
+    static const char basename[] = "activity.db";
+    if (!probe || probe->statement || len < sizeof(basename) ||
+        strcmp(path + len - (sizeof(basename) - 1), basename) != 0) {
+        return SQLITE_OK;
+    }
+
+    int rc = sqlite3_prepare_v2(db, "SELECT 1", -1, &probe->statement, NULL);
+    if (rc == SQLITE_OK) {
+        rc = sqlite3_set_clientdata(db, "cbm.activity_close_probe", probe,
+                                   activity_close_probe_retired);
+    }
+    if (rc == SQLITE_OK) {
+        probe->pending = db;
+    } else {
+        sqlite3_finalize(probe->statement);
+        probe->statement = NULL;
+    }
+    return rc;
+}
+
+static int activity_append_with_close_probe(activity_close_probe_t *probe, const char *message) {
+    int rc = sqlite3_auto_extension((void (*)(void))activity_close_probe_extension);
+    if (rc != SQLITE_OK) {
+        return rc;
+    }
+    activity_close_probe = probe;
+    cbm_ui_log_append(message);
+    activity_close_probe = NULL;
+    (void)sqlite3_cancel_auto_extension((void (*)(void))activity_close_probe_extension);
+    return SQLITE_OK;
+}
+
+static bool activity_finish_close_probe(activity_close_probe_t *probe) {
+    /* A successful handoff accepts the close even before the statement finishes. */
+    bool retired = probe->statement && !probe->pending;
+    int rc = sqlite3_finalize(probe->statement);
+    cbm_ui_log_close();
+    /* Keep a failing test from holding the abandoned connection open. */
+    sqlite3_close(probe->pending);
+    return retired && rc == SQLITE_OK;
+}
+
+static bool activity_contains_message(const char *cache, const char *message) {
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/activity.db", cache);
+    sqlite3 *db = cbm_activity_open(path);
+    char *json = cbm_activity_logs(db, -1, 20, 0);
+    bool found = json && strstr(json, message);
+    cbm_free(CBM_MEM_CLASS_OTHER, json);
+    sqlite3_close(db);
+    return found;
+}
+
+TEST(activity_log_cache_switch_retires_busy_database) {
+    ui_delete_fixture_t fx;
+    ASSERT_EQ(ui_delete_fixture_init(&fx), 0);
+    cbm_ui_log_close();
+    activity_close_probe_t probe = {0};
+    int appended = activity_append_with_close_probe(&probe, "level=info msg=activity.old_cache");
+    cbm_ui_log_close();
+    bool explicit_close_retained = probe.pending != NULL;
+    int switched = cbm_setenv("CBM_CACHE_DIR", fx.root_dir, 1);
+    if (switched == 0)
+        cbm_ui_log_append("level=info msg=activity.new_cache");
+    bool retired = activity_finish_close_probe(&probe);
+    bool wrote_new = activity_contains_message(fx.root_dir, "activity.new_cache");
+    bool preserved_old = activity_contains_message(fx.cache_dir, "activity.old_cache");
+    bool wrote_wrong_cache = activity_contains_message(fx.cache_dir, "activity.new_cache");
+    ui_delete_fixture_cleanup(&fx);
+
+    ASSERT_EQ(appended, SQLITE_OK);
+    ASSERT_TRUE(explicit_close_retained);
+    ASSERT_EQ(switched, 0);
+    ASSERT_TRUE(retired);
+    ASSERT_TRUE(wrote_new);
+    ASSERT_TRUE(preserved_old);
+    ASSERT_FALSE(wrote_wrong_cache);
+    PASS();
+}
+
+TEST(activity_log_failed_import_retires_busy_database) {
+    ui_delete_fixture_t fx;
+    ASSERT_EQ(ui_delete_fixture_init(&fx), 0);
+    cbm_ui_log_close();
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/activity.db", fx.cache_dir);
+    sqlite3 *db = cbm_activity_open(path);
+    ASSERT_NOT_NULL(db);
+    int setup = sqlite3_exec(db,
+                             "CREATE TRIGGER reject_import BEFORE INSERT ON activity_meta "
+                             "WHEN new.key='ui_legacy_import' BEGIN "
+                             "SELECT raise(ABORT, 'forced import failure'); END",
+                             NULL, NULL, NULL);
+    sqlite3_close(db);
+    ASSERT_EQ(setup, SQLITE_OK);
+
+    activity_close_probe_t probe = {0};
+    int appended = activity_append_with_close_probe(&probe, "level=info msg=activity.failed_import");
+    bool retired = activity_finish_close_probe(&probe);
+    db = cbm_activity_open(path);
+    ASSERT_NOT_NULL(db);
+    int removed = sqlite3_exec(db, "DROP TRIGGER reject_import", NULL, NULL, NULL);
+    sqlite3_close(db);
+    cbm_ui_log_append("level=info msg=activity.retried_import");
+    cbm_ui_log_close();
+    bool wrote_after_retry = activity_contains_message(fx.cache_dir, "activity.retried_import");
+    bool wrote_on_failure = activity_contains_message(fx.cache_dir, "activity.failed_import");
+    ui_delete_fixture_cleanup(&fx);
+
+    ASSERT_EQ(appended, SQLITE_OK);
+    ASSERT_TRUE(retired);
+    ASSERT_EQ(removed, SQLITE_OK);
+    ASSERT_TRUE(wrote_after_retry);
+    ASSERT_FALSE(wrote_on_failure);
     PASS();
 }
 
@@ -2769,24 +2927,43 @@ TEST(ui_server_delete_project_unwatches_after_delete) {
     ASSERT_EQ(ui_delete_fixture_init(&fx), 0);
     ASSERT_EQ(ui_delete_make_db_file(&fx, "ui-delete-watch"), 0);
     ASSERT_EQ(ui_delete_make_sidecars(&fx, "ui-delete-watch"), 0);
+    char db[1024], archive[1080], journal[1100];
+    ui_delete_db_path(&fx, "ui-delete-watch", db, sizeof(db));
+    snprintf(archive, sizeof(archive), "%s.runtime.sqlite", db);
+    snprintf(journal, sizeof(journal), "%s-journal", archive);
+    FILE *archive_file = fopen(archive, "wb");
+    FILE *journal_file = fopen(journal, "wb");
+    ASSERT_NOT_NULL(archive_file);
+    ASSERT_NOT_NULL(journal_file);
+    ASSERT_EQ(fclose(archive_file), 0);
+    ASSERT_EQ(fclose(journal_file), 0);
     cbm_watcher_watch(fx.watcher, "ui-delete-watch", fx.root_dir);
     ASSERT_EQ(cbm_watcher_watch_count(fx.watcher), 1);
 
     th_server_t ts;
     ASSERT_EQ(th_server_start_with_watcher(&ts, fx.watcher), 0);
+    ui_delete_callback_ctx_t callback = {.watcher = fx.watcher};
+    char callback_db[1024];
+    ui_delete_db_path(&fx, "ui-delete-watch", callback_db, sizeof(callback_db));
+    callback.db_path = callback_db;
+    cbm_http_server_set_project_deleted_callback(ts.srv, ui_delete_project_callback, &callback);
     char resp[4096];
     int n = ui_delete_request(&ts, "/api/project?name=ui-delete-watch", resp, sizeof(resp));
     ASSERT_GT(n, 0);
     ASSERT_EQ(th_status(resp), 200);
     ASSERT_NOT_NULL(strstr(resp, "{\"deleted\":true}"));
 
-    char db[1024], wal[1040], shm[1040];
-    ui_delete_db_path(&fx, "ui-delete-watch", db, sizeof(db));
+    char wal[1040], shm[1040];
     snprintf(wal, sizeof(wal), "%s-wal", db);
     snprintf(shm, sizeof(shm), "%s-shm", db);
     ASSERT_FALSE(cbm_file_exists(db));
     ASSERT_FALSE(cbm_file_exists(wal));
     ASSERT_FALSE(cbm_file_exists(shm));
+    ASSERT_FALSE(cbm_file_exists(archive));
+    ASSERT_FALSE(cbm_file_exists(journal));
+    ASSERT_EQ(callback.calls, 1);
+    ASSERT_STR_EQ(callback.project, "ui-delete-watch");
+    ASSERT_TRUE(callback.database_deleted);
     ASSERT_EQ(cbm_watcher_watch_count(fx.watcher), 0);
 
     th_server_stop(&ts);
@@ -2797,6 +2974,12 @@ TEST(ui_server_delete_project_unwatches_after_delete) {
 TEST(ui_server_delete_project_unwatches_missing_db) {
     ui_delete_fixture_t fx;
     ASSERT_EQ(ui_delete_fixture_init(&fx), 0);
+    char db[1024], archive[1080];
+    ui_delete_db_path(&fx, "ui-delete-missing", db, sizeof(db));
+    snprintf(archive, sizeof(archive), "%s.runtime.sqlite", db);
+    FILE *archive_file = fopen(archive, "wb");
+    ASSERT_NOT_NULL(archive_file);
+    ASSERT_EQ(fclose(archive_file), 0);
     cbm_watcher_watch(fx.watcher, "ui-delete-missing", fx.root_dir);
     ASSERT_EQ(cbm_watcher_watch_count(fx.watcher), 1);
 
@@ -2807,6 +2990,7 @@ TEST(ui_server_delete_project_unwatches_missing_db) {
     ASSERT_GT(n, 0);
     ASSERT_EQ(th_status(resp), 404);
     ASSERT_NOT_NULL(strstr(resp, "{\"error\":\"project not found\"}"));
+    ASSERT_FALSE(cbm_file_exists(archive));
     ASSERT_EQ(cbm_watcher_watch_count(fx.watcher), 0);
 
     th_server_stop(&ts);
@@ -3546,6 +3730,55 @@ TEST(ui_server_stop_interrupts_partial_request_within_one_second) {
 
 /* ── /api/repo-info git-remote URL helpers (distilled from PR #789) ── */
 
+TEST(repo_info_preserves_long_indexed_root) {
+    ui_delete_fixture_t fx;
+    ASSERT_EQ(ui_delete_fixture_init(&fx), 0);
+    char db_path[1024];
+    ui_delete_db_path(&fx, "repo-info-long-root", db_path, sizeof(db_path));
+    cbm_store_t *store = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(store);
+    /* Simulate an indexed root beyond the previous response buffer without
+     * relying on the host's filesystem limit for paths in the test. */
+    char root_path[3072];
+    int prefix = snprintf(root_path, sizeof(root_path), "%s/", fx.root_dir);
+    ASSERT_GT(prefix, 0);
+    ASSERT_LT(prefix, 1024);
+    static const char tail[] = "/repo-\xe9\x9b\x86";
+    size_t tail_start = sizeof(root_path) - sizeof(tail);
+    for (size_t i = (size_t)prefix; i < tail_start; i++) {
+        root_path[i] = i % 60 == 0 ? '/' : 'r';
+    }
+    memcpy(root_path + tail_start, tail, sizeof(tail));
+    ASSERT_EQ(cbm_store_upsert_project(store, "repo-info-long-root", root_path), CBM_STORE_OK);
+    cbm_store_close(store);
+
+    th_server_t server;
+    ASSERT_EQ(th_server_start(&server), 0);
+    char response[8192];
+    int n = th_http(cbm_http_server_port(server.srv),
+                    "GET /api/repo-info?project=repo-info-long-root HTTP/1.1\r\n\r\n", response,
+                    sizeof(response));
+    th_server_stop(&server);
+    ui_delete_fixture_cleanup(&fx);
+    ASSERT_GT(n, 0);
+    ASSERT_EQ(th_status(response), 200);
+    const char *body = strstr(response, "\r\n\r\n");
+    ASSERT_NOT_NULL(body);
+    body += 4;
+    yyjson_doc *doc = yyjson_read(body, strlen(body), 0);
+    ASSERT_NOT_NULL(doc);
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    bool exact_path = yyjson_equals_str(yyjson_obj_get(root, "root_path"), root_path);
+    bool empty_git_fields = yyjson_equals_str(yyjson_obj_get(root, "branch"), "") &&
+                            yyjson_equals_str(yyjson_obj_get(root, "remote_url"), "") &&
+                            yyjson_equals_str(yyjson_obj_get(root, "web_base"), "") &&
+                            yyjson_equals_str(yyjson_obj_get(root, "blob_base"), "");
+    yyjson_doc_free(doc);
+    ASSERT_TRUE(exact_path);
+    ASSERT_TRUE(empty_git_fields);
+    PASS();
+}
+
 /* The web base must always be https (deep-links can't be downgraded) and must
  * never carry embedded credentials, across scp / ssh / https remote shapes. */
 TEST(repo_info_web_base_normalizes_to_https) {
@@ -4200,8 +4433,7 @@ TEST(ui_server_index_status_long_paths_no_overflow) {
 
 TEST(ui_server_configuration_is_atomic_and_origin_protected) {
     char directory[256];
-    snprintf(directory, sizeof(directory), "%s/cbm-http-settings-XXXXXX", cbm_tmpdir());
-    ASSERT_NOT_NULL(cbm_mkdtemp(directory));
+    ASSERT_TRUE(th_secure_runtime_parent_new(directory, sizeof(directory), "http-settings"));
     char *previous = getenv("CBM_CACHE_DIR") ? strdup(getenv("CBM_CACHE_DIR")) : NULL;
     ASSERT_EQ(cbm_setenv("CBM_CACHE_DIR", directory, 1), 0);
     th_server_t server;
@@ -4455,6 +4687,7 @@ SUITE(httpd) {
     RUN_TEST(httpd_path_match_matrix);
     RUN_TEST(httpd_resolves_bare_binary_path_from_path);
     RUN_TEST(httpd_deleted_self_spawn_path_follows_platform_ruling);
+    RUN_TEST(repo_info_preserves_long_indexed_root);
     RUN_TEST(repo_info_web_base_normalizes_to_https);
     RUN_TEST(repo_info_strips_credentials_from_remote);
     RUN_TEST(ui_detect_lang_accept_language_matrix);
@@ -4483,6 +4716,8 @@ SUITE(httpd) {
     RUN_TEST(ui_log_retention_prevents_expired_retry_and_preserves_full_json);
     RUN_TEST(ui_log_journal_is_canonical_for_info_retry_and_restart);
     RUN_TEST(ui_log_legacy_import_is_once_and_preserves_unknown_provenance_and_time);
+    RUN_TEST(activity_log_cache_switch_retires_busy_database);
+    RUN_TEST(activity_log_failed_import_retires_busy_database);
     RUN_TEST(activity_journal_reopen_cursor_dedup_and_project_isolation);
     RUN_TEST(activity_errors_survive_routine_log_retention_and_reopen);
     RUN_TEST(ui_agent_events_and_errors_use_daemon_port_and_survive_restart);

@@ -559,9 +559,7 @@ bool cbm_config_load_index_policy(cbm_config_t *cfg, cbm_index_resource_policy_t
  * the watcher. */
 bool cbm_config_watcher_enabled(cbm_config_t *cfg);
 
-/* Whether the watcher also polls NON-GIT project roots (default false, #1948).
- * Non-git roots are otherwise never refreshed after their first index. Read
- * once at daemon startup, like watcher_enabled. NULL-safe (NULL → false). */
+/* Legacy tree polling preference for embedders. The daemon ignores it. */
 bool cbm_config_watch_non_git(cbm_config_t *cfg);
 
 /* ── Binary activation safety ─────────────────────────────────── */

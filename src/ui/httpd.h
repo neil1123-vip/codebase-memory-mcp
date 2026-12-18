@@ -93,6 +93,11 @@ cbm_httpd_activity_t cbm_httpd_activity_for_test(cbm_httpd_t *d);
 void cbm_httpd_set_send_buffer_for_test(cbm_httpd_t *d, int bytes);
 void cbm_httpd_set_send_deadline_for_test(cbm_httpd_t *d, int ms);
 
+#if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS && !defined(_WIN32)
+/* Check close-on-exec and nonblocking while the test owns both sockets. */
+bool cbm_httpd_socket_flags_for_test(const cbm_httpd_t *d, const cbm_http_conn_t *c);
+#endif
+
 /* Large, bounded responses can opt into up to five seconds of send time.
  * Per-connection only; the default deadline and interrupt behavior stay intact. */
 void cbm_http_conn_set_send_deadline_ms(cbm_http_conn_t *c, int ms);

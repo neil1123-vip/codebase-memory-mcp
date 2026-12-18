@@ -2196,9 +2196,17 @@ TEST(atlas_attach_observed_marks_hops) {
     cbm_store_t *store = regions_fixture();
     ASSERT_NOT_NULL(store);
 
-    /* alpha_one → beta_one observed twice in one run; the rest never ran. */
+    /* Legacy browser rows coexist with ordinary QN history. */
     ASSERT_EQ(cbm_store_observed_upsert_pair(store, "regions-test", "regions-test::alpha_one",
                                              "regions-test::beta_one", "pytest", 2),
+              CBM_STORE_OK);
+    static const char browser_label[] =
+        "browser-observation:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    ASSERT_EQ(cbm_store_observed_upsert_pair(store, "regions-test", "regions-test::alpha_one",
+                                             "regions-test::beta_one", browser_label, 5),
+              CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_observed_upsert_pair(store, "regions-test", "regions-test::beta_one",
+                                             "regions-test::beta_three", browser_label, 7),
               CBM_STORE_OK);
 
     char *json = cbm_atlas_trace_json(store, "regions-test", -1, "regions-test::alpha_one", -1,
@@ -2218,7 +2226,7 @@ TEST(atlas_attach_observed_marks_hops) {
     ASSERT_EQ((int)yyjson_get_int(yyjson_obj_get(obs, "count")), 2);
     ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(obs, "label")), "pytest");
     ASSERT_NOT_NULL(yyjson_get_str(yyjson_obj_get(obs, "last_seen")));
-    /* The next hop (beta_one→beta_three) never ran: no marker. */
+    /* The next hop has only the old browser row. */
     yyjson_val *hop2 = yyjson_arr_get(path, 2);
     ASSERT_NULL(yyjson_obj_get(hop2, "observed"));
     yyjson_doc_free(doc);
@@ -2498,12 +2506,26 @@ TEST(atlas_repository_map_snapshot_evidence) {
 TEST(atlas_selection_impact_evidence_and_missing_history) {
     cbm_store_t *store = regions_fixture();
     ASSERT_NOT_NULL(store);
+    ASSERT_EQ(cbm_store_upsert_file_hash(store, "regions-test", "src/beta/b1.c", "fixture", 1, 1),
+              CBM_STORE_OK);
+    cbm_coverage_row_t coverage_rows[] = {
+        {.rel_path = "src/beta/b1.c", .kind = "call_summary", .detail = "{}"},
+        {.rel_path = "src/beta/b1.c", .kind = "parse_partial", .detail = "11-12"},
+        {.rel_path = ".compiler-facts", .kind = "compiler_facts",
+         .detail = "{\"typescript\":{\"status\":\"complete\"}}"},
+    };
+    ASSERT_EQ(cbm_store_coverage_replace(store, "regions-test", coverage_rows, 3), CBM_STORE_OK);
     char *json = cbm_atlas_impact_analysis_json(store, "regions-test", "src/beta/b1.c", -1,
                                                 "regions-test::beta_one");
     ASSERT_NOT_NULL(json);
     yyjson_doc *doc = yyjson_read(json, strlen(json), 0);
     ASSERT_NOT_NULL(doc);
     yyjson_val *root = yyjson_doc_get_root(doc);
+    yyjson_val *coverage = yyjson_obj_get(yyjson_obj_get(root, "snapshot"), "coverage");
+    ASSERT_EQ(yyjson_arr_size(coverage), 1);
+    ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(yyjson_arr_get_first(coverage), "kind")),
+                  "parse_partial");
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(yyjson_arr_get_first(coverage), "count")), 1);
     yyjson_val *graph = yyjson_obj_get(root, "structural");
     ASSERT_TRUE(yyjson_get_bool(yyjson_obj_get(graph, "available")));
     ASSERT_EQ(yyjson_get_int(yyjson_obj_get(graph, "seed_count")), 1);
