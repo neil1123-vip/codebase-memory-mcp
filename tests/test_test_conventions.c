@@ -149,9 +149,7 @@ static bool tc_body_owner(const CBMFileResult *result, const char *source,
     return calls > 0 && usages > 0;
 }
 
-/* A configured form the extractor cannot map is detected with its exact
- * status and location, then degrades the FILE (user decision 2026-10-04):
- * the result reads OK, carries no configured roles, and keeps the issue. */
+/* An unsupported form keeps its exact diagnostic even after degradation. */
 static bool tc_issue(const CBMFileResult *result, CBMTestExtractStatus status,
                      int index, uint32_t line) {
     return result && result->test_declarations_degraded &&
@@ -662,7 +660,9 @@ TEST(conventions_roles_and_errors_survive_compaction_and_spill) {
     ASSERT_EQ(tc_init_status, 0);
     cbm_test_declarations_t *config = tc_config(TC_CASE1, NULL);
     bool parsed = config != NULL;
-    CBMFileResult *good = config ? tc_extract("CHECK(ignore, alive) {}\n", CBM_LANG_C,
+    const char *joined = "#define PART(x) \"prefix\" x\n"
+                         "CHECK(ignore, alive) { use(PART(\"a\") \"b\"); }\n";
+    CBMFileResult *good = config ? tc_extract(joined, CBM_LANG_C,
         "src/spill.c", config) : NULL;
     CBMFileResult *bad = config ? tc_extract("CHECK(only) {}\n", CBM_LANG_C,
         "src/spill_error.c", config) : NULL;
@@ -694,6 +694,8 @@ TEST(conventions_roles_and_errors_survive_compaction_and_spill) {
     if (spill) cbm_result_spill_close(spill);
     bool reloaded = tc_ok(loaded_good) && tc_role(loaded_good, "CHECK_alive", CBM_TEST_ROLE_CASE) &&
         tc_def(loaded_good, "CHECK_alive")->is_test &&
+        loaded_good->test_owner_join_count == 1 && loaded_good->test_owner_joins &&
+        loaded_good->test_owner_joins[0] == (uint32_t)(strstr(joined, " \"b\"") - joined) &&
         tc_issue(loaded_bad, CBM_TEST_EXTRACT_MISSING_ARGUMENT, 0, 1);
     cbm_free_result(good); cbm_free_result(bad);
     cbm_free_result(loaded_good); cbm_free_result(loaded_bad);
@@ -1028,6 +1030,340 @@ TEST(conventions_same_line_error_keeps_failing_declaration) {
     PASS();
 }
 
+TEST(conventions_audit_continuations_preserve_exact_raw_owners) {
+    ASSERT_EQ(tc_init_status, 0);
+    const char *prefix =
+        "int payload;\nvoid sink(int x) {}\n"
+        "#define ADD_ONE(x) (x) \\\r\n + 1\n"
+        "static const char *label = \"begin\\\nend\";\n";
+    const char *suffixes[] = {
+        "CHECK(alpha) { sink(payload); }\n",
+        "CHECK(alpha) { sink(payload); }\nvoid helper(void) { CHECK(unknown); }\n",
+        "CHE\\\r\nCK(split) { sink(payload); }\n",
+        "#define GENERATED(x) \\\nCHECK(x)\n"
+    };
+    const uint32_t issue_lines[] = {0, 8, 7, 7};
+    cbm_test_declarations_t *config = tc_config(TC_CASE0, NULL);
+    ASSERT_NOT_NULL(config);
+    bool matched = true;
+    for (size_t i = 0; i < sizeof(suffixes) / sizeof(suffixes[0]); i++) {
+        char source[512];
+        snprintf(source, sizeof(source), "%s%s", prefix, suffixes[i]);
+        CBMFileResult *result = tc_extract(source, CBM_LANG_C, "src/splice.c", config);
+        bool valid = issue_lines[i]
+            ? tc_issue(result, CBM_TEST_EXTRACT_UNSUPPORTED_FORM, 0, issue_lines[i]) &&
+                !result->has_test_definition_owners
+            : tc_only_case(result, "CHECK_alpha") && result->has_test_definition_owners &&
+                tc_body_owner(result, source, "CHECK_alpha", 7);
+        if (!valid && result)
+            fprintf(stderr, "convention continuation fixture %zu: status=%d index=%d line=%u error=%d\n",
+                i, result->test_declarations_degraded_status, result->test_declaration_index,
+                result->test_declaration_line, result->has_error);
+        matched = valid && matched;
+        cbm_free_result(result);
+    }
+    cbm_test_declarations_free(config);
+    ASSERT_TRUE(matched);
+    PASS();
+}
+
+static bool tc_text_header(const void *data, const char *path) {
+    return !strcmp(path, "src/text.h");
+}
+
+TEST(conventions_nested_strings_keep_raw_calls_and_owner) {
+    const char *source =
+        "#include \"text.h\"\n"
+        "#define TEXT(s) \"start\" s \"end\"\n"
+        "#define ENTRY(s) {s, sizeof(s)}\n"
+        "void foo(int n) {}\n"
+        "CHECK(alpha) {\n"
+        " const char *data = TEXT(PART(\"x\") \"y\") \"tail\";\n"
+        " struct { const char *s; int n; } cases[] = {ENTRY(PART(\"z\") \"last\")};\n"
+        " foo(123);\n}\n";
+    cbm_test_declarations_t *config = tc_config(TC_CASE0, NULL);
+    ASSERT_NOT_NULL(config);
+    char *dir = th_mktempdir("cbm-test-joins");
+    ASSERT_NOT_NULL(dir);
+    ASSERT_EQ(th_write_file(TH_PATH(dir, "src/text.h"),
+                            "#ifdef ENABLE_PART\n#define PART(s) \"p\" s\n#endif\n"), 0);
+    const CBMIncludeScope scope = {dir, tc_text_header, NULL};
+    const char *defines[] = {"ENABLE_PART=1", NULL};
+    CBMFileResult *r = cbm_extract_file_ex_with_tests(source, (int)strlen(source), CBM_LANG_C,
+        "convproj", "src/joins.c", 0, defines, NULL, NULL, NULL, config, &scope);
+    CBMFileResult *disabled = cbm_extract_file_ex_with_tests(source, (int)strlen(source), CBM_LANG_C,
+        "convproj", "src/joins.c", 0, NULL, NULL, NULL, NULL, config, &scope);
+    th_cleanup(dir);
+    cbm_test_declarations_free(config);
+    ASSERT_NOT_NULL(disabled);
+    ASSERT_FALSE(disabled->has_error);
+    ASSERT_TRUE(disabled->tree_has_error);
+    ASSERT_EQ(disabled->test_owner_join_count, 0);
+    cbm_free_result(disabled);
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_FALSE(r->tree_has_error);
+    ASSERT_TRUE(tc_only_case(r, "CHECK_alpha"));
+    ASSERT_TRUE(r->has_test_definition_owners);
+    ASSERT_TRUE(r->test_owner_join_count > 0);
+    cbm_result_compact(r);
+    const char *owner = tc_def(r, "CHECK_alpha")->qualified_name;
+    const char *sites[] = {"TEXT(PART(\"x\") \"y\")", "PART(\"x\")",
+                           "ENTRY(PART(\"z\") \"last\")", "PART(\"z\")", "foo(123)"};
+    for (size_t i = 0; i < sizeof(sites) / sizeof(sites[0]); i++) {
+        const char *s = strstr(source, sites[i]);
+        ASSERT_NOT_NULL(s);
+        int seen = 0;
+        for (int j = 0; j < r->calls.count; j++) {
+            const CBMCall *c = &r->calls.items[j];
+            if (c->source_origin != CBM_SOURCE_ORIGIN_RAW ||
+                c->site_start_byte != (uint32_t)(s - source))
+                continue;
+            ASSERT_EQ(c->site_end_byte, c->site_start_byte + strlen(sites[i]));
+            ASSERT_EQ(strlen(c->callee_name), (size_t)(strchr(s, '(') - s));
+            ASSERT_TRUE(!strncmp(c->callee_name, s, strlen(c->callee_name)));
+            ASSERT_TRUE(tc_text(c->enclosing_func_qn, owner));
+            seen++;
+        }
+        ASSERT_EQ(seen, 1);
+    }
+    const CBMDefinition *foo = tc_def(r, "foo");
+    ASSERT_NOT_NULL(foo);
+    ASSERT_EQ(tc_resolved_from(r, owner, foo->qualified_name), 1);
+    tc_owner_fixture_t f = {.owners = r, .foo = {.qualified_name = foo->qualified_name,
+        .short_name = "foo", .label = "Function", .def_module_qn = r->module_qn, .lang = CBM_LANG_C}};
+    CBMTypeRegistry *reg = cbm_c_build_cross_registry(&r->arena, &f.foo, 1);
+    ASSERT_NOT_NULL(reg);
+    for (int variant = 0; variant < 2; variant++) {
+        CBMResolvedCallArray out = {0};
+        ASSERT_TRUE(tc_owner_cross(&f, &r->arena, &out, variant ? reg : NULL, source,
+            (int)strlen(source), r->module_qn, false, CBM_SOURCE_ORIGIN_RAW, NULL));
+        int bound = 0;
+        for (int i = 0; i < out.count; i++)
+            if (tc_text(out.items[i].callee_qn, foo->qualified_name) &&
+                tc_text(out.items[i].caller_qn, owner))
+                bound++;
+        ASSERT_EQ(bound, 1);
+    }
+    cbm_free_result(r);
+    PASS();
+}
+
+static bool tc_generated_macro(const CBMDefinition *def) {
+    if (!def) return false;
+    for (const char *const *p = def->extra_props; p && p[0] && p[1]; p += 2)
+        if (tc_text(p[0], CBM_PROP_GENERATED) && tc_text(p[1], "macro"))
+            return true;
+    return false;
+}
+
+static bool tc_generated_owner(const CBMFileResult *r, const char *name,
+                               const char *callee, uint32_t line) {
+    const CBMDefinition *d = tc_def(r, name);
+    if (!tc_generated_macro(d) || !tc_role(r, name, CBM_TEST_ROLE_NONE) ||
+        !tc_text(d->label, "Function") || !d->is_test || d->start_line != line ||
+        d->name_start_byte || d->name_end_byte || d->test_name_start_byte ||
+        d->test_name_end_byte || d->test_body_start_byte || d->test_body_end_byte)
+        return false;
+
+    int calls = 0;
+    for (int i = 0; i < r->calls.count; ++i) {
+        const CBMCall *c = &r->calls.items[i];
+        if (!tc_text(c->callee_name, callee) || !tc_text(c->enclosing_func_qn, d->qualified_name))
+            continue;
+        if (c->source_origin != CBM_SOURCE_ORIGIN_PREPROCESSED) return false;
+        ++calls;
+    }
+    return calls == 1;
+}
+
+#define TC_GENERATED_HELPERS "static int left(void) { return 0; }\n"                         \
+                             "static int right(void) { return 0; }\n"
+#define TC_GENERATED_FRAMEWORK "#define TEST(id) static int test_##id(void)\n"                \
+                               "#define SUITE(id) void suite_##id(void)\n"                   \
+                               "#define RUN_TEST(id) do { (void)test_##id(); } while (0)\n"
+#define TC_GENERATED_PAIR "#define PAIR(a, b) TEST(a) { return left(); } "                    \
+                          "TEST(b) { return right(); }\n"                                      \
+                          "PAIR(alpha, beta)\n"                                               \
+                          "SUITE(core) {\n  RUN_TEST(alpha);\n  RUN_TEST(beta);\n}\n"
+
+TEST(conventions_generated_tests_have_registered_call_owners) {
+    ASSERT_EQ(tc_init_status, 0);
+    const char *const sources[] = {
+        TC_GENERATED_HELPERS TC_GENERATED_PAIR,
+        TC_GENERATED_HELPERS TC_GENERATED_FRAMEWORK TC_GENERATED_PAIR,
+    };
+    cbm_test_declarations_t *config = tc_config(NULL, "\"c-cbm\":true");
+    ASSERT_NOT_NULL(config);
+    for (size_t i = 0; i < sizeof(sources) / sizeof(sources[0]); ++i) {
+        CBMFileResult *r = tc_extract(sources[i], CBM_LANG_C, "tests/test_generated.c", config);
+        ASSERT_TRUE(tc_ok(r));
+        ASSERT_TRUE(r->test_declarations_degraded);
+        ASSERT_EQ(r->test_declarations_degraded_status, CBM_TEST_EXTRACT_UNSUPPORTED_FORM);
+        uint32_t line = i == 0 ? 4 : 7;
+        ASSERT_TRUE(tc_generated_owner(r, "TEST_alpha", "left", line));
+        ASSERT_TRUE(tc_generated_owner(r, "TEST_beta", "right", line));
+        ASSERT_FALSE(tc_def(r, "test_alpha"));
+        ASSERT_FALSE(tc_def(r, "test_beta"));
+        cbm_free_result(r);
+    }
+    cbm_test_declarations_free(config);
+    PASS();
+}
+
+TEST(conventions_generated_xmacro_tests_have_registered_call_owners) {
+    ASSERT_EQ(tc_init_status, 0);
+    const char *source = TC_GENERATED_HELPERS
+        "#define CASES(X) X(alpha, left) X(beta, right)\n"
+        "#define DECLARE(id, helper) TEST(id) { return helper(); }\n"
+        "#define REGISTER(id, helper) RUN_TEST(id);\n"
+        "CASES(DECLARE)\n"
+        "SUITE(core) {\n  CASES(REGISTER)\n}\n";
+    cbm_test_declarations_t *config = tc_config(NULL, "\"c-cbm\":true");
+    ASSERT_NOT_NULL(config);
+    CBMFileResult *r = tc_extract(source, CBM_LANG_C, "tests/test_xgenerated.c", config);
+    cbm_test_declarations_free(config);
+    ASSERT_TRUE(tc_ok(r));
+    ASSERT_TRUE(r->test_declarations_degraded);
+    ASSERT_TRUE(tc_generated_owner(r, "TEST_alpha", "left", 6));
+    ASSERT_TRUE(tc_generated_owner(r, "TEST_beta", "right", 6));
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(conventions_generated_tests_reject_unproved_registration) {
+    ASSERT_EQ(tc_init_status, 0);
+    static const char *const sources[] = {
+        TC_GENERATED_HELPERS
+        "#define WRAP(id) TEST(id) { return left(); }\n"
+        "WRAP(alpha)\n"
+        "SUITE(core) {\n  /* RUN_TEST(alpha); */\n}\n"
+        "#if 0\nSUITE(disabled) {\n  RUN_TEST(alpha);\n}\n#endif\n",
+        TC_GENERATED_HELPERS
+        "#define WRAP(id) TEST(id) { return left(); }\n"
+        "#if 0\nWRAP(alpha)\n#endif\n"
+        "SUITE(core) {\n  RUN_TEST(alpha);\n}\n",
+        TC_GENERATED_HELPERS
+        "#define WRAP(id) TEST(id) { return left(); }\n"
+        "#undef WRAP\n#define WRAP(id) TEST(id) { return right(); }\n"
+        "WRAP(alpha)\n"
+        "SUITE(core) {\n  RUN_TEST(alpha);\n}\n",
+        TC_GENERATED_HELPERS
+        "#define WRAP(id) TEST(id) { return left(); }\n"
+        "WRAP(alpha)\n"
+        "TEST(alpha) { return right(); }\n"
+        "SUITE(core) {\n  RUN_TEST(alpha);\n}\n",
+        TC_GENERATED_HELPERS
+        "#define WRAP(id) TEST(id) { return left(); }\n"
+        "#define SUITE(id) void suite_other(void)\n"
+        "WRAP(alpha)\nSUITE(core) {\n  RUN_TEST(alpha);\n}\n",
+        TC_GENERATED_HELPERS
+        "#define WRAP(id) TEST(id) { return left(); }\n"
+        "#define REGISTER(id) (void)sizeof(RUN_TEST(id));\n"
+        "WRAP(alpha)\nSUITE(core) {\n  REGISTER(alpha)\n}\n",
+        TC_GENERATED_HELPERS
+        "#define WRAP(id) TEST(id) { return left(); }\n"
+        "#define REGISTER(id) (void)sizeof(({ RUN_TEST(id); 0; }));\n"
+        "WRAP(alpha)\nSUITE(core) {\n  REGISTER(alpha)\n}\n",
+        TC_GENERATED_HELPERS TC_GENERATED_FRAMEWORK
+        "#define WRAP(id) TEST(id) { return left(); }\n"
+        "#define LOCAL(id) int (*test_##id)(void) = right\n"
+        "WRAP(alpha)\nSUITE(core) {\n  LOCAL(alpha);\n  RUN_TEST(alpha);\n}\n",
+        TC_GENERATED_HELPERS
+        "#define TEST(id) static int test_##id(void)\n"
+        "#define RUN_TEST(id) (void)sizeof(test_##id())\n"
+        "#define WRAP(id) TEST(id) { return left(); }\n"
+        "WRAP(alpha)\nSUITE(core) {\n  RUN_TEST(alpha);\n}\n",
+        TC_GENERATED_HELPERS TC_GENERATED_FRAMEWORK
+        "#define WRAP(id) TEST(other) { return left(); } static int test_##id(void) { return right(); }\n"
+        "WRAP(alpha)\nSUITE(core) {\n  RUN_TEST(alpha);\n}\n",
+        TC_GENERATED_HELPERS
+        "#define WRAP(id) TEST(id) { return left(); }\n"
+        "WRAP(alpha)\nWRAP(alpha)\nSUITE(core) {\n  RUN_TEST(alpha);\n}\n",
+    };
+
+    cbm_test_declarations_t *config = tc_config(NULL, "\"c-cbm\":true");
+    ASSERT_NOT_NULL(config);
+    for (size_t i = 0; i < sizeof(sources) / sizeof(sources[0]); ++i) {
+        CBMFileResult *r = tc_extract(sources[i], CBM_LANG_C, "tests/test_unproved.c", config);
+        ASSERT_TRUE(tc_ok(r));
+        for (int j = 0; j < r->defs.count; ++j)
+            ASSERT_FALSE(tc_generated_macro(&r->defs.items[j]));
+        if (i == 3) {
+            const CBMDefinition *original = tc_def(r, "TEST_alpha");
+            ASSERT_NOT_NULL(original);
+            ASSERT_EQ(original->start_line, 5);
+            ASSERT_EQ(original->test_role, CBM_TEST_ROLE_NONE);
+        } else {
+            ASSERT_FALSE(tc_def(r, "TEST_alpha"));
+        }
+        cbm_free_result(r);
+    }
+    cbm_test_declarations_free(config);
+
+    config = tc_config(NULL, "\"c-cbm\":false");
+    ASSERT_NOT_NULL(config);
+    CBMFileResult *off = tc_extract(TC_GENERATED_HELPERS TC_GENERATED_PAIR, CBM_LANG_C,
+                                    "tests/test_disabled.c", config);
+    cbm_test_declarations_free(config);
+    ASSERT_TRUE(tc_none(off));
+    for (int i = 0; i < off->defs.count; ++i)
+        ASSERT_FALSE(tc_generated_macro(&off->defs.items[i]));
+    cbm_free_result(off);
+    PASS();
+}
+
+TEST(conventions_c_preset_keeps_only_independent_raw_owners) {
+    ASSERT_EQ(tc_init_status, 0);
+    cbm_test_declarations_t *config = tc_config(NULL, "\"c-cbm\":true");
+    ASSERT_NOT_NULL(config);
+    const char *sources[] = {
+        "TEST(bad) { int x = ; }\n",
+        "#if WINDOWS\nTEST(dual) {}\n#else\nTEST(dual) {}\n#endif\n",
+        "TEST(dual) {}\nTEST(dual) { int x = ; }\n",
+        "#define WRAP(id) TEST(id) {}\n#if 1\nTEST(dual) {}\n#else\nWRAP(dual)\n#endif\n",
+        "#define WRAP(id) TEST(id) {}\n#if 1\n#if 1\nTEST(dual) {}\n#endif\n#else\nWRAP(dual)\n#endif\n",
+        "#define WRAP(id) TEST(id) {}\n#if 0\nWRAP(dual)\n#elifdef OTHER\nTEST(dual) {}\n#endif\n",
+        "#define GENERATE(id) TEST(id) {}\n",
+    };
+    for (size_t i = 0; i < sizeof(sources) / sizeof(sources[0]); ++i) {
+        char source[512];
+        snprintf(source, sizeof(source), "int payload; void sink(int x) {}\n"
+            "TEST(plain) { sink(payload); }\n%s", sources[i]);
+        CBMFileResult *r = tc_extract(source, CBM_LANG_C, "tests/mixed.c", config);
+        ASSERT_TRUE(tc_degraded(r));
+        ASSERT_TRUE(r->has_test_definition_owners);
+        ASSERT_TRUE(tc_only_case(r, "TEST_plain"));
+        ASSERT_TRUE(tc_body_owner(r, source, "TEST_plain", 2));
+        ASSERT_TRUE(cbm_test_definition_owners_match(r, source, (int)strlen(source), false,
+                                                      r->module_qn));
+        source[0] = 'x';
+        ASSERT_FALSE(cbm_test_definition_owners_match(r, source, (int)strlen(source), false,
+                                                       r->module_qn));
+        cbm_free_result(r);
+    }
+    const char *failures[] = {
+        "/* unfinished", "TEST(no_body);", "TEST(123) {}", "TE\\\nST(split) {}",
+        "#undef TEST\n#define TEST(id) void unrelated_##id(void)"
+    };
+    for (size_t i = 0; i < sizeof(failures) / sizeof(failures[0]); ++i) {
+        char source[512];
+        snprintf(source, sizeof(source), "#define GENERATE(id) TEST(id) {}\n"
+            "TEST(plain) {}\n%s\n", failures[i]);
+        CBMFileResult *r = tc_extract(source, CBM_LANG_C, "tests/invalid.c", config);
+        ASSERT_TRUE(tc_degraded(r));
+        ASSERT_TRUE(tc_none(r));
+        ASSERT_FALSE(r->has_test_definition_owners);
+        cbm_free_result(r);
+    }
+    cbm_test_declarations_free(config);
+    PASS();
+}
+
+#undef TC_GENERATED_HELPERS
+#undef TC_GENERATED_FRAMEWORK
+#undef TC_GENERATED_PAIR
+
 SUITE(test_conventions) {
     tc_init_status = cbm_init();
     RUN_TEST(conventions_null_absent_and_defaults_preserve_legacy);
@@ -1053,5 +1389,11 @@ SUITE(test_conventions) {
     RUN_TEST(conventions_cpp_digit_separator_does_not_hide_mapping);
     RUN_TEST(conventions_define_multiline_comment_preserves_complete_audit);
     RUN_TEST(conventions_same_line_error_keeps_failing_declaration);
+    RUN_TEST(conventions_audit_continuations_preserve_exact_raw_owners);
+    RUN_TEST(conventions_nested_strings_keep_raw_calls_and_owner);
+    RUN_TEST(conventions_generated_tests_have_registered_call_owners);
+    RUN_TEST(conventions_generated_xmacro_tests_have_registered_call_owners);
+    RUN_TEST(conventions_generated_tests_reject_unproved_registration);
+    RUN_TEST(conventions_c_preset_keeps_only_independent_raw_owners);
     cbm_work_arena_release();
 }

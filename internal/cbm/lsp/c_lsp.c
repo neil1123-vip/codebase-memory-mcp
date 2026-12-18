@@ -1,6 +1,7 @@
 #include "c_lsp.h"
 #include "lsp_node_iter.h"
 #include "lsp_work.h"
+#include "../cpp_ast.h"
 #include "../helpers.h"
 #include <string.h>
 #include <stdio.h>
@@ -59,7 +60,8 @@ void cbm_c_lsp_record_failure(CBMFileResult *result, CBMLSPStatus status) {
 static void c_resolve_calls_in_node(CLSPContext *ctx, TSNode node);
 static void c_emit_resolved_call(CLSPContext *ctx, const char *callee_qn, const char *strategy,
                                  float confidence);
-static void c_emit_unresolved_call(CLSPContext *ctx, const char *expr_text, const char *reason);
+static void c_emit_unresolved_call(CLSPContext *ctx, const char *expr_text, const char *reason,
+                                   TSNode site);
 static const CBMType *c_lookup_field_type(CLSPContext *ctx, const char *type_qn,
                                           const char *field_name, int depth);
 static const CBMRegisteredType *c_resolve_field_owner_type(CLSPContext *ctx, const char *type_qn);
@@ -4740,17 +4742,10 @@ static void c_resolve_callable_argument_references(CLSPContext *ctx, TSNode call
     }
 }
 
-static void c_emit_unresolved_call(CLSPContext *ctx, const char *expr_text, const char *reason) {
-    if (!ctx->resolved_calls || !ctx->enclosing_func_qn)
-        return;
-    CBMResolvedCall rc = {0};
-    rc.caller_qn = ctx->enclosing_func_qn;
-    rc.callee_qn = expr_text ? expr_text : "?";
-    rc.strategy = "lsp_unresolved";
-    rc.confidence = 0.0f;
-    rc.reason = reason;
-    rc.source_origin = ctx->source_origin;
-    c_publish_resolved_call(ctx, rc);
+static void c_emit_unresolved_call(CLSPContext *ctx, const char *expr_text, const char *reason,
+                                   TSNode site) {
+    c_emit_resolved_call_orig_at(ctx, expr_text ? expr_text : "?", reason, "lsp_unresolved", 0.0f,
+                                 site);
 }
 
 // ============================================================================
@@ -4821,6 +4816,8 @@ static void c_resolve_calls_in_node_inner(CLSPContext *ctx, TSNode node) {
     if (strcmp(kind, "call_expression") == 0) {
         c_resolve_callable_argument_references(ctx, node);
         TSNode func_node = ts_node_child_by_field_name(node, "function", 8);
+        if (ctx->cpp_mode && cbm_cpp_is_conversion_callee(func_node, ctx->source))
+            goto recurse;
         if (!ts_node_is_null(func_node)) {
             const char *fk = ts_node_type(func_node);
 
@@ -4917,11 +4914,11 @@ static void c_resolve_calls_in_node_inner(CLSPContext *ctx, TSNode node) {
                                                    cbm_arena_sprintf(ctx->arena, "%s.%s",
                                                                      arg_text ? arg_text : "?",
                                                                      field_name),
-                                                   "unknown_receiver_type");
+                                                   "unknown_receiver_type", node);
                         } else if (type_qn) {
                             c_emit_unresolved_call(
                                 ctx, cbm_arena_sprintf(ctx->arena, "%s.%s", type_qn, field_name),
-                                "method_not_found");
+                                "method_not_found", node);
                         }
                     }
                 }
@@ -5035,7 +5032,7 @@ static void c_resolve_calls_in_node_inner(CLSPContext *ctx, TSNode node) {
                             goto recurse;
                         }
                     }
-                    c_emit_unresolved_call(ctx, qn, "scoped_not_in_registry");
+                    c_emit_unresolved_call(ctx, qn, "scoped_not_in_registry", node);
                 }
                 goto recurse;
             }
@@ -5093,10 +5090,17 @@ static void c_resolve_calls_in_node_inner(CLSPContext *ctx, TSNode node) {
                             }
                         } else {
                             c_emit_unresolved_call(ctx, c_build_qn(ctx, name),
-                                                   "template_not_in_registry");
+                                                   "template_not_in_registry", node);
                         }
                     }
                 }
+                goto recurse;
+            }
+
+            if (ctx->cpp_mode && cbm_cpp_contextual_type_name(func_node, ctx->source)) {
+                const char *target = c_resolve_name(ctx, "char8_t");
+                if (target)
+                    c_emit_resolved_call_at(ctx, target, "lsp_direct", 0.95f, node);
                 goto recurse;
             }
 
@@ -5186,7 +5190,7 @@ static void c_resolve_calls_in_node_inner(CLSPContext *ctx, TSNode node) {
                         if (adl_qn) {
                             c_emit_resolved_call_at(ctx, adl_qn, "lsp_adl", 0.90f, node);
                         } else {
-                            c_emit_unresolved_call(ctx, name, "function_not_in_registry");
+                            c_emit_unresolved_call(ctx, name, "function_not_in_registry", node);
                         }
                     }
                 }
@@ -6996,7 +7000,7 @@ static bool c_lsp_file_run(CBMArena *arena, CBMFileResult *result, const char *s
             ts_parser_delete(parser);
             return false;
         }
-        owner_tree = ts_parser_parse_string(parser, NULL, source, (uint32_t)source_len);
+        owner_tree = cbm_parse_c_owner_source(parser, source, source_len, test_owners);
         ts_parser_delete(parser);
         if (!owner_tree) return false;
         root = ts_tree_root_node(owner_tree);
@@ -7388,7 +7392,7 @@ static bool c_lsp_cross_with_registry_run(CBMArena *arena, const char *source, i
             return false;
         const TSLanguage *ts_lang = cpp_mode ? tree_sitter_cpp() : tree_sitter_c();
         ts_parser_set_language(parser, ts_lang);
-        tree = cbm_parse_source(parser, source, (uint32_t)source_len, (TSParseOptions){0});
+        tree = cbm_parse_c_owner_source(parser, source, source_len, test_owners);
         ts_parser_delete(parser);
         owns_tree = true;
         if (!tree)
@@ -7496,7 +7500,7 @@ static bool c_lsp_cross_run(CBMArena *arena, const char *source, int source_len,
             return false;
         const TSLanguage *ts_lang = cpp_mode ? tree_sitter_cpp() : tree_sitter_c();
         ts_parser_set_language(parser, ts_lang);
-        tree = cbm_parse_source(parser, source, (uint32_t)source_len, (TSParseOptions){0});
+        tree = cbm_parse_c_owner_source(parser, source, source_len, test_owners);
         ts_parser_delete(parser);
         owns_tree = true;
         if (!tree)

@@ -9,6 +9,7 @@
  */
 #include "../src/foundation/compat.h"
 #include "foundation/compat_fs.h"
+#include "foundation/compat_thread.h"
 #include "test_framework.h"
 /* sqlite_writer.h is at internal/cbm/ — Makefile adds -Iinternal/cbm */
 #include "sqlite_writer.h" /* CBMDumpNode, CBMDumpEdge, cbm_write_db */
@@ -327,7 +328,7 @@ TEST(sw_imports_local_name_unique) {
     PASS();
 }
 
-TEST(sw_scale_and_indexes) {
+static int check_scale_and_indexes(int failed_sort_starts) {
     char path[256];
     ASSERT_EQ(make_temp_db(path, sizeof(path)), 0);
 
@@ -402,8 +403,17 @@ TEST(sw_scale_and_indexes) {
         edge_count++;
     }
 
+#ifdef CBM_ENABLE_TEST_SEAMS
+    int saved = cbm_thread_fail_creates_for_testing(failed_sort_starts);
+#else
+    (void)failed_sort_starts;
+#endif
     int rc = cbm_write_db(path, "proj", "/repo", "2026-03-14T12:00:00Z", nodes, 100, edges,
                           edge_count, NULL, 0, NULL, 0);
+#ifdef CBM_ENABLE_TEST_SEAMS
+    int unused = cbm_thread_fail_creates_for_testing(saved);
+    ASSERT_EQ(unused, 0);
+#endif
     ASSERT_EQ(rc, 0);
 
     sqlite3 *db = NULL;
@@ -480,6 +490,18 @@ TEST(sw_scale_and_indexes) {
     unlink(path);
     PASS();
 }
+
+TEST(sw_scale_and_indexes) {
+    return check_scale_and_indexes(0);
+}
+
+#ifdef CBM_ENABLE_TEST_SEAMS
+TEST(sw_scale_and_indexes_after_sort_thread_create_failure) {
+    /* Run the four node sorts and the first two edge sorts on the caller.
+     * The remaining edge sorts still create workers that must be joined. */
+    return check_scale_and_indexes(6);
+}
+#endif
 
 /* Index keys longer than the index-page max-local payload (~16.4 KB at the
  * 64 KB page size) MUST spill to overflow pages; writing them fully inline
@@ -1067,6 +1089,9 @@ SUITE(sqlite_writer) {
     RUN_TEST(sw_minimal_data);
     RUN_TEST(sw_imports_local_name_unique);
     RUN_TEST(sw_scale_and_indexes);
+#ifdef CBM_ENABLE_TEST_SEAMS
+    RUN_TEST(sw_scale_and_indexes_after_sort_thread_create_failure);
+#endif
     RUN_TEST(sw_long_index_keys_overflow);
     RUN_TEST(sw_empty);
     RUN_TEST(sw_multi_page);

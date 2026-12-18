@@ -244,6 +244,7 @@ static const CBMType *py_eval_expr_type_uncached(PyLSPContext *ctx, TSNode node)
 static void py_process_statement(PyLSPContext *ctx, TSNode node);
 static void py_exec_class_definition(PyLSPContext *ctx, TSNode class_node);
 static void py_invalidate_possible_bindings(PyLSPContext *ctx, TSNode node, int depth);
+static TSNode py_type_checking_body(PyLSPContext *ctx, TSNode stmt);
 static const CBMRegisteredFunc *py_lookup_attribute(PyLSPContext *ctx, const char *type_qn,
                                                     const char *member_name);
 static void py_emit_resolved_call(PyLSPContext *ctx, const char *callee_qn, const char *strategy,
@@ -295,7 +296,22 @@ static void py_disable_callable_value_proof(PyLSPContext *ctx) {
         ctx->callable_value_proof_disabled = true;
 }
 
+static void py_invalidate_legacy_dispatch(PyLSPContext *ctx, const char *name) {
+    if (!ctx || !name || ctx->class_body_outer_scope)
+        return;
+    for (int i = 0; i < ctx->lambda_count; i++) {
+        if (ctx->lambdas[i].name && strcmp(ctx->lambdas[i].name, name) == 0)
+            ctx->lambdas[i].name = NULL;
+    }
+    for (int i = 0; i < ctx->dict_literal_count; i++) {
+        if (ctx->dict_literals[i].var_name &&
+            strcmp(ctx->dict_literals[i].var_name, name) == 0)
+            ctx->dict_literals[i].var_name = NULL;
+    }
+}
+
 static void py_scope_bind(PyLSPContext *ctx, const char *name, const CBMType *type) {
+    py_invalidate_legacy_dispatch(ctx, name);
     ctx->type_cache_gen++;
     if (!cbm_scope_bind_checked(ctx->current_scope, name, type))
         py_disable_callable_value_proof(ctx);
@@ -303,6 +319,7 @@ static void py_scope_bind(PyLSPContext *ctx, const char *name, const CBMType *ty
 
 static void py_scope_bind_callable(PyLSPContext *ctx, const char *name, const CBMType *type,
                                    const char *callable_qn) {
+    py_invalidate_legacy_dispatch(ctx, name);
     ctx->type_cache_gen++;
     if (!cbm_scope_bind_callable_checked(ctx->current_scope, name, type, callable_qn))
         py_disable_callable_value_proof(ctx);
@@ -4083,6 +4100,8 @@ static void py_walk_if_statement(PyLSPContext *ctx, TSNode if_node) {
     if (!ts_node_is_null(alt)) {
         py_resolve_calls_in(ctx, alt);
     }
+    py_invalidate_possible_bindings(ctx, body, 0);
+    py_invalidate_possible_bindings(ctx, alt, 0);
 
     // Early-return narrowing: if the consequence block terminates and the
     // condition negates a type guard, apply the *positive* narrow to the
@@ -4256,6 +4275,10 @@ static void py_resolve_calls_in_inner(PyLSPContext *ctx, TSNode node) {
     if (!ctx || ts_node_is_null(node))
         return;
     const char *k = ts_node_type(node);
+    if (!ts_node_is_null(py_type_checking_body(ctx, node))) {
+        py_resolve_calls_in(ctx, ts_node_child_by_field_name(node, "alternative", 11));
+        return;
+    }
 
     // Statement-level binding effects.
     py_process_statement(ctx, node);
@@ -6078,25 +6101,59 @@ static void py_replay_import_statement(PyLSPContext *ctx, TSNode stmt, unsigned 
     }
 }
 
-/* The consequence block of a module-level `if TYPE_CHECKING:` /
- * `if <module>.TYPE_CHECKING:` statement, else a null node. Mirrors the
- * extraction's py_is_type_checking_condition (extract_imports.c). */
+/* Only a proven module-level typing import is a runtime-false guard.
+ * Function locals need full LEGB proof; module attributes can be reassigned.
+ * Keep those conditions visible rather than pruning them by spelling. */
 static TSNode py_type_checking_body(PyLSPContext *ctx, TSNode stmt) {
     TSNode none = {0};
-    if (strcmp(ts_node_type(stmt), "if_statement") != 0)
+    if (!ctx || !ctx->enclosing_func_qn || !ctx->file_module_qn ||
+        ctx->class_body_outer_scope ||
+        strcmp(ctx->enclosing_func_qn, ctx->file_module_qn) != 0 ||
+        strcmp(ts_node_type(stmt), "if_statement") != 0)
         return none;
     TSNode cond = ts_node_child_by_field_name(stmt, "condition", 9);
-    if (ts_node_is_null(cond))
+    if (ts_node_is_null(cond) || strcmp(ts_node_type(cond), "identifier") != 0)
         return none;
-    TSNode name = cond;
-    if (strcmp(ts_node_type(cond), "attribute") == 0)
-        name = ts_node_child_by_field_name(cond, "attribute", 9);
-    if (ts_node_is_null(name) || strcmp(ts_node_type(name), "identifier") != 0)
-        return none;
-    char *text = py_node_text(ctx, name);
-    if (!text || strcmp(text, "TYPE_CHECKING") != 0)
+    char *name = py_node_text(ctx, cond);
+    const CBMVarBinding *binding = cbm_scope_lookup_binding(ctx->current_scope, name);
+    const char *imported = py_exact_imported_reference_candidate(ctx, name);
+    if (!binding || !binding->type || binding->type->kind != CBM_TYPE_NAMED ||
+        !binding->type->data.named.qualified_name ||
+        strcmp(binding->type->data.named.qualified_name, "typing.TYPE_CHECKING") != 0 ||
+        !imported || strcmp(imported, "typing.TYPE_CHECKING") != 0)
         return none;
     return ts_node_child_by_field_name(stmt, "consequence", 11);
+}
+
+/* A direct typing module import can identify annotation imports without
+ * proving the value of its mutable attribute for runtime call traversal. */
+static TSNode py_qualified_type_checking_body(PyLSPContext *ctx, TSNode stmt,
+                                              const unsigned char *consumed_imports) {
+    TSNode none = {0};
+    if (!consumed_imports || !ctx->import_kinds || strcmp(ts_node_type(stmt), "if_statement") != 0)
+        return none;
+    TSNode cond = ts_node_child_by_field_name(stmt, "condition", 9);
+    if (ts_node_is_null(cond) || strcmp(ts_node_type(cond), "attribute") != 0)
+        return none;
+    TSNode attr = ts_node_child_by_field_name(cond, "attribute", 9);
+    TSNode object = ts_node_child_by_field_name(cond, "object", 6);
+    if (!py_import_node_text_equals(ctx, attr, "TYPE_CHECKING") || ts_node_is_null(object) ||
+        strcmp(ts_node_type(object), "identifier") != 0)
+        return none;
+
+    const char *local = py_node_text(ctx, object);
+    const CBMType *type = cbm_scope_lookup(ctx->current_scope, local);
+    if (!type || type->kind != CBM_TYPE_MODULE || !type->data.module.module_qn ||
+        strcmp(type->data.module.module_qn, "typing") != 0)
+        return none;
+    for (int i = py_import_row_first(ctx, local); i >= 0; i = py_import_row_next(ctx, local, i)) {
+        if (consumed_imports[i] &&
+            (ctx->import_kinds[i] == PY_DIRECT_IMPORT_UNALIASED ||
+             ctx->import_kinds[i] == PY_DIRECT_IMPORT_ALIASED) &&
+            strcmp(ctx->import_module_qns[i], "typing") == 0)
+            return ts_node_child_by_field_name(stmt, "consequence", 11);
+    }
+    return none;
 }
 
 static bool py_expression_is_annotation_only_assignment(TSNode statement) {
@@ -6197,13 +6254,12 @@ static void py_lsp_process_tree(PyLSPContext *ctx, TSNode root) {
              * Invalidate only syntactic binding targets at the control-flow
              * join; a later unconditional statement may restore exact proof. */
             py_invalidate_possible_bindings(ctx, c, 0);
-            /* `if TYPE_CHECKING:` holds the imports annotations are written
-             * against (#1277). Bind them into the annotation-only frame: an
-             * annotation resolves through them, a runtime call never does (the
-             * interpreter never runs the block). Extraction recorded them
-             * flagged type_checking_only, so they reach this walk through the
-             * LSP import map only, never a CALLS import map. */
+            /* Bind extracted TYPE_CHECKING imports only in the scope used
+             * to resolve annotations (#1277). */
             TSNode tc_body = py_type_checking_body(ctx, c);
+            bool runtime_false = !ts_node_is_null(tc_body);
+            if (!runtime_false)
+                tc_body = py_qualified_type_checking_body(ctx, c, consumed_imports);
             if (!ts_node_is_null(tc_body)) {
                 if (!ctx->annotation_scope)
                     ctx->annotation_scope = cbm_scope_push(ctx->arena, NULL);
@@ -6220,6 +6276,10 @@ static void py_lsp_process_tree(PyLSPContext *ctx, TSNode root) {
                     }
                 }
             }
+            py_resolve_calls_in(ctx, runtime_false ? ts_node_child_by_field_name(c, "alternative", 11)
+                                                   : c);
+            /* The walk may bind values on only one path; keep the join conservative. */
+            py_invalidate_possible_bindings(ctx, c, 0);
         }
     }
     // Pass 2: top-level calls (rare) and nested definitions.

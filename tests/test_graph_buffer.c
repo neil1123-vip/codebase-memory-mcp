@@ -106,6 +106,64 @@ TEST(gbuf_swift_declaration_and_extension_keep_both_markers) {
     PASS();
 }
 
+TEST(gbuf_declaration_identity_conflicts_survive_merge_and_export) {
+    const char *first =
+        "{\"name_start_byte\":10,\"name_end_byte\":11,\"name_source_origin\":0,"
+        "\"source_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}";
+    const char *second =
+        "{\"name_start_byte\":20,\"name_end_byte\":21,\"name_source_origin\":0,"
+        "\"typed_only\":\"true\","
+        "\"source_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}";
+    for (int merged = 0; merged < 2; merged++) {
+        for (int reverse = 0; reverse < 2; reverse++) {
+            cbm_gbuf_t *gb = cbm_gbuf_new("identity", "/tmp");
+            ASSERT_NOT_NULL(gb);
+            const char *initial = reverse ? second : first;
+            const char *arrival = reverse ? first : second;
+            cbm_gbuf_upsert_node(gb, "Function", "f", "identity.f", "f.ts", 1, 1, initial);
+            cbm_gbuf_upsert_node(gb, "Function", "f", "identity.f", "f.ts", 1, 1, initial);
+            const cbm_gbuf_node_t *node = cbm_gbuf_find_by_qn(gb, "identity.f");
+            ASSERT_NOT_NULL(node);
+            ASSERT_NULL(strstr(node->properties_json, "\"decl_ambiguous\":true"));
+            if (merged) {
+                _Atomic int64_t ids;
+                atomic_init(&ids, cbm_gbuf_next_id(gb));
+                cbm_gbuf_t *worker = cbm_gbuf_new_worker("identity", "/tmp", &ids);
+                ASSERT_NOT_NULL(worker);
+                cbm_gbuf_upsert_node(worker, "Function", "f", "identity.f", "f.ts", 1, 1, arrival);
+                ASSERT_EQ(cbm_gbuf_merge(gb, worker), 0);
+                cbm_gbuf_free(worker);
+            } else {
+                cbm_gbuf_upsert_node(gb, "Function", "f", "identity.f", "f.ts", 1, 1, arrival);
+            }
+            ASSERT_NOT_NULL(strstr(node->properties_json, "\"decl_ambiguous\":true"));
+            const cbm_gbuf_node_t **by_name = NULL;
+            int name_count = -1;
+            ASSERT_EQ(cbm_gbuf_find_by_name(gb, "f", &by_name, &name_count), 0);
+            ASSERT_EQ(name_count, reverse);
+            /* Refreshing the winner cannot erase an earlier declaration collision. */
+            cbm_gbuf_upsert_node(gb, "Function", "f", "identity.f", "f.ts", 1, 1, arrival);
+            cbm_gbuf_settle_variants(gb);
+            ASSERT_NOT_NULL(strstr(node->properties_json, "\"decl_ambiguous\":true"));
+            ASSERT_NULL(strstr(node->properties_json, "\"variants\""));
+            ASSERT_EQ(cbm_gbuf_find_by_name(gb, "f", &by_name, &name_count), 0);
+            ASSERT_EQ(name_count, reverse);
+            cbm_store_t *store = cbm_store_open_memory();
+            ASSERT_NOT_NULL(store);
+            ASSERT_EQ(cbm_gbuf_flush_to_store(gb, store), 0);
+            cbm_node_t stored = {0};
+            ASSERT_EQ(cbm_store_find_node_by_qn(store, "identity", "identity.f", &stored), 0);
+            ASSERT_NOT_NULL(strstr(stored.properties_json, "\"decl_ambiguous\":true"));
+            ASSERT_EQ(strstr(stored.properties_json, "\"typed_only\":\"true\"") != NULL,
+                      !reverse);
+            cbm_node_free_fields(&stored);
+            cbm_store_close(store);
+            cbm_gbuf_free(gb);
+        }
+    }
+    PASS();
+}
+
 TEST(gbuf_find_by_id) {
     cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
     int64_t id = cbm_gbuf_upsert_node(gb, "Function", "foo", "pkg.foo", "foo.go", 1, 5, "{}");
@@ -2256,6 +2314,7 @@ SUITE(graph_buffer) {
     RUN_TEST(gbuf_upsert_node);
     RUN_TEST(gbuf_upsert_updates);
     RUN_TEST(gbuf_swift_declaration_and_extension_keep_both_markers);
+    RUN_TEST(gbuf_declaration_identity_conflicts_survive_merge_and_export);
     RUN_TEST(gbuf_find_by_id);
     RUN_TEST(gbuf_find_by_label);
     RUN_TEST(gbuf_find_by_name);

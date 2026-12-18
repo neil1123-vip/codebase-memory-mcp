@@ -4014,6 +4014,96 @@ TEST(rustlsp_cov_opt_filter) {
     ASSERT_GTE(require_resolved(r, "run", "Option.filter"), 0);
     cbm_free_result(r); PASS();
 }
+TEST(rustlsp_inferred_option_filter) {
+    CBMFileResult *r = extract_rust(
+        "fn run(flag: bool) -> i64 {\n"
+        "    let value = if flag { Some(10_i64) } else { None };\n"
+        "    value.filter(|v| *v > 0).unwrap_or(0)\n"
+        "}\n");
+    ASSERT_NOT_NULL(r);
+    int call = require_resolved(r, "run", "core.option.Option.filter");
+    ASSERT_GTE(call, 0);
+    ASSERT_STR_EQ(r->resolved_calls.items[call].strategy, "lsp_method_dispatch");
+    ASSERT_GTE(require_resolved(r, "run", "core.option.Option.unwrap_or"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(rustlsp_option_item_hint_stays_with_its_closure) {
+    CBMFileResult *r = extract_rust(
+        "struct Broker; impl Broker { fn poll(&self) -> bool { true } }\n"
+        "struct Pipe; impl Pipe { fn poll(&self) -> bool { true } }\n"
+        "fn check(_: Broker) -> bool { true }\n"
+        "fn with_pipe(f: impl Fn(Pipe) -> bool) -> bool { f(Pipe) }\n"
+        "fn wrap(f: impl Fn(Pipe) -> bool) -> impl Fn(Broker) -> bool { move |_| f(Pipe) }\n"
+        "fn sibling(b: Option<Broker>) -> bool {\n"
+        "    b.is_some_and(check); with_pipe(|p| p.poll())\n"
+        "}\n"
+        "fn nested(b: Option<Broker>) -> bool { b.is_some_and(wrap(|p| p.poll())) }\n"
+        "fn direct(b: Option<Broker>) -> bool { b.is_some_and(|p| p.poll()) }\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(find_resolved(r, "sibling", "Broker.poll"), -1);
+    ASSERT_EQ(find_resolved(r, "nested", "Broker.poll"), -1);
+    int call = require_resolved(r, "direct", "Broker.poll");
+    ASSERT_GTE(call, 0);
+    ASSERT_STR_EQ(r->resolved_calls.items[call].strategy, "lsp_method_dispatch");
+    cbm_free_result(r);
+
+    r = extract_rust("struct Broker; impl Broker { fn poll(&self) -> bool { true } }\n"
+                     "struct Pipe; impl Pipe { fn poll(&self) -> bool { true } }\n"
+                     "struct Option<T>(T); impl<T> Option<T> {\n"
+                     "    fn is_some_and(&self, f: impl Fn(Pipe) -> bool) -> bool { f(Pipe) }\n"
+                     "}\n"
+                     "fn custom(b: Option<Broker>) -> bool { b.is_some_and(|p| p.poll()) }\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(find_resolved(r, "custom", "Broker.poll"), -1);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(rustlsp_local_some_shadows_option_constructor) {
+    CBMFileResult *r = extract_rust(
+        "struct Some(i64);\n"
+        "impl Some { fn filter(&self, x: i64) -> i64 { self.0 + x } }\n"
+        "fn run() -> i64 { let value = Some(10); value.filter(1) }\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(require_resolved(r, "run", "Some.filter"), 0);
+    ASSERT_EQ(find_resolved(r, "run", "core.option.Option.filter"), -1);
+    cbm_free_result(r);
+    PASS();
+}
+TEST(rustlsp_some_respects_value_and_type_namespaces) {
+    CBMFileResult *r = extract_rust(
+        "struct Some { marker: i64 }\n"
+        "impl Some { fn filter(&self, _: fn(&i64)->bool) -> i64 { 1 } }\n"
+        "fn Option() -> i32 { 2 }\n"
+        "fn plain() -> Option<i64> { Some(3).filter(|_| true) }\n"
+        "fn qualified() -> Option<i64> { Option::Some(3).filter(|_| true) }\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(require_resolved(r, "plain", "core.option.Option.filter"), 0);
+    ASSERT_GTE(require_resolved(r, "qualified", "core.option.Option.filter"), 0);
+    cbm_free_result(r);
+    r = extract_rust(
+        "struct Option; struct Choice;\n"
+        "impl Option { fn Some(_: i32) -> Choice { Choice } }\n"
+        "impl Choice { fn filter(&self, n: i32) -> i32 { n } }\n"
+        "fn custom() -> i32 { Option::Some(1).filter(2) }\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(require_resolved(r, "custom", "Choice.filter"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+TEST(rustlsp_array_trait_iter_keeps_project_filter) {
+    CBMFileResult *r = extract_rust(
+        "struct Local; impl Local { fn filter(&self, x: i32) -> i32 { x } }\n"
+        "trait ArrayIter { fn iter(&self) -> Local; }\n"
+        "impl ArrayIter for [i64; 2] { fn iter(&self) -> Local { Local } }\n"
+        "fn run(a: [i64; 2]) -> i32 { a.iter().filter(1) }\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(require_resolved(r, "run", "Local.filter"), 0);
+    cbm_free_result(r);
+    PASS();
+}
 TEST(rustlsp_cov_opt_iter) {
     CBMFileResult *r = extract_rust("fn run(o: Option<i32>) { o.iter(); }\n");
     ASSERT_NOT_NULL(r);
@@ -6924,6 +7014,7 @@ TEST(rustlsp_partial_cargo_parses_simple) {
         "[dependencies]\n"
         "serde = \"1.0\"\n"
         "tokio = { version = \"1\", features = [\"full\"] }\n"
+        "serde_json = { optional = true, package = \"custom-json\", version = \"1\" }\n"
         "local = { path = \"../local\" }\n";
     CBMCargoManifest m;
     cbm_cargo_parse(&a, toml, (int)strlen(toml), &m);
@@ -6931,7 +7022,9 @@ TEST(rustlsp_partial_cargo_parses_simple) {
     ASSERT_EQ(0, strcmp(m.package_name, "my_crate"));
     ASSERT_NOT_NULL(m.package_version);
     ASSERT_EQ(0, strcmp(m.package_version, "1.2.3"));
-    ASSERT_GTE(m.dep_count, 3);
+    ASSERT_GTE(m.dep_count, 4);
+    ASSERT_STR_EQ(m.deps[2].name, "serde_json");
+    ASSERT_STR_EQ(m.deps[2].package, "custom-json");
     ASSERT_EQ(true, cbm_cargo_is_known_dep(&m, "serde"));
     ASSERT_EQ(true, cbm_cargo_is_known_dep(&m, "tokio"));
     ASSERT_EQ(true, cbm_cargo_is_known_dep(&m, "local"));
@@ -7661,6 +7754,11 @@ void suite_rust_lsp(void) {
     RUN_TEST(rustlsp_cov_opt_ok_or);
     RUN_TEST(rustlsp_cov_opt_take);
     RUN_TEST(rustlsp_cov_opt_filter);
+    RUN_TEST(rustlsp_inferred_option_filter);
+    RUN_TEST(rustlsp_option_item_hint_stays_with_its_closure);
+    RUN_TEST(rustlsp_local_some_shadows_option_constructor);
+    RUN_TEST(rustlsp_some_respects_value_and_type_namespaces);
+    RUN_TEST(rustlsp_array_trait_iter_keeps_project_filter);
     RUN_TEST(rustlsp_cov_opt_iter);
     RUN_TEST(rustlsp_cov_opt_as_ref);
 

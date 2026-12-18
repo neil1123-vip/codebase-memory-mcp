@@ -1,9 +1,11 @@
 #include "cbm.h"
 #include "helpers.h"
+#include "rust_ast.h"
 #include "lang_specs.h"
 #include "extract_unified.h"
 #include "tree_sitter/api.h" // TSNode, ts_node_*
 #include "foundation/constants.h"
+#include "foundation/str_util.h"
 #include "extract_node_stack.h"
 
 enum { LAST_IDX = 1 };
@@ -123,7 +125,8 @@ static bool is_reference_node(TSNode node, CBMLanguage lang) {
         return strcmp(kind, "property_identifier") == 0 ||
                strcmp(kind, "private_property_identifier") == 0;
     case CBM_LANG_GO:
-        return strcmp(kind, "field_identifier") == 0 || strcmp(kind, "package_identifier") == 0;
+        /* The package in pkg.Type is an import qualifier, not a value. */
+        return strcmp(kind, "field_identifier") == 0;
     case CBM_LANG_PYTHON:
         return strcmp(kind, "attribute") == 0;
     case CBM_LANG_RUST:
@@ -1022,6 +1025,33 @@ static bool is_dart_member_half(CBMExtractCtx *ctx, WalkState *state, TSNode nod
 static bool is_exact_language_binding(CBMExtractCtx *ctx, TSNode node, WalkState *state) {
     const char *kind = ts_node_type(node);
     switch (ctx->language) {
+    case CBM_LANG_SQL: {
+        char quote = ctx->source[ts_node_start_byte(node)];
+        if (strcmp(kind, "identifier") != 0)
+            return false;
+        TSNode parent = ts_node_parent(node);
+        if (ts_node_is_null(parent))
+            return false;
+        const char *parent_kind = ts_node_type(parent);
+        if (strcmp(parent_kind, "object_reference") == 0) {
+            TSNode owner = ts_node_parent(parent);
+            TSNode schema = ts_node_child_by_field_name(parent, TS_FIELD("schema"));
+            if (!ts_node_is_null(owner) &&
+                (strcmp(ts_node_type(owner), "create_view") == 0 ||
+                 (strcmp(ts_node_type(owner), "create_table") == 0 && !ts_node_is_null(schema)))) {
+                TSNode name = ts_node_child_by_field_name(parent, TS_FIELD("name"));
+                // The parts of a SQLite CREATE target declare the object.
+                if ((!ts_node_is_null(schema) && ctx->source[ts_node_start_byte(schema)] == '\'') ||
+                    (!ts_node_is_null(name) && ctx->source[ts_node_start_byte(name)] == '\''))
+                    return true;
+            }
+        }
+        /* A quoted index hint cannot resolve through the table/view registry. */
+        if (quote == '\'' && strcmp(parent_kind, "sqlite_index_selection") == 0)
+            return field_contains_node(parent, "index", node);
+        return quote == '[' && strcmp(parent_kind, "relation") == 0 &&
+               field_contains_node(parent, "alias", node);
+    }
     case CBM_LANG_OCAML: {
         if (strcmp(kind, "value_pattern") != 0) {
             return false;
@@ -1874,7 +1904,23 @@ static TSNode call_reference_candidate_site(CBMExtractCtx *ctx, TSNode node, con
                    : (TSNode){0};
     }
     if (ctx->language == CBM_LANG_RUST && strcmp(kind, "scoped_identifier") == 0) {
-        return is_direct_argument_value_walk(node, state) ? node : (TSNode){0};
+        /* The LSP reference spans the argument, including a turbofish or
+         * parentheses. Keep the scoped path as the only usage carrier. */
+        TSNode site = node;
+        while (!ts_node_is_null(parent) &&
+               (strcmp(ts_node_type(parent), "parenthesized_expression") == 0 ||
+                (strcmp(ts_node_type(parent), "generic_function") == 0 && parent_field &&
+                 strcmp(parent_field, "function") == 0))) {
+            site = parent;
+            if (!occurrence_parent(cursor, site, &parent, &parent_field))
+                return (TSNode){0};
+        }
+        if (!ts_node_eq(site, node) && ts_node_is_null(cbm_rust_self_item(node, ctx->source)))
+            return (TSNode){0};
+        return !ts_node_is_null(parent) &&
+                       is_direct_argument_value_from(parent, parent_field, cursor)
+                   ? site
+                   : (TSNode){0};
     }
     if (ctx->language == CBM_LANG_CSHARP) {
         return csharp_callable_value_site(node, parent, parent_field, cursor);
@@ -2682,6 +2728,22 @@ static void record_lexical_binding(CBMExtractCtx *ctx, WalkState *state, TSNode 
                                    bool import_binding) {
     if (!ctx || !state || !raw_name || !raw_name[0] || state->lexical_binding_tracking_failed) {
         return;
+    }
+    if (ctx->language == CBM_LANG_JAVASCRIPT || ctx->language == CBM_LANG_TYPESCRIPT ||
+        ctx->language == CBM_LANG_TSX || ctx->language == CBM_LANG_ARKTS) {
+        const char *kind = ts_node_type(node);
+        if (strcmp(kind, "property_identifier") == 0 ||
+            strcmp(kind, "private_property_identifier") == 0) {
+            TSNode owner = {0};
+            const char *field = NULL;
+            if (occurrence_parent(reset_occurrence_cursor(state, node), node, &owner, &field) &&
+                field && strcmp(field, "name") == 0 &&
+                ((spec->field_node_types && cbm_kind_in_set(owner, spec->field_node_types)) ||
+                 (spec->function_node_types && cbm_kind_in_set(owner, spec->function_node_types)))) {
+                /* A declared member names a property, not a bare lexical value. */
+                return;
+            }
+        }
     }
     bool parameter = binding_is_parameter(ctx, node, spec, dart_climb_cursor(ctx, state, node));
     if (ctx->language == CBM_LANG_VIMSCRIPT && parameter && !strchr(raw_name, ':')) {
@@ -3903,6 +3965,19 @@ void cbm_extract_usages(CBMExtractCtx *ctx) {
 // Uses WalkState flags instead of parent-chain walks for O(1) context checks.
 
 void handle_usages(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec, WalkState *state) {
+    /* The projected tree first reaches the guard's scope at the following statement. */
+    while (ctx->c_guard_refs && ctx->c_guard_refs->end &&
+           ctx->c_guard_refs->end <= ts_node_start_byte(node)) {
+        const struct CBMCGuardRef *ref = ctx->c_guard_refs++;
+        const char *name = cbm_arena_strndup(ctx->arena, ctx->source + ref->start,
+                                            ref->end - ref->start);
+        if (name && !cbm_is_keyword(name, ctx->language)) {
+            CBMUsage usage = {.ref_name = name, .enclosing_func_qn = state->enclosing_func_qn,
+                              .lexical_scope_id = active_lexical_scope_id(state),
+                              .site_start_byte = ref->start, .site_end_byte = ref->end};
+            cbm_usages_push(&ctx->result->usages, ctx->arena, usage);
+        }
+    }
     if (emit_direct_perl_coderef_usage(ctx, node, state->enclosing_func_qn,
                                        active_lexical_scope_id(state))) {
         return;
@@ -3914,9 +3989,15 @@ void handle_usages(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec, Wal
         js_note_factory(ctx, state, node);
     bool reference_node = is_reference_node(node, ctx->language);
     const CBMOccurrenceSpec *occurrence = &occurrence_specs[ctx->language];
+    /* Track shorthand parameters without shadowing dynamic import destructuring. */
+    bool esm_shorthand_parameter = ctx->language == CBM_LANG_JAVASCRIPT &&
+        strcmp(ts_node_type(node), "shorthand_property_identifier_pattern") == 0 &&
+        ctx->rel_path && cbm_str_ends_with(ctx->rel_path, ".mjs") &&
+        binding_is_parameter(ctx, node, spec, NULL);
     bool possible_binding_leaf =
         ts_node_is_named(node) && ts_node_named_child_count(node) == 0 &&
-        (state->inside_import || is_exact_language_binding(ctx, node, state) ||
+        (esm_shorthand_parameter || state->inside_import ||
+         is_exact_language_binding(ctx, node, state) ||
          is_policy_binding(ctx, node, occurrence, state));
     if (!reference_node && !possible_binding_leaf) {
         return;
@@ -3984,6 +4065,49 @@ void handle_usages(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec, Wal
     if (!reference_node) {
         return;
     }
+    if (ctx->language == CBM_LANG_SQL) {
+        TSNode expression = ts_node_parent(node);
+        if (!ts_node_is_null(expression) && strcmp(ts_node_type(expression), "update_columns") == 0)
+            return;
+        TSNode qualifier = {0};
+        if (!ts_node_is_null(expression) && strcmp(ts_node_type(expression), "object_reference") == 0) {
+            qualifier = expression;
+            expression = ts_node_parent(expression);
+        }
+        if (!ts_node_is_null(expression) && strcmp(ts_node_type(expression), "field") == 0) {
+            /* Tuple value fields are columns. SQL table relations are extracted separately. */
+            for (TSNode owner = ts_node_parent(expression); !ts_node_is_null(owner);
+                 owner = ts_node_parent(owner)) {
+                const char *kind = ts_node_type(owner);
+                if (strcmp(kind, "assignment") == 0) {
+                    TSNode left = ts_node_child_by_field_name(owner, TS_FIELD("left"));
+                    if (!ts_node_is_null(left) && strcmp(ts_node_type(left), "update_columns") == 0)
+                        return;
+                    break;
+                }
+                if (strcmp(kind, "statement") == 0)
+                    break;
+            }
+            TSNode column = ts_node_child_by_field_name(expression, TS_FIELD("name"));
+            if (ts_node_is_null(qualifier))
+                qualifier = cbm_find_child_by_kind(expression, "object_reference");
+            /* Qualified SQLite names need a proven owner. Trigger columns have their own binder. */
+            if (!ts_node_is_null(column) && ctx->source[ts_node_start_byte(column)] == '\'')
+                return;
+            if (!ts_node_is_null(qualifier)) {
+                TSNode table = ts_node_child_by_field_name(qualifier, TS_FIELD("name"));
+                TSNode schema = ts_node_child_by_field_name(qualifier, TS_FIELD("schema"));
+                char table_quote = ts_node_is_null(table) ? '\0' : ctx->source[ts_node_start_byte(table)];
+                char schema_quote = ts_node_is_null(schema) ? '\0' : ctx->source[ts_node_start_byte(schema)];
+                if (table_quote == '\'' || table_quote == '[' || schema_quote == '\'' || schema_quote == '[')
+                    return;
+            }
+        } else if (!ts_node_is_null(expression) && strcmp(ts_node_type(expression), "all_fields") == 0) {
+            char quote = ctx->source[ts_node_start_byte(node)];
+            if (quote == '\'' || quote == '[')
+                return;
+        }
+    }
     if (is_write_occurrence(ctx, node, spec, state)) {
         if (ctx->language == CBM_LANG_OBJECTSCRIPT_UDL ||
             ctx->language == CBM_LANG_OBJECTSCRIPT_ROUTINE) {
@@ -4001,12 +4125,20 @@ void handle_usages(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec, Wal
         usage.ref_name = name;
         usage.enclosing_func_qn = state->enclosing_func_qn;
         usage.lexical_scope_id = usage_lexical_scope_id_for_node(ctx, state, node);
-        /* The member half of a selector is its own reference node
-         * (field_identifier); record that shape — the name alone cannot carry
-         * it, and the Go Field guard keys on it (#1962). Dart's member half is
-         * the identifier of a `.x`, `?.x` or `..x` selector. */
-        usage.is_member_access = strcmp(ts_node_type(node), "field_identifier") == 0 ||
+        /* Preserve the selector shape for Go field and Dart member binding.
+         * JS uses one property token for member accesses and object keys. */
+        const char *kind = ts_node_type(node);
+        bool js_property = ctx->language == CBM_LANG_JAVASCRIPT &&
+                           strcmp(kind, "property_identifier") == 0;
+        usage.is_member_access = strcmp(kind, "field_identifier") == 0 || js_property ||
                                  is_dart_member_half(ctx, state, node);
+        if (js_property) {
+            TSNode parent;
+            const char *field = NULL;
+            usage.is_object_pair_key =
+                occurrence_parent(reset_occurrence_cursor(state, node), node, &parent, &field) &&
+                field && strcmp(field, "key") == 0 && strcmp(ts_node_type(parent), "pair") == 0;
+        }
         stamp_usage_site(ctx, &usage, node, name, state);
         cbm_usages_push(&ctx->result->usages, ctx->arena, usage);
     }

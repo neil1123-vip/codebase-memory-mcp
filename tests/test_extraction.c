@@ -9,6 +9,7 @@
 #include "cbm.h"
 #include "foundation/platform.h"
 #include "foundation/constants.h"     /* CBM_SZ_* */
+#include "foundation/sha256.h"
 #include "preprocessor.h"             /* cbm_export_macro_candidates (#1989) */
 #include "../src/foundation/compat.h" /* cbm_clock_gettime (wide-flat scaling guard) */
 #include "../src/foundation/compat_fs.h"
@@ -262,6 +263,235 @@ TEST(extract_ts_factory_object_methods_issue341) {
     ASSERT(has_def_any(r, "addItem"));
     ASSERT(has_def_any(r, "moveItem"));
     ASSERT(has_def_any(r, "deleteItem"));
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(extract_js_object_callables_keep_distinct_source_owners) {
+    const char *source = "function target() {}\n"
+                         "function factory() {\n"
+                         "  function run() { target(); }\n"
+                         "  return { run: () => target(), nested: { get run() { return target(); } } };\n"
+                         "}\n";
+    const CBMLanguage languages[] = {CBM_LANG_JAVASCRIPT, CBM_LANG_TYPESCRIPT, CBM_LANG_TSX};
+    const char *paths[] = {"factory.js", "factory.ts", "factory.tsx"};
+    for (size_t mode = 0; mode < sizeof(languages) / sizeof(*languages); mode++) {
+        CBMFileResult *r = extract(source, languages[mode], "t", paths[mode]);
+        ASSERT_NOT_NULL(r);
+        ASSERT_FALSE(r->has_error);
+        const CBMDefinition *lexical = find_def_in_module(r, "run");
+        ASSERT_NOT_NULL(lexical);
+        const CBMDefinition *target = find_def_in_module(r, "target");
+        ASSERT_NOT_NULL(target);
+        int objects = 0;
+        const char *first = NULL;
+        for (int i = 0; i < r->defs.count; i++) {
+            const CBMDefinition *def = &r->defs.items[i];
+            if (strcmp(def->name, "run") != 0)
+                continue;
+            ASSERT_EQ(count_calls_from(r, "target", def->qualified_name), 1);
+            ASSERT_EQ(def->name_end_byte - def->name_start_byte, 3);
+            ASSERT_EQ(strncmp(source + def->name_start_byte, "run", 3), 0);
+            const char *call = strstr(source + def->name_end_byte, "target()");
+            ASSERT_NOT_NULL(call);
+            int resolved = 0;
+            for (int j = 0; j < r->resolved_calls.count; j++) {
+                const CBMResolvedCall *row = &r->resolved_calls.items[j];
+                if (row->kind != CBM_RESOLVED_INVOCATION || !row->caller_qn || !row->callee_qn ||
+                    row->site_start_byte != (uint32_t)(call - source) ||
+                    row->site_end_byte != (uint32_t)(call - source + strlen("target()")))
+                    continue;
+                ASSERT_STR_EQ(row->caller_qn, def->qualified_name);
+                ASSERT_STR_EQ(row->callee_qn, target->qualified_name);
+                resolved++;
+            }
+            ASSERT_EQ(resolved, 1);
+            if (def == lexical)
+                continue;
+            ASSERT_NOT_NULL(strstr(def->qualified_name, ".run#object:"));
+            ASSERT_TRUE(!first || strcmp(first, def->qualified_name) != 0);
+            first = def->qualified_name;
+            objects++;
+        }
+        ASSERT_EQ(objects, 2);
+        cbm_free_result(r);
+    }
+    PASS();
+}
+
+TEST(extract_js_window_functions_keep_definitions_and_call_scopes) {
+    CBMFileResult *r =
+        extract("function target() {}\n"
+                "window.profRename = function (d, p) {\n"
+                "  target();\n"
+                "  const show = () => target();\n"
+                "  show();\n"
+                "};\n"
+                "window.signInsSaid = r => target();\n"
+                "other.notGlobal = function () {};\n"
+                "function local(window) { window.notGlobalEither = function () {}; }\n",
+                CBM_LANG_JAVASCRIPT, "t", "globals.js");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    const CBMDefinition *rename = find_def_in_module(r, "profRename");
+    const CBMDefinition *said = find_def_in_module(r, "signInsSaid");
+    const CBMDefinition *show = find_def_in_module(r, "show");
+    ASSERT_NOT_NULL(rename);
+    ASSERT_NOT_NULL(said);
+    ASSERT_NOT_NULL(show);
+    ASSERT_EQ(rename->start_line, 2);
+    ASSERT_EQ(rename->end_line, 6);
+    ASSERT_EQ(said->start_line, 7);
+    ASSERT_EQ(count_calls_from(r, "target", rename->qualified_name), 1);
+    ASSERT_EQ(count_calls_from(r, "show", rename->qualified_name), 1);
+    ASSERT_EQ(count_calls_from(r, "target", show->qualified_name), 1);
+    ASSERT_EQ(count_calls_from(r, "target", said->qualified_name), 1);
+    ASSERT_FALSE(has_def(r, "Function", "notGlobal"));
+    ASSERT_FALSE(has_def(r, "Function", "notGlobalEither"));
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(extract_js_window_functions_respect_top_level_bindings) {
+    static const char *bindings[] = {
+        "const window = {};\n",
+        "function window() {}\n",
+        "class window {}\n",
+        "import window from './object.js';\n",
+        "import * as window from './object.js';\n",
+        "import { object as window } from './object.js';\n",
+        "const { window } = object;\n",
+        "const { object: window } = object;\n",
+        "const [window] = objects;\n",
+    };
+    for (size_t i = 0; i < sizeof(bindings) / sizeof(bindings[0]); i++) {
+        char source[512];
+        snprintf(source, sizeof(source), "%swindow.shadowed = function () {};\n", bindings[i]);
+        CBMFileResult *r = extract(source, CBM_LANG_JAVASCRIPT, "t", "shadow.js");
+        ASSERT_NOT_NULL(r);
+        ASSERT_FALSE(r->has_error);
+        ASSERT_FALSE(has_def(r, "Function", "shadowed"));
+        cbm_free_result(r);
+    }
+    CBMFileResult *r = extract("import { window as localWindow } from './object.js';\n"
+                               "const unrelated = window;\n"
+                               "window.visible = () => {};\n"
+                               "window.external = function innerName() {};\n",
+                               CBM_LANG_JAVASCRIPT, "t", "global.js");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_TRUE(has_def(r, "Function", "visible"));
+    // Named expressions retain their existing local name; only anonymous assignments gain a name.
+    ASSERT_TRUE(has_def(r, "Function", "innerName"));
+    ASSERT_FALSE(has_def(r, "Function", "external"));
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(extract_js_window_functions_respect_hoisted_var_bindings) {
+    static const struct {
+        const char *prefix;
+        bool binds_window;
+    } cases[] = {
+        {"if (true) { var window = {}; }\n", true},
+        {"for (var window of []) {}\n", true},
+        {"for (var { window } of []) {}\n", true},
+        {"for (var window in {}) {}\n", true},
+        {"for (var i = 0; i < 1; i++) { var window = {}; }\n", true},
+        {"try {} catch (error) { var window = {}; }\n", true},
+        {"function local() { var window = {}; }\n", false},
+        {"const local = () => { var window = {}; };\n", false},
+        {"class Local { static { var window = {}; } }\n", false},
+        {"if (true) { let window = {}; } else { const window = {}; }\n", false},
+        {"for (const window of []) {}\n", false},
+        {"try {} catch (window) {}\n", false},
+        {"for (window of []) {}\n", false},
+        {"", false},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char source[512];
+        snprintf(source, sizeof(source),
+                 "export {};\n%swindow.visible = function () {};\n", cases[i].prefix);
+        CBMFileResult *r = extract(source, CBM_LANG_JAVASCRIPT, "t", "hoisted.js");
+        ASSERT_NOT_NULL(r);
+        ASSERT_FALSE(r->has_error);
+        ASSERT_EQ(has_def(r, "Function", "visible"), !cases[i].binds_window);
+        cbm_free_result(r);
+    }
+    PASS();
+}
+
+TEST(extract_js_using_identifier_member_keeps_calls_and_offsets) {
+    const char *source =
+        "function target() {}\n"
+        "function render(back) {\n"
+        "  const using = {};\n"
+        "  if (back) using.title = target();\n"
+        "  using.onclick = () => target();\n"
+        "}\n";
+    CBMFileResult *r = extract(source, CBM_LANG_JAVASCRIPT, "t", "using.js");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_FALSE(r->parse_incomplete);
+    ASSERT_NULL(r->error_ranges);
+    const CBMDefinition *render = find_def_in_module(r, "render");
+    ASSERT_NOT_NULL(render);
+    ASSERT_EQ(render->start_line, 2);
+    ASSERT_EQ(render->end_line, 6);
+    ASSERT_EQ(count_calls_from(r, "target", render->qualified_name), 2);
+    const CBMCall *first = find_call_by_callee(r, "target");
+    ASSERT_NOT_NULL(first);
+    const char *site = strstr(source, "target();");
+    ASSERT_NOT_NULL(site);
+    ASSERT_EQ(first->site_start_byte, (uint32_t)(site - source));
+    ASSERT_EQ(first->site_end_byte, (uint32_t)(site - source + strlen("target()")));
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(extract_js_using_resource_and_invalid_member_controls) {
+    CBMFileResult *r =
+        extract("function acquire() {}\n"
+                "function title() {}\n"
+                "function render() { using resource = acquire(); resource.run(); }\n"
+                "function view() { const using = {}; using.title = title(); }\n",
+                CBM_LANG_JAVASCRIPT, "t", "resource.js");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_FALSE(r->parse_incomplete);
+    ASSERT_TRUE(has_call(r, "acquire"));
+    cbm_free_result(r);
+    r = extract("function render() { using.title = ; }\n",
+                CBM_LANG_JAVASCRIPT, "t", "invalid.js");
+    ASSERT_NOT_NULL(r);
+    ASSERT_TRUE(r->parse_incomplete);
+    ASSERT_GTE(r->error_region_count, 1);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(extract_css_named_container_queries_keep_rule_bodies) {
+    const char *source =
+        "@container sm-tree (max-width: 700px) {\n"
+        "  .row { gap: calc(2px + 6px); }\n"
+        "}\n"
+        "@container sm-tree (max-width: 600px) {\n"
+        "  .row { color: var(--foreground); }\n"
+        "}\n"
+        "@container (max-width: 500px) { .row { gap: 4px; } }\n";
+    CBMFileResult *r = extract(source, CBM_LANG_CSS, "t", "container.css");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_FALSE(r->parse_incomplete);
+    ASSERT_NULL(r->error_ranges);
+    ASSERT_TRUE(has_call(r, "calc"));
+    ASSERT_TRUE(has_call(r, "var"));
+    cbm_free_result(r);
+    r = extract("@container sm-tree (max-width:) { .row { gap: 8px; } }\n",
+                CBM_LANG_CSS, "t", "invalid.css");
+    ASSERT_NOT_NULL(r);
+    ASSERT_TRUE(r->parse_incomplete);
+    ASSERT_GTE(r->error_region_count, 1);
     cbm_free_result(r);
     PASS();
 }
@@ -3851,6 +4081,41 @@ TEST(js_class) {
     PASS();
 }
 
+TEST(js_contextual_identifier_calls_require_binding) {
+    const char *src = "function caller() {\n"
+                      "  get(); set(); from(); of(); helper();\n"
+                      "  if (ready) {} while (false) { break; }\n"
+                      "}\n";
+    const CBMLanguage languages[] = {CBM_LANG_JAVASCRIPT, CBM_LANG_TYPESCRIPT,
+                                     CBM_LANG_TSX, CBM_LANG_ARKTS};
+    const char *paths[] = {"contextual.js", "contextual.ts", "contextual.tsx", "contextual.ets"};
+    const char *callees[] = {"get", "set", "from", "of", "helper"};
+    for (int lang = 0; lang < 4; lang++) {
+        CBMFileResult *r = extract(src, languages[lang], "t", paths[lang]);
+        ASSERT_NOT_NULL(r);
+        ASSERT_FALSE(r->has_error);
+        ASSERT_NOT_NULL(r->cached_tree);
+        ASSERT_FALSE(ts_node_has_error(ts_tree_root_node(r->cached_tree)));
+        const CBMDefinition *caller = find_def_in_module(r, "caller");
+        ASSERT_NOT_NULL(caller);
+        ASSERT_EQ(r->calls.count, 5);
+        for (int i = 0; i < 5; i++) {
+            const CBMCall *call = find_call_by_callee(r, callees[i]);
+            const char *position = strstr(src, callees[i]);
+            ASSERT_NOT_NULL(call);
+            ASSERT_NOT_NULL(position);
+            ASSERT_EQ(count_calls_from(r, callees[i], caller->qualified_name), 1);
+            ASSERT_EQ(call->site_start_byte, (uint32_t)(position - src));
+            ASSERT_EQ(call->site_end_byte,
+                      (uint32_t)(position - src + strlen(callees[i]) + 2));
+            ASSERT_EQ(call->requires_lsp_resolution, i < 4);
+            ASSERT_FALSE(call->is_method);
+        }
+        cbm_free_result(r);
+    }
+    PASS();
+}
+
 /* --- TypeScript --- */
 TEST(ts_function) {
     CBMFileResult *r = extract("export function greet(name: string): string { return `Hello "
@@ -4758,6 +5023,30 @@ static int has_channel(CBMFileResult *r, const char *name, const char *transport
     return 0;
 }
 
+TEST(go_channels_keep_function_method_and_init_owners) {
+    CBMFileResult *r = extract(
+        "package main\n"
+        "type Server struct{}\n"
+        "func Serve() { conn.WriteJSON(nil) }\n"
+        "func (s *Server) Serve() { conn.ReadJSON(nil) }\n"
+        "func init() { conn.WriteJSON(nil) }\n"
+        "func init() { conn.ReadJSON(nil) }\n",
+        CBM_LANG_GO, "test", "server.go");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_EQ(r->channels.count, 4);
+    static const char *const owners[] = {
+        "test.Serve", "test.Server.Serve", "test.init#server.go:1", "test.init#server.go:2"};
+    for (int i = 0; i < 4; i++) {
+        ASSERT_STR_EQ(r->channels.items[i].enclosing_func_qn, owners[i]);
+        ASSERT_STR_EQ(r->channels.items[i].channel_name, i < 2 ? "Serve" : "init");
+        ASSERT_STR_EQ(r->channels.items[i].transport, "websocket");
+        ASSERT_EQ(r->channels.items[i].direction, i % 2 ? CBM_CHANNEL_LISTEN : CBM_CHANNEL_EMIT);
+    }
+    cbm_free_result(r);
+    PASS();
+}
+
 /* Phoenix pub/sub and channel listeners. Both branches were unreachable: the
  * emit side looked up an "arguments" FIELD that tree-sitter-elixir does not
  * define, and the listener side dispatched on a "def" NODE TYPE that does not
@@ -5131,6 +5420,174 @@ TEST(sql_create_table) {
     ASSERT_NOT_NULL(r);
     ASSERT_FALSE(r->has_error);
     cbm_free_result(r);
+    PASS();
+}
+
+TEST(sql_relation_lineage_keeps_each_occurrence_span) {
+    static const char source[] =
+        "CREATE TABLE source_a (id INTEGER);\n"
+        "CREATE VIEW joined AS SELECT a.id FROM source_a AS a\n"
+        "JOIN source_a AS b ON a.id = b.id;\n"
+        "CREATE TABLE copied AS SELECT id FROM source_a;\n";
+    CBMFileResult *r = extract(source, CBM_LANG_SQL, "t", "lineage.sql");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_FALSE(r->parse_incomplete);
+    ASSERT_TRUE(has_def(r, "Table", "source_a"));
+    const CBMDefinition *view = find_def_in_module(r, "joined");
+    const CBMDefinition *copy = find_def_in_module(r, "copied");
+    ASSERT_NOT_NULL(view);
+    ASSERT_NOT_NULL(copy);
+    ASSERT_STR_EQ(view->label, "View");
+    ASSERT_STR_EQ(copy->label, "Table");
+    static const char *const contexts[] = {
+        "FROM source_a AS a", "JOIN source_a AS b", "FROM source_a;",
+    };
+    int lineage_sites = 0;
+    for (int i = 0; i < r->usages.count; i++) {
+        const CBMUsage *usage = &r->usages.items[i];
+        if (!usage->enclosing_func_qn ||
+            (strcmp(usage->enclosing_func_qn, view->qualified_name) != 0 &&
+             strcmp(usage->enclosing_func_qn, copy->qualified_name) != 0))
+            continue;
+        ASSERT_STR_EQ(usage->ref_name, "source_a");
+        ASSERT_TRUE(usage->site_end_byte > usage->site_start_byte);
+        lineage_sites++;
+    }
+    ASSERT_EQ(lineage_sites, 3);
+    for (size_t i = 0; i < sizeof(contexts) / sizeof(contexts[0]); i++) {
+        const char *context = strstr(source, contexts[i]);
+        ASSERT_NOT_NULL(context);
+        uint32_t start = (uint32_t)(context - source) + 5;
+        const char *owner = i == 2 ? copy->qualified_name : view->qualified_name;
+        int matches = 0;
+        for (int j = 0; j < r->usages.count; j++) {
+            const CBMUsage *usage = &r->usages.items[j];
+            /* Generic module reads coexist with explicitly owned lineage. */
+            if (usage->site_start_byte != start || !usage->enclosing_func_qn ||
+                strcmp(usage->enclosing_func_qn, owner) != 0)
+                continue;
+            ASSERT_STR_EQ(usage->ref_name, "source_a");
+            ASSERT_EQ(usage->site_end_byte, start + strlen("source_a"));
+            ASSERT_STR_EQ(usage->enclosing_func_qn, owner);
+            matches++;
+        }
+        ASSERT_EQ(matches, 1);
+    }
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(sqlite_catalog_fields_keep_unique_declarations_and_raw_spans) {
+    static const char source[] =
+        "CREATE TABLE t (id INTEGER,\r\n"
+        "  \"note text\" TEXT DEFAULT 'none',\n"
+        "  spare, PRIMARY KEY (id));\n"
+        "CREATE TABLE other (id INT);\n"
+        "CREATE TABLE duplicate (name INT, \"NAME\" TEXT, unused INT);\n"
+        "CREATE TABLE dup_table (first_col INT);\n"
+        "CREATE TABLE DUP_TABLE (second_col INT);\n"
+        "CREATE TABLE derived AS SELECT id FROM t;\n";
+    CBMFileResult *r = extract(source, CBM_LANG_SQL, "t", "declared_fields.sql");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->parse_incomplete);
+    ASSERT_EQ(count_defs_with_label(r, "Field"), 4);
+    const CBMDefinition *owner = find_def_in_module(r, "t");
+    const CBMDefinition *note = find_def_in_module(r, "t.\"note text\"");
+    ASSERT_NOT_NULL(owner);
+    ASSERT_NOT_NULL(note);
+    ASSERT_STR_EQ(note->parent_class, owner->qualified_name);
+    ASSERT_STR_EQ(note->name, "\"note text\"");
+    ASSERT_EQ(note->name_source_origin, CBM_SOURCE_ORIGIN_RAW);
+    ASSERT_EQ(note->name_start_byte, (uint32_t)(strstr(source, "\"note text\"") - source));
+    ASSERT_EQ(note->name_end_byte, note->name_start_byte + strlen(note->name));
+    ASSERT_EQ(note->start_line, 2);
+    ASSERT_NOT_NULL(find_def_in_module(r, "t.id"));
+    ASSERT_NOT_NULL(find_def_in_module(r, "t.spare"));
+    ASSERT_NOT_NULL(find_def_in_module(r, "other.id"));
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(sqlite_default_before_not_null_keeps_columns_and_calls) {
+    static const char source[] =
+        "CREATE TABLE session_v2 (\r\n"
+        "  cost REAL DEFAULT 0 NOT NULL,\n"
+        "  tokens_input INTEGER DEFAULT -1 NOT NULL,\n"
+        "  label TEXT DEFAULT 'NOT NULL' NOT /* constraint */ NULL,\n"
+        "  output INTEGER DEFAULT (hook(id)) NOT\n"
+        "  NULL,\n"
+        "  ordinary INTEGER NOT NULL DEFAULT 0\n"
+        ");\n"
+        "SELECT hook(cost) FROM session_v2;\n";
+    CBMFileResult *r = extract(source, CBM_LANG_SQL, "t", "sqlite_defaults.sql");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_FALSE(r->parse_incomplete);
+    ASSERT(has_def(r, "Table", "session_v2"));
+    TSParser *parser = ts_parser_new();
+    ASSERT_NOT_NULL(parser);
+    ASSERT_TRUE(ts_parser_set_language(parser, cbm_ts_language(CBM_LANG_SQL)));
+    TSTree *tree = cbm_parse_source(parser, source, sizeof(source) - 1, (TSParseOptions){0});
+    ASSERT_NOT_NULL(tree);
+    ASSERT_FALSE(ts_node_has_error(ts_tree_root_node(tree)));
+    int columns = 0;
+    TSTreeCursor cursor = ts_tree_cursor_new(ts_tree_root_node(tree));
+    for (;;) {
+        TSNode node = ts_tree_cursor_current_node(&cursor);
+        if (strcmp(ts_node_type(node), "column_definition") == 0) {
+            TSNode name = ts_node_child_by_field_name(node, "name", 4);
+            ASSERT_FALSE(ts_node_is_null(name));
+            ASSERT_TRUE(ts_node_end_byte(name) > ts_node_start_byte(name));
+            columns++;
+        }
+        if (ts_tree_cursor_goto_first_child(&cursor))
+            continue;
+        while (!ts_tree_cursor_goto_next_sibling(&cursor)) {
+            if (!ts_tree_cursor_goto_parent(&cursor))
+                goto sqlite_defaults_done;
+        }
+    }
+sqlite_defaults_done:
+    ASSERT_EQ(columns, 5);
+    ts_tree_cursor_delete(&cursor);
+    ts_tree_delete(tree);
+    ts_parser_delete(parser);
+    const char *site = strstr(source, "hook(id)");
+    ASSERT_NOT_NULL(site);
+    int calls = 0;
+    for (int i = 0; i < r->calls.count; i++) {
+        const CBMCall *call = &r->calls.items[i];
+        if (call->callee_name && strcmp(call->callee_name, "hook") == 0 &&
+            call->site_start_byte == (uint32_t)(site - source)) {
+            ASSERT_EQ(call->start_line, 5);
+            ASSERT_EQ(call->site_end_byte, (uint32_t)(site - source) + strlen("hook(id)"));
+            calls++;
+        }
+    }
+    ASSERT_EQ(calls, 1);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(sqlite_default_not_null_compat_keeps_malformed_source_partial) {
+    static const char *const sources[] = {
+        "CREATE TABLE t (id INT DEFAULT );\n",
+        "CREATE TABLE t (id INT 0 NOT NULL);\n",
+        "CREATE TABLE t (id INT DEFAULT 0 NOT);\n",
+        "CREATE TABLE t (id INT DEFAULT x NOT NULL);\n",
+        "CREATE TABLE t (id INT DEFAULT hook(1) NOT NULL);\n",
+        "CREATE TABLE t (id INT DEFAULT 0 + 1 NOT NULL);\n",
+        "CREATE TABLE t (id INT DEFAULT (hook(id) +) NOT NULL);\n",
+        "CREATE TABLE t (id INT DEFAULT 0 NOT NULL, broken INT DEFAULT );\n",
+    };
+    for (size_t i = 0; i < sizeof(sources) / sizeof(sources[0]); i++) {
+        CBMFileResult *r = extract(sources[i], CBM_LANG_SQL, "t", "sqlite_defaults_broken.sql");
+        ASSERT_NOT_NULL(r);
+        ASSERT_TRUE(r->parse_incomplete);
+        ASSERT_GTE(r->error_region_count, 1);
+        cbm_free_result(r);
+    }
     PASS();
 }
 
@@ -8668,6 +9125,101 @@ TEST(go_calls) {
     PASS();
 }
 
+TEST(go_builtin_and_conversion_calls_keep_whole_inventory) {
+    const char *source =
+        "package main\n"
+        "type Item struct{}\n"
+        "type Slice[T any] []T\n"
+        "func Build[T any](value T) T { return value }\n"
+        "func known() int { return 1 }\n"
+        "func inspect(s []int, m map[string]int, ch chan int, text string, z complex128, cb func()) {\n"
+        " append(s, 1); cap(s); clear(m); close(ch); complex(1, 2); copy(s, s)\n"
+        " delete(m, \"x\"); imag(z); len(s); make([]int, 1); max(1, 2); min(1, 2)\n"
+        " new(int); panic(nil); print(text); println(text); real(z); recover()\n"
+        " _ = []byte(text); _ = map[string]int(nil); _ = (chan int)(nil)\n"
+        " _ = (func())(cb); _ = [1]int([1]int{}); _ = Slice[int](s)\n"
+        " _ = Build[Item](Item{}); _ = int(known())\n"
+        "}\n";
+    const char *sites[] = {
+        "append(s, 1)", "cap(s)", "clear(m)", "close(ch)", "complex(1, 2)", "copy(s, s)",
+        "delete(m, \"x\")", "imag(z)", "len(s)", "make([]int, 1)", "max(1, 2)", "min(1, 2)",
+        "new(int)", "panic(nil)", "print(text)", "println(text)", "real(z)", "recover()",
+        "[]byte(text)", "map[string]int(nil)", "(chan int)(nil)", "(func())(cb)",
+        "[1]int([1]int{})", "Slice[int](s)", "Build[Item](Item{})", "int(known())", "known()",
+    };
+    CBMFileResult *r = extract(source, CBM_LANG_GO, "t", "main.go");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error || r->parse_incomplete);
+    ASSERT_EQ(r->calls.count, sizeof(sites) / sizeof(*sites));
+    for (size_t i = 0; i < sizeof(sites) / sizeof(*sites); i++) {
+        const char *site = strstr(strstr(source, "func inspect"), sites[i]);
+        ASSERT_NOT_NULL(site);
+        int matches = 0;
+        for (int j = 0; j < r->calls.count; j++) {
+            const CBMCall *call = &r->calls.items[j];
+            if (call->site_start_byte != (uint32_t)(site - source) ||
+                call->site_end_byte != (uint32_t)(site - source + strlen(sites[i])))
+                continue;
+            ASSERT_STR_EQ(call->enclosing_func_qn, "t.inspect");
+            ASSERT_EQ(call->source_origin, CBM_SOURCE_ORIGIN_RAW);
+            ASSERT_EQ(call->requires_lsp_resolution, i + 1 < sizeof(sites) / sizeof(*sites));
+            matches++;
+        }
+        ASSERT_EQ(matches, 1);
+    }
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(go_conversion_inventory_keeps_type_and_value_usages) {
+    const char *source =
+        "package main\n"
+        "type Item struct{}\n"
+        "type Slice[T any] []T\n"
+        "func inspect(items []Item, marks []func(Item), i int, it Item) {\n"
+        " _ = []Item(items)\n"
+        " _ = map[Item]Item(nil)\n"
+        " _ = Slice[Item](items)\n"
+        " marks[i](it)\n"
+        "}\n";
+    const struct {
+        const char *site;
+        const char *name;
+        uint32_t offset;
+    } references[] = {
+        {"[]Item(items)", "Item", 2},
+        {"map[Item]Item(nil)", "Item", 4},
+        {"map[Item]Item(nil)", "Item", 9},
+        {"Slice[Item](items)", "Slice", 0},
+        {"Slice[Item](items)", "Item", 6},
+        {"marks[i](it)", "marks", 0},
+    };
+    CBMFileResult *r = extract(source, CBM_LANG_GO, "t", "main.go");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error || r->parse_incomplete);
+    ASSERT_EQ(r->calls.count, 4);
+    for (size_t i = 0; i < sizeof(references) / sizeof(*references); i++) {
+        const char *site = strstr(source, references[i].site);
+        ASSERT_NOT_NULL(site);
+        uint32_t start = (uint32_t)(site - source) + references[i].offset;
+        uint32_t end = start + (uint32_t)strlen(references[i].name);
+        int matches = 0;
+        for (int j = 0; j < r->usages.count; j++) {
+            const CBMUsage *usage = &r->usages.items[j];
+            if (usage->site_start_byte != start || usage->site_end_byte != end)
+                continue;
+            ASSERT_STR_EQ(usage->ref_name, references[i].name);
+            ASSERT_STR_EQ(usage->enclosing_func_qn, "t.inspect");
+            ASSERT_EQ(usage->kind, CBM_USAGE_VALUE);
+            ASSERT_EQ(usage->source_origin, CBM_SOURCE_ORIGIN_RAW);
+            matches++;
+        }
+        ASSERT_EQ(matches, 1);
+    }
+    cbm_free_result(r);
+    PASS();
+}
+
 TEST(python_imports) {
     CBMFileResult *r =
         extract("import os\nfrom sys import argv\nfrom collections import defaultdict\n",
@@ -8760,6 +9312,76 @@ TEST(go_cgo_pseudo_import_dropped) {
         ASSERT_TRUE(strcmp(r->imports.items[i].module_path, "C") != 0);
     }
     cbm_free_result(r);
+    PASS();
+}
+
+TEST(go_cgo_preamble_definitions_keep_raw_identity) {
+    static const char source[] =
+        "package m\n\n"
+        "/*\n"
+        "#cgo pkg-config: fontconfig\n"
+        "#include <fontconfig/fontconfig.h>\n"
+        "static int *answer(void) { return 0; }\n"
+        "static int prototype(void);\n"
+        "*/\n"
+        "import \"C\"\n\n"
+        "/* static int unrelated(void) { return 0; } */\n"
+        "func answer() {}\n"
+        "func Run() { answer(); C.answer() }\n";
+    static const char detached[] =
+        "package m\n\n/* static int answer(void) { return 0; } */\n\nimport \"C\"\n";
+    const char *setting = "CBM_GO_FACTS_CGO";
+    char *saved = cbm_env_dup(setting);
+    int off = cbm_unsetenv(setting);
+    CBMFileResult *disabled = extract(source, CBM_LANG_GO, "t", "native.go");
+    int on = cbm_setenv(setting, "1", 1);
+    CBMFileResult *enabled = extract(source, CBM_LANG_GO, "t", "native.go");
+    CBMFileResult *separated = extract(detached, CBM_LANG_GO, "t", "separated.go");
+    int restore = saved ? cbm_setenv(setting, saved, 1) : cbm_unsetenv(setting);
+    cbm_free(CBM_MEM_CLASS_OTHER, saved);
+    ASSERT_TRUE(off == 0 && on == 0 && restore == 0);
+    ASSERT_NOT_NULL(disabled);
+    ASSERT_NOT_NULL(enabled);
+    ASSERT_NOT_NULL(separated);
+    ASSERT_FALSE(enabled->has_error);
+    for (int i = 0; i < disabled->defs.count; i++)
+        ASSERT_FALSE(cbm_cgo_preamble_qn(disabled->defs.items[i].qualified_name));
+    for (int i = 0; i < separated->defs.count; i++)
+        ASSERT_FALSE(cbm_cgo_preamble_qn(separated->defs.items[i].qualified_name));
+    const CBMDefinition *embedded = NULL, *regular = NULL;
+    for (int i = 0; i < enabled->defs.count; i++) {
+        const CBMDefinition *def = &enabled->defs.items[i];
+        ASSERT_FALSE(strcmp(def->name, "prototype") == 0 || strcmp(def->name, "unrelated") == 0);
+        if (strcmp(def->name, "answer") != 0)
+            continue;
+        if (cbm_cgo_preamble_qn(def->qualified_name)) {
+            ASSERT_NULL(embedded);
+            embedded = def;
+        } else {
+            ASSERT_NULL(regular);
+            regular = def;
+        }
+    }
+    ASSERT_NOT_NULL(regular);
+    ASSERT_STR_EQ(regular->qualified_name, "t.answer");
+#ifdef __linux__
+    ASSERT_NOT_NULL(embedded);
+    ASSERT_STR_EQ(embedded->label, "Function");
+    ASSERT_STR_EQ(embedded->file_path, "native.go");
+    ASSERT_EQ(embedded->start_line, 6);
+    ASSERT_EQ(embedded->end_line, 6);
+    uint32_t start = (uint32_t)(strstr(source, "answer(void)") - source);
+    ASSERT_EQ(embedded->name_start_byte, start);
+    ASSERT_EQ(embedded->name_end_byte, start + 6);
+    ASSERT_EQ(embedded->name_source_origin, CBM_SOURCE_ORIGIN_RAW);
+    ASSERT_STR_EQ(embedded->extra_props[0], CBM_CGO_PREAMBLE_PROPERTY);
+    ASSERT_STR_EQ(embedded->extra_props[1], "true");
+#else
+    ASSERT_NULL(embedded);
+#endif
+    cbm_free_result(separated);
+    cbm_free_result(enabled);
+    cbm_free_result(disabled);
     PASS();
 }
 
@@ -13800,6 +14422,89 @@ TEST(extract_go_selector_call_flags_is_method) {
     }
     ASSERT_TRUE(saw_selector);
     ASSERT_TRUE(saw_bare);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(extract_go_index_callees_require_semantic_resolution) {
+    const char *source =
+        "package m\n"
+        "import \"reflect\"\n"
+        "func inspect(callbacks []func(), i int) {\n"
+        " _ = reflect.TypeFor[string]()\n"
+        " _ = reflect.TypeFor[other.Type]()\n"
+        " callbacks[i]()\n"
+        "}\n";
+    const char *callees[] = {"reflect.TypeFor[string]", "reflect.TypeFor", "callbacks[i]"};
+    const char *invocations[] = {
+        "reflect.TypeFor[string]()", "reflect.TypeFor[other.Type]()", "callbacks[i]()"};
+    CBMFileResult *r = extract(source, CBM_LANG_GO, "t", "x.go");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error || r->parse_incomplete);
+    ASSERT_EQ(r->calls.count, 3);
+    for (int i = 0; i < 3; i++) {
+        const CBMCall *call = find_call_by_callee(r, callees[i]);
+        const char *position = strstr(source, invocations[i]);
+        ASSERT_NOT_NULL(call);
+        ASSERT_NOT_NULL(position);
+        ASSERT_EQ(call->site_start_byte, (uint32_t)(position - source));
+        ASSERT_EQ(call->site_end_byte, (uint32_t)(position - source + strlen(invocations[i])));
+        ASSERT_EQ(call->requires_lsp_resolution, i != 1);
+        ASSERT_EQ(call->is_method, i == 1);
+    }
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(extract_go_generic_call_heads_require_semantic_resolution) {
+    const char *source =
+        "package m\n"
+        "type Callback[T any] func(T) T\n"
+        "func inspect(t int, fn func(int) int) {\n"
+        " _ = must[Profile](t)(value)\n"
+        " _ = Callback[int](fn)(1)\n"
+        " _ = Callback[int](fn)\n"
+        " _ = factory()(2)\n"
+        " _ = (fn)(3)\n"
+        " _ = (func(n int) int { return n })(4)\n"
+        "}\n";
+    const char *callees[] = {"must", "must[Profile](t)", "Callback", "Callback[int](fn)",
+                            "factory", "factory()", "(fn)",
+                            "(func(n int) int { return n })"};
+    const char *invocations[] = {"must[Profile](t)", "must[Profile](t)(value)",
+                                "Callback[int](fn)", "Callback[int](fn)(1)",
+                                "factory()", "factory()(2)", "(fn)(3)",
+                                "(func(n int) int { return n })(4)"};
+    CBMFileResult *r = extract(source, CBM_LANG_GO, "t", "x.go");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error || r->parse_incomplete);
+    ASSERT_EQ(r->calls.count, 9);
+    for (int i = 0; i < 8; i++) {
+        const CBMCall *call = find_call_by_callee(r, callees[i]);
+        const char *position = strstr(source, invocations[i]);
+        ASSERT_NOT_NULL(call);
+        ASSERT_NOT_NULL(position);
+        ASSERT_EQ(call->site_start_byte, (uint32_t)(position - source));
+        ASSERT_EQ(call->site_end_byte, (uint32_t)(position - source + strlen(invocations[i])));
+        ASSERT_EQ(call->requires_lsp_resolution, i != 4);
+        ASSERT_FALSE(call->is_method);
+    }
+    const char *standalone = strstr(source, "_ = Callback[int](fn)\n");
+    ASSERT_NOT_NULL(standalone);
+    standalone += strlen("_ = ");
+    int standalone_count = 0;
+    for (int i = 0; i < r->calls.count; i++) {
+        const CBMCall *call = &r->calls.items[i];
+        if (call->site_start_byte != (uint32_t)(standalone - source) ||
+            call->site_end_byte != (uint32_t)(standalone - source + strlen("Callback[int](fn)")))
+            continue;
+        ASSERT_STR_EQ(call->callee_name, "Callback");
+        ASSERT_TRUE(call->requires_lsp_resolution);
+        standalone_count++;
+    }
+    ASSERT_EQ(standalone_count, 1);
+    for (int i = 0; i < r->resolved_calls.count; i++)
+        ASSERT_FALSE(r->resolved_calls.items[i].confidence > 0.0f);
     cbm_free_result(r);
     PASS();
 }
@@ -18932,6 +19637,98 @@ TEST(st_extends_and_implements_collect_every_base) {
 
 /* ── Result compaction (cbm_result_compact) ────────────────────────────── */
 
+TEST(extract_compiler_declaration_identity_survives_compact_and_spill) {
+    static const struct {
+        CBMLanguage lang;
+        const char *path, *source;
+        const char *names[16];
+    } cases[] = {
+        {CBM_LANG_GO, "identity.go",
+         "// \xC3\xA9\npackage p\n"
+         "type Box struct { Field int }\nvar First, Second int\nconst Flag = true\n"
+         "func Act() {}\nfunc (b *Box) Run() {}\n",
+         {"Box", "Field", "First", "Second", "Flag", "Act", "Run", NULL}},
+        {CBM_LANG_JAVASCRIPT, "identity.js",
+         "// \xC3\xA9\nfunction work() {}\nconst arrow = () => work();\n"
+         "const value = 1;\nconst {origin: alias, ...rest} = source;\n"
+         "class Box { run() {} ['dynamic']() {} }\n",
+         {"work", "arrow", "value", "alias", "rest", "Box", "run", NULL}},
+        {CBM_LANG_TYPESCRIPT, "identity.ts",
+         "// \xC3\xA9\ninterface Contract { invoke(): void; }\ntype Alias = Contract;\n"
+         "class Box { field: number = 1; inferred = 2; run(): void {} click = () => {}; }\n"
+         "abstract class Base { abstract stop(): void; }\n"
+         "const arrow = () => {};\nconst value = 1;\n",
+         {"Contract", "invoke", "Alias", "Box", "field", "inferred", "run", "click", "Base",
+          "stop", "arrow", "value", NULL}},
+        {CBM_LANG_TSX, "identity.tsx",
+         "// \xC3\xA9\nconst View = () => <div/>;\ninterface Props { title: string; }\n",
+         {"View", "Props", "title", NULL}},
+        {CBM_LANG_PYTHON, "identity.py", "# raw bytes\r\ndef invoke():\r\n    missing()\r\n",
+         {NULL}},
+    };
+    char dir[512];
+    snprintf(dir, sizeof(dir), "%s/cbm_decl_identity_XXXXXX", cbm_tmpdir());
+    ASSERT_NOT_NULL(cbm_mkdtemp(dir));
+    cbm_result_spill_t *spill =
+        cbm_result_spill_open(dir, 1, (int)(sizeof(cases) / sizeof(cases[0])));
+    ASSERT_NOT_NULL(spill);
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        const char *source = cases[i].source;
+        char hash[65];
+        cbm_sha256_hex(source, strlen(source), hash);
+        CBMFileResult *r = extract(source, cases[i].lang, "identity", cases[i].path);
+        ASSERT_NOT_NULL(r);
+        ASSERT_FALSE(r->has_error);
+        for (int phase = 0; phase < 3; phase++) {
+            ASSERT_STR_EQ(r->raw_source_sha256, hash);
+            for (int j = 0; cases[i].names[j]; j++) {
+                const char *name = cases[i].names[j];
+                const CBMDefinition *def = find_def_by_name(r, name);
+                const char *raw = strstr(source, name);
+                if (!def) {
+                    fprintf(stderr, "missing declaration %s in %s at phase %d\n", name,
+                            cases[i].path, phase);
+                }
+                ASSERT_NOT_NULL(def);
+                ASSERT_NOT_NULL(raw);
+                ASSERT_EQ(def->name_start_byte, (uint32_t)(raw - source));
+                ASSERT_EQ(def->name_end_byte, (uint32_t)(raw - source + strlen(name)));
+                ASSERT_EQ(def->name_source_origin, CBM_SOURCE_ORIGIN_RAW);
+            }
+            if (cases[i].lang == CBM_LANG_TYPESCRIPT) {
+                ASSERT_TRUE(find_def_by_name(r, "invoke")->is_abstract);
+                ASSERT_TRUE(find_def_by_name(r, "stop")->is_abstract);
+                int click_count = 0;
+                for (int d = 0; d < r->defs.count; d++) {
+                    if (strcmp(r->defs.items[d].name, "click") == 0) {
+                        click_count++;
+                        ASSERT_STR_EQ(r->defs.items[d].label, "Method");
+                    }
+                }
+                ASSERT_EQ(click_count, 1);
+            }
+            for (int d = 0; d < r->defs.count; d++) {
+                const CBMDefinition *def = &r->defs.items[d];
+                if (strcmp(def->label, "Module") == 0 || strstr(def->name, "dynamic")) {
+                    ASSERT_EQ(def->name_start_byte, 0);
+                    ASSERT_EQ(def->name_end_byte, 0);
+                }
+            }
+            if (phase == 0) {
+                cbm_result_compact(r);
+            } else if (phase == 1) {
+                ASSERT_TRUE(cbm_result_spill_park(spill, 0, (int)i, r));
+                r = cbm_result_spill_load(spill, (int)i);
+                ASSERT_NOT_NULL(r);
+            }
+        }
+        cbm_free_result(r);
+    }
+    cbm_result_spill_close(spill);
+    cbm_rmdir(dir);
+    PASS();
+}
+
 static const char *COMPACT_PY_SRC = "import os\n"
                                     "BASE = 'api'\n"
                                     "URL = f'{BASE}/users/me'\n"
@@ -19140,6 +19937,29 @@ TEST(extract_compact_is_idempotent_and_survives_empty_results) {
     ASSERT_EQ(cbm_arena_total(&r->arena), once);
     ASSERT_EQ(r->defs.count, defs);
     ASSERT_EQ(r->arena.nblocks, 1);
+
+    CBMArena cross;
+    cbm_arena_init(&cross);
+    CBMResolvedCall call = {
+        .caller_qn = r->defs.items[0].qualified_name,
+        .callee_qn = cbm_arena_strdup(&cross, "t.shared.target"),
+        .strategy = "lsp_strategy_cross_file",
+        .site_start_byte = 10,
+        .site_end_byte = 15,
+    };
+    int tail = r->resolved_calls.count;
+    cbm_resolvedcall_push(&r->resolved_calls, &r->arena, call);
+    ASSERT_EQ(r->arena.nblocks, 2);
+    cbm_result_compact(r);
+    ASSERT(r->resolved_calls.items[tail].callee_qn != call.callee_qn);
+    cbm_arena_destroy(&cross);
+    cbm_work_arena_release();
+    ASSERT_EQ(r->arena.nblocks, 1);
+    ASSERT_EQ(r->defs.count, defs);
+    ASSERT_EQ(r->resolved_calls.count, tail + 1);
+    ASSERT_STR_EQ(r->resolved_calls.items[tail].caller_qn, r->defs.items[0].qualified_name);
+    ASSERT_STR_EQ(r->resolved_calls.items[tail].callee_qn, "t.shared.target");
+    ASSERT_EQ(r->resolved_calls.items[tail].site_start_byte, 10);
     cbm_free_result(r);
 
     CBMFileResult *empty = extract("", CBM_LANG_PYTHON, "t", "empty.py");
@@ -21161,10 +21981,188 @@ TEST(vb_test_file_names) {
     PASS();
 }
 
+TEST(extract_plan9_text_entries_and_direct_calls) {
+    const char *source =
+        "#include \"textflag.h\"\n"
+        "// TEXT \xC2\xB7" "commented(SB), NOSPLIT, $0-0\n"
+        "#define FAKE() \\\n"
+        "TEXT \xC2\xB7" "macro(SB), NOSPLIT, $0-0\n"
+        "/*\n"
+        "TEXT \xC2\xB7" "blocked(SB), NOSPLIT, $0-0\n"
+        "*/\n"
+        "TEXT \xC2\xB7" "entry(SB), NOSPLIT, $0-32\n"
+        "loop:\n"
+        "    VPSHUFB Y0, Y1, Y2\n"
+        "    CALL \xC2\xB7" "helper(SB)\n"
+        "    CALL runtime\xC2\xB7" "helper(SB)\n"
+        "    CALL AX\n"
+        "    RET\n"
+        "TEXT \xC2\xB7" "helper(SB), NOSPLIT, $0-0\n"
+        "    BL \xC2\xB7" "entry(SB)\n"
+        "done:\n"
+        "    RET\n";
+    CBMFileResult *r = extract(source, CBM_LANG_ASSEMBLY, "test", "kernel_amd64.s");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_FALSE(r->parse_incomplete);
+    ASSERT_EQ(count_defs_with_label(r, "Module"), 1);
+    ASSERT_EQ(count_defs_with_label(r, "Function"), 2);
+    ASSERT_STR_EQ(r->module_qn, "test.kernel_amd64");
+    const CBMDefinition *entry = find_def_in_module(r, "entry");
+    const CBMDefinition *helper = find_def_in_module(r, "helper");
+    ASSERT_NOT_NULL(entry);
+    ASSERT_NOT_NULL(helper);
+    ASSERT_EQ(entry->start_line, 8);
+    ASSERT_EQ(entry->end_line, 14);
+    ASSERT_EQ(entry->lines, 7);
+    ASSERT_EQ(helper->start_line, 15);
+    ASSERT_EQ(helper->end_line, 18);
+    ASSERT_EQ(helper->lines, 4);
+    ASSERT_EQ(r->calls.count, 3);
+    const CBMCall *call = find_call_by_callee(r, "helper");
+    ASSERT_NOT_NULL(call);
+    ASSERT_TRUE(call->requires_lsp_resolution);
+    ASSERT_STR_EQ(call->enclosing_func_qn, "test.kernel_amd64.entry");
+    ASSERT_EQ(call->start_line, 11);
+    ASSERT_EQ(call->site_start_byte, (uint32_t)(strstr(source, "CALL \xC2\xB7" "helper") - source));
+    ASSERT_EQ(call->site_end_byte - call->site_start_byte, strlen("CALL \xC2\xB7" "helper(SB)"));
+    ASSERT_EQ(r->resolved_calls.count, 3);
+    int exact = 0, unresolved = 0;
+    for (int i = 0; i < r->resolved_calls.count; i++) {
+        const CBMResolvedCall *resolved = &r->resolved_calls.items[i];
+        if (resolved->confidence > 0) {
+            exact++;
+            ASSERT_STR_EQ(resolved->strategy, "assembly_direct");
+            ASSERT_TRUE(strcmp(resolved->callee_qn, entry->qualified_name) == 0 ||
+                        strcmp(resolved->callee_qn, helper->qualified_name) == 0);
+        } else {
+            unresolved++;
+            ASSERT_STR_EQ(resolved->callee_qn, "runtime\xC2\xB7" "helper");
+            ASSERT_STR_EQ(resolved->reason, "assembly_symbol_not_in_file");
+        }
+    }
+    ASSERT_EQ(exact, 2);
+    ASSERT_EQ(unresolved, 1);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(extract_plan9_arm64_entries_keep_file_identity) {
+    CBMFileResult *r = extract("TEXT \xC2\xB7" "scoresT(SB), NOSPLIT, $0-32\n"
+                              "loop:\n"
+                              "    SDOT V0.B16, V1.B16, V2.S4\n"
+                              "    BL \xC2\xB7" "scoresT(SB)\n"
+                              "    RET\n",
+                              CBM_LANG_ASSEMBLY, "test", "kernel_arm64.s");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_FALSE(r->parse_incomplete);
+    ASSERT_EQ(count_defs_with_label(r, "Function"), 1);
+    ASSERT_TRUE(has_def_qn(r, "test.kernel_arm64.scoresT"));
+    ASSERT_EQ(count_defs_named(r, "Function", "loop"), 0);
+    ASSERT_EQ(r->resolved_calls.count, 1);
+    ASSERT_STR_EQ(r->resolved_calls.items[0].caller_qn, "test.kernel_arm64.scoresT");
+    ASSERT_STR_EQ(r->resolved_calls.items[0].callee_qn, "test.kernel_arm64.scoresT");
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(extract_plan9_address_vector_and_macro_operands) {
+    const char *source =
+        "#include \"textflag.h\"\n"
+        "#define SCALE(X, Y) \\\n"
+        "    VMULPS 0(R11), X, Y \\\n"
+        "    ; VADDPS 32(R11), Y, Y\n"
+        "TEXT \xC2\xB7" "entry(SB), NOSPLIT|NOFRAME, $0-32\n"
+        "    MOVQ a+0(FP), BX\n"
+        "    LEAQ (SI)(DX*1), R8\n"
+        "    VLD1.P 32(R0), [V8.B16, V9.B16]\n"
+        "    VMOV V0.S[0], R7\n"
+        "    SCALE(Y0, Y1)\n"
+        "done: CALL \xC2\xB7" "helper(SB)\n"
+        "    RET\n"
+        "TEXT \xC2\xB7" "helper(SB), $0-0\n"
+        "    RET\n";
+    CBMFileResult *r = extract(source, CBM_LANG_ASSEMBLY, "test", "kernel.s");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_FALSE(r->parse_incomplete);
+    ASSERT_EQ(count_defs_with_label(r, "Function"), 2);
+    ASSERT_EQ(r->calls.count, 1);
+    ASSERT_EQ(r->resolved_calls.count, 1);
+    const CBMCall *call = &r->calls.items[0];
+    ASSERT_EQ(call->start_line, 11);
+    ASSERT_EQ(call->site_start_byte,
+              (uint32_t)(strstr(source, "CALL \xC2\xB7" "helper") - source));
+    ASSERT_EQ(call->site_end_byte - call->site_start_byte,
+              strlen("CALL \xC2\xB7" "helper(SB)"));
+    ASSERT_STR_EQ(r->resolved_calls.items[0].callee_qn, "test.kernel.helper");
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(extract_plan9_malformed_and_macro_call_controls_stay_partial) {
+    const char *sources[] = {
+        "TEXT \xC2\xB7" "entry(SB), NOSPLIT, $0-32\nMOVQ a+0(FP, BX\n",
+        "TEXT \xC2\xB7" "entry(SB), NOSPLIT, $0-32\nVLD1.P 32(R0), [V8.B16,]\n",
+        "TEXT \xC2\xB7" "entry(SB), NOSPLIT, $0-32\nVLD1.P 32(R0), [AX, BX]\n",
+        "TEXT \xC2\xB7" "entry(SB), NOSPLIT, $0-32\nVMOV V0.S[], R7\n",
+        "TEXT \xC2\xB7" "entry(SB), NOSPLIT, $0-32\nVMOV AX[0], R7\n",
+        "TEXT \xC2\xB7" "entry(SB), NOSPLIT, $0-32\nMOVQ $0xZZ, AX\n",
+        "TEXT \xC2\xB7" "entry(SB), NOSPLIT, $0-32\nMOVQ AX,   \n",
+        "TEXT \xC2\xB7" "entry(SB), NOSPLIT, $0-32\n"
+        "CALL \xC2\xB7" "helper (SB)\n",
+        "TEXT \xC2\xB7" "entry(SB), NOSPLIT, $0-32\n"
+        "TEXT \xC2\xB7" "helper (SB), NOSPLIT, $0-0\n",
+        "TEXT \xC2\xB7" "entry(SB), NOSPLIT, $0-32\n"
+        "CALL \xC2\xB7" "helper(SB), AX\n",
+        "TEXT \xC2\xB7" "entry(SB), NOSPLIT, $0-32\n"
+        "BL \xC2\xB7" "helper(SB), R0\n",
+        "TEXT \xC2\xB7" "entry(SB), NOSPLIT, $0-32\n"
+        "TEXT \xC2\xB7" "helper(SB), NOSPLIT\n",
+        "TEXT \xC2\xB7" "entry(SB), NOSPLIT, $0-32\n"
+        "TEXT \xC2\xB7" "helper(SB)\n",
+        "TEXT \xC2\xB7" "entry(SB), NOSPLIT, $0-32\n"
+        "TEXT \xC2\xB7" "helper(SB), $0, $8\n",
+        "#define BAD(X) \\\nMOVQ (R0, X\n"
+        "TEXT \xC2\xB7" "entry(SB), NOSPLIT, $0-0\nBAD(AX)\n",
+        "#define SCALE(X, Y) \\\nMOVQ X, Y\n"
+        "TEXT \xC2\xB7" "entry(SB), NOSPLIT, $0-0\nSCALE(AX)\n",
+        "#define INVOKE() \\\nCALL \xC2\xB7" "helper(SB)\n"
+        "TEXT \xC2\xB7" "entry(SB), NOSPLIT, $0-0\nINVOKE()\n",
+    };
+    for (size_t i = 0; i < sizeof(sources) / sizeof(sources[0]); i++) {
+        CBMFileResult *r = extract(sources[i], CBM_LANG_ASSEMBLY, "test", "kernel.s");
+        ASSERT_NOT_NULL(r);
+        ASSERT_FALSE(r->has_error);
+        if (!r->parse_incomplete)
+            fprintf(stderr, "Plan 9 control %zu unexpectedly complete:\n%s\n", i, sources[i]);
+        ASSERT_TRUE(r->parse_incomplete);
+        ASSERT_EQ(count_defs_named(r, "Function", "entry"), 1);
+        cbm_free_result(r);
+    }
+    PASS();
+}
+
+TEST(extract_ordinary_assembly_keeps_label_functions) {
+    CBMFileResult *r = extract("// TEXT \xC2\xB7" "ghost(SB), NOSPLIT, $0-0\n"
+                              "entry:\n"
+                              "    mov %rax, %rbx\n"
+                              "    ret\n",
+                              CBM_LANG_ASSEMBLY, "test", "ordinary.s");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_TRUE(has_def(r, "Function", "entry"));
+    ASSERT_EQ(count_defs_named(r, "Function", "ghost"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
 SUITE(extraction) {
 #ifdef _WIN32
     RUN_TEST(extraction_marker_round_trips_non_ascii_environment_path);
 #endif
+    RUN_TEST(extract_compiler_declaration_identity_survives_compact_and_spill);
     RUN_TEST(extract_compact_keeps_every_field_and_shrinks_the_arena);
     RUN_TEST(extract_compact_is_idempotent_and_survives_empty_results);
     RUN_TEST(extract_spill_round_trip_keeps_every_field);
@@ -21213,6 +22211,8 @@ SUITE(extraction) {
     RUN_TEST(extract_tsx_bare_call_flags_locally_bound_callee);
     RUN_TEST(extract_python_bare_call_flag_is_depth_independent);
     RUN_TEST(extract_go_selector_call_flags_is_method);
+    RUN_TEST(extract_go_index_callees_require_semantic_resolution);
+    RUN_TEST(extract_go_generic_call_heads_require_semantic_resolution);
     RUN_TEST(extract_go_method_receiver_qualified_qn);
     RUN_TEST(extract_templ_method_qn_matches_call_scope);
     RUN_TEST(extract_go_multiple_init_disambiguated);
@@ -21288,6 +22288,13 @@ SUITE(extraction) {
     RUN_TEST(extract_r_box_use_imports_issue218);
     RUN_TEST(extract_r_dollar_call_issue219);
     RUN_TEST(extract_ts_factory_object_methods_issue341);
+    RUN_TEST(extract_js_object_callables_keep_distinct_source_owners);
+    RUN_TEST(extract_js_window_functions_keep_definitions_and_call_scopes);
+    RUN_TEST(extract_js_window_functions_respect_top_level_bindings);
+    RUN_TEST(extract_js_window_functions_respect_hoisted_var_bindings);
+    RUN_TEST(extract_js_using_identifier_member_keeps_calls_and_offsets);
+    RUN_TEST(extract_js_using_resource_and_invalid_member_controls);
+    RUN_TEST(extract_css_named_container_queries_keep_rule_bodies);
     RUN_TEST(traversal_stack_not_in_result_arena_issue2010);
     RUN_TEST(extract_c_macro_hidden_call_survives_preprocessed_pass_issue2010);
     RUN_TEST(extract_c_macros_issue375);
@@ -21400,6 +22407,7 @@ SUITE(extraction) {
     RUN_TEST(python_type_checking_rebound_in_else_unrecorded_issue1277);
     RUN_TEST(js_function);
     RUN_TEST(js_class);
+    RUN_TEST(js_contextual_identifier_calls_require_binding);
     RUN_TEST(ts_function);
     RUN_TEST(ts_class);
     RUN_TEST(body_tokens_type_identifier);
@@ -21423,6 +22431,7 @@ SUITE(extraction) {
     RUN_TEST(elixir_call_string_argument);
     RUN_TEST(extract_elixir_guarded_def_head_scope);
     RUN_TEST(extract_elixir_guarded_def_head_guard_usages);
+    RUN_TEST(go_channels_keep_function_method_and_init_owners);
     RUN_TEST(elixir_channels_pubsub_and_handle_in);
     RUN_TEST(elixir_complexity_and_fingerprint);
     RUN_TEST(elixir_folded_clause_metrics_cover_every_clause);
@@ -21438,6 +22447,10 @@ SUITE(extraction) {
     RUN_TEST(yaml_variables);
     RUN_TEST(hcl_blocks);
     RUN_TEST(sql_create_table);
+    RUN_TEST(sql_relation_lineage_keeps_each_occurrence_span);
+    RUN_TEST(sqlite_catalog_fields_keep_unique_declarations_and_raw_spans);
+    RUN_TEST(sqlite_default_before_not_null_keeps_columns_and_calls);
+    RUN_TEST(sqlite_default_not_null_compat_keeps_malformed_source_partial);
     RUN_TEST(dockerfile_stages);
 
     /* Scientific */
@@ -21616,11 +22629,14 @@ SUITE(extraction) {
     RUN_TEST(python_iris_cls_receiver_is_class_aware);
     RUN_TEST(python_iris_invokeClassMethod);
     RUN_TEST(go_calls);
+    RUN_TEST(go_builtin_and_conversion_calls_keep_whole_inventory);
+    RUN_TEST(go_conversion_inventory_keeps_type_and_value_usages);
     RUN_TEST(python_imports);
     RUN_TEST(python_package_relative_import_paths);
     RUN_TEST(js_imports);
     RUN_TEST(go_imports);
     RUN_TEST(go_cgo_pseudo_import_dropped);
+    RUN_TEST(go_cgo_preamble_definitions_keep_raw_identity);
     RUN_TEST(bash_imports_are_sourced_files_only);
     RUN_TEST(extract_go_struct_fields_have_nodes);
     RUN_TEST(java_imports);
@@ -21859,6 +22875,11 @@ SUITE(extraction) {
     RUN_TEST(extract_deep_error_regions_complete);
     RUN_TEST(extract_deep_argument_nesting_completes);
 
+    RUN_TEST(extract_plan9_text_entries_and_direct_calls);
+    RUN_TEST(extract_plan9_arm64_entries_keep_file_identity);
+    RUN_TEST(extract_plan9_address_vector_and_macro_operands);
+    RUN_TEST(extract_plan9_malformed_and_macro_call_controls_stay_partial);
+    RUN_TEST(extract_ordinary_assembly_keeps_label_functions);
     RUN_TEST(st_function_block_is_class_with_members);
     RUN_TEST(st_members_survive_trailing_body_statement);
     RUN_TEST(st_interface_members_extracted);

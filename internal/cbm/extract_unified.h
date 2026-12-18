@@ -2,6 +2,7 @@
 #define CBM_EXTRACT_UNIFIED_H
 
 #include "cbm.h"
+#include "helpers.h"
 #include "lang_specs.h"
 
 // Scope kinds for the walk state stack.
@@ -13,6 +14,14 @@
 #define SCOPE_BRANCH 6
 #define SCOPE_LEXICAL 7
 #define SCOPE_NAMESPACE 8
+
+/* Suppress only the exact parser errors whose bodies the walk entered. */
+typedef struct CBMCIteratorLoops {
+    uint32_t header_end;
+    uint32_t count;
+    TSNode errors[256];
+    TSNode pending_body, pending_error;
+} CBMCIteratorLoops;
 
 #define MAX_SCOPES 64
 #define INLINE_LEXICAL_SCOPES 64
@@ -301,6 +310,7 @@ typedef struct {
     TSNode amd_dependencies;
 
     CBMLanguage language;
+    CBMJsObjectOwners js_object_owners;
 
     os_type_map_t os_type_map; // ObjectScript variable → type mapping
 } WalkState;

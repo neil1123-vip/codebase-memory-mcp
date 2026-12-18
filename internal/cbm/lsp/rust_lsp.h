@@ -81,10 +81,12 @@ typedef struct {
     const char **glob_module_qns;
     int glob_count;
 
-    /* Exact names from top-level out-of-line `mod name;` declarations. A
+    /* Exact names from top-level module declarations. A
      * relative scoped type may be project-qualified only when its head is in
      * this set; coincidentally same-named indexed modules stay external. */
     CBMIdxMemo declared_modules;
+    CBMIdxMemo variant_payloads; /* Local Enum.Variant -> generic parameter index. */
+    bool has_some_constructor; /* A tuple struct shadows the prelude value Some. */
 
     /* Module-qualified name for this file (e.g. "<project>.<crate>.foo"). */
     const char *module_qn;
@@ -100,14 +102,7 @@ typedef struct {
      * implementations over the trait method when only one impl exists. */
     const char *self_type_qn;
     const char *self_trait_qn;
-
-    /* Closure parameter inference: when the call resolver descends into a
-     * call's argument list and the callee is a method like
-     * `.map(|x| ...)` / `.filter(|x| ...)`, it stashes the inferred type
-     * of the closure's first param here. The closure_expression handler
-     * consumes it (and clears it) when binding params, so a chain like
-     * `vec.iter().map(|x| x.method())` resolves `x.method()` correctly. */
-    const CBMType *pending_closure_param_type;
+    bool self_is_type_param;
 
     /* User-defined `macro_rules!` definitions collected during the
      * pre-walk phase. Each rule stores its pattern + transcriber text;

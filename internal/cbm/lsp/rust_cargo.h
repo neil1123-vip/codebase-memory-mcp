@@ -28,6 +28,7 @@
 typedef struct {
     const char* name;       /* declared dependency name */
     const char* path;       /* path = "../foo" if local, else NULL */
+    const char* package;    /* explicit package behind a dependency alias */
 } CBMCargoDep;
 
 typedef struct {

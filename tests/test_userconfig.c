@@ -420,6 +420,135 @@ TEST(userconfig_source_unavailable_clears_views) {
     PASS();
 }
 
+TEST(userconfig_sqlite_migrations_snapshot) {
+    source_fixture_t f;
+    ASSERT(source_fixture(&f));
+    ASSERT_EQ(source_write(f.path,
+                           "{\"extra_extensions\":{\".migration\":\"sql\"},"
+                           "\"sqlite_migrations\":{\"state\":[\"sql/02.sql\",\"sql/01.sql\"],"
+                           "\"catalog-v1\":[\"catalog.migration\"]}}"),
+              0);
+    cbm_userconfig_t *cfg = cbm_userconfig_load_with_source(f.dir);
+    ASSERT_EQ(source_write(f.path, "{}"), 0);
+
+    cbm_sqlite_migration_manifest_t *manifest = NULL;
+    cbm_userconfig_snapshot_status_t status = cbm_userconfig_sqlite_migrations(cfg, &manifest);
+    cbm_userconfig_free(cfg);
+    source_fixture_close(&f);
+
+    ASSERT_EQ(status, CBM_USERCONFIG_SNAPSHOT_OK);
+    size_t count = 0;
+    const cbm_sqlite_migration_database_t *dbs = cbm_sqlite_migration_databases(manifest, &count);
+    ASSERT_EQ(count, 2);
+    ASSERT_NOT_NULL(dbs);
+    ASSERT_STR_EQ(dbs[0].database, "state");
+    ASSERT_EQ(dbs[0].file_count, 2);
+    ASSERT_STR_EQ(dbs[0].paths[0], "sql/02.sql");
+    ASSERT_STR_EQ(dbs[0].paths[1], "sql/01.sql");
+    ASSERT_STR_EQ(dbs[1].database, "catalog-v1");
+    ASSERT_EQ(dbs[1].file_count, 1);
+    ASSERT_STR_EQ(dbs[1].paths[0], "catalog.migration");
+    cbm_sqlite_migration_manifest_free(manifest);
+    PASS();
+}
+
+TEST(userconfig_sqlite_migrations_invalid) {
+    static const struct {
+        const char *bytes;
+        cbm_userconfig_snapshot_status_t status;
+    } cases[] = {
+        {"", CBM_USERCONFIG_SNAPSHOT_INVALID},
+        {"{", CBM_USERCONFIG_SNAPSHOT_INVALID},
+        {"[]", CBM_USERCONFIG_SNAPSHOT_INVALID},
+        {"{\"future\":1,\"future\":2}", CBM_USERCONFIG_SNAPSHOT_OK},
+        {"{\"sqlite_migrations\":{}}", CBM_USERCONFIG_SNAPSHOT_OK},
+        {"{\"sqlite_migrations\":{},\"sqlite_migrations\":{}}", CBM_USERCONFIG_SNAPSHOT_INVALID},
+        {"{\"sqlite_migrations\":null}", CBM_USERCONFIG_SNAPSHOT_INVALID},
+        {"{\"sqlite_migrations\":{\"a\":[],\"b\":[\"b.sql\"]}}", CBM_USERCONFIG_SNAPSHOT_INVALID},
+        {"{\"sqlite_migrations\":{\"a\":\"a.sql\"}}", CBM_USERCONFIG_SNAPSHOT_INVALID},
+        {"{\"sqlite_migrations\":{\"a\":[17]}}", CBM_USERCONFIG_SNAPSHOT_INVALID},
+        {"{\"sqlite_migrations\":{\"\":[\"a.sql\"]}}", CBM_USERCONFIG_SNAPSHOT_INVALID},
+        {"{\"sqlite_migrations\":{\"a.b\":[\"a.sql\"]}}", CBM_USERCONFIG_SNAPSHOT_INVALID},
+        {"{\"sqlite_migrations\":{\"a\\u0000b\":[\"a.sql\"]}}", CBM_USERCONFIG_SNAPSHOT_INVALID},
+        {"{\"sqlite_migrations\":{\"a\":[\"a.sql\"],\"\\u0061\":[\"b.sql\"]}}",
+         CBM_USERCONFIG_SNAPSHOT_INVALID},
+        {"{\"sqlite_migrations\":{\"a\":[\"a.sql\",\"\\u0061.sql\"]}}",
+         CBM_USERCONFIG_SNAPSHOT_INVALID},
+        {"{\"sqlite_migrations\":{\"a\":[\"a.sql\"],\"b\":[\"a.sql\"]}}",
+         CBM_USERCONFIG_SNAPSHOT_INVALID},
+        {"{\"sqlite_migrations\":{\"a\":[\"/a.sql\"]}}", CBM_USERCONFIG_SNAPSHOT_INVALID},
+        {"{\"sqlite_migrations\":{\"a\":[\"C:/a.sql\"]}}", CBM_USERCONFIG_SNAPSHOT_INVALID},
+        {"{\"sqlite_migrations\":{\"a\":[\"sql\\\\a.sql\"]}}", CBM_USERCONFIG_SNAPSHOT_INVALID},
+        {"{\"sqlite_migrations\":{\"a\":[\"sql//a.sql\"]}}", CBM_USERCONFIG_SNAPSHOT_INVALID},
+        {"{\"sqlite_migrations\":{\"a\":[\"sql/a.sql/\"]}}", CBM_USERCONFIG_SNAPSHOT_INVALID},
+        {"{\"sqlite_migrations\":{\"a\":[\"sql/./a.sql\"]}}", CBM_USERCONFIG_SNAPSHOT_INVALID},
+        {"{\"sqlite_migrations\":{\"a\":[\"sql/../a.sql\"]}}", CBM_USERCONFIG_SNAPSHOT_INVALID},
+        {"{\"sqlite_migrations\":{\"a\":[\"a.sql\\u0000suffix\"]}}",
+         CBM_USERCONFIG_SNAPSHOT_INVALID},
+        {"{\"sqlite_migrations\":{\"a\":[\"a\\nb.sql\"]}}", CBM_USERCONFIG_SNAPSHOT_INVALID},
+        {"{\"sqlite_migrations\":{\"a\":[\".codebase-memory/.semantic-input/example.sql\"]}}",
+         CBM_USERCONFIG_SNAPSHOT_INVALID},
+        {"{\"sqlite_migrations\":{\"a\":[\"1.sql\",\"2.sql\",\"3.sql\",\"4.sql\","
+         "\"5.sql\",\"6.sql\",\"7.sql\",\"8.sql\",\"9.sql\"]}}",
+         CBM_USERCONFIG_SNAPSHOT_LIMIT},
+    };
+    source_fixture_t f;
+    ASSERT(source_fixture(&f));
+    cbm_userconfig_t *cfg = cbm_userconfig_load_with_source(f.dir);
+    cbm_sqlite_migration_manifest_t *manifest = NULL;
+    ASSERT_EQ(cbm_userconfig_sqlite_migrations(cfg, &manifest), CBM_USERCONFIG_SNAPSHOT_OK);
+    ASSERT_NULL(manifest);
+    cbm_userconfig_free(cfg);
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        ASSERT_EQ(source_write(f.path, cases[i].bytes), 0);
+        cfg = cbm_userconfig_load_with_source(f.dir);
+        cbm_userconfig_snapshot_status_t status = cbm_userconfig_sqlite_migrations(cfg, &manifest);
+        cbm_userconfig_free(cfg);
+        ASSERT_NULL(manifest);
+        ASSERT_EQ(status, cases[i].status);
+    }
+    source_fixture_close(&f);
+    ASSERT_EQ(cbm_userconfig_sqlite_migrations(NULL, &manifest), CBM_USERCONFIG_SNAPSHOT_INVALID);
+    ASSERT_NULL(manifest);
+    PASS();
+}
+
+TEST(userconfig_sqlite_migrations_total_limit) {
+    enum { DBS_AT_LIMIT = 32 };
+    char bytes[4096];
+    size_t len = (size_t)snprintf(bytes, sizeof(bytes), "{\"sqlite_migrations\":{");
+    for (int db = 0; db <= DBS_AT_LIMIT; db++) {
+        len +=
+            (size_t)snprintf(bytes + len, sizeof(bytes) - len, "%s\"db%d\":[", db ? "," : "", db);
+        for (int file = 0; file < CBM_SQLITE_MIGRATION_MAX_FILES; file++) {
+            len += (size_t)snprintf(bytes + len, sizeof(bytes) - len, "%s\"%d/%d.sql\"",
+                                    file ? "," : "", db, file);
+        }
+        bytes[len++] = ']';
+        if (db < DBS_AT_LIMIT - 1)
+            continue;
+
+        memcpy(bytes + len, "}}", 3);
+        cbm_userconfig_t *cfg = NULL;
+        ASSERT_EQ(
+            cbm_userconfig_from_project_bytes(CBM_USERCONFIG_SOURCE_PRESENT, bytes, len + 2, &cfg),
+            CBM_USERCONFIG_SNAPSHOT_OK);
+        cbm_sqlite_migration_manifest_t *manifest = NULL;
+        cbm_userconfig_snapshot_status_t status = cbm_userconfig_sqlite_migrations(cfg, &manifest);
+        cbm_userconfig_free(cfg);
+        size_t count = 0;
+        cbm_sqlite_migration_databases(manifest, &count);
+        cbm_sqlite_migration_manifest_free(manifest);
+        if (db == DBS_AT_LIMIT - 1) {
+            ASSERT_EQ(status, CBM_USERCONFIG_SNAPSHOT_OK);
+            ASSERT_EQ(count, DBS_AT_LIMIT);
+        } else {
+            ASSERT_EQ(status, CBM_USERCONFIG_SNAPSHOT_LIMIT);
+            ASSERT_EQ(count, 0);
+        }
+    }
+    PASS();
+}
 
 /* ── Suite ──────────────────────────────────────────────────────── */
 
@@ -429,6 +558,9 @@ SUITE(userconfig) {
     RUN_TEST(userconfig_source_empty_and_malformed_are_present);
     RUN_TEST(userconfig_source_limit_and_errors);
     RUN_TEST(userconfig_source_unavailable_clears_views);
+    RUN_TEST(userconfig_sqlite_migrations_snapshot);
+    RUN_TEST(userconfig_sqlite_migrations_invalid);
+    RUN_TEST(userconfig_sqlite_migrations_total_limit);
 
     RUN_TEST(userconfig_project_basic);
     RUN_TEST(userconfig_visualbasic_aliases);

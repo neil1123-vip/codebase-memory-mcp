@@ -5564,7 +5564,7 @@ TEST(lsp_resolve_qualified_static_call_normalizes_colons) {
     CBMResolvedCall items[] = {
         make_rc("proj.mod.caller", "proj.Pkg.sub", 0.9f),
     };
-    CBMResolvedCallArray arr = {items, 1, 1};
+    CBMResolvedCallArray arr = {.items = items, .count = 1, .cap = 1};
     CBMCall call = make_call("proj.mod.caller", "Pkg::sub");
     const CBMResolvedCall *hit = cbm_pipeline_find_lsp_resolution(&arr, &call, false);
     ASSERT(hit != NULL);
@@ -5591,7 +5591,7 @@ TEST(lsp_resolve_distinct_exact_caller_targets_fail_closed) {
         /* Different caller: must never match regardless of short-name. */
         make_rc("proj.mod.other", "proj.D.foo", 0.95f),
     };
-    CBMResolvedCallArray arr = {items, 4, 4};
+    CBMResolvedCallArray arr = {.items = items, .count = 4, .cap = 4};
     CBMCall call = make_call("proj.mod.caller", "B::foo");
     const CBMResolvedCall *hit = cbm_pipeline_find_lsp_resolution(&arr, &call, false);
     ASSERT_NULL(hit);
@@ -5619,7 +5619,7 @@ TEST(lsp_resolve_duplicate_exact_caller_rows_same_target_are_not_ambiguous) {
     CBMResolvedCall high = low;
     high.confidence = 0.95f;
     CBMResolvedCall items[] = {low, high};
-    CBMResolvedCallArray arr = {items, 2, 2};
+    CBMResolvedCallArray arr = {.items = items, .count = 2, .cap = 2};
 
     ASSERT(cbm_pipeline_find_lsp_resolution(&arr, &call, false) == &items[1]);
     PASS();
@@ -5637,7 +5637,7 @@ TEST(lsp_resolve_distinct_exact_caller_site_targets_are_ambiguous) {
     beta.site_start_byte = call.site_start_byte;
     beta.site_end_byte = call.site_end_byte;
     CBMResolvedCall items[] = {alpha, beta};
-    CBMResolvedCallArray arr = {items, 2, 2};
+    CBMResolvedCallArray arr = {.items = items, .count = 2, .cap = 2};
 
     ASSERT_NULL(cbm_pipeline_find_lsp_resolution(&arr, &call, false));
     PASS();
@@ -5664,7 +5664,7 @@ TEST(lsp_resolve_project_prefixed_duplicate_is_not_ambiguous) {
     prefixed.site_start_byte = call.site_start_byte;
     prefixed.site_end_byte = call.site_end_byte;
     CBMResolvedCall items[] = {raw, prefixed};
-    CBMResolvedCallArray arr = {items, 2, 2};
+    CBMResolvedCallArray arr = {.items = items, .count = 2, .cap = 2};
 
     const CBMResolvedCall *hit =
         cbm_pipeline_find_lsp_resolution_in_graph(&arr, &call, false, gbuf, project);
@@ -5695,7 +5695,7 @@ TEST(lsp_resolve_project_prefix_spellings_stay_ambiguous_when_both_nodes_exist) 
     prefixed.site_start_byte = call.site_start_byte;
     prefixed.site_end_byte = call.site_end_byte;
     CBMResolvedCall items[] = {raw, prefixed};
-    CBMResolvedCallArray arr = {items, 2, 2};
+    CBMResolvedCallArray arr = {.items = items, .count = 2, .cap = 2};
 
     const CBMResolvedCall *hit =
         cbm_pipeline_find_lsp_resolution_in_graph(&arr, &call, false, gbuf, project);
@@ -5722,7 +5722,7 @@ TEST(lsp_resolve_jvm_package_alias_of_materialized_target_is_not_ambiguous) {
     package.site_start_byte = call.site_start_byte;
     package.site_end_byte = call.site_end_byte;
     CBMResolvedCall items[] = {local, package};
-    CBMResolvedCallArray arr = {items, 2, 2};
+    CBMResolvedCallArray arr = {.items = items, .count = 2, .cap = 2};
 
     const CBMResolvedCall *hit =
         cbm_pipeline_find_lsp_resolution_in_graph(&arr, &call, true, gbuf, project);
@@ -5749,7 +5749,7 @@ TEST(lsp_resolve_jvm_two_tail_only_packages_stay_ambiguous) {
     second.site_start_byte = call.site_start_byte;
     second.site_end_byte = call.site_end_byte;
     CBMResolvedCall items[] = {first, second};
-    CBMResolvedCallArray arr = {items, 2, 2};
+    CBMResolvedCallArray arr = {.items = items, .count = 2, .cap = 2};
 
     const CBMResolvedCall *hit =
         cbm_pipeline_find_lsp_resolution_in_graph(&arr, &call, true, gbuf, project);
@@ -5772,7 +5772,7 @@ TEST(lsp_resolve_exact_site_beats_higher_confidence_legacy_record) {
      * carrier occurrence. */
     CBMResolvedCall legacy = make_rc("proj.mod.caller", "proj.Beta.render", 0.95f);
     CBMResolvedCall items[] = {exact, legacy};
-    CBMResolvedCallArray arr = {items, 2, 2};
+    CBMResolvedCallArray arr = {.items = items, .count = 2, .cap = 2};
 
     const CBMResolvedCall *hit = cbm_pipeline_find_lsp_resolution(&arr, &call, false);
     ASSERT(hit == &items[0]);
@@ -5792,7 +5792,7 @@ TEST(lsp_resolve_exact_site_beats_equal_confidence_legacy_record) {
     exact.site_start_byte = call.site_start_byte;
     exact.site_end_byte = call.site_end_byte;
     CBMResolvedCall items[] = {legacy, exact};
-    CBMResolvedCallArray arr = {items, 2, 2};
+    CBMResolvedCallArray arr = {.items = items, .count = 2, .cap = 2};
 
     const CBMResolvedCall *hit = cbm_pipeline_find_lsp_resolution(&arr, &call, false);
     ASSERT(hit == &items[1]);
@@ -5812,7 +5812,7 @@ TEST(lsp_resolve_malformed_span_is_not_legacy_compatible) {
     malformed.site_end_byte = 300;
     CBMResolvedCall legacy = make_rc("proj.mod.caller", "proj.Legacy.render", 0.75f);
     CBMResolvedCall items[] = {malformed, legacy};
-    CBMResolvedCallArray arr = {items, 2, 2};
+    CBMResolvedCallArray arr = {.items = items, .count = 2, .cap = 2};
 
     const CBMResolvedCall *hit = cbm_pipeline_find_lsp_resolution(&arr, &call, false);
     ASSERT(hit == &items[1]);
@@ -5829,7 +5829,7 @@ TEST(lsp_resolve_below_floor_exact_does_not_block_legacy) {
     below_floor.site_end_byte = call.site_end_byte;
     CBMResolvedCall legacy = make_rc("proj.mod.caller", "proj.Legacy.render", 0.70f);
     CBMResolvedCall items[] = {below_floor, legacy};
-    CBMResolvedCallArray arr = {items, 2, 2};
+    CBMResolvedCallArray arr = {.items = items, .count = 2, .cap = 2};
 
     ASSERT(cbm_pipeline_find_lsp_resolution(&arr, &call, false) == &items[1]);
     PASS();
@@ -5856,8 +5856,8 @@ TEST(lsp_tail_exact_site_beats_legacy_regardless_of_order) {
     CBMResolvedCall legacy = make_tail_rc("com.example.Beta.run", 0.99f, 0, 0);
     CBMResolvedCall exact_first[] = {exact, legacy};
     CBMResolvedCall legacy_first[] = {legacy, exact};
-    CBMResolvedCallArray first = {exact_first, 2, 2};
-    CBMResolvedCallArray second = {legacy_first, 2, 2};
+    CBMResolvedCallArray first = {.items = exact_first, .count = 2, .cap = 2};
+    CBMResolvedCallArray second = {.items = legacy_first, .count = 2, .cap = 2};
 
     ASSERT(cbm_pipeline_find_lsp_resolution(&first, &call, true) == &exact_first[0]);
     ASSERT(cbm_pipeline_find_lsp_resolution(&second, &call, true) == &legacy_first[1]);
@@ -5869,7 +5869,7 @@ TEST(lsp_tail_duplicate_exact_rows_same_target_are_not_ambiguous) {
     CBMResolvedCall low = make_tail_rc("com.example.Helper.run", 0.75f, 600, 612);
     CBMResolvedCall high = make_tail_rc("com.example.Helper.run", 0.90f, 600, 612);
     CBMResolvedCall items[] = {low, high};
-    CBMResolvedCallArray arr = {items, 2, 2};
+    CBMResolvedCallArray arr = {.items = items, .count = 2, .cap = 2};
 
     ASSERT(cbm_pipeline_find_lsp_resolution(&arr, &call, true) == &items[1]);
     PASS();
@@ -5880,7 +5880,7 @@ TEST(lsp_tail_distinct_exact_targets_are_ambiguous) {
     CBMResolvedCall alpha = make_tail_rc("com.example.Alpha.run", 0.75f, 700, 712);
     CBMResolvedCall beta = make_tail_rc("com.example.Beta.run", 0.99f, 700, 712);
     CBMResolvedCall items[] = {alpha, beta};
-    CBMResolvedCallArray arr = {items, 2, 2};
+    CBMResolvedCallArray arr = {.items = items, .count = 2, .cap = 2};
 
     ASSERT_NULL(cbm_pipeline_find_lsp_resolution(&arr, &call, true));
     PASS();
@@ -5891,7 +5891,7 @@ TEST(lsp_tail_duplicate_legacy_rows_same_target_are_not_ambiguous) {
     CBMResolvedCall low = make_tail_rc("com.example.Helper.run", 0.75f, 0, 0);
     CBMResolvedCall high = make_tail_rc("com.example.Helper.run", 0.90f, 0, 0);
     CBMResolvedCall items[] = {low, high};
-    CBMResolvedCallArray arr = {items, 2, 2};
+    CBMResolvedCallArray arr = {.items = items, .count = 2, .cap = 2};
 
     ASSERT(cbm_pipeline_find_lsp_resolution(&arr, &call, true) == &items[1]);
     PASS();
@@ -5902,7 +5902,7 @@ TEST(lsp_tail_distinct_legacy_targets_are_ambiguous) {
     CBMResolvedCall alpha = make_tail_rc("com.example.Alpha.run", 0.75f, 0, 0);
     CBMResolvedCall beta = make_tail_rc("com.example.Beta.run", 0.99f, 0, 0);
     CBMResolvedCall items[] = {alpha, beta};
-    CBMResolvedCallArray arr = {items, 2, 2};
+    CBMResolvedCallArray arr = {.items = items, .count = 2, .cap = 2};
 
     ASSERT_NULL(cbm_pipeline_find_lsp_resolution(&arr, &call, true));
     PASS();
@@ -5935,7 +5935,7 @@ TEST(lsp_reference_duplicate_exact_rows_same_target_are_not_ambiguous) {
     CBMResolvedCall high =
         make_reference_rc("proj.mod.Caller.run", "proj.Target.handler", 0.90f, 1000, 1007);
     CBMResolvedCall items[] = {low, high};
-    CBMResolvedCallArray arr = {items, 2, 2};
+    CBMResolvedCallArray arr = {.items = items, .count = 2, .cap = 2};
 
     ASSERT(cbm_pipeline_find_lsp_reference(&arr, &usage, false) == &items[1]);
     PASS();
@@ -5966,7 +5966,7 @@ TEST(lsp_reference_project_prefixed_duplicate_is_not_ambiguous) {
     CBMResolvedCall prefixed =
         make_reference_rc("proj.mod.Caller.run", "proj.mod.Target.handler", 0.90f, 1050, 1057);
     CBMResolvedCall items[] = {raw, prefixed};
-    CBMResolvedCallArray arr = {items, 2, 2};
+    CBMResolvedCallArray arr = {.items = items, .count = 2, .cap = 2};
 
     const CBMResolvedCall *hit =
         cbm_pipeline_find_lsp_reference_in_graph(&arr, &usage, false, gbuf, project);
@@ -5993,7 +5993,7 @@ TEST(lsp_reference_project_prefix_spellings_stay_ambiguous_when_both_nodes_exist
     CBMResolvedCall prefixed =
         make_reference_rc("proj.mod.Caller.run", "proj.mod.Target.handler", 0.90f, 1070, 1077);
     CBMResolvedCall items[] = {raw, prefixed};
-    CBMResolvedCallArray arr = {items, 2, 2};
+    CBMResolvedCallArray arr = {.items = items, .count = 2, .cap = 2};
 
     const CBMResolvedCall *hit =
         cbm_pipeline_find_lsp_reference_in_graph(&arr, &usage, false, gbuf, project);
@@ -6023,8 +6023,8 @@ TEST(lsp_reference_jvm_distinct_packages_do_not_collapse_via_tail_node) {
         make_reference_rc("proj.consumer.Caller.run", "pkg2.Service.handler", 0.90f, 1080, 1087);
     CBMResolvedCall pkg1_first[] = {pkg1, pkg2};
     CBMResolvedCall pkg2_first[] = {pkg2, pkg1};
-    CBMResolvedCallArray first = {pkg1_first, 2, 2};
-    CBMResolvedCallArray second = {pkg2_first, 2, 2};
+    CBMResolvedCallArray first = {.items = pkg1_first, .count = 2, .cap = 2};
+    CBMResolvedCallArray second = {.items = pkg2_first, .count = 2, .cap = 2};
 
     const cbm_gbuf_node_t *pkg1_tail =
         cbm_pipeline_lsp_target_node(gbuf, project, pkg1.callee_qn, true);
@@ -6052,8 +6052,8 @@ TEST(lsp_reference_distinct_exact_targets_are_order_invariant) {
         make_reference_rc("proj.mod.Caller.run", "proj.Beta.handler", 0.90f, 1100, 1107);
     CBMResolvedCall alpha_first[] = {alpha, beta};
     CBMResolvedCall beta_first[] = {beta, alpha};
-    CBMResolvedCallArray first = {alpha_first, 2, 2};
-    CBMResolvedCallArray second = {beta_first, 2, 2};
+    CBMResolvedCallArray first = {.items = alpha_first, .count = 2, .cap = 2};
+    CBMResolvedCallArray second = {.items = beta_first, .count = 2, .cap = 2};
 
     const CBMResolvedCall *first_hit = cbm_pipeline_find_lsp_reference(&first, &usage, false);
     const CBMResolvedCall *second_hit = cbm_pipeline_find_lsp_reference(&second, &usage, false);
@@ -6071,7 +6071,7 @@ TEST(lsp_reference_duplicate_tail_rows_same_target_are_not_ambiguous) {
     CBMResolvedCall high =
         make_reference_rc("com.generated.Service.handle", "com.Target.handler", 0.90f, 1200, 1207);
     CBMResolvedCall items[] = {low, high};
-    CBMResolvedCallArray arr = {items, 2, 2};
+    CBMResolvedCallArray arr = {.items = items, .count = 2, .cap = 2};
 
     ASSERT(cbm_pipeline_find_lsp_reference(&arr, &usage, true) == &items[1]);
     PASS();
@@ -6084,7 +6084,7 @@ TEST(lsp_reference_distinct_tail_targets_are_ambiguous) {
     CBMResolvedCall beta =
         make_reference_rc("com.generated.Service.handle", "com.Beta.handler", 0.99f, 1300, 1307);
     CBMResolvedCall items[] = {alpha, beta};
-    CBMResolvedCallArray arr = {items, 2, 2};
+    CBMResolvedCallArray arr = {.items = items, .count = 2, .cap = 2};
 
     ASSERT_NULL(cbm_pipeline_find_lsp_reference(&arr, &usage, true));
     PASS();
