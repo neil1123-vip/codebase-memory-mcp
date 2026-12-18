@@ -508,6 +508,9 @@ int cbm_store_rollback(cbm_store_t *s);
  * write, transaction or read scope on the same store. Close ends it. */
 bool cbm_store_read_batch_begin(cbm_store_t *s);
 void cbm_store_read_batch_end(cbm_store_t *s);
+/* Identity and commit state of a published file under a pinned read lock.
+ * False for WAL, a missing snapshot or a VFS without reliable identity. */
+bool cbm_store_read_image(cbm_store_t *s, char *out, size_t out_sz);
 /* Test seam: make an open read batch due for renewal at its next statement. */
 void cbm_store_read_batch_expire_for_test(cbm_store_t *s);
 
@@ -776,6 +779,7 @@ int cbm_store_delete_edges_by_project(cbm_store_t *s, const char *project);
 
 /* Delete edges by type. */
 int cbm_store_delete_edges_by_type(cbm_store_t *s, const char *project, const char *type);
+int cbm_store_delete_node_builtin_imports(cbm_store_t *s, const char *project, int *removed);
 
 /* ── File hash CRUD ─────────────────────────────────────────────── */
 
@@ -802,6 +806,7 @@ int cbm_store_delete_file_hashes(cbm_store_t *s, const char *project);
 /* One best-effort coverage row: a file the indexer could not fully cover.
  * kind "parse_partial" = indexed but the parse tree had ERROR/MISSING regions
  * (detail = 1-based line ranges "12-40,88-90"); skip kinds "read"/"extract"/
+ * "call_summary" holds complete per-file invocation counters and is not a gap.
  * "oversized" = not indexed at all (detail = reason). "unresolved_calls" is
  * indexed source whose invocation targets were not resolved (detail = JSON
  * array of caller, leaf, source byte span, and reason). Stored in the separate
@@ -883,6 +888,7 @@ int cbm_store_coverage_meta_get(cbm_store_t *s, const char *project, cbm_coverag
  * Separate from the graph tables and keyed by qualified name: node ids are
  * reassigned on reindex, names survive. A "label" identifies one run
  * (e.g. "pytest 2026-08-27"); counts accumulate per (pair, label). */
+bool cbm_store_observed_is_browser_label(const char *label);
 int cbm_store_observed_upsert_pair(cbm_store_t *s, const char *project, const char *caller_qn,
                                    const char *callee_qn, const char *label, long long count);
 int cbm_store_observed_upsert_path(cbm_store_t *s, const char *project, const char *path_json,
@@ -1023,6 +1029,13 @@ int cbm_store_bfs_trail(cbm_store_t *s, int64_t start_id, const char *direction,
 int cbm_store_bfs_with_edge_limit(cbm_store_t *s, int64_t start_id, const char *direction,
                                   const char **edge_types, int edge_type_count, int max_depth,
                                   int max_results, int max_edges, cbm_traverse_result_t *out);
+
+/* One-hop trace in BFS order. Visited nodes omit properties_json and no
+ * edge data is loaded. The optional path filter runs after counting against
+ * the raw BFS limit, so it cannot hide saturation or advance the frontier. */
+int cbm_store_trace_neighbors(cbm_store_t *s, int64_t start_id, const char *direction,
+                              const char **edge_types, int edge_type_count, int max_results,
+                              bool (*exclude_path)(const char *), cbm_traverse_result_t *out);
 
 /* Multi-source BFS from ALL seed ids at once (one CTE, temp-table anchored).
  * Seeds are EXCLUDED from the result (impact semantics); MIN(hop) across the
@@ -1310,8 +1323,11 @@ int cbm_adr_validate_section_name(const char *name, char *errbuf, int errbuf_siz
 /* Convert a glob pattern to SQL LIKE pattern. Caller must free result. */
 char *cbm_glob_to_like(const char *pattern);
 
-/* Extract literal substrings (>= 3 chars) from a regex pattern for LIKE pre-filtering.
- * Bails on alternation (|). Returns count of hints written to out[].
+/* Search treats paths without glob wildcards as substrings. Caller frees the result. */
+char *cbm_search_file_like(const char *pattern);
+
+/* Extract required literal substrings (>= 3 chars) for LIKE pre-filtering.
+ * Returns zero when the pattern cannot be safely narrowed.
  * Each out[i] is malloc'd — caller must free each string. */
 int cbm_extract_like_hints(const char *pattern, char **out, int max_out);
 

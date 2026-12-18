@@ -95,8 +95,8 @@ size_t cbm_graph_mem_bytes(const cbm_graph_mem_t *g);
 enum { CBM_GRAPH_MEM_IDLE_EVICT_MS = 10 * 60 * 1000 };
 
 /* Evict every layer unheld for CBM_GRAPH_MEM_IDLE_EVICT_MS. The daemon calls
- * it at the end of every request and acquire runs it too: a daemon that stops
- * asking stops paying, with no timer thread. */
+ * it after requests and during periodic host maintenance. Acquire also checks
+ * expiry, so no extra timer thread is needed. */
 void cbm_graph_mem_evict_expired(void);
 
 /* ── Registry introspection (tests, diagnostics) ─────────────────── */
