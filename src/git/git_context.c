@@ -1,14 +1,28 @@
 #include "git/git_context.h"
 
+#include "foundation/compat.h"
 #include "foundation/compat_fs.h"
 #include "foundation/constants.h"
 #include "foundation/log.h"
 #include "foundation/mem_core.h"
 #include "foundation/platform.h"
+#include "foundation/sha256.h"
 #include "foundation/str_util.h"
+#ifdef _WIN32
+#include "foundation/path_syntax_internal.h"
+#include "foundation/win_utf8.h"
+#include <aclapi.h>
+#include <fcntl.h>
+#include <io.h>
+#else
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #include <ctype.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -81,9 +95,8 @@ static int git_capture_into(const char *repo_path, const char *git_args, char *b
         return CBM_NOT_FOUND;
     }
 
-    /* Debug-level stage markers: none of these waits has a deadline, so a
-     * stuck git child is named by the last marker printed (spawn, read or
-     * close). Silent at the default level. */
+    /* The spawn stage includes supervised capture. Read and close operate
+     * on the completed output after the child has been reaped. */
     cbm_log_debug("git.capture", "stage", "spawn", "args", git_args);
     /* A hook or editor may export GIT_DIR/GIT_WORK_TREE for another repo.
      * Isolate this child so git -C selects repo_path rather than that repo. */
@@ -141,10 +154,83 @@ static bool path_is_absolute(const char *path) {
         return true;
     }
 #ifdef _WIN32
-    return isalpha((unsigned char)path[0]) && path[1] == ':';
+    return path[0] == '\\' || (isalpha((unsigned char)path[0]) && path[1] == ':');
 #else
     return false;
 #endif
+}
+
+static bool read_git_metadata_file(FILE *file, char *out, size_t size) {
+    if (!file) {
+        return false;
+    }
+    size_t len = fread(out, 1, size, file);
+    bool valid = len > 0 && len < size && !ferror(file) && !memchr(out, '\0', len);
+    fclose(file);
+    if (!valid) {
+        return false;
+    }
+    out[len] = '\0';
+    trim_newlines(out);
+    return out[0] != '\0';
+}
+
+static FILE *open_git_metadata(const char *path) {
+#ifdef _WIN32
+    wchar_t *wide = cbm_path_to_wide_in(CBM_MEM_CLASS_OTHER, path);
+    if (!wide) {
+        return NULL;
+    }
+    /* HEAD and refs are replaced atomically by Git. Permit replacement while
+     * reading the previous complete file through its open handle. */
+    HANDLE handle =
+        CreateFileW(wide, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    cbm_free(CBM_MEM_CLASS_OTHER, wide);
+    if (handle == INVALID_HANDLE_VALUE) {
+        return NULL;
+    }
+    BY_HANDLE_FILE_INFORMATION info;
+    if (GetFileType(handle) != FILE_TYPE_DISK || !GetFileInformationByHandle(handle, &info) ||
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
+        CloseHandle(handle);
+        return NULL;
+    }
+    int fd = _open_osfhandle((intptr_t)handle, _O_RDONLY | _O_BINARY | _O_NOINHERIT);
+    if (fd < 0) {
+        CloseHandle(handle);
+        return NULL;
+    }
+    FILE *file = _fdopen(fd, "rb");
+    if (!file) {
+        _close(fd);
+    }
+    return file;
+#else
+    /* A ref can be replaced between inspection and open. Never wait for
+     * a pipe writer or follow a newly substituted symlink. */
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0)
+        return NULL;
+    struct stat st;
+    FILE *file = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) ? fdopen(fd, "rb") : NULL;
+    if (!file)
+        close(fd);
+    return file;
+#endif
+}
+
+static bool read_git_metadata(const char *path, char *out, size_t size) {
+    return path_is_regular_file(path) && read_git_metadata_file(open_git_metadata(path), out, size);
+}
+
+static bool resolve_git_path(const char *root, const char *value, char *out, size_t size) {
+    if (!value[0]) {
+        return false;
+    }
+    int n = path_is_absolute(value) ? snprintf(out, size, "%s", value)
+                                    : snprintf(out, size, "%s/%s", root, value);
+    return n > 0 && (size_t)n < size;
 }
 
 /* Read the "gitdir: <path>" pointer out of a gitlink FILE at <path>/.git.
@@ -153,38 +239,98 @@ static bool path_is_absolute(const char *path) {
 static bool read_gitlink_target(const char *path, char *out, size_t out_size) {
     char dot_git[GIT_OUTPUT_MAX];
     int n = snprintf(dot_git, sizeof(dot_git), "%s/.git", path);
-    if (n < 0 || n >= (int)sizeof(dot_git)) {
-        return false;
-    }
-    if (!path_is_regular_file(dot_git)) {
-        return false;
-    }
-
-    FILE *f = cbm_fopen(dot_git, "r");
-    if (!f) {
-        return false;
-    }
+    static const char prefix[] = "gitdir: ";
     char line[GIT_OUTPUT_MAX];
-    bool got = false;
-    while (fgets(line, sizeof(line), f)) {
-        trim_newlines(line);
-        if (strncmp(line, "gitdir:", 7) != 0) {
-            continue;
-        }
-        const char *value = line + 7;
-        while (*value == ' ' || *value == '\t') {
-            value++;
-        }
-        if (!value[0]) {
-            break;
-        }
-        int written = path_is_absolute(value) ? snprintf(out, out_size, "%s", value)
-                                              : snprintf(out, out_size, "%s/%s", path, value);
-        got = written > 0 && written < (int)out_size;
-        break;
+    if (n < 0 || (size_t)n >= sizeof(dot_git) || !read_git_metadata(dot_git, line, sizeof(line)) ||
+        strncmp(line, prefix, sizeof(prefix) - 1) != 0) {
+        return false;
     }
-    fclose(f);
-    return got;
+    return resolve_git_path(path, line + sizeof(prefix) - 1, out, out_size);
+}
+
+static bool git_oid_text(const char *text) {
+    enum { SHA1_HEX_LENGTH = 40, SHA256_HEX_LENGTH = 64 };
+    size_t len = strlen(text);
+    return (len == SHA1_HEX_LENGTH || len == SHA256_HEX_LENGTH) &&
+           strspn(text, "0123456789abcdefABCDEF") == len;
+}
+
+static bool read_valid_git_head(const char *git_dir, char head[GIT_OUTPUT_MAX]) {
+    char path[GIT_OUTPUT_MAX];
+    int n = snprintf(path, sizeof(path), "%s/HEAD", git_dir);
+    if (n < 0 || (size_t)n >= sizeof(path) || !read_git_metadata(path, head, GIT_OUTPUT_MAX)) {
+        return false;
+    }
+    if (strncmp(head, "ref:", 4) == 0) {
+        const char *ref = head + 4;
+        while (isspace((unsigned char)*ref)) {
+            ref++;
+        }
+        return strncmp(ref, "refs/", 5) == 0 && ref[5] != '\0';
+    }
+    return git_oid_text(head);
+}
+
+static bool git_common_dir(const char *git_dir, char *common_dir, size_t size) {
+    char path[GIT_OUTPUT_MAX];
+    int n = snprintf(path, sizeof(path), "%s/commondir", git_dir);
+    if (n < 0 || (size_t)n >= sizeof(path)) {
+        return false;
+    }
+    /* Linked worktrees keep their own HEAD and share the object and ref stores. */
+    cbm_path_info_t info;
+    if (cbm_path_info_utf8(path, &info) != CBM_PATH_INFO_ABSENT) {
+        char common_value[GIT_OUTPUT_MAX];
+        return read_git_metadata(path, common_value, sizeof(common_value)) &&
+               resolve_git_path(git_dir, common_value, common_dir, size);
+    }
+    n = snprintf(common_dir, size, "%s", git_dir);
+    return n > 0 && (size_t)n < size;
+}
+
+static bool git_dir_has_storage(const char *common_dir) {
+    char path[GIT_OUTPUT_MAX];
+    int n = snprintf(path, sizeof(path), "%s/objects", common_dir);
+    if (n < 0 || (size_t)n >= sizeof(path) || !cbm_is_dir(path)) {
+        return false;
+    }
+    n = snprintf(path, sizeof(path), "%s/refs", common_dir);
+    return n > 0 && (size_t)n < sizeof(path) && cbm_is_dir(path);
+}
+
+static bool git_project_dirs_with_head(const char *path, char *git_dir, char *common_dir,
+                                       size_t size, char head[GIT_OUTPUT_MAX]) {
+    if (!path || !path[0] || !git_dir || !common_dir || !size) {
+        return false;
+    }
+    char dot_git[GIT_OUTPUT_MAX];
+    int n = snprintf(dot_git, sizeof(dot_git), "%s/.git", path);
+    cbm_path_info_t info;
+    if (n < 0 || (size_t)n >= sizeof(dot_git) ||
+        cbm_path_info_utf8(dot_git, &info) != CBM_PATH_INFO_OK || info.is_symlink) {
+        return false;
+    }
+    if (info.is_directory) {
+        if ((size_t)n >= size) {
+            return false;
+        }
+        memcpy(git_dir, dot_git, (size_t)n + 1);
+    } else if (!info.is_regular || !read_gitlink_target(path, git_dir, size)) {
+        return false;
+    }
+    return read_valid_git_head(git_dir, head) && git_common_dir(git_dir, common_dir, size) &&
+           git_dir_has_storage(common_dir);
+}
+
+bool cbm_git_project_dirs(const char *path, char *git_dir, char *common_dir, size_t size) {
+    char head[GIT_OUTPUT_MAX];
+    return git_project_dirs_with_head(path, git_dir, common_dir, size, head);
+}
+
+bool cbm_git_is_project_root(const char *path) {
+    char git_dir[GIT_OUTPUT_MAX];
+    char common_dir[GIT_OUTPUT_MAX];
+    return cbm_git_project_dirs(path, git_dir, common_dir, sizeof(git_dir));
 }
 
 /* 1 = linked-worktree gitlink, 0 = a different git anchor (stop walking),
@@ -293,6 +439,252 @@ static bool walk_linked_worktree_root(const char *path, char *root_out, size_t r
 
 bool cbm_git_is_linked_worktree(const char *path) {
     return walk_linked_worktree_root(path, NULL, 0U);
+}
+
+bool cbm_git_is_linked_worktree_root(const char *path) {
+    return path && path[0] && linked_worktree_anchor(path) == 1;
+}
+
+bool cbm_git_linked_worktree_root(const char *path, char *root_out, size_t root_out_size) {
+    return root_out && root_out_size > 0U && walk_linked_worktree_root(path, root_out, root_out_size);
+}
+
+/* Return the first component after the volume root. */
+static char *worktree_path_start(char *path) {
+#ifdef _WIN32
+    if (path[0] == '/' && path[1] == '/') {
+        char *server = path + 2;
+        char *share = strchr(server, '/');
+        if (!share || cbm_path_windows_component((const unsigned char *)server,
+                                                 (size_t)(share - server)) != CBM_PATH_SYNTAX_OK) {
+            return NULL;
+        }
+        share++;
+        char *end = share + strcspn(share, "/");
+        if (cbm_path_windows_component((const unsigned char *)share, (size_t)(end - share)) !=
+            CBM_PATH_SYNTAX_OK) {
+            return NULL;
+        }
+        return *end ? end + 1 : end;
+    }
+    if (path[0] >= 'A' && path[0] <= 'Z' && path[1] == ':' && path[2] == '/') {
+        return path + 3;
+    }
+    return NULL;
+#else
+    return path[0] == '/' ? path + 1 : NULL;
+#endif
+}
+
+/* Normalize Git's path string without requiring the target to exist. */
+static bool normalize_worktree_path(char *path) {
+#ifdef _WIN32
+    cbm_normalize_path_sep(path);
+    wchar_t *wide = cbm_utf8_to_wide_in(CBM_MEM_CLASS_OTHER, path);
+    if (!wide) {
+        return false;
+    }
+    cbm_free(CBM_MEM_CLASS_OTHER, wide);
+#endif
+    char *start = worktree_path_start(path);
+    if (!start || strpbrk(path, "\r\n")) {
+        return false;
+    }
+    char *write = start;
+    for (char *read = start; *read;) {
+        read += strspn(read, "/");
+        size_t length = strcspn(read, "/");
+        if (length == 0 || (length == 1 && read[0] == '.')) {
+            read += length;
+            continue;
+        }
+        if (length == 2 && read[0] == '.' && read[1] == '.') {
+            if (write == start) {
+                return false;
+            }
+            do {
+                write--;
+            } while (write > start && write[-1] != '/');
+            if (write > start) {
+                write--;
+            }
+        } else {
+#ifdef _WIN32
+            if (cbm_path_windows_component((const unsigned char *)read, length) !=
+                CBM_PATH_SYNTAX_OK) {
+                return false;
+            }
+#endif
+            if (write[-1] != '/') {
+                *write++ = '/';
+            }
+            memmove(write, read, length);
+            write += length;
+        }
+        read += length;
+    }
+    *write = '\0';
+    return true;
+}
+
+/* Strip the Git file component from a normalized absolute path. */
+static bool worktree_checkout_from_gitfile(char *path) {
+    char *volume = worktree_path_start(path);
+    char *leaf = strrchr(volume, '/');
+    if (strcmp(leaf ? leaf + 1 : volume, ".git") != 0) {
+        return false;
+    }
+    *(leaf ? leaf : volume) = '\0';
+    return true;
+}
+
+static bool real_directory(const char *path) {
+    cbm_path_info_t info;
+    return cbm_path_info_utf8(path, &info) == CBM_PATH_INFO_OK && info.is_directory &&
+           !info.is_symlink;
+}
+
+static bool worktree_paths_may_match(const char *left, const char *right) {
+#ifdef _WIN32
+    wchar_t *a = cbm_utf8_to_wide_in(CBM_MEM_CLASS_OTHER, left);
+    wchar_t *b = cbm_utf8_to_wide_in(CBM_MEM_CLASS_OTHER, right);
+    bool match = a && b && CompareStringOrdinal(a, -1, b, -1, TRUE) == CSTR_EQUAL;
+    cbm_free(CBM_MEM_CLASS_OTHER, a);
+    cbm_free(CBM_MEM_CLASS_OTHER, b);
+    return match;
+#else
+    return strcmp(left, right) == 0;
+#endif
+}
+
+typedef struct {
+    char root[GIT_OUTPUT_MAX];
+    char git_dir[GIT_OUTPUT_MAX];
+    char worktrees[GIT_OUTPUT_MAX];
+} worktree_registry_t;
+
+static bool worktree_registry_open(const char *main_root, worktree_registry_t *registry) {
+    if (!cbm_canonical_path(main_root, registry->root, sizeof(registry->root)) ||
+        !normalize_worktree_path(registry->root)) {
+        return false;
+    }
+    int length = snprintf(registry->git_dir, sizeof(registry->git_dir), "%s/.git", registry->root);
+    if (length <= 0 || (size_t)length >= sizeof(registry->git_dir) ||
+        !normalize_worktree_path(registry->git_dir) || !real_directory(registry->git_dir)) {
+        return false;
+    }
+    /* The common store must belong to this checkout. */
+    char common[GIT_OUTPUT_MAX];
+    cbm_path_info_t info;
+    length = snprintf(common, sizeof(common), "%s/commondir", registry->git_dir);
+    if (length <= 0 || (size_t)length >= sizeof(common) ||
+        cbm_path_info_utf8(common, &info) != CBM_PATH_INFO_ABSENT ||
+        !cbm_git_is_project_root(registry->root)) {
+        return false;
+    }
+    length = snprintf(registry->worktrees, sizeof(registry->worktrees), "%s/worktrees",
+                      registry->git_dir);
+    return length > 0 && (size_t)length < sizeof(registry->worktrees);
+}
+
+static bool registered_worktree_path(const worktree_registry_t *registry, const char *entry,
+                                     char root[GIT_OUTPUT_MAX]) {
+    if (!entry[0] || !strcmp(entry, ".") || !strcmp(entry, "..") || strpbrk(entry, "/\\\r\n")) {
+        return false;
+    }
+#ifdef _WIN32
+    if (cbm_path_windows_component((const unsigned char *)entry, strlen(entry)) !=
+        CBM_PATH_SYNTAX_OK) {
+        return false;
+    }
+#endif
+    char relative[GIT_OUTPUT_MAX];
+    char admin[GIT_OUTPUT_MAX];
+    int length = snprintf(admin, sizeof(admin), "%s/%s", registry->worktrees, entry);
+    if (length <= 0 || (size_t)length >= sizeof(admin) || !real_directory(admin)) {
+        return false;
+    }
+    char value[GIT_OUTPUT_MAX];
+    char common[GIT_OUTPUT_MAX];
+    length = snprintf(relative, sizeof(relative), ".git/worktrees/%s/commondir", entry);
+    if (length <= 0 || (size_t)length >= sizeof(relative) ||
+        !read_git_metadata_file(cbm_fopen_indexed_source(registry->root, relative), value,
+                                sizeof(value)) ||
+        !resolve_git_path(admin, value, common, sizeof(common)) ||
+        !normalize_worktree_path(common) || strcmp(common, registry->git_dir) != 0) {
+        return false;
+    }
+    length = snprintf(relative, sizeof(relative), ".git/worktrees/%s/gitdir", entry);
+    if (length <= 0 || (size_t)length >= sizeof(relative) ||
+        !read_git_metadata_file(cbm_fopen_indexed_source(registry->root, relative), value,
+                                sizeof(value))) {
+        return false;
+    }
+#ifdef _WIN32
+    cbm_normalize_path_sep(value);
+#endif
+    return resolve_git_path(admin, value, root, GIT_OUTPUT_MAX) && normalize_worktree_path(root) &&
+           worktree_checkout_from_gitfile(root);
+}
+
+bool cbm_git_visit_linked_worktrees(const char *main_root, bool (*visit)(const char *, void *),
+                                    void *ctx) {
+    worktree_registry_t registry;
+    if (!visit || !worktree_registry_open(main_root, &registry)) {
+        return false;
+    }
+    cbm_path_info_t before;
+    int status = cbm_path_info_utf8(registry.worktrees, &before);
+    if (status == CBM_PATH_INFO_ABSENT) {
+        return true;
+    }
+    if (status != CBM_PATH_INFO_OK || !before.is_directory || before.is_symlink) {
+        return false;
+    }
+    cbm_dir_t *dir = cbm_opendir(registry.worktrees);
+    if (!dir) {
+        return false;
+    }
+    bool ok = true;
+    cbm_dirent_t *entry;
+    while ((entry = cbm_readdir(dir)) != NULL && !cbm_dir_failed(dir)) {
+        char root[GIT_OUTPUT_MAX];
+        if (!registered_worktree_path(&registry, entry->name, root)) {
+            ok = false;
+        } else if (!visit(root, ctx)) {
+            ok = false;
+            break;
+        }
+    }
+    ok = ok && !cbm_dir_failed(dir);
+    cbm_closedir(dir);
+    cbm_path_info_t after;
+    return ok && cbm_path_info_utf8(registry.worktrees, &after) == CBM_PATH_INFO_OK &&
+           after.is_directory && !after.is_symlink && before.mtime_ns == after.mtime_ns;
+}
+
+bool cbm_git_linked_worktree_belongs_to(const char *root, const char *main_root) {
+    worktree_registry_t registry;
+    char worktree[GIT_OUTPUT_MAX];
+    char target[GIT_OUTPUT_MAX];
+    if (!cbm_canonical_path(root, worktree, sizeof(worktree)) ||
+        !normalize_worktree_path(worktree) || !worktree_registry_open(main_root, &registry) ||
+        !read_gitlink_target(worktree, target, sizeof(target)) ||
+        !normalize_worktree_path(target)) {
+        return false;
+    }
+    size_t length = strlen(registry.worktrees);
+    if (strncmp(target, registry.worktrees, length) != 0 || target[length] != '/' ||
+        !real_directory(registry.worktrees)) {
+        return false;
+    }
+    const char *entry = target + length + 1;
+    char registered[GIT_OUTPUT_MAX];
+    char resolved[GIT_OUTPUT_MAX];
+    return registered_worktree_path(&registry, entry, registered) &&
+           worktree_paths_may_match(worktree, registered) &&
+           cbm_canonical_path(registered, resolved, sizeof(resolved)) &&
+           normalize_worktree_path(resolved) && strcmp(worktree, resolved) == 0;
 }
 
 bool cbm_git_same_linked_worktree(const char *a, const char *b) {
@@ -524,6 +916,299 @@ int cbm_git_context_resolve(const char *path, cbm_git_context_t *out) {
     return 0;
 }
 
+enum {
+    GIT_BRANCH_CACHE_SIZE = 64,
+    GIT_BRANCH_CACHE_MS = 60 * 1000,
+    /* Packs of long-lived repositories commonly exceed 64 KiB. Bound
+     * verification I/O separately from the fixed-size streaming buffer. */
+    GIT_BRANCH_PACK_MAX_BYTES = 1024 * 1024,
+};
+
+typedef struct {
+    uint8_t digest[CBM_SHA256_DIGEST_LEN];
+    uint64_t valid_until;
+} git_branch_verification_t;
+
+/* Remember only Git's confirmation and the inputs that supported it. Each
+ * request derives the expected branch from current metadata. The lock only
+ * covers this bounded table, and contention can use the normal Git path. */
+static git_branch_verification_t branch_verifications[GIT_BRANCH_CACHE_SIZE];
+static unsigned next_branch_verification;
+static atomic_flag branch_verification_lock = ATOMIC_FLAG_INIT;
+
+static bool git_branch_is_verified(const uint8_t digest[CBM_SHA256_DIGEST_LEN]) {
+    uint64_t now = cbm_now_ms();
+    if (atomic_flag_test_and_set_explicit(&branch_verification_lock, memory_order_acquire)) {
+        return false;
+    }
+    bool found = false;
+    for (size_t i = 0; i < GIT_BRANCH_CACHE_SIZE; i++) {
+        const git_branch_verification_t *entry = &branch_verifications[i];
+        if (entry->valid_until > now && memcmp(entry->digest, digest, sizeof(entry->digest)) == 0) {
+            found = true;
+            break;
+        }
+    }
+    atomic_flag_clear_explicit(&branch_verification_lock, memory_order_release);
+    return found;
+}
+
+static void git_branch_remember_verification(const uint8_t digest[CBM_SHA256_DIGEST_LEN]) {
+    uint64_t until = cbm_now_ms() + GIT_BRANCH_CACHE_MS;
+    if (!atomic_flag_test_and_set_explicit(&branch_verification_lock, memory_order_acquire)) {
+        git_branch_verification_t *entry = &branch_verifications[next_branch_verification];
+        memcpy(entry->digest, digest, sizeof(entry->digest));
+        entry->valid_until = until;
+        next_branch_verification = (next_branch_verification + 1) % GIT_BRANCH_CACHE_SIZE;
+        atomic_flag_clear_explicit(&branch_verification_lock, memory_order_release);
+    }
+}
+
+#ifdef _WIN32
+static bool git_branch_path_owned(const char *path, PSID user) {
+    wchar_t *wide = cbm_path_to_wide_in(CBM_MEM_CLASS_OTHER, path);
+    if (!wide) {
+        return false;
+    }
+    PSID owner = NULL;
+    PSECURITY_DESCRIPTOR descriptor = NULL;
+    DWORD status = GetNamedSecurityInfoW(wide, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, &owner,
+                                         NULL, NULL, NULL, &descriptor);
+    bool matches = status == ERROR_SUCCESS && owner && EqualSid(user, owner);
+    LocalFree(descriptor);
+    cbm_free(CBM_MEM_CLASS_OTHER, wide);
+    return matches;
+}
+
+static bool git_branch_paths_owned(const char *path, const char *gitfile, const char *git_dir,
+                                   const char *common_dir) {
+    HANDLE token;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+        return false;
+    }
+    union {
+        TOKEN_USER user;
+        BYTE storage[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+    } info;
+    DWORD needed = 0;
+    bool got_user = GetTokenInformation(token, TokenUser, &info, sizeof(info), &needed) != 0;
+    CloseHandle(token);
+    return got_user && git_branch_path_owned(path, info.user.User.Sid) &&
+           git_branch_path_owned(gitfile, info.user.User.Sid) &&
+           (strcmp(gitfile, git_dir) == 0 || git_branch_path_owned(git_dir, info.user.User.Sid)) &&
+           (strcmp(git_dir, common_dir) == 0 ||
+            git_branch_path_owned(common_dir, info.user.User.Sid));
+}
+#else
+static bool git_branch_path_owned(const char *path) {
+    struct stat status;
+    return lstat(path, &status) == 0 && !S_ISLNK(status.st_mode) && status.st_uid == geteuid();
+}
+
+static bool git_branch_paths_owned(const char *path, const char *gitfile, const char *git_dir,
+                                   const char *common_dir) {
+    return git_branch_path_owned(path) && git_branch_path_owned(gitfile) &&
+           (strcmp(gitfile, git_dir) == 0 || git_branch_path_owned(git_dir)) &&
+           (strcmp(git_dir, common_dir) == 0 || git_branch_path_owned(common_dir));
+}
+#endif
+
+/* Loose refs that could make refs/heads/<branch> ambiguous when shortened. */
+static const char *const branch_alias_formats[] = {
+    "%s", "refs/%s", "refs/tags/%s", "refs/remotes/%s", "refs/remotes/%s/HEAD",
+};
+
+static bool git_direct_branch_name(const char *ref) {
+    if (!*ref || strstr(ref, "..") || strstr(ref, "@{") || strpbrk(ref, " ~^:?*[\\") ||
+        ref[strlen(ref) - 1] == '.') {
+        return false;
+    }
+    for (const char *component = ref;;) {
+        const char *slash = strchr(component, '/');
+        size_t len = slash ? (size_t)(slash - component) : strlen(component);
+        if (len == 0 || *component == '.' ||
+            (len >= sizeof(".lock") - 1 &&
+             memcmp(component + len - (sizeof(".lock") - 1), ".lock", sizeof(".lock") - 1) == 0)) {
+            return false;
+        }
+#ifdef _WIN32
+        if (cbm_path_windows_component((const unsigned char *)component, len) !=
+            CBM_PATH_SYNTAX_OK) {
+            return false;
+        }
+#endif
+        for (size_t i = 0; i < len; i++) {
+            if ((unsigned char)component[i] < ' ' || component[i] == 127) {
+                return false;
+            }
+        }
+        if (!slash) {
+            return true;
+        }
+        component = slash + 1;
+    }
+}
+
+static bool git_branch_loose_ref_supported(const char *dir, const char *ref, bool selected) {
+    char file[GIT_OUTPUT_MAX];
+    int n = snprintf(file, sizeof(file), "%s/%s", dir, ref);
+    if (n <= 0 || (size_t)n >= sizeof(file)) {
+        return false;
+    }
+    cbm_path_info_t info;
+    int status = cbm_path_info_utf8(file, &info);
+    if (status == CBM_PATH_INFO_ABSENT) {
+        return true;
+    }
+    if (status != CBM_PATH_INFO_OK || info.is_symlink) {
+        return false;
+    }
+    if (!selected) {
+        return info.is_directory;
+    }
+    char oid[CBM_SZ_128];
+    return info.is_regular && read_git_metadata_file(open_git_metadata(file), oid, sizeof(oid)) &&
+           git_oid_text(oid);
+}
+
+static bool git_branch_read_input(const char *dir, const char *name, char *buf, size_t size,
+                                  cbm_sha256_ctx *digest) {
+    char path[GIT_OUTPUT_MAX];
+    int n = snprintf(path, sizeof(path), "%s/%s", dir, name);
+    if (n <= 0 || (size_t)n >= sizeof(path)) {
+        return false;
+    }
+    cbm_path_info_t info;
+    int status = cbm_path_info_utf8(path, &info);
+    size_t len = 0;
+    if (status != CBM_PATH_INFO_ABSENT) {
+        if (status != CBM_PATH_INFO_OK || !info.is_regular || info.size < 0 ||
+            (uint64_t)info.size >= size) {
+            return false;
+        }
+        FILE *file = open_git_metadata(path);
+        if (!file) {
+            return false;
+        }
+        len = fread(buf, 1, size, file);
+        bool ok = len < size && !ferror(file) && !memchr(buf, '\0', len);
+        fclose(file);
+        if (!ok) {
+            return false;
+        }
+    }
+    buf[len] = '\0';
+    cbm_sha256_update(digest, &status, sizeof(status));
+    cbm_sha256_update(digest, buf, len + 1);
+    return true;
+}
+
+/* Git decides how packed aliases affect symbolic-ref. Bind its verification
+ * to every byte of the pack rather than implementing a second ref parser. */
+static bool git_branch_hash_pack(const char *dir, cbm_sha256_ctx *digest) {
+    char path[GIT_OUTPUT_MAX];
+    int n = snprintf(path, sizeof(path), "%s/packed-refs", dir);
+    if (n <= 0 || (size_t)n >= sizeof(path)) {
+        return false;
+    }
+    cbm_path_info_t info;
+    int status = cbm_path_info_utf8(path, &info);
+    cbm_sha256_update(digest, &status, sizeof(status));
+    if (status == CBM_PATH_INFO_ABSENT) {
+        return true;
+    }
+    if (status != CBM_PATH_INFO_OK || !info.is_regular || info.size < 0 ||
+        info.size > GIT_BRANCH_PACK_MAX_BYTES) {
+        return false;
+    }
+    FILE *file = open_git_metadata(path);
+    if (!file) {
+        return false;
+    }
+    char chunk[CBM_SZ_4K];
+    size_t bytes = 0;
+    size_t length;
+    while (bytes <= GIT_BRANCH_PACK_MAX_BYTES &&
+           (length = fread(chunk, 1, sizeof(chunk), file)) > 0) {
+        bytes += length;
+        cbm_sha256_update(digest, chunk, length);
+    }
+    bool ok = !ferror(file) && bytes == (size_t)info.size;
+    fclose(file);
+    return ok;
+}
+
+static bool git_branch_snapshot(const char *path, char branch[CBM_GIT_BRANCH_MAX],
+                                uint8_t digest[CBM_SHA256_DIGEST_LEN]) {
+    /* Explicit config files can be replaced independently of the checkout.
+     * Let Git interpret those paths and any include directives each time. */
+    if (getenv("GIT_CONFIG_GLOBAL") || getenv("GIT_CONFIG_SYSTEM")) {
+        return false;
+    }
+#ifdef _WIN32
+    if (cbm_path_windows_absolute(path, strlen(path)) != CBM_PATH_SYNTAX_OK)
+        return false;
+#endif
+    char gitfile[GIT_OUTPUT_MAX];
+    int n = snprintf(gitfile, sizeof(gitfile), "%s/.git", path);
+    char git_dir[GIT_OUTPUT_MAX], common[GIT_OUTPUT_MAX], head[GIT_OUTPUT_MAX];
+    if (n <= 0 || (size_t)n >= sizeof(gitfile) || !path_is_absolute(path) ||
+        getenv("GIT_TEST_ASSUME_DIFFERENT_OWNER") || !real_directory(path) ||
+        !git_project_dirs_with_head(path, git_dir, common, sizeof(git_dir), head) ||
+        !real_directory(git_dir) || (strcmp(git_dir, common) && !real_directory(common)) ||
+        !git_branch_paths_owned(path, gitfile, git_dir, common)) {
+        return false;
+    }
+
+    cbm_sha256_ctx inputs;
+    cbm_sha256_init(&inputs);
+    cbm_sha256_update(&inputs, path, strlen(path) + 1);
+    cbm_sha256_update(&inputs, git_dir, strlen(git_dir) + 1);
+    cbm_sha256_update(&inputs, common, strlen(common) + 1);
+    cbm_sha256_update(&inputs, head, strlen(head) + 1);
+
+    /* A repository can pull discovery behavior from other config files.
+     * Reftable resolution also requires Git. Restrict hot reuse to bounded,
+     * self-contained local config and ordinary files/packed-refs. */
+    char metadata[GIT_OUTPUT_MAX];
+    if (!git_branch_read_input(common, "config", metadata, sizeof(metadata), &inputs) ||
+        cbm_strcasestr(metadata, "include") || cbm_strcasestr(metadata, "reftable") ||
+        !git_branch_read_input(git_dir, "config.worktree", metadata, sizeof(metadata), &inputs) ||
+        cbm_strcasestr(metadata, "include") || cbm_strcasestr(metadata, "reftable")) {
+        return false;
+    }
+
+    static const char symref[] = "ref: refs/heads/";
+    if (git_oid_text(head)) {
+        memcpy(branch, "DETACHED", sizeof("DETACHED"));
+    } else if (strncmp(head, symref, sizeof(symref) - 1) == 0 &&
+               git_direct_branch_name(head + sizeof(symref) - 1)) {
+        const char *short_name = head + sizeof(symref) - 1;
+        const char *full_ref = head + sizeof("ref: ") - 1;
+        bool shared = strcmp(git_dir, common) != 0;
+        if (!git_branch_loose_ref_supported(common, full_ref, true) ||
+            (shared && !git_branch_loose_ref_supported(git_dir, full_ref, true)) ||
+            !git_branch_hash_pack(common, &inputs)) {
+            return false;
+        }
+        for (size_t i = 0; i < sizeof(branch_alias_formats) / sizeof(branch_alias_formats[0]);
+             i++) {
+            char alias[GIT_OUTPUT_MAX];
+            n = snprintf(alias, sizeof(alias), branch_alias_formats[i], short_name);
+            if (n <= 0 || (size_t)n >= sizeof(alias) ||
+                !git_branch_loose_ref_supported(common, alias, false) ||
+                (shared && !git_branch_loose_ref_supported(git_dir, alias, false))) {
+                return false;
+            }
+        }
+        memcpy(branch, short_name, strlen(short_name) + 1);
+    } else {
+        return false;
+    }
+    cbm_sha256_final(&inputs, digest);
+    return true;
+}
+
 int cbm_git_branch_resolve(const char *path, bool *is_git, char *branch, size_t branch_size) {
     if (!is_git || !branch || branch_size == 0) {
         return CBM_NOT_FOUND;
@@ -533,7 +1218,15 @@ int cbm_git_branch_resolve(const char *path, bool *is_git, char *branch, size_t 
     if (!path || !path[0]) {
         return CBM_NOT_FOUND;
     }
-    if (!cbm_is_dir(path)) {
+    if (!cbm_is_dir(path) || !git_validate_repo_path(path)) {
+        return 0;
+    }
+    char expected[CBM_GIT_BRANCH_MAX];
+    uint8_t digest[CBM_SHA256_DIGEST_LEN];
+    bool cacheable = git_branch_snapshot(path, expected, digest);
+    if (cacheable && git_branch_is_verified(digest)) {
+        *is_git = true;
+        snprintf(branch, branch_size, "%s", expected);
         return 0;
     }
     char worktree_root[GIT_OUTPUT_MAX];
@@ -544,6 +1237,13 @@ int cbm_git_branch_resolve(const char *path, bool *is_git, char *branch, size_t 
     *is_git = true;
     if (git_capture_into(path, "symbolic-ref --quiet --short HEAD", branch, branch_size) != 0) {
         snprintf(branch, branch_size, "%s", "DETACHED");
+    }
+    if (cacheable && strcmp(expected, branch) == 0) {
+        uint8_t verified[CBM_SHA256_DIGEST_LEN];
+        if (git_branch_snapshot(path, expected, verified) &&
+            memcmp(digest, verified, sizeof(digest)) == 0) {
+            git_branch_remember_verification(digest);
+        }
     }
     return 0;
 }

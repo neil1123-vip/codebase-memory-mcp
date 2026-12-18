@@ -62,6 +62,161 @@ TEST(root_exists_non_ascii_directory) {
     PASS();
 }
 
+TEST(git_project_root_requires_usable_local_anchor) {
+    char *root = th_mktempdir("cbm_gitroot_\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E");
+    if (!root)
+        FAIL("th_mktempdir returned NULL for non-ASCII path");
+
+    ASSERT_FALSE(cbm_git_is_project_root(root));
+    ASSERT_EQ(th_mkdir_p(TH_PATH(root, "main/.git")), 0);
+    ASSERT_FALSE(cbm_git_is_project_root(TH_PATH(root, "main")));
+    ASSERT_EQ(th_write_file(TH_PATH(root, "main/.git/HEAD"), "ref: refs/heads/main\n"), 0);
+    ASSERT_EQ(th_mkdir_p(TH_PATH(root, "main/.git/objects")), 0);
+    ASSERT_EQ(th_mkdir_p(TH_PATH(root, "main/.git/refs")), 0);
+    ASSERT_TRUE(cbm_git_is_project_root(TH_PATH(root, "main")));
+    ASSERT_EQ(th_mkdir_p(TH_PATH(root, "main/src")), 0);
+    ASSERT_FALSE(cbm_git_is_project_root(TH_PATH(root, "main/src")));
+    ASSERT_FALSE(cbm_git_is_project_root(root));
+
+    ASSERT_EQ(th_write_file(TH_PATH(root, "main/.git/modules/sub/HEAD"), "ref: refs/heads/main\n"),
+              0);
+    ASSERT_EQ(th_mkdir_p(TH_PATH(root, "main/.git/modules/sub/refs")), 0);
+    ASSERT_EQ(th_mkdir_p(TH_PATH(root, "main/.git/modules/sub/objects")), 0);
+    ASSERT_EQ(th_write_file(TH_PATH(root, "main/sub/.git"), "gitdir: ../.git/modules/sub\r\n"), 0);
+    ASSERT_TRUE(cbm_git_is_project_root(TH_PATH(root, "main/sub")));
+
+    ASSERT_EQ(th_write_file(TH_PATH(root, "main/.git/worktrees/linked/HEAD"),
+                            "0123456789abcdef0123456789abcdef01234567\n"),
+              0);
+    ASSERT_EQ(th_write_file(TH_PATH(root, "main/.git/worktrees/linked/commondir"), "../..\n"), 0);
+    ASSERT_EQ(
+        th_write_file(TH_PATH(root, "linked/.git"), "gitdir: ../main/.git/worktrees/linked\n"), 0);
+    ASSERT_TRUE(cbm_git_is_project_root(TH_PATH(root, "linked")));
+
+    ASSERT_EQ(th_write_file(TH_PATH(root, "broken/.git"), "gitdir: ../missing\n"), 0);
+    ASSERT_FALSE(cbm_git_is_project_root(TH_PATH(root, "broken")));
+    ASSERT_EQ(th_write_file(TH_PATH(root, "broken/.git"), "not a gitfile\ngitdir: ../main/.git\n"),
+              0);
+    ASSERT_FALSE(cbm_git_is_project_root(TH_PATH(root, "broken")));
+#ifndef _WIN32
+    ASSERT_EQ(th_mkdir_p(TH_PATH(root, "anchor_link")), 0);
+    ASSERT_EQ(symlink("../main/.git", TH_PATH(root, "anchor_link/.git")), 0);
+    ASSERT_FALSE(cbm_git_is_project_root(TH_PATH(root, "anchor_link")));
+#endif
+
+    th_rmtree(root);
+    PASS();
+}
+
+typedef struct {
+    const char *relative;
+    const char *absolute;
+    unsigned count;
+    bool saw_relative;
+    bool saw_absolute;
+    bool stop;
+} worktree_visit_test_t;
+
+static bool record_linked_worktree(const char *root, void *ctx) {
+    worktree_visit_test_t *observed = ctx;
+    observed->count++;
+    observed->saw_relative |= strcmp(root, observed->relative) == 0;
+    observed->saw_absolute |= strcmp(root, observed->absolute) == 0;
+    return !observed->stop;
+}
+
+TEST(git_linked_worktree_registry) {
+    char *base = th_mktempdir("cbm_wt_registry");
+    ASSERT_NOT_NULL(base);
+    ASSERT_EQ(th_write_file(TH_PATH(base, "main/.git/HEAD"), "ref: refs/heads/main\n"), 0);
+    ASSERT_EQ(th_mkdir_p(TH_PATH(base, "main/.git/objects")), 0);
+    ASSERT_EQ(th_mkdir_p(TH_PATH(base, "main/.git/refs")), 0);
+    char main_root[4096];
+    ASSERT_TRUE(cbm_canonical_path(TH_PATH(base, "main"), main_root, sizeof(main_root)));
+#ifdef _WIN32
+    cbm_normalize_path_sep(main_root);
+#endif
+    char relative[4096];
+    snprintf(relative, sizeof(relative), "%s/checkouts/topic", main_root);
+#ifdef _WIN32
+    /* This root may be on a different volume and need not exist. */
+    const char *absolute = "Z:/moved/locked";
+    const char *absolute_gitfile = "z:\\moved\\locked\\.git\r\n";
+#else
+    const char *absolute = "/lost-volume/moved/locked";
+    const char *absolute_gitfile = "/lost-volume/moved/locked/.git\n";
+#endif
+    worktree_visit_test_t observed = {.relative = relative, .absolute = absolute};
+    ASSERT_TRUE(cbm_git_visit_linked_worktrees(main_root, record_linked_worktree, &observed));
+    ASSERT_EQ(observed.count, 0);
+
+    ASSERT_EQ(th_write_file(TH_PATH(main_root, ".git/worktrees/topic/commondir"), "../..\n"), 0);
+    ASSERT_EQ(th_write_file(TH_PATH(main_root, ".git/worktrees/topic/gitdir"),
+                            "../../../checkouts/./stale/../topic/.git\n"),
+              0);
+    ASSERT_EQ(th_write_file(TH_PATH(main_root, ".git/worktrees/locked/commondir"), "../..\n"), 0);
+    ASSERT_EQ(th_write_file(TH_PATH(main_root, ".git/worktrees/locked/gitdir"), absolute_gitfile),
+              0);
+    ASSERT_EQ(th_write_file(TH_PATH(main_root, ".git/worktrees/locked/locked"), "offline\n"), 0);
+    ASSERT_TRUE(cbm_git_visit_linked_worktrees(main_root, record_linked_worktree, &observed));
+    ASSERT_EQ(observed.count, 2);
+    ASSERT_TRUE(observed.saw_relative);
+    ASSERT_TRUE(observed.saw_absolute);
+
+    ASSERT_FALSE(cbm_git_linked_worktree_belongs_to(relative, main_root));
+    ASSERT_EQ(th_write_file(TH_PATH(relative, ".git"), "gitdir: ../../.git/worktrees/topic\n"), 0);
+    ASSERT_TRUE(cbm_git_linked_worktree_belongs_to(relative, main_root));
+    ASSERT_EQ(th_write_file(TH_PATH(relative, ".git"), "gitdir: ../../.git/worktrees/locked\n"), 0);
+    ASSERT_FALSE(cbm_git_linked_worktree_belongs_to(relative, main_root));
+
+    observed.count = 0;
+    observed.stop = true;
+    ASSERT_FALSE(cbm_git_visit_linked_worktrees(main_root, record_linked_worktree, &observed));
+    ASSERT_EQ(observed.count, 1);
+
+    ASSERT_EQ(th_write_file(TH_PATH(main_root, ".git/worktrees/locked/commondir"), "../../..\n"),
+              0);
+    observed.count = 0;
+    observed.stop = false;
+    ASSERT_FALSE(cbm_git_visit_linked_worktrees(main_root, record_linked_worktree, &observed));
+    ASSERT_EQ(observed.count, 1);
+
+    ASSERT_EQ(th_write_file(TH_PATH(main_root, ".git/worktrees/topic/gitdir"),
+                            "../../../checkouts/topic/HEAD\n"),
+              0);
+    observed.count = 0;
+    ASSERT_FALSE(cbm_git_visit_linked_worktrees(main_root, record_linked_worktree, &observed));
+    ASSERT_EQ(observed.count, 0);
+
+    th_cleanup(base);
+    PASS();
+}
+
+#ifndef _WIN32
+TEST(git_linked_worktree_registry_refuses_linked_admin) {
+    char *base = th_mktempdir("cbm_wt_linked_registry");
+    ASSERT_NOT_NULL(base);
+    ASSERT_EQ(th_write_file(TH_PATH(base, "main/.git/HEAD"), "ref: refs/heads/main\n"), 0);
+    ASSERT_EQ(th_mkdir_p(TH_PATH(base, "main/.git/objects")), 0);
+    ASSERT_EQ(th_mkdir_p(TH_PATH(base, "main/.git/refs")), 0);
+    ASSERT_EQ(th_mkdir_p(TH_PATH(base, "other")), 0);
+    ASSERT_EQ(symlink("../../other", TH_PATH(base, "main/.git/worktrees")), 0);
+    worktree_visit_test_t observed = {.relative = "", .absolute = ""};
+    ASSERT_FALSE(
+        cbm_git_visit_linked_worktrees(TH_PATH(base, "main"), record_linked_worktree, &observed));
+    ASSERT_EQ(observed.count, 0);
+    ASSERT_EQ(cbm_unlink(TH_PATH(base, "main/.git/worktrees")), 0);
+
+    ASSERT_EQ(th_mkdir_p(TH_PATH(base, "main/.git/worktrees")), 0);
+    ASSERT_EQ(symlink("../../../other", TH_PATH(base, "main/.git/worktrees/link")), 0);
+    ASSERT_FALSE(
+        cbm_git_visit_linked_worktrees(TH_PATH(base, "main"), record_linked_worktree, &observed));
+    ASSERT_EQ(observed.count, 0);
+    th_cleanup(base);
+    PASS();
+}
+#endif
+
 /* These helpers shell out to git and are only used by the non-Windows
  * canonical_root test bodies below; guard them here too or they'd be
  * unused-static functions and fail the -Werror build on Windows. */
@@ -593,9 +748,7 @@ TEST(githistory_ignores_inherited_repo_env) {
 #endif /* _WIN32 */
 }
 
-/* ── Branch-only resolve (list_projects) ───────────────────────────
- * The listing prints only the branch; cbm_git_branch_resolve gets it from the
- * two git calls cbm_git_context_resolve uses for it, so both must agree. */
+/* The branch-only resolver and full context must agree. */
 
 #ifndef _WIN32
 /* The branch resolver against the full context at `path`; NULL `want` = not git. */
@@ -726,6 +879,109 @@ static int status_make_repo(const char *dir) {
     if (status_git_run(dir, "add -A") != 0) return -1;
     if (status_git_run(dir, "commit -qm init") != 0) return -1;
     return 0;
+}
+
+static bool branch_resolve_equals(const char *path, const char *want) {
+    bool is_git = false;
+    char branch[CBM_GIT_BRANCH_MAX];
+    int rc = cbm_git_branch_resolve(path, &is_git, branch, sizeof(branch));
+    return rc == 0 && is_git == (want != NULL) && strcmp(branch, want ? want : "") == 0;
+}
+
+static bool branch_matches_git(const char *path) {
+    cbm_git_context_t ctx = {0};
+    bool ok = cbm_git_context_resolve(path, &ctx) == 0 && ctx.is_git && ctx.branch &&
+              branch_resolve_equals(path, ctx.branch);
+    cbm_git_context_free(&ctx);
+    return ok;
+}
+
+TEST(git_branch_resolve_revalidates_head_aliases_and_config) {
+    char *tmp = th_mktempdir("cbm_branch_cache");
+    if (!tmp)
+        FAIL("th_mktempdir returned NULL");
+    if (status_make_repo(tmp) != 0) {
+        th_rmtree(tmp);
+        SKIP_PLATFORM("git not available to init a repo");
+    }
+
+    ASSERT_EQ(status_git_run(tmp, "branch -m cbm-branch-main"), 0);
+    ASSERT_TRUE(branch_resolve_equals(tmp, "cbm-branch-main"));
+    ASSERT_TRUE(branch_resolve_equals(tmp, "cbm-branch-main"));
+    ASSERT_EQ(status_git_run(tmp, "checkout -qb cbm-branch-new"), 0);
+    ASSERT_TRUE(branch_resolve_equals(tmp, "cbm-branch-new"));
+    ASSERT_TRUE(branch_resolve_equals(tmp, "cbm-branch-new"));
+
+    /* A same-name tag changes Git's short result while HEAD stays byte-identical.
+     * Exercise both loose and packed representations. */
+    ASSERT_EQ(status_git_run(tmp, "config core.warnAmbiguousRefs true"), 0);
+    ASSERT_TRUE(branch_resolve_equals(tmp, "cbm-branch-new"));
+    ASSERT_EQ(status_git_run(tmp, "tag cbm-branch-new"), 0);
+    ASSERT_TRUE(branch_resolve_equals(tmp, "heads/cbm-branch-new"));
+    ASSERT_EQ(status_git_run(tmp, "pack-refs --all"), 0);
+    ASSERT_TRUE(branch_resolve_equals(tmp, "heads/cbm-branch-new"));
+    ASSERT_EQ(status_git_run(tmp, "tag -d cbm-branch-new"), 0);
+    ASSERT_TRUE(branch_resolve_equals(tmp, "cbm-branch-new"));
+
+    /* Compare against Git's symbolic-ref, whose abbreviation rules differ
+     * from rev-parse --abbrev-ref for a same-name packed remote. */
+    ASSERT_EQ(status_git_run(tmp, "config --unset core.warnAmbiguousRefs"), 0);
+    ASSERT_EQ(status_git_run(tmp, "update-ref refs/remotes/cbm-branch-new HEAD"), 0);
+    ASSERT_EQ(status_git_run(tmp, "pack-refs --all"), 0);
+    char config[CBM_GIT_BRANCH_MAX];
+    snprintf(config, sizeof(config), "%s/ambiguous.gitconfig", tmp);
+    const char *global = getenv("GIT_CONFIG_GLOBAL");
+    char *saved = global ? strdup(global) : NULL;
+    ASSERT_TRUE(!global || saved);
+    bool changed = cbm_setenv("GIT_CONFIG_GLOBAL", config, 1) == 0 &&
+                   th_write_file(config, "[core]\nwarnAmbiguousRefs = false\n") == 0 &&
+                   branch_matches_git(tmp) &&
+                   th_write_file(config, "[core]\nwarnAmbiguousRefs = true\n") == 0 &&
+                   branch_matches_git(tmp) &&
+                   th_write_file(config, "[invalid config\n") == 0 &&
+                   branch_resolve_equals(tmp, NULL);
+    if (saved)
+        cbm_setenv("GIT_CONFIG_GLOBAL", saved, 1);
+    else
+        cbm_unsetenv("GIT_CONFIG_GLOBAL");
+    free(saved);
+    ASSERT_TRUE(changed);
+    ASSERT_EQ(status_git_run(tmp, "update-ref -d refs/remotes/cbm-branch-new"), 0);
+
+    ASSERT_EQ(status_git_run(tmp, "config core.bare true"), 0);
+    ASSERT_TRUE(branch_resolve_equals(tmp, NULL));
+    ASSERT_EQ(status_git_run(tmp, "config core.bare false"), 0);
+    ASSERT_TRUE(branch_resolve_equals(tmp, "cbm-branch-new"));
+    ASSERT_EQ(status_git_run(tmp, "checkout --quiet --detach"), 0);
+    ASSERT_TRUE(branch_resolve_equals(tmp, "DETACHED"));
+    ASSERT_TRUE(branch_resolve_equals(tmp, "DETACHED"));
+
+    th_rmtree(tmp);
+    PASS();
+}
+
+TEST(git_branch_resolve_reads_linked_checkout_head) {
+    char *tmp = th_mktempdir("cbm_branch_worktree");
+    if (!tmp)
+        FAIL("th_mktempdir returned NULL");
+    if (status_make_repo(tmp) != 0) {
+        th_rmtree(tmp);
+        SKIP_PLATFORM("git not available to init a repo");
+    }
+
+    ASSERT_EQ(status_git_run(tmp, "branch -m cbm-branch-main"), 0);
+    ASSERT_EQ(status_git_run(tmp, "worktree add -q -b cbm-branch-linked linked"), 0);
+    char linked[CBM_GIT_BRANCH_MAX];
+    snprintf(linked, sizeof(linked), "%s/linked", tmp);
+    ASSERT_TRUE(branch_resolve_equals(tmp, "cbm-branch-main"));
+    ASSERT_TRUE(branch_resolve_equals(linked, "cbm-branch-linked"));
+    ASSERT_TRUE(branch_resolve_equals(linked, "cbm-branch-linked"));
+    ASSERT_EQ(status_git_run(linked, "checkout --quiet --detach"), 0);
+    ASSERT_TRUE(branch_resolve_equals(linked, "DETACHED"));
+    ASSERT_TRUE(branch_resolve_equals(tmp, "cbm-branch-main"));
+
+    th_rmtree(tmp);
+    PASS();
 }
 
 TEST(worktree_status_clean) {
@@ -958,7 +1214,14 @@ TEST(worktree_status_unavailable_non_repo) {
 
 SUITE(git_context) {
     RUN_TEST(git_branch_resolve_matches_full_context);
+    RUN_TEST(git_branch_resolve_revalidates_head_aliases_and_config);
+    RUN_TEST(git_branch_resolve_reads_linked_checkout_head);
     RUN_TEST(root_exists_non_ascii_directory);
+    RUN_TEST(git_project_root_requires_usable_local_anchor);
+    RUN_TEST(git_linked_worktree_registry);
+#ifndef _WIN32
+    RUN_TEST(git_linked_worktree_registry_refuses_linked_admin);
+#endif
     RUN_TEST(canonical_root_repo_root);
     RUN_TEST(canonical_root_subdir);
     RUN_TEST(canonical_root_linked_worktree);

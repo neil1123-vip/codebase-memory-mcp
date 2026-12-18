@@ -20,6 +20,15 @@ typedef struct {
     char *base_sha;
 } cbm_git_context_t;
 
+/* Check for a usable .git directory or gitfile in path itself, including in
+ * an unborn repository, linked worktree, or submodule. Does not run Git or
+ * search parent directories. A symlink or junction .git is ineligible. */
+bool cbm_git_is_project_root(const char *path);
+
+/* The same project-root check, also returning the per-checkout and shared
+ * Git directories. Paths can contain relative components from Git metadata. */
+bool cbm_git_project_dirs(const char *path, char *git_dir, char *common_dir, size_t size);
+
 /* True when path is a LINKED git worktree (`git worktree add`) or a
  * subdirectory of one.
  *
@@ -33,6 +42,24 @@ typedef struct {
  * cbm_git_context_resolve() shells out to git and is not usable on that path. */
 bool cbm_git_is_linked_worktree(const char *path);
 
+/* Check for a linked worktree at path itself, without walking ancestors. */
+bool cbm_git_is_linked_worktree_root(const char *path);
+
+/* Find the root of the linked worktree containing path. */
+bool cbm_git_linked_worktree_root(const char *path, char *root_out, size_t root_out_size);
+
+/* Visit the linked worktree roots registered by an ordinary main checkout.
+ * Paths are absolute and normalized, and may be missing. This reads only the
+ * main checkout's Git metadata. A bad entry is skipped and makes the result
+ * false. The visitor may also stop enumeration by returning false. Callers
+ * must not infer absence from an incomplete enumeration. */
+bool cbm_git_visit_linked_worktrees(const char *main_root, bool (*visit)(const char *, void *),
+                                    void *ctx);
+
+/* Verify the two Git pointers between an existing worktree and its main
+ * checkout. Both paths may be supplied in native spelling. */
+bool cbm_git_linked_worktree_belongs_to(const char *root, const char *main_root);
+
 /* True when both paths sit in the same linked worktree. Identity is the
  * gitdir pointer of each path's linked-worktree anchor, so a worktree nested
  * inside another does not count as that parent. False when either path is not
@@ -40,10 +67,11 @@ bool cbm_git_is_linked_worktree(const char *path);
 bool cbm_git_same_linked_worktree(const char *a, const char *b);
 
 int cbm_git_context_resolve(const char *path, cbm_git_context_t *out);
-/* Only the is_git and branch fields of cbm_git_context_resolve, from the same
- * two git commands it uses for them (2 git processes instead of 7). branch
+/* Only the is_git and branch fields of cbm_git_context_resolve. Common layouts
+ * reuse recent Git verification while the checkout's HEAD, config and ref
+ * resolution agree. Other paths use Git discovery and symbolic-ref. branch
  * gets "" when path is not in a git work tree; pass CBM_GIT_BRANCH_MAX bytes
- * to read exactly what cbm_git_context_resolve reads. */
+ * to read the full branch name. */
 #define CBM_GIT_BRANCH_MAX 4096
 int cbm_git_branch_resolve(const char *path, bool *is_git, char *branch, size_t branch_size);
 void cbm_git_context_free(cbm_git_context_t *ctx);
