@@ -1488,7 +1488,152 @@ TEST(platform_lower_cpu_priority_nices_the_process) {
 #endif
 }
 
+#ifdef CBM_ENABLE_TEST_SEAMS
+static void *platform_thread_count_completion(void *arg) {
+    int *completed = arg;
+    (*completed)++;
+    return NULL;
+}
+
+static bool platform_thread_handle_cleared(const cbm_thread_t *thread) {
+#ifdef _WIN32
+    return thread->handle == NULL;
+#else
+    const unsigned char empty[sizeof(thread->handle)] = {0};
+    return memcmp(&thread->handle, empty, sizeof(empty)) == 0;
+#endif
+}
+
+TEST(platform_thread_wait_failure_allows_join_retry) {
+    cbm_thread_t thread;
+    int completed = 0;
+    ASSERT_EQ(cbm_thread_create(&thread, 0, platform_thread_count_completion, &completed), 0);
+    unsigned char original[sizeof(thread.handle)];
+    memcpy(original, &thread.handle, sizeof(original));
+
+    int saved = cbm_thread_fail_joins_for_testing(1);
+    int failed = cbm_thread_join(&thread);
+    int unused = cbm_thread_fail_joins_for_testing(0);
+    bool retained = memcmp(&thread.handle, original, sizeof(original)) == 0;
+    int joined = failed ? cbm_thread_join(&thread) : 0;
+    if (joined != 0) {
+        cbm_thread_join_required(&thread);
+    }
+    (void)cbm_thread_fail_joins_for_testing(saved);
+
+    ASSERT_NEQ(failed, 0);
+    ASSERT_EQ(unused, 0);
+    ASSERT_TRUE(retained);
+    ASSERT_EQ(joined, 0);
+    ASSERT_EQ(completed, 1);
+    ASSERT_TRUE(platform_thread_handle_cleared(&thread));
+    PASS();
+}
+
+TEST(platform_thread_required_join_retries_and_releases) {
+    cbm_thread_t thread;
+    int completed = 0;
+    ASSERT_EQ(cbm_thread_create(&thread, 0, platform_thread_count_completion, &completed), 0);
+    int saved = cbm_thread_fail_joins_for_testing(1);
+    cbm_thread_join_required(&thread);
+    int unused = cbm_thread_fail_joins_for_testing(saved);
+
+    ASSERT_EQ(unused, 0);
+    ASSERT_EQ(completed, 1);
+    ASSERT_TRUE(platform_thread_handle_cleared(&thread));
+    PASS();
+}
+
+TEST(platform_thread_create_failure_leaves_no_worker) {
+    cbm_thread_t thread = {0};
+    int completed = 0;
+    int saved = cbm_thread_fail_creates_for_testing(1);
+    int saved_joins = cbm_thread_fail_joins_for_testing(0);
+    int failed = cbm_thread_create(&thread, 0, platform_thread_count_completion, &completed);
+    int unused = cbm_thread_fail_creates_for_testing(0);
+    if (failed == 0) {
+        cbm_thread_join_required(&thread);
+    }
+    bool no_worker = completed == 0 && platform_thread_handle_cleared(&thread);
+
+    int created = cbm_thread_create(&thread, 0, platform_thread_count_completion, &completed);
+    if (created == 0) {
+        cbm_thread_join_required(&thread);
+    }
+    (void)cbm_thread_fail_creates_for_testing(saved);
+    (void)cbm_thread_fail_joins_for_testing(saved_joins);
+
+    ASSERT_NEQ(failed, 0);
+    ASSERT_EQ(unused, 0);
+    ASSERT_TRUE(no_worker);
+    ASSERT_EQ(created, 0);
+    ASSERT_EQ(completed, 1);
+    ASSERT_TRUE(platform_thread_handle_cleared(&thread));
+    PASS();
+}
+#endif
+
+#ifdef _WIN32
+static void *platform_measure_stack(void *arg) {
+    /* VirtualQuery on a stack-local object identifies the stack allocation.
+     * The first region below the guard must still be reserved, not committed. */
+    MEMORY_BASIC_INFORMATION frame = {0};
+    MEMORY_BASIC_INFORMATION bottom;
+    if (VirtualQuery(&frame, &frame, sizeof(frame)) &&
+        VirtualQuery(frame.AllocationBase, &bottom, sizeof(bottom)) &&
+        bottom.State == MEM_RESERVE) {
+        *(size_t *)arg = bottom.RegionSize;
+    }
+    return NULL;
+}
+
+TEST(platform_thread_stacks_grow_on_demand) {
+    const size_t hints[] = {0, 256 * 1024, 8 * 1024 * 1024};
+    for (size_t i = 0; i < sizeof(hints) / sizeof(hints[0]); ++i) {
+        size_t reserved = 0;
+        cbm_thread_t thread;
+        ASSERT_EQ(cbm_thread_create(&thread, hints[i], platform_measure_stack, &reserved), 0);
+        ASSERT_EQ(cbm_thread_join(&thread), 0);
+        ASSERT_GTE(reserved, 7 * 1024 * 1024);
+    }
+    PASS();
+}
+
+TEST(platform_thread_close_failure_preserves_ownership) {
+    size_t reserved = 0;
+    cbm_thread_t thread;
+    ASSERT_EQ(cbm_thread_create(&thread, 0, platform_measure_stack, &reserved), 0);
+    HANDLE handle = thread.handle;
+    /* A real thread can finish even when its handle cannot be closed. */
+    if (!SetHandleInformation(handle, HANDLE_FLAG_PROTECT_FROM_CLOSE,
+                              HANDLE_FLAG_PROTECT_FROM_CLOSE)) {
+        (void)cbm_thread_join(&thread);
+        FAIL("cannot protect thread handle");
+    }
+    int joined = cbm_thread_join(&thread);
+    bool retained = thread.handle == handle;
+    ASSERT_TRUE(SetHandleInformation(handle, HANDLE_FLAG_PROTECT_FROM_CLOSE, 0));
+    if (!retained) {
+        (void)CloseHandle(handle);
+    }
+    ASSERT_TRUE(retained);
+    ASSERT_EQ(cbm_thread_detach(&thread), 0);
+    ASSERT_NULL(thread.handle);
+    ASSERT_NEQ(joined, 0);
+    PASS();
+}
+#endif
+
 SUITE(platform) {
+#ifdef CBM_ENABLE_TEST_SEAMS
+    RUN_TEST(platform_thread_wait_failure_allows_join_retry);
+    RUN_TEST(platform_thread_required_join_retries_and_releases);
+    RUN_TEST(platform_thread_create_failure_leaves_no_worker);
+#endif
+#ifdef _WIN32
+    RUN_TEST(platform_thread_stacks_grow_on_demand);
+    RUN_TEST(platform_thread_close_failure_preserves_ownership);
+#endif
     RUN_TEST(platform_file_apis_survive_max_path_overflow);
     RUN_TEST(platform_mkdir_p_follows_own_symlink_only_when_opted_in);
     RUN_TEST(platform_mkdir_p_symlink_trust_is_bounded_by_owner_and_mode);

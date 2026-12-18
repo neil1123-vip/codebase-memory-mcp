@@ -101,6 +101,19 @@ typedef struct {
                                        * the file until the child tree is quiescent.
                                        * The child chooses its CRT binary mode on Windows.
                                        * Never modified or deleted by this API. */
+#ifdef _WIN32
+    /* Alternative to stdout_file for a private, already-open disk file.
+     * Borrowed only during spawn. The child gets a write-only duplicate
+     * sharing the file offset. Rewind only after the tree is quiescent. */
+    void *windows_stdout_handle;
+#else
+    /* Alternative to stdout_file. Borrow a writable regular file or pipe
+     * descriptor for spawn only. Drain a pipe concurrently with polling. */
+    const int *posix_stdout_fd;
+    /* Give the root its own session. Its helpers can keep separate process
+     * groups, while the outer supervisor accounts for the whole session. */
+    bool posix_session;
+#endif
 } cbm_proc_opts_t;
 
 #define CBM_SUBPROCESS_DEFAULT_CANCEL_GRACE_MS 1000
@@ -108,7 +121,7 @@ typedef struct {
 #define CBM_SUBPROCESS_FORCE_SETTLE_MS 1000
 
 /* Opaque, owned supervisor for one child and its contained descendant tree.
- * POSIX implementations contain the child in its own process group; Windows
+ * POSIX implementations contain the child in its own process group or session; Windows
  * implementations use a Job Object. The containment is what makes a terminal
  * result stronger than merely observing that the direct child exited. */
 typedef struct cbm_subprocess cbm_subprocess_t;
@@ -129,6 +142,8 @@ typedef enum {
  * *out owns the process until a terminal poll followed by destroy. Spawn copies
  * the option strings/argv it needs after return; log_ud remains caller-owned until
  * terminal. Returns 0 on success or -1 on validation/spawn failure (*out == NULL).
+ * Windows requires Job Object assignment at creation (Windows 10 / Server 2016
+ * or newer). If the Job cannot be assigned, no child is launched.
  *
  * A quiet timeout begins at successful spawn and is reset by each completed log
  * line. Expiry starts the same graceful->forced tree shutdown as explicit cancel,
@@ -142,7 +157,8 @@ int cbm_subprocess_spawn(const cbm_proc_opts_t *opts, cbm_subprocess_t **out);
  * result. If an OS containment operation remains failed through the bounded
  * force-settle deadline, TERMINAL is still returned but supervision_failed is
  * true and tree_quiesced is false; callers must log this as a critical teardown
- * failure. *out is optional and is not modified for RUNNING or ERROR.
+ * failure. POSIX may continue polling an unreaped child if the deferred reaper
+ * cannot start. *out is optional and is not modified for RUNNING or ERROR.
  *
  * Each poll delivers at most 64 log chunks / 64 KiB. On the normal callback
  * delivery path, RUNNING may continue after the process tree is quiescent while
@@ -179,6 +195,11 @@ bool cbm_subprocess_request_cancel(cbm_subprocess_t *process);
 /* Release a terminal handle. This never waits or implicitly cancels; passing a
  * still-running handle violates the API contract. NULL is a no-op. */
 void cbm_subprocess_destroy(cbm_subprocess_t *process);
+
+#ifndef _WIN32
+/* On parent death, stop the nested helpers in our own worker session. */
+void cbm_subprocess_stop_own_session(void);
+#endif
 
 /* Spawn opts->bin, supervise (tail + optional quiet-timeout), block until it ends,
  * and classify the result into *out. Compatibility wrapper around spawn + repeated
@@ -239,6 +260,11 @@ int cbm_subprocess_pending_spawn_eagain_for_testing(void);
  * machine produces when a short command finishes before the parent runs
  * again. Test builds only. */
 void cbm_subprocess_hold_parent_until_child_exits_for_testing(int spawns);
+#ifndef _WIN32
+void cbm_subprocess_before_launch_for_testing(void (*hook)(void));
+void cbm_subprocess_postpone_force_for_testing(bool postpone);
+void cbm_subprocess_refuse_reaper_for_testing(bool refuse);
+#endif
 /* For the next N POSIX spawns, the parent's group check observes what macOS
  * shows for a child that is EXITING: setpgid and getpgid answer ESRCH while
  * waitid does not report it yet. Test builds only. */
@@ -248,6 +274,12 @@ uint64_t cbm_subprocess_rss_sum_for_testing(const uint64_t *values, size_t count
  * platform_error (errno on POSIX, GetLastError() on Windows), as a live or an
  * exiting member would; 0 restores the real calls. Test builds only. */
 void cbm_subprocess_tree_rss_fault_members_for_testing(int platform_error);
+#ifdef _WIN32
+/* Observe membership in the supervisor's Job immediately after CreateProcessW
+ * returns successfully, before the child executes. Pass NULL to stop observing
+ * on this thread. Test builds only. */
+void cbm_subprocess_observe_job_at_create_for_testing(bool *assigned);
+#endif
 #endif
 
 /* How the POSIX fork+exec child closed its inherited descriptors (#1484). */

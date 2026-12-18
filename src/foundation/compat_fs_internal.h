@@ -9,6 +9,11 @@
 #ifndef CBM_FOUNDATION_COMPAT_FS_INTERNAL_H
 #define CBM_FOUNDATION_COMPAT_FS_INTERNAL_H
 
+#ifdef CBM_ENABLE_TEST_SEAMS
+#include <stdio.h>
+FILE *cbm_popen_git_for_testing(const char *cmd, int timeout_ms, size_t max_bytes);
+#endif
+
 #ifdef _WIN32
 
 #include <wchar.h>

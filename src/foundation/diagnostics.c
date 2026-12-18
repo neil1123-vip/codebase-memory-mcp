@@ -64,6 +64,7 @@ static atomic_bool g_diag_stop = false;
 static atomic_bool g_diag_done = false;
 static cbm_thread_t g_diag_thread;
 static bool g_diag_started = false;
+static bool g_diag_detach_pending = false;
 static bool g_diag_abandoned = false;
 static time_t g_start_time = 0;
 static cbm_private_lock_directory_t *g_diag_directory = NULL;
@@ -658,7 +659,7 @@ bool cbm_diag_start(void) {
     char env_buf[CBM_SZ_32] = "";
     cbm_safe_getenv("CBM_DIAGNOSTICS", env_buf, sizeof(env_buf), NULL);
     if (env_buf[0] == '\0' || (strcmp(env_buf, "1") != 0 && strcmp(env_buf, "true") != 0) ||
-        g_diag_started || g_diag_abandoned) {
+        g_diag_started || g_diag_abandoned || g_diag_detach_pending) {
         return false;
     }
 
@@ -688,6 +689,10 @@ bool cbm_diag_start(void) {
 }
 
 void cbm_diag_stop(void) {
+    if (g_diag_detach_pending) {
+        g_diag_detach_pending = cbm_thread_detach(&g_diag_thread) != 0;
+        return;
+    }
     if (!g_diag_started) {
         return;
     }
@@ -698,11 +703,14 @@ void cbm_diag_stop(void) {
         diag_sleep_ms(DIAG_WAIT_SLICE_MS);
     }
     bool completed = atomic_load_explicit(&g_diag_done, memory_order_acquire);
+    /* Never overwrite the only native handle on a subsequent start. An
+     * unsuccessful retry leaves it owned by stop(), even for a stuck writer. */
+    g_diag_detach_pending =
+        cbm_thread_detach(&g_diag_thread) != 0 && cbm_thread_detach(&g_diag_thread) != 0;
     if (completed) {
         /* The completion publication is the final access to diagnostics
          * state. Detaching avoids turning an already-complete best-effort
          * writer into an unbounded native join during daemon teardown. */
-        (void)cbm_thread_detach(&g_diag_thread);
         diag_cleanup_live_files();
         diag_directory_close(false);
     } else {
@@ -710,7 +718,6 @@ void cbm_diag_stop(void) {
          * Detach it and intentionally retain all static state until process
          * exit; closing or reusing those handles would create an fd/handle
          * reuse race if the stalled operation later resumes. */
-        (void)cbm_thread_detach(&g_diag_thread);
         g_diag_abandoned = true;
     }
     g_diag_started = false;
