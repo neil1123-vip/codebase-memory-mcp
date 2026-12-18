@@ -42,6 +42,7 @@
 import type { JSX } from 'react';
 import { messages } from '../i18n/messages';
 import Hint from '../ui/tooltip/Hint';
+import RuntimeArchive from './RuntimeArchive';
 import type { BugPathEdge, BugPathNode, BugPathsDto } from './bug-paths';
 import {
     BUG_WIZARD_BUSY,
@@ -97,6 +98,7 @@ export interface BugWizardProps {
     status: BugWizardStatus;
     /** An honest extra line: the failure, in the words the reading used. */
     message: string;
+    loadRuntimeArchive?: (digest: string) => Promise<unknown>;
     onHop: (hop: BugPathNode) => void;
     onChangeTarget: () => void;
     onClose: () => void;
@@ -416,6 +418,9 @@ export default function BugWizard(props: BugWizardProps): JSX.Element {
                                     </p>
                                 )}
                             </>
+                        )}
+                        {props.project.length > 0 && props.loadRuntimeArchive !== undefined && (
+                            <RuntimeArchive key={props.project} project={props.project} load={props.loadRuntimeArchive} />
                         )}
                     </div>
                 </Step>

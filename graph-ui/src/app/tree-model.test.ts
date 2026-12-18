@@ -311,12 +311,9 @@ describe('coverageStateForKind', () => {
         expect(coverageStateForKind('not_indexed_dir')).toBe('not-indexed');
         expect(coverageStateForKind('ignored_file')).toBe('ignored');
         expect(coverageStateForKind('unresolved_calls')).toBe('unresolved');
-    });
-
-    it('stellt unaufgeloeste Aufrufe unter partiell und nie auf uebersprungen', () => {
-        expect(worstCoverage('indexed', 'unresolved')).toBe('unresolved');
-        expect(worstCoverage('unresolved', 'partial')).toBe('partial');
-        expect(worstCoverage('unresolved', 'skipped')).toBe('skipped');
+        expect(coverageStateForKind('callback_context')).toBe('limited');
+        expect(coverageStateForKind('call_summary')).toBe('indexed');
+        expect(coverageStateForKind('compiler_facts')).toBe('indexed');
     });
 
     it('nimmt jede andere Phase als uebersprungen, so wie der Server es tut', () => {
@@ -327,8 +324,18 @@ describe('coverageStateForKind', () => {
 
 describe('worstCoverage', () => {
 
+    it('ranks unresolved targets below callback limits, partial parses, and skipped files', () => {
+        expect(worstCoverage('indexed', 'unresolved')).toBe('unresolved');
+        expect(worstCoverage('unresolved', 'limited')).toBe('limited');
+        expect(worstCoverage('unresolved', 'partial')).toBe('partial');
+        expect(worstCoverage('unresolved', 'skipped')).toBe('skipped');
+    });
+
     it('stellt eine unerklaerte Luecke ueber eine erklaerte und beide ueber partiell', () => {
         expect(worstCoverage('indexed', 'partial')).toBe('partial');
+        expect(worstCoverage('indexed', 'limited')).toBe('limited');
+        expect(worstCoverage('limited', 'partial')).toBe('partial');
+        expect(worstCoverage('limited', 'skipped')).toBe('skipped');
         expect(worstCoverage('partial', 'not-indexed')).toBe('not-indexed');
         expect(worstCoverage('not-indexed', 'skipped')).toBe('skipped');
         expect(worstCoverage('skipped', 'partial')).toBe('skipped');
@@ -351,8 +358,24 @@ describe('readIndexStatusCoverage', () => {
     it('macht aus einer Antwort ohne Beilage leere Listen und keine Behauptung', () => {
         const empty = readIndexStatusCoverage({ project: 'x', nodes: 1 });
         expect(empty.parsePartial).toEqual([]);
+        expect(empty.analysisLimited).toEqual([]);
+        expect(empty.analysisLimitedCount).toBe(0);
         expect(empty.skippedCount).toBe(0);
         expect(empty.notIndexedDirs).toEqual([]);
+    });
+
+    it('reads callback analysis limits without treating them as skipped files', () => {
+        const limited = readIndexStatusCoverage({ analysis_limited: {
+            files: [null, {}, { path: '.\\src\\callbacks.ts', phase: 'callback_context', reason: 'callback context budget exceeded', indexed: true }],
+            count: 8, truncated: true,
+        } });
+        expect(limited.analysisLimited).toEqual([{
+            path: 'src/callbacks.ts', phase: 'callback_context', reason: 'callback context budget exceeded',
+        }]);
+        expect(limited.analysisLimitedCount).toBe(8);
+        expect(limited.analysisLimitedTruncated).toBe(true);
+        expect(limited.skipped).toEqual([]);
+        expect(limited.skippedCount).toBe(0);
     });
 });
 
@@ -370,6 +393,28 @@ describe('readCoverageAnswer', () => {
         expect(index.records.get('partial.c')?.reason).toBe('Source lines: 2-2, 5-8');
         expect(index.records.get('explicit.c')?.reason).toBe('original detail');
         expect(index.records.get('unknown.c')?.reason).toBe('');
+    });
+
+    it('preserves compact call summaries for scopes and paths without replacing full diagnostics', () => {
+        const entries = [
+            { path: 'calls.c', kind: 'unresolved_calls', count: 200, count_relation: 'gte', reasons: { function_not_in_registry: 199, unknown: 1, invalid: 'many' } },
+            { path: 'exact.c', kind: 'unresolved_calls', count: 0, count_relation: 'eq', reasons: {} },
+            { path: 'missing.c', kind: 'unresolved_calls', summary_unavailable: true },
+            { path: 'legacy.c', kind: 'unresolved_calls', detail: 'original diagnostics', count: 1, count_relation: 'eq' },
+            { path: 'invalid.c', kind: 'unresolved_calls', count: -1, count_relation: 'gte' },
+        ];
+        const parsed = readCoverageAnswer({
+            scopes: [{ scope: '.', entries }],
+            paths: [{ path: 'calls.c', coverage: [entries[0]] }],
+        });
+        const expected = 'At least 200 unresolved calls: function_not_in_registry: 199, unknown: 1';
+        const index = buildCoverageIndex({ scopes: parsed.scopes });
+        expect(index.records.get('calls.c')?.reason).toBe(expected);
+        expect(parsed.paths[0]?.coverage[0]?.detail).toBe(expected);
+        expect(index.records.get('exact.c')?.reason).toBe('0 unresolved calls');
+        expect(index.records.get('missing.c')?.reason).toBe('Unresolved call summary unavailable');
+        expect(index.records.get('legacy.c')?.reason).toBe('original diagnostics');
+        expect(index.records.get('invalid.c')?.reason).toBe('');
     });
 
     it('liest den Scope samt Seitenansage', () => {
@@ -408,6 +453,95 @@ describe('readCoverageAnswer', () => {
 });
 
 describe('buildCoverageIndex', () => {
+
+    it('keeps indexed callback and unresolved-call diagnostics readable with their graph symbols', () => {
+        const budget = 'callback context budget exceeded';
+        const entries = [
+            { path: 'src/callbacks.ts', kind: 'callback_context', detail: budget },
+            { path: 'src/callbacks.ts', kind: 'unresolved_calls', count: 3, count_relation: 'eq', reasons: { dynamic_callable_target_unknown: 3 } },
+            { path: 'src/calls.ts', kind: 'unresolved_calls', detail: 'original call diagnostics' },
+            { path: 'src/summary.ts', kind: 'call_summary', detail: '{"total":1}' },
+            { path: '.compiler-facts', kind: 'compiler_facts', detail: '{"status":"ready"}' },
+        ];
+        const scopes = readCoverageAnswer({ scopes: [{ scope: '.', status: 'known_gaps', total: 5, entries }] }).scopes;
+        const index = buildCoverageIndex({
+            status: readIndexStatusCoverage({ analysis_limited: {
+                files: [{ path: 'src/callbacks.ts', phase: 'callback_context', reason: budget, indexed: true }],
+                count: 1,
+            } }),
+            scopes,
+        });
+        const callback = index.records.get('src/callbacks.ts');
+        expect(callback?.state).toBe('limited');
+        expect(callback?.reason).toContain(budget);
+        expect(callback?.reason).toContain('3 unresolved calls');
+        expect(callback?.reason.match(/callback context budget exceeded/g)).toHaveLength(1);
+        expect(callback?.sources).toEqual(['index_status.analysis_limited', 'check_index_coverage.scope:.']);
+        expect(index.records.get('src/calls.ts')).toMatchObject({ state: 'unresolved', reason: 'original call diagnostics' });
+        expect(index.records.has('src/summary.ts')).toBe(false);
+        expect(index.records.has('.compiler-facts')).toBe(false);
+        expect(index.counts.callbackLimited).toBe(1);
+        expect(index.counts.skipped).toBe(0);
+        expect(index.counts.scopeEntries).toBe(5);
+        const levels = new Map([
+            ['', readTreeLevel({ path: '', children: [{ name: 'src', path: 'src', kind: 'dir', symbols: 8, files: 2 }] })],
+            ['src', readTreeLevel({ path: 'src', children: [
+                { name: 'callbacks.ts', path: 'src/callbacks.ts', kind: 'file', symbols: 6, files: 1 },
+                { name: 'clean.ts', path: 'src/clean.ts', kind: 'file', symbols: 2, files: 1 },
+            ] })],
+        ]);
+        const merged = mergeCoverageIntoLevels(levels, index);
+        expect(merged.get('')?.children.find((row) => row.path === 'src')).toMatchObject({ coverage: 'limited', symbols: 8, files: 2 });
+        expect(merged.get('src')?.children.find((row) => row.path === 'src/callbacks.ts')).toMatchObject({ coverage: 'limited', symbols: 6, files: 1 });
+        expect(merged.get('src')?.children.find((row) => row.path === 'src/clean.ts')?.coverage).toBe('indexed');
+
+        const limitedWithParseIssue = buildCoverageIndex({
+            scopes: readCoverageAnswer({ scopes: [{ entries: [...entries, { path: 'src/callbacks.ts', kind: 'parse_partial', detail: '1-2' }] }] }).scopes,
+        });
+        expect(limitedWithParseIssue.records.get('src/callbacks.ts')).toMatchObject({ state: 'partial', reason: '1-2' });
+
+        const reversed = buildCoverageIndex({
+            scopes: readCoverageAnswer({ scopes: [{ entries: [...entries].reverse() }] }).scopes,
+        });
+        expect(reversed.records.get('src/callbacks.ts')).toMatchObject({
+            state: 'limited',
+            reason: callback?.reason,
+        });
+    });
+
+    it('keeps counts-only callback truncation until a complete root listing supplies every limited file', () => {
+        const status = readIndexStatusCoverage({ analysis_limited: { files: [], count: 2, truncated: true } });
+        const rows = ['src/a.ts', 'src/b.ts'].map((path) => ({ path, kind: 'callback_context', detail: 'callback context budget exceeded' }));
+        const root = { requestedScope: '.', scope: '.', status: 'known_gaps', total: 2, hasMore: false, entries: rows };
+        const complete = buildCoverageIndex({ status, scopes: [root] });
+        expect(complete.counts.callbackLimited).toBe(2);
+        expect(complete.truncations).toEqual([]);
+        expect(complete.listingComplete).toBe(true);
+        const countsOnly = buildCoverageIndex({ status });
+        expect(countsOnly.truncations).toEqual(['the server cut the analysis_limited list: 2 recorded, fewer listed']);
+        const partial = buildCoverageIndex({ status, scopes: [{ ...root, hasMore: true, entries: rows.slice(0, 1) }] });
+        expect(partial.truncations.some((line) => line.includes('cut the analysis_limited list'))).toBe(true);
+        const unresolvedOnly = buildCoverageIndex({ status, scopes: [{ ...root, entries: rows.map((row) => ({ ...row, kind: 'unresolved_calls' })) }] });
+        expect(unresolvedOnly.truncations.some((line) => line.includes('cut the analysis_limited list'))).toBe(true);
+    });
+
+    it('does not fill missing parser ranges or skip reasons with call diagnostics', () => {
+        const limited = { path: 'src/a.ts', kind: 'callback_context', detail: 'callback context budget exceeded' };
+        const unresolved = { path: 'src/a.ts', kind: 'unresolved_calls', detail: '3 unresolved calls' };
+        for (const kind of ['parse_partial', 'parse_failed']) {
+            const primary = { path: 'src/a.ts', kind, detail: '' };
+            for (const entries of [[primary, limited, unresolved], [unresolved, limited, primary]]) {
+                const index = buildCoverageIndex({
+                    scopes: [{ requestedScope: '.', scope: '.', status: 'known_gaps', total: entries.length, hasMore: false, entries }],
+                });
+                expect(index.records.get('src/a.ts')).toMatchObject({
+                    state: kind === 'parse_partial' ? 'partial' : 'skipped',
+                    reason: '',
+                });
+                expect(index.counts.callbackLimited).toBe(0);
+            }
+        }
+    });
 
     it('keeps unresolved status omissions when pages repeat rows, change totals, or cover only a subtree', () => {
         const status = readIndexStatusCoverage({ parse_partial: { files: [], count: 2, truncated: true } });

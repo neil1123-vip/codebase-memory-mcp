@@ -53,21 +53,14 @@
  * stille Reparatur: gezaehlt wird, was wegfaellt.
  */
 
-/**
- * Wie weit der Index eine Datei erfasst hat.
- *
- * Die fuenf Werte sind genau die Klassen, die der Server meldet, und keine
- * mehr: `indexed` ist die Abwesenheit eines Befundes, die anderen vier kommen
- * aus dem `kind` einer Coverage-Zeile. Ein sechster Wert waere ein Status, den
- * niemand gemeldet hat.
- */
-export type CoverageState = 'indexed' | 'unresolved' | 'partial' | 'skipped' | 'not-indexed' | 'ignored';
+/** Call diagnostics retain indexed definitions and observed calls. */
+export type CoverageState = 'indexed' | 'unresolved' | 'limited' | 'partial' | 'skipped' | 'not-indexed' | 'ignored';
 
 /**
  * Die Stufen von "ganz da" nach "am unerklaertesten weg".
  *
- * Die Reihenfolge ist eine Aussage und keine Geschmacksfrage. `partial` steht
- * vorn, weil die Datei im Graphen steht und nur Teile fehlen. Danach kommen die
+ * Call diagnostics retain indexed definitions. Partial parsing can lose them.
+ * Danach kommen die
  * beiden erklaerten Abwesenheiten: `ignored` (der Coverage-Store fuehrt sie als
  * ignoriert) und `not-indexed` (nach Absicht ausgeschlossen, mit Regel als
  * Grund). Ganz hinten steht `skipped`, denn dort hat der Indexer die Datei
@@ -76,8 +69,8 @@ export type CoverageState = 'indexed' | 'unresolved' | 'partial' | 'skipped' | '
  */
 export const COVERAGE_ORDER: readonly CoverageState[] = [
     'indexed',
-    // Voll im Graphen; nur Aufrufziele fanden keine Definition im Projekt.
     'unresolved',
+    'limited',
     'partial',
     'ignored',
     'not-indexed',
@@ -95,21 +88,19 @@ export function worstCoverage(left: CoverageState, right: CoverageState): Covera
     return coverageRank(right) > coverageRank(left) ? right : left;
 }
 
-/**
- * Das `kind` einer Coverage-Zeile als Stufe.
- *
- * Der Server schreibt `parse_partial`, `not_indexed_dir`, `not_indexed_file`
- * und ansonsten den Namen der Phase, in der er aufgegeben hat (mcp.c,
- * add_coverage_report: alles, was keiner der drei Namen ist, landet unter
- * `skipped`). Genau diese Zuordnung steht hier, damit die Oberflaeche keine
- * eigene erfindet.
- */
+/** Mirror MCP coverage kinds without treating call diagnostics as skipped files. */
 export function coverageStateForKind(kind: string): CoverageState {
-    if (kind === 'parse_partial') {
-        return 'partial';
+    if (kind === 'callback_context') {
+        return 'limited';
     }
     if (kind === 'unresolved_calls') {
         return 'unresolved';
+    }
+    if (kind === 'call_summary' || kind === 'compiler_facts') {
+        return 'indexed';
+    }
+    if (kind === 'parse_partial') {
+        return 'partial';
     }
     if (kind.startsWith('not_indexed')) {
         return 'not-indexed';
@@ -408,8 +399,8 @@ export interface PartialFileEntry {
     errorRanges: string;
 }
 
-/** Ein Eintrag der `skipped`-Liste: Pfad, Grund und die Phase des Aufgebens. */
-export interface SkippedFileEntry {
+/** A file diagnostic from the skipped or analysis_limited list. */
+export interface DiagnosticFileEntry {
     path: string;
     reason: string;
     phase: string;
@@ -428,7 +419,10 @@ export interface IndexStatusCoverage {
     parsePartial: PartialFileEntry[];
     parsePartialCount: number;
     parsePartialTruncated: boolean;
-    skipped: SkippedFileEntry[];
+    analysisLimited: DiagnosticFileEntry[];
+    analysisLimitedCount: number;
+    analysisLimitedTruncated: boolean;
+    skipped: DiagnosticFileEntry[];
     skippedCount: number;
     skippedTruncated: boolean;
     notIndexedDirs: string[];
@@ -448,6 +442,22 @@ function coverageArray(value: unknown): unknown[] {
     return Array.isArray(value) ? value : [];
 }
 
+function readDiagnosticFiles(value: unknown): DiagnosticFileEntry[] {
+    const files: DiagnosticFileEntry[] = [];
+    for (const entry of coverageArray(value)) {
+        if (!isRecord(entry)) continue;
+        const path = normalizeCoveragePath(coverageString(entry['path']));
+        if (path.length > 0) {
+            files.push({
+                path,
+                reason: coverageString(entry['reason']),
+                phase: coverageString(entry['phase']),
+            });
+        }
+    }
+    return files;
+}
+
 /**
  * Die Coverage-Beilage aus einer rohen `index_status`-Antwort lesen.
  *
@@ -459,6 +469,7 @@ function coverageArray(value: unknown): unknown[] {
 export function readIndexStatusCoverage(payload: unknown): IndexStatusCoverage {
     const raw = isRecord(payload) ? payload : {};
     const partial = isRecord(raw['parse_partial']) ? raw['parse_partial'] : {};
+    const limited = isRecord(raw['analysis_limited']) ? raw['analysis_limited'] : {};
     const skipped = isRecord(raw['skipped']) ? raw['skipped'] : {};
     const notIndexed = isRecord(raw['not_indexed']) ? raw['not_indexed'] : {};
 
@@ -470,21 +481,6 @@ export function readIndexStatusCoverage(payload: unknown): IndexStatusCoverage {
         const path = normalizeCoveragePath(coverageString(entry['path']));
         if (path.length > 0) {
             partialFiles.push({ path, errorRanges: coverageString(entry['error_ranges']) });
-        }
-    }
-
-    const skippedFiles: SkippedFileEntry[] = [];
-    for (const entry of coverageArray(skipped['files'])) {
-        if (!isRecord(entry)) {
-            continue;
-        }
-        const path = normalizeCoveragePath(coverageString(entry['path']));
-        if (path.length > 0) {
-            skippedFiles.push({
-                path,
-                reason: coverageString(entry['reason']),
-                phase: coverageString(entry['phase']),
-            });
         }
     }
 
@@ -512,7 +508,10 @@ export function readIndexStatusCoverage(payload: unknown): IndexStatusCoverage {
         parsePartial: partialFiles,
         parsePartialCount: asNumber(partial['count']),
         parsePartialTruncated: partial['truncated'] === true,
-        skipped: skippedFiles,
+        analysisLimited: readDiagnosticFiles(limited['files']),
+        analysisLimitedCount: asNumber(limited['count']),
+        analysisLimitedTruncated: limited['truncated'] === true,
+        skipped: readDiagnosticFiles(skipped['files']),
         skippedCount: asNumber(skipped['count']),
         skippedTruncated: skipped['truncated'] === true,
         notIndexedDirs,
@@ -611,6 +610,20 @@ function readCoverageRows(value: unknown): CoverageRow[] {
             });
             if (ranges.length > 0) row.detail = `Source lines: ${ranges.join(', ')}`;
         }
+        if (row.kind === 'unresolved_calls' && !row.detail) {
+            const count = entry['count'];
+            const relation = entry['count_relation'];
+            if (typeof count === 'number' && Number.isSafeInteger(count) && count >= 0
+                && (relation === 'eq' || relation === 'gte')) {
+                const reasons = isRecord(entry['reasons']) ? Object.entries(entry['reasons'])
+                    .filter(([, value]) => typeof value === 'number' && Number.isSafeInteger(value) && value > 0)
+                    .map(([reason, value]) => `${reason}: ${value}`) : [];
+                row.detail = `${relation === 'gte' ? 'At least ' : ''}${count} unresolved calls`
+                    + (reasons.length > 0 ? `: ${reasons.join(', ')}` : '');
+            } else if (entry['summary_unavailable'] === true) {
+                row.detail = 'Unresolved call summary unavailable';
+            }
+        }
         const match = coverageString(entry['match']);
         if (match.length > 0) {
             row.match = match;
@@ -708,6 +721,7 @@ export interface CoverageIndex {
     listingComplete?: boolean;
     counts: {
         partial: number;
+        callbackLimited: number;
         skipped: number;
         notIndexedDirs: number;
         notIndexedFiles: number;
@@ -719,7 +733,7 @@ export interface CoverageIndex {
 export const EMPTY_COVERAGE: CoverageIndex = {
     records: new Map<string, CoverageRecord>(),
     truncations: [],
-    counts: { partial: 0, skipped: 0, notIndexedDirs: 0, notIndexedFiles: 0, scopeEntries: 0 },
+    counts: { partial: 0, callbackLimited: 0, skipped: 0, notIndexedDirs: 0, notIndexedFiles: 0, scopeEntries: 0 },
 };
 
 function putRecord(
@@ -750,12 +764,21 @@ function putRecord(
         existing.kind = 'dir';
     }
     const worst = worstCoverage(existing.state, entry.state);
-    if (worst !== existing.state) {
-        existing.state = worst;
+    const bothCallDiagnostics = (existing.state === 'limited' || existing.state === 'unresolved')
+        && (entry.state === 'limited' || entry.state === 'unresolved');
+    if (bothCallDiagnostics) {
+        if (entry.reason.length > 0 && !existing.reason.includes(entry.reason)) {
+            const reasons = worst === existing.state
+                ? [existing.reason, entry.reason]
+                : [entry.reason, existing.reason];
+            existing.reason = reasons.filter(Boolean).join(' / ');
+        }
+    } else if (worst !== existing.state) {
         existing.reason = entry.reason;
-    } else if (existing.reason.length === 0) {
+    } else if (existing.reason.length === 0 && entry.state === existing.state) {
         existing.reason = entry.reason;
     }
+    existing.state = worst;
 }
 
 /**
@@ -772,7 +795,7 @@ export function buildCoverageIndex(input: {
 }): CoverageIndex {
     const records = new Map<string, CoverageRecord>();
     const truncations: string[] = [];
-    const counts = { partial: 0, skipped: 0, notIndexedDirs: 0, notIndexedFiles: 0, scopeEntries: 0 };
+    const counts = { partial: 0, callbackLimited: 0, skipped: 0, notIndexedDirs: 0, notIndexedFiles: 0, scopeEntries: 0 };
     const scopeReadings = new Map<string, { last: CoverageScope; total: number; consistent: boolean; rows: Map<string, CoverageRow> }>();
     for (const scope of input.scopes ?? []) {
         const key = scope.scope || '.';
@@ -799,6 +822,15 @@ export function buildCoverageIndex(input: {
                 state: 'partial',
                 reason: entry.errorRanges,
                 source: 'index_status.parse_partial',
+            });
+        }
+        for (const entry of status.analysisLimited) {
+            putRecord(records, {
+                path: entry.path,
+                kind: 'file',
+                state: 'limited',
+                reason: entry.reason,
+                source: 'index_status.analysis_limited',
             });
         }
         for (const entry of status.skipped) {
@@ -829,6 +861,7 @@ export function buildCoverageIndex(input: {
             });
         }
         counts.partial = status.parsePartialCount;
+        counts.callbackLimited = status.analysisLimitedCount;
         counts.skipped = status.skippedCount;
         counts.notIndexedDirs = status.notIndexedDirsCount;
         counts.notIndexedFiles = status.notIndexedFilesCount;
@@ -836,6 +869,11 @@ export function buildCoverageIndex(input: {
         if (status.parsePartialTruncated && (!listingComplete || listedKind('parse_partial') < status.parsePartialCount)) {
             truncations.push(
                 `the server cut the parse_partial list: ${status.parsePartialCount} recorded, fewer listed`,
+            );
+        }
+        if (status.analysisLimitedTruncated && (!listingComplete || listedKind('callback_context') < status.analysisLimitedCount)) {
+            truncations.push(
+                `the server cut the analysis_limited list: ${status.analysisLimitedCount} recorded, fewer listed`,
             );
         }
         const listedSkipped = rootRows.filter((row) => coverageStateForKind(row.kind) === 'skipped').length;
@@ -854,6 +892,8 @@ export function buildCoverageIndex(input: {
 
     for (const scope of input.scopes ?? []) {
         for (const row of scope.entries) {
+            counts.scopeEntries += 1;
+            if (row.kind === 'call_summary' || row.kind === 'compiler_facts') continue;
             const state = coverageStateForKind(row.kind);
             putRecord(records, {
                 path: row.path,
@@ -862,7 +902,6 @@ export function buildCoverageIndex(input: {
                 reason: row.detail,
                 source: `check_index_coverage.scope:${scope.scope.length > 0 ? scope.scope : '.'}`,
             });
-            counts.scopeEntries += 1;
         }
     }
     for (const [scope, reading] of scopeReadings) {

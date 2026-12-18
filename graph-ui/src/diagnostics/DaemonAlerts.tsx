@@ -55,10 +55,11 @@ export default function DaemonAlerts({ reading, onDiagnose, coverage, coverageKn
         const rows = diagnosticRecords(coverage);
         if (!rows.length) return 'No coverage gaps recorded; complete indexing is not guaranteed.';
         const partial = rows.filter((row) => row.state === 'partial').length;
+        const limited = rows.filter((row) => row.state === 'limited').length;
         const excluded = rows.filter((row) => diagnosticCategory(row) === 'excluded').length;
         const skipped = rows.filter((row) => row.state === 'skipped').length;
         const unresolved = rows.filter((row) => diagnosticCategory(row) === 'unresolved').length;
-        return `Index coverage: ${partial} partially parsed paths · ${skipped} skipped · ${excluded} intentionally excluded${unresolved ? ` · ${unresolved} with unresolved calls` : ''}${coverage.truncations.length ? ' · detail listing incomplete' : ''}.`;
+        return `Index coverage: ${partial} partially parsed paths · ${limited ? `${limited} analysis limited · ` : ''}${skipped} skipped · ${excluded} intentionally excluded${unresolved ? ` · ${unresolved} with unresolved calls` : ''}${coverage.truncations.length ? ' · detail listing incomplete' : ''}.`;
     }, [coverage, coverageKnown, coverageError]);
     return <section className={`daemon-alerts${newErrors.length || reading.error ? ' daemon-alerts-has-errors' : ''}${expanded ? ' daemon-alerts-expanded' : ' daemon-alerts-collapsed'}`} aria-label="Daemon errors and warnings" data-testid="daemon-alerts">
         <div className="daemon-alerts-heading">
