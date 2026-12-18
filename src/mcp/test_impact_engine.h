@@ -11,8 +11,8 @@
  *
  * Missing or doubtful evidence never narrows: git, configuration, graph,
  * registry or coverage that cannot be established turns into a run-all
- * answer that names why. Only a malformed request, exhausted memory or the
- * deadline end the request without an answer.
+ * answer that names why. A malformed request, exhausted memory, cancellation,
+ * or expiration can end the request without an answer.
  */
 #ifndef CBM_TEST_IMPACT_ENGINE_H
 #define CBM_TEST_IMPACT_ENGINE_H
@@ -22,6 +22,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdatomic.h>
 
 typedef struct {
     const char *repo_root; /* absolute top level of the git worktree */
@@ -33,6 +34,7 @@ typedef struct {
      * (a change cannot loosen its own selection). Otherwise that file. */
     const char *config_path;
     uint64_t deadline_ms; /* absolute cbm_now_ms() deadline */
+    const atomic_int *cancelled; /* optional caller flag, borrowed until run returns */
 
     /* Optional team artifact bundle (test_impact_artifact.h) of the merge
      * base. It takes part ONLY with artifact_verified: the caller fetched it

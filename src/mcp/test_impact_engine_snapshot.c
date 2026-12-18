@@ -11,6 +11,7 @@
 #include "discover/userconfig.h"
 #include "foundation/compat.h"
 #include "foundation/compat_fs.h"
+#include "foundation/log.h"
 #include "foundation/mem_core.h"
 #include "foundation/platform.h"
 #include "pipeline/pipeline.h"
@@ -68,7 +69,9 @@ static bool te_pin(te_ctx_t *c) {
                    .blob_batch = {.max_entries = TE_MAX_FILES,
                                   .max_input_bytes = (size_t)256 << 20,
                                   .max_arena_bytes = (size_t)8 << 30}},
-        .control = {.deadline_ms = c->rq->deadline_ms}};
+        .control = {.deadline_ms = c->rq->deadline_ms,
+                    .cancelled = te_cancelled,
+                    .cancel_context = c}};
     cbm_pinned_tree_error_t error;
     cbm_pinned_tree_status_t status = cbm_pinned_tree_create(&options, &c->tree, &error);
     if (status != CBM_PINNED_TREE_OK) {
@@ -90,7 +93,8 @@ static bool te_inventory(te_ctx_t *c) {
                                      .max_ignore_work = 1000000000ULL,
                                      .max_verified_file_reads = TE_MAX_FILES,
                                      .max_verified_content_bytes = (uint64_t)16 << 30};
-    cbm_inventory_control_t control = {.deadline_ms = c->rq->deadline_ms};
+    cbm_inventory_control_t control = {
+        .deadline_ms = c->rq->deadline_ms, .cancelled = te_cancelled, .context = c};
     cbm_inventory_error_t error;
     if (cbm_test_impact_inventory_prepare(c->tree, &limits, &control, &c->inventory, &error) !=
         CBM_INVENTORY_OK) {
@@ -147,7 +151,8 @@ static bool te_ledger_and_registry(te_ctx_t *c, const char *config_bytes, size_t
     }
     const cbm_pinned_tree_view_t *view = cbm_pinned_tree_view(c->tree);
     cbm_userconfig_t *userconfig = cbm_userconfig_load(view->root);
-    cbm_inventory_control_t control = {.deadline_ms = c->rq->deadline_ms};
+    cbm_inventory_control_t control = {
+        .deadline_ms = c->rq->deadline_ms, .cancelled = te_cancelled, .context = c};
     cbm_inventory_error_t error;
     cbm_inventory_status_t status =
         cbm_test_impact_classify(c->inventory, c->tree, userconfig, &control, &c->ledger, &error);
@@ -171,6 +176,9 @@ static bool te_ledger_and_registry(te_ctx_t *c, const char *config_bytes, size_t
 }
 
 static bool te_frozen_build(te_ctx_t *c, const char *config_bytes, size_t config_len) {
+    if (te_cancelled(c)) {
+        return false;
+    }
     const cbm_pinned_tree_view_t *view = cbm_pinned_tree_view(c->tree);
     size_t rows_n = 0;
     const cbm_test_impact_classified_t *rows = cbm_test_impact_ledger_rows(c->ledger, &rows_n);
@@ -180,6 +188,9 @@ static bool te_frozen_build(te_ctx_t *c, const char *config_bytes, size_t config
         return te_oom(c);
     }
     for (size_t i = 0; i < rows_n; i++) {
+        if (te_cancelled(c)) {
+            return false;
+        }
         list[i] = (cbm_pipeline_frozen_file_t){
             .rel_path = (const char *)view->files[rows[i].file_index].path,
             .language = rows[i].language};
@@ -219,6 +230,8 @@ static bool te_frozen_build(te_ctx_t *c, const char *config_bytes, size_t config
                                        .config_bytes = config_bytes,
                                        .config_len = config_len,
                                        .pinned_git = &git,
+                                       .cancelled = c->rq->cancelled,
+                                       .deadline_ms = c->rq->deadline_ms,
                                        .files = list,
                                        .file_count = rows_n,
                                        .base_db_path = c->base_db[0] ? c->base_db : NULL};
@@ -246,6 +259,9 @@ static bool te_frozen_build(te_ctx_t *c, const char *config_bytes, size_t config
     }
     c->route = cbm_pipeline_frozen_route(owner);
     cbm_pipeline_frozen_free(owner);
+    if (status == CBM_PIPELINE_FROZEN_CANCELLED || te_cancelled(c)) {
+        return false;
+    }
     if (status != CBM_PIPELINE_FROZEN_OK) {
         return te_snapshot_fail(c, CBM_TEST_RESULT_FALLBACK_GRAPH_REJECTED,
                                 "the graph of HEAD could not be built", detail);
@@ -281,7 +297,8 @@ static bool te_source_index(te_ctx_t *c) {
     if (!c->source) {
         return te_oom(c);
     }
-    cbm_pinned_tree_control_t control = {.deadline_ms = c->rq->deadline_ms};
+    cbm_pinned_tree_control_t control = {
+        .deadline_ms = c->rq->deadline_ms, .cancelled = te_cancelled, .cancel_context = c};
     for (size_t i = 0; i < rows_n; i++) {
         const cbm_pinned_tree_file_t *file = &view->files[rows[i].file_index];
         const char *path = (const char *)file->path;
@@ -312,7 +329,7 @@ static bool te_source_index(te_ctx_t *c) {
 bool te_snapshot(te_ctx_t *c) {
     char *config_bytes = NULL;
     size_t config_len = 0;
-    c->snapshot_ok = te_pin(c) && te_inventory(c) &&
+    c->snapshot_ok = !te_cancelled(c) && te_pin(c) && te_inventory(c) &&
                      te_head_config(c, &config_bytes, &config_len) &&
                      te_ledger_and_registry(c, config_bytes, config_len) &&
                      te_frozen_build(c, config_bytes, config_len) && te_source_index(c);
@@ -322,6 +339,29 @@ bool te_snapshot(te_ctx_t *c) {
 static void te_remove(const char *path) {
     if (path && *path) {
         (void)cbm_unlink(path);
+    }
+}
+
+static void te_close_tree(te_ctx_t *c) {
+    cbm_pinned_tree_error_t error;
+    if (cbm_pinned_tree_close(&c->tree, &error) == CBM_PINNED_TREE_OK ||
+        cbm_pinned_tree_close(&c->tree, &error) == CBM_PINNED_TREE_OK)
+        return;
+    cbm_log_warn("test_impact.snapshot_cleanup_failed", "path",
+                 error.cleanup_path[0] ? error.cleanup_path : c->work_dir, "reason",
+                 error.diagnostic);
+    if (cbm_pinned_tree_release(&c->tree, &error) != CBM_PINNED_TREE_OK) {
+        cbm_log_error("test_impact.snapshot_release_failed", "reason", error.diagnostic);
+        if (!c->tree)
+            return;
+        /* This request is the last owner. Let the OS reclaim the resources
+         * when native release fails, rather than losing the live handles. */
+#ifdef _WIN32
+        (void)TerminateProcess(GetCurrentProcess(), EXIT_FAILURE);
+        abort();
+#else
+        _Exit(EXIT_FAILURE);
+#endif
     }
 }
 
@@ -335,10 +375,8 @@ void te_snapshot_free(te_ctx_t *c) {
     cbm_test_declarations_free(c->declarations);
     cbm_test_impact_ledger_free(c->ledger);
     cbm_test_impact_inventory_free(c->inventory);
-    if (c->tree) {
-        cbm_pinned_tree_error_t error;
-        (void)cbm_pinned_tree_close(&c->tree, &error);
-    }
+    if (c->tree)
+        te_close_tree(c);
     if (c->candidate_db[0]) {
         char side[4200];
         te_remove(c->candidate_db);

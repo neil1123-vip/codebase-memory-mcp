@@ -126,6 +126,7 @@ bool te_git(te_ctx_t *c);
 bool te_config(te_ctx_t *c);
 bool te_grow(void **items, int *cap, int count, size_t size);
 bool te_oom(te_ctx_t *c);
+bool te_cancelled(void *context); /* te_ctx_t, used by cancellable suboperations */
 
 /* test_impact_engine_snapshot.c */
 bool te_work_dir(te_ctx_t *c);

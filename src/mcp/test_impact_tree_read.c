@@ -69,7 +69,7 @@ static bool tpt_read_finish(tpt_context *c, tpt_object *o, bool close_fault) {
         return tpt_read_cleanup_error(c, &cleanup);
     if (c->error.status == CBM_PINNED_TREE_OK && tpt_poll(c))
         return true;
-    if (!tpt_native_release(&cleanup))
+    if (!tpt_release_handles(&cleanup, false))
         return tpt_read_cleanup_error(c, &cleanup);
     return false;
 }

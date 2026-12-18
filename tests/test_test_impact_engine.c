@@ -13,6 +13,8 @@
 #include "cbm.h" /* cbm_extract_test_mark_typed_only */
 #include "cli/cli.h"
 #include "foundation/compat.h"
+#include "foundation/compat_fs.h"
+#include "foundation/log.h"
 #include "foundation/platform.h"
 #include "foundation/subprocess.h"
 #include "mcp/test_impact_engine.h"
@@ -258,6 +260,84 @@ static bool tie_suite_has(const char *json, const char *suite, const char *reaso
     snprintf(want, sizeof(want), "\"%s\"", reason);
     const char *hit = strstr(at, want);
     return hit && (!end || hit < end);
+}
+
+static atomic_int tie_cancel_in_build;
+static atomic_bool tie_reached_route;
+
+static void tie_cancel_on_discover(const char *line) {
+    if (strstr(line, "msg=pipeline.discover ")) {
+        atomic_store(&tie_cancel_in_build, 1);
+    } else if (strstr(line, "msg=pipeline.route ")) {
+        atomic_store(&tie_reached_route, true);
+    }
+}
+
+static bool tie_work_empty(const char *path) {
+    cbm_dir_t *dir = cbm_opendir(path);
+    if (!dir) {
+        return false;
+    }
+    cbm_dirent_t *entry;
+    while ((entry = cbm_readdir(dir))) {
+        if (strcmp(entry->name, ".") && strcmp(entry->name, "..")) {
+            break;
+        }
+    }
+    bool empty = !entry && !cbm_dir_failed(dir);
+    cbm_closedir(dir);
+    return empty;
+}
+
+TEST(test_impact_engine_cancelled_snapshot_cleans_and_retries) {
+    tie_fixture_t fx;
+    ASSERT_TRUE(tie_open(&fx));
+    ASSERT_TRUE(tie_write(&fx, "src/lib.c",
+                          "int lib_value(void) {\n    return 1 + 0;\n}\n"
+                          "int lib_other(void) {\n    return 2;\n}\n"));
+    ASSERT_TRUE(tie_commit(&fx, "change lib_value"));
+    atomic_store(&tie_cancel_in_build, 0);
+    atomic_store(&tie_reached_route, false);
+    cbm_test_impact_request_t rq = {.repo_root = fx.repo,
+                                    .base_ref = "main",
+                                    .work_parent = fx.work,
+                                    .deadline_ms = cbm_now_ms() + 120000U,
+                                    .cancelled = &tie_cancel_in_build};
+    CBMLogLevel saved_level = cbm_log_get_level();
+    CBMLogFormat saved_format = cbm_log_get_format();
+    cbm_log_set_level(CBM_LOG_INFO);
+    cbm_log_set_format(CBM_LOG_FORMAT_TEXT);
+    cbm_log_set_sink(tie_cancel_on_discover);
+    char diagnostic[512];
+    cbm_test_result_t *out = NULL;
+    cbm_test_impact_status_t status =
+        cbm_test_impact_run(&rq, &out, diagnostic, sizeof(diagnostic));
+    cbm_log_set_sink(NULL);
+    cbm_log_set_format(saved_format);
+    cbm_log_set_level(saved_level);
+    bool cancelled = status == CBM_TEST_IMPACT_CANCELLED && !out &&
+                     strstr(diagnostic, "cancelled") && atomic_load(&tie_cancel_in_build) &&
+                     !atomic_load(&tie_reached_route) && tie_work_empty(fx.work);
+    cbm_test_result_free(out);
+
+    atomic_store(&tie_cancel_in_build, 0);
+    rq.deadline_ms = 1;
+    status = cbm_test_impact_run(&rq, &out, diagnostic, sizeof(diagnostic));
+    bool expired = status == CBM_TEST_IMPACT_CANCELLED && !out &&
+                   strstr(diagnostic, "deadline expired") && tie_work_empty(fx.work);
+    cbm_test_result_free(out);
+
+    rq.deadline_ms = cbm_now_ms() + 120000U;
+    status = cbm_test_impact_run(&rq, &out, diagnostic, sizeof(diagnostic));
+    const char *json = out ? cbm_test_result_json(out, NULL) : NULL;
+    bool retry = status == CBM_TEST_IMPACT_OK && json && tie_suite_has(json, "alpha", "STATIC") &&
+                 tie_work_empty(fx.work);
+    cbm_test_result_free(out);
+    tie_close(&fx);
+    ASSERT_TRUE(cancelled);
+    ASSERT_TRUE(expired);
+    ASSERT_TRUE(retry);
+    PASS();
 }
 
 /* A change the walk follows to one test's suite marks that suite reached;
@@ -1543,6 +1623,7 @@ TEST(test_impact_engine_spawn_lift_counts_a_typed_only_main) {
 }
 
 SUITE(test_impact_engine) {
+    RUN_TEST(test_impact_engine_cancelled_snapshot_cleans_and_retries);
     RUN_TEST(test_impact_engine_variant_tests_are_one_test);
     RUN_TEST(test_impact_engine_platform_variants_reach_each_others_callers);
     RUN_TEST(test_impact_engine_spawning_tests_follow_main);

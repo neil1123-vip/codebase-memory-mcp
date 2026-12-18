@@ -252,9 +252,26 @@ bool tpt_absent_disposable(tpt_context *c, const tpt_object *o) {
     return true;
 }
 
+bool tpt_release_handles(tpt_context *c, bool final) {
+    cbm_pinned_tree_t *t = c->tree;
+    bool ok = tpt_native_release_auxiliary(c);
+    bool owned = false;
+    /* A cancelled plan may leave part of the zeroed array uninitialized.
+     * No native tree operation runs until the entire plan succeeds. */
+    for (size_t i = 0; t->object_handles_initialized && i < t->object_count; i++) {
+        tpt_object *o = &t->objects[i];
+        owned |= o->created;
+        if ((final || (o->created && !o->directory)) && !tpt_native_close(c, &o->handle))
+            ok = false;
+    }
+    if ((final || !owned) && !tpt_native_close(c, &t->parent.handle))
+        ok = false;
+    return ok;
+}
+
 bool tpt_cleanup(tpt_context *c) {
     cbm_pinned_tree_t *t = c->tree;
-    bool ok = tpt_native_release(c);
+    bool ok = tpt_release_handles(c, false);
     bool owned = false;
     for (size_t i = t->objects ? t->object_count : 0; i > 0; i--) {
         tpt_object *o = &t->objects[i - 1];

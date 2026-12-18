@@ -44,6 +44,15 @@ bool te_oom(te_ctx_t *c) {
     return false;
 }
 
+static bool te_request_cancelled(const cbm_test_impact_request_t *request) {
+    return request->cancelled && atomic_load_explicit(request->cancelled, memory_order_acquire);
+}
+
+bool te_cancelled(void *context) {
+    const te_ctx_t *c = context;
+    return te_request_cancelled(c->rq) || cbm_now_ms() >= c->rq->deadline_ms;
+}
+
 void te_note(te_ctx_t *c, const char *text) {
     if (c->diagnostic && c->diagnostic_len && !c->diagnostic[0] && text) {
         snprintf(c->diagnostic, c->diagnostic_len, "%s", text);
@@ -116,7 +125,9 @@ bool te_git(te_ctx_t *c) {
                                        .command_limit = 4096,
                                        .stdout_limit = (size_t)512 << 20,
                                        .stderr_limit = 65536,
-                                       .total_output_limit = (size_t)2048 << 20};
+                                       .total_output_limit = (size_t)2048 << 20,
+                                       .cancelled = te_cancelled,
+                                       .cancel_context = c};
     cbm_git_facts_error_t error;
     c->facts = cbm_git_facts_open(&options, &error);
     if (!c->facts || !cbm_git_facts_diff(c->facts, &c->diff, &error)) {
@@ -344,7 +355,7 @@ static bool te_classify_unmatched(te_ctx_t *c, const bool *unmatched) {
 /* ── Graph scope, seeding, selection ─────────────────────────────── */
 
 static bool te_open_scope(te_ctx_t *c) {
-    if (cbm_store_read_scope_open(c->store, NULL, NULL, &c->scope) != CBM_STORE_OK) {
+    if (cbm_store_read_scope_open(c->store, te_cancelled, c, &c->scope) != CBM_STORE_OK) {
         return te_fallback(c, CBM_TEST_RESULT_FALLBACK_GRAPH_UNAVAILABLE,
                            "the graph of HEAD could not be read") &&
                false;
@@ -555,9 +566,12 @@ static cbm_test_impact_status_t te_answer(te_ctx_t *c, cbm_test_result_t **out, 
                                        .max_items = (uint64_t)1 << 26,
                                        .max_alloc_bytes = (size_t)1 << 30,
                                        .max_output_bytes = (size_t)256 << 20};
-    cbm_test_result_status_t status = cbm_test_result_build(&input, &limits, NULL, NULL, out);
+    cbm_test_result_status_t status = cbm_test_result_build(&input, &limits, te_cancelled, c, out);
     if (status == CBM_TEST_RESULT_OOM) {
         return CBM_TEST_IMPACT_OOM;
+    }
+    if (status == CBM_TEST_RESULT_CANCELLED) {
+        return CBM_TEST_IMPACT_CANCELLED;
     }
     if (status != CBM_TEST_RESULT_OK) {
         char text[64];
@@ -596,10 +610,9 @@ static bool te_valid(const cbm_test_impact_request_t *rq) {
            rq->work_parent && rq->work_parent[0] && rq->deadline_ms > 0;
 }
 
-/* The evidence steps. Each false is either a recorded run-all reason (the
- * answer still comes) or exhausted memory (c->oom). */
+/* Check cancellation between stages that lack their own polling interface. */
 static void te_steps(te_ctx_t *c) {
-    if (!te_work_dir(c) || !te_git(c) || !te_config(c)) {
+    if (te_cancelled(c) || !te_work_dir(c) || !te_git(c) || te_cancelled(c) || !te_config(c)) {
         return;
     }
     if (!c->has_changes || !c->diff_complete) {
@@ -607,14 +620,16 @@ static void te_steps(te_ctx_t *c) {
     }
     bool need_snapshot = false;
     bool *unmatched = NULL;
-    if (!te_classify_rules(c, &need_snapshot, &unmatched) || !need_snapshot) {
+    if (te_cancelled(c) || !te_classify_rules(c, &need_snapshot, &unmatched) || !need_snapshot) {
         return;
     }
-    if (!te_artifact_graph(c) || !te_snapshot(c) || !te_artifact_coverage(c) ||
-        !te_classify_unmatched(c, unmatched) || c->fallback_count) {
+    if (te_cancelled(c) || !te_artifact_graph(c) || !te_snapshot(c) || te_cancelled(c) ||
+        !te_artifact_coverage(c) || te_cancelled(c) || !te_classify_unmatched(c, unmatched) ||
+        c->fallback_count) {
         return;
     }
-    if (!te_open_scope(c) || !te_seed(c) || !te_reach(c) || !te_coverage_ids(c)) {
+    if (te_cancelled(c) || !te_open_scope(c) || !te_seed(c) || te_cancelled(c) || !te_reach(c) ||
+        te_cancelled(c) || !te_coverage_ids(c) || te_cancelled(c)) {
         return;
     }
     (void)te_select(c);
@@ -628,13 +643,26 @@ typedef struct {
     cbm_test_impact_status_t status;
 } te_job_t;
 
+static cbm_test_impact_status_t te_report_cancelled(const cbm_test_impact_request_t *request,
+                                                   char *diagnostic, size_t diagnostic_len) {
+    if (diagnostic && diagnostic_len) {
+        snprintf(diagnostic, diagnostic_len, "%s",
+                 te_request_cancelled(request) ? "test impact request cancelled"
+                                               : "test impact deadline expired");
+    }
+    return CBM_TEST_IMPACT_CANCELLED;
+}
+
 static void *te_job_main(void *arg) {
     te_job_t *job = arg;
     te_ctx_t c = {
         .rq = job->request, .diagnostic = job->diagnostic, .diagnostic_len = job->diagnostic_len};
     cbm_arena_init(&c.arena);
     te_steps(&c);
-    cbm_test_impact_status_t status = c.oom ? CBM_TEST_IMPACT_OOM : te_answer(&c, job->out, false);
+    cbm_test_impact_status_t status = CBM_TEST_IMPACT_CANCELLED;
+    if (!te_cancelled(&c)) {
+        status = c.oom ? CBM_TEST_IMPACT_OOM : te_answer(&c, job->out, false);
+    }
     cbm_test_result_t **vetoed = job->request->vetoed_out;
     if (vetoed) {
         *vetoed = NULL;
@@ -646,16 +674,16 @@ static void *te_job_main(void *arg) {
             *vetoed = NULL;
         }
     }
-    if (!c.oom && cbm_now_ms() > job->request->deadline_ms && status == CBM_TEST_IMPACT_OK) {
+    te_free(&c);
+    if (status == CBM_TEST_IMPACT_CANCELLED || te_cancelled(&c)) {
         cbm_test_result_free(*job->out);
         *job->out = NULL;
         if (vetoed) {
             cbm_test_result_free(*vetoed);
             *vetoed = NULL;
         }
-        status = CBM_TEST_IMPACT_CANCELLED;
+        status = te_report_cancelled(c.rq, c.diagnostic, c.diagnostic_len);
     }
-    te_free(&c);
     /* The snapshot build extracted on THIS thread, which ends here: its
      * thread-local node-type bitset cache goes with it (as the MCP index
      * thread and the parallel workers release theirs). */
@@ -677,6 +705,12 @@ cbm_test_impact_status_t cbm_test_impact_run(const cbm_test_impact_request_t *re
     if (!te_valid(request)) {
         return CBM_TEST_IMPACT_INVALID;
     }
+    if (request->vetoed_out) {
+        *request->vetoed_out = NULL;
+    }
+    if (te_request_cancelled(request) || cbm_now_ms() >= request->deadline_ms) {
+        return te_report_cancelled(request, diagnostic, diagnostic_len);
+    }
     te_job_t job = {.request = request,
                     .out = out,
                     .diagnostic = diagnostic,
@@ -691,7 +725,7 @@ cbm_test_impact_status_t cbm_test_impact_run(const cbm_test_impact_request_t *re
     if (cbm_thread_create(&thread, 0, te_job_main, &job) != 0) {
         return CBM_TEST_IMPACT_OOM;
     }
-    (void)cbm_thread_join(&thread);
+    cbm_thread_join_required(&thread);
     return job.status;
 }
 
@@ -738,6 +772,6 @@ cbm_test_impact_status_t cbm_test_impact_publish(const cbm_test_impact_publish_t
     if (cbm_thread_create(&thread, 0, te_publish_main, &job) != 0) {
         return CBM_TEST_IMPACT_OOM;
     }
-    (void)cbm_thread_join(&thread);
+    cbm_thread_join_required(&thread);
     return job.status;
 }
