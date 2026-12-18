@@ -2327,15 +2327,18 @@ TEST(store_coverage_roundtrip_prune_shadow) {
          * have hashes) — and must stay OUT of the shadow miss graph. */
         {.rel_path = "secret.py", .kind = "not_indexed_file", .detail = "gitignore"},
         {.rel_path = "generated", .kind = "not_indexed_dir", .detail = "excluded subtree"},
+        {.rel_path = ".compiler-facts", .kind = "compiler_facts",
+         .detail = "{\"status\":\"complete\"}"},
     };
-    ASSERT_EQ(cbm_store_coverage_replace(s, "test", rows, 4), CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_coverage_replace(s, "test", rows, 5), CBM_STORE_OK);
 
     cbm_coverage_row_t *got = NULL;
     int n = 0;
     ASSERT_EQ(cbm_store_coverage_get(s, "test", &got, &n), CBM_STORE_OK);
-    ASSERT_EQ(n, 3); /* gone.py pruned — no file_hashes row; by-design rows kept */
+    ASSERT_EQ(n, 4); /* gone.py pruned; exclusions and run metadata survive */
     int saw_partial = 0;
     int saw_by_design = 0;
+    int saw_compiler = 0;
     for (int i = 0; i < n; i++) {
         if (strcmp(got[i].kind, "parse_partial") == 0) {
             saw_partial++;
@@ -2343,9 +2346,15 @@ TEST(store_coverage_roundtrip_prune_shadow) {
         if (strncmp(got[i].kind, "not_indexed", 11) == 0) {
             saw_by_design++;
         }
+        if (strcmp(got[i].kind, "compiler_facts") == 0) {
+            saw_compiler++;
+            ASSERT_STR_EQ(got[i].rel_path, ".compiler-facts");
+            ASSERT_STR_EQ(got[i].detail, "{\"status\":\"complete\"}");
+        }
     }
     ASSERT_EQ(saw_partial, 1);
     ASSERT_EQ(saw_by_design, 2);
+    ASSERT_EQ(saw_compiler, 1);
     cbm_store_free_coverage(got, n);
 
     /* Shadow miss-graph materialized under "test::missed": FAILURES only —

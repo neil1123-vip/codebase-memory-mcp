@@ -96,6 +96,19 @@ TEST(store_search_by_name_pattern) {
     ASSERT_STR_EQ(out.results[0].node.name, "SubmitOrder");
     cbm_store_search_free(&out);
 
+    /* A LIKE hint cannot require an optional group or a whole character class. */
+    const char *patterns[] = {"^(create)?SubmitOrder$", "^[PSX]ubmitOrder$", "^Submitt*Order$",
+                              "^SubmiX{0,1}tOrder$"};
+    for (size_t i = 0; i < sizeof(patterns) / sizeof(*patterns); i++) {
+        params.name_pattern = patterns[i];
+        params.case_sensitive = i % 2 == 0;
+        ASSERT_EQ(cbm_store_search(s, &params, &out), CBM_STORE_OK);
+        ASSERT_EQ(out.total, 1);
+        ASSERT_EQ(out.count, 1);
+        ASSERT_EQ(out.results[0].node.id, ids[0]);
+        cbm_store_search_free(&out);
+    }
+
     cbm_store_close(s);
     PASS();
 }
@@ -1223,6 +1236,18 @@ TEST(store_search_exclude_labels) {
     }
     cbm_store_search_free(&out2);
 
+    /* Range parameters do not expand the filter budget. Never drop exclusions. */
+    const char *many[49] = {0};
+    for (int i = 0; i < 48; i++)
+        many[i] = "Route";
+    params2.exclude_labels = many;
+    ASSERT_EQ(cbm_store_search(s, &params2, &out2), CBM_STORE_ERR);
+    ASSERT_NULL(out2.results);
+    many[47] = NULL;
+    ASSERT_EQ(cbm_store_search(s, &params2, &out2), CBM_STORE_OK);
+    ASSERT_TRUE(out2.total < total);
+    cbm_store_search_free(&out2);
+
     cbm_store_close(s);
     PASS();
 }
@@ -1510,12 +1535,24 @@ TEST(store_search_anchored_name_matches_plain_scan) {
         int offset;
         int want_total;
     } cases[] = {
-        {"^schedule$", NULL, false, 0, 0, 6},   {"^sched", NULL, false, 0, 0, 10},
-        {"^sched", "Function", false, 0, 0, 4}, {"^SCHED", NULL, true, 0, 0, 1},
-        {"^Sched", NULL, true, 0, 0, 2},        {"^sche+dule$", NULL, false, 0, 0, 6},
-        {"^s.hedule$", NULL, false, 0, 0, 6},   {"^get_", NULL, false, 0, 0, 2},
-        {"^o'n", NULL, false, 0, 0, 1},         {"^zzz", NULL, false, 0, 0, 0},
-        {"^sched", NULL, false, 3, 2, 10},      {"^sched", NULL, false, 4, 8, 10},
+        {"^schedule$", NULL, false, 0, 0, 6},
+        {"^sched", NULL, false, 0, 0, 10},
+        {"^sched", "Function", false, 0, 0, 4},
+        {"^SCHED", NULL, true, 0, 0, 1},
+        {"^Sched", NULL, true, 0, 0, 2},
+        {"^sche+dule$", NULL, false, 0, 0, 6},
+        {"^s.hedule$", NULL, false, 0, 0, 6},
+        {"^get_", NULL, false, 0, 0, 2},
+        {"^o'n", NULL, false, 0, 0, 1},
+        {"^zzz", NULL, false, 0, 0, 0},
+        {"^sched", NULL, false, 3, 2, 10},
+        {"^sched", NULL, false, 4, 8, 10},
+        {"^sched", NULL, false, 10, 0, 10},
+        {"^sched", NULL, false, 4, 13, 10},
+        {"^sched", NULL, false, 11, -1, 10},
+        {"^(schedule|SCHEDULE|scheduler|get_name)$", NULL, false, 3, 1, 9},
+        {"^(schedule|SCHEDULE|getname)$", NULL, true, 0, 0, 4},
+        {"^(schedule|getname|reschedule|zabc)$", "Function", false, 0, 0, 5},
     };
     char fast[4096];
     char plain[4096];
@@ -1536,7 +1573,11 @@ TEST(store_search_anchored_name_matches_plain_scan) {
             int rc_plain = 0;
             int before = ranged;
             anchored_search_rows(s, &p, &rc_fast, fast, sizeof(fast));
-            ASSERT_EQ(ranged - before, 2); /* count + page both took the range path */
+            /* Only full pages and empty pages at a positive offset need COUNT. */
+            int offset = p.offset > 0 ? p.offset : 0;
+            bool full = p.limit > 0 && cases[c].want_total >= offset + p.limit;
+            bool past_end = p.offset > 0 && p.offset >= cases[c].want_total;
+            ASSERT_EQ(ranged - before, full || past_end ? 2 : 1);
             snprintf(twin, sizeof(twin), "(%s)", cases[c].pattern);
             p.name_pattern = twin;
             before = ranged;
@@ -1550,7 +1591,49 @@ TEST(store_search_anchored_name_matches_plain_scan) {
             ASSERT_EQ(strncmp(fast, want_total, strlen(want_total)), 0);
         }
     }
+    const char *fallbacks[] = {"^(schedule|ge.*)$", "^(schedule|(getname))$", "^(schedule|x)$",
+                               "^(schedule|getname)$|zabc", "^(aaa|bbb|ccc|ddd|schedule)$"};
+    for (size_t i = 0; i < sizeof(fallbacks) / sizeof(fallbacks[0]); i++) {
+        cbm_search_params_t p = {
+            .project = "p", .name_pattern = fallbacks[i], .min_degree = -1, .max_degree = -1};
+        int rc = 0;
+        int before = ranged;
+        anchored_search_rows(s, &p, &rc, fast, sizeof(fast));
+        ASSERT_EQ(rc, CBM_STORE_OK);
+        ASSERT_EQ(ranged, before);
+        ASSERT_NOT_NULL(strstr(fast, "schedule#"));
+    }
     sqlite3_trace_v2(cbm_store_get_db(s), 0, NULL, NULL);
+    cbm_store_close(s);
+    PASS();
+}
+
+static int deny_nodes_count(void *ctx, int op, const char *table, const char *column,
+                            const char *db, const char *trigger) {
+    return op == SQLITE_READ && table && strcmp(table, "nodes") == 0 && column && !*column
+               ? SQLITE_DENY
+               : SQLITE_OK;
+}
+
+TEST(store_search_count_failure_discards_page) {
+    cbm_store_t *s = cbm_store_open_memory();
+    ASSERT_NOT_NULL(s);
+    cbm_store_upsert_project(s, "p", "/tmp/p");
+    cbm_node_t node = {
+        .project = "p", .label = "Function", .name = "abc", .qualified_name = "p.abc"};
+    ASSERT_TRUE(cbm_store_upsert_node(s, &node) > 0);
+    /* Only SELECT COUNT(*) FROM nodes reads no named column. */
+    ASSERT_EQ(sqlite3_set_authorizer(cbm_store_get_db(s), deny_nodes_count, NULL), SQLITE_OK);
+    cbm_search_params_t p = {.limit = 2, .min_degree = -1, .max_degree = -1};
+    cbm_search_output_t out = {0};
+    ASSERT_EQ(cbm_store_search(s, &p, &out), CBM_STORE_OK);
+    ASSERT_EQ(out.total, 1);
+    cbm_store_search_free(&out);
+    p.limit = 1;
+    ASSERT_EQ(cbm_store_search(s, &p, &out), CBM_STORE_ERR);
+    ASSERT_NOT_NULL(strstr(cbm_store_error(s), "search count"));
+    ASSERT_NULL(out.results);
+    ASSERT_EQ(out.count, 0);
     cbm_store_close(s);
     PASS();
 }
@@ -2599,6 +2682,7 @@ SUITE(store_search) {
     RUN_TEST(store_search_case_insensitive);
     RUN_TEST(store_regex_anchored_prefix);
     RUN_TEST(store_search_anchored_name_matches_plain_scan);
+    RUN_TEST(store_search_count_failure_discards_page);
     RUN_TEST(store_search_anchored_invalid_regex_keeps_error);
     RUN_TEST(store_bfs_outbound);
     RUN_TEST(store_bfs_inbound);

@@ -97,6 +97,40 @@ static int tsc_wal_absent_or_empty(const char *db_path) {
     return errno == ENOENT;
 }
 
+static int tsc_capture_close_status(unsigned event, void *ctx, void *db, void *unused) {
+    (void)unused;
+    if (event == SQLITE_TRACE_CLOSE)
+        *(int *)ctx = sqlite3_errcode(db);
+    return 0;
+}
+
+TEST(query_close_leaves_live_wal_to_writer) {
+    char path[256];
+    snprintf(path, sizeof(path), "%s/cbm_reader_close_%d.db", cbm_tmpdir(), (int)getpid());
+    tsc_cleanup_db(path);
+    cbm_store_t *writer = cbm_store_open_path(path);
+    ASSERT_NOT_NULL(writer);
+    ASSERT_EQ(cbm_store_upsert_project(writer, "live", "/tmp/live"), CBM_STORE_OK);
+    ASSERT_FALSE(tsc_wal_absent_or_empty(path));
+    cbm_store_t *reader = cbm_store_open_path_query(path);
+    ASSERT_NOT_NULL(reader);
+    sqlite3 *db = cbm_store_get_db(reader);
+    ASSERT_EQ(sqlite3_db_readonly(db, "main"), 1);
+    ASSERT_EQ(sqlite3_exec(db, "SELECT name FROM projects", NULL, NULL, NULL), SQLITE_OK);
+    /* A checkpoint attempted through the read-only connection used to leave
+     * a write error at close, including Windows filesystem retry delays. */
+    int status = -1;
+    ASSERT_EQ(sqlite3_trace_v2(db, SQLITE_TRACE_CLOSE, tsc_capture_close_status, &status),
+              SQLITE_OK);
+    cbm_store_close(reader);
+    ASSERT_EQ(status, SQLITE_OK);
+    ASSERT_EQ(cbm_store_seal_for_atomic_publish(writer), CBM_STORE_OK);
+    cbm_store_close(writer);
+    ASSERT_EQ(tsc_raw_project_count(path, "live"), 1);
+    tsc_cleanup_db(path);
+    PASS();
+}
+
 TEST(checkpoint_does_not_truncate_wal) {
     enum { N_ROWS = 100, PATH_BUF = 256, PATH_BUF_EXT = 300 };
     char db_path[PATH_BUF];
@@ -492,6 +526,7 @@ TEST(store_query_first_access_is_one_process_section) {
 
 SUITE(store_checkpoint) {
     RUN_TEST(store_query_first_access_is_one_process_section);
+    RUN_TEST(query_close_leaves_live_wal_to_writer);
     RUN_TEST(checkpoint_does_not_truncate_wal);
     RUN_TEST(seal_for_atomic_publish_makes_main_file_self_contained);
     RUN_TEST(seal_for_atomic_publish_fails_closed_while_reader_pins_wal);

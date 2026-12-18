@@ -1,11 +1,10 @@
 /*
  * test_graph_mem.c — the in-memory adjacency layer (store/graph_mem.h).
  *
- * The contract is byte-identical output: a read-only query store answers
- * BFS and degree filters from the layer, a writable store of the same file
- * keeps the SQL path, and every row, order, hop, degree, total and flag must
- * match. The fixture mixes a seeded random graph with the shapes that break a
- * naive BFS: ties at one hop, a cycle back to the start, a self-loop, a
+ * The contract is byte-identical output: every row, order, hop, degree, total
+ * and flag must match when a query store uses either the in-memory layer or
+ * the SQL path. The fixture mixes a seeded random graph with shapes that break
+ * a naive BFS: ties at one hop, a cycle back to the start, a self-loop, a
  * diamond, duplicate IMPORTS edges, a cross-project edge and edgeless nodes.
  */
 #include "test_framework.h"
@@ -195,7 +194,7 @@ static bool gmt_bfs_same(cbm_store_t *sql, cbm_store_t *mem, int64_t start, cons
                                             max_edges, &a);
     int rcb = cbm_store_bfs_with_edge_limit(mem, start, dir, types, ts->count, depth, max_results,
                                             max_edges, &b);
-    bool same = rca == rcb && gmt_traverse_eq(&a, &b);
+    bool same = rca == CBM_STORE_OK && rcb == CBM_STORE_OK && gmt_traverse_eq(&a, &b);
     if (!same) {
         (void)fprintf(stderr,
                       "  graph_mem divergence: start=%lld dir=%s types=%d depth=%d max=%d "
@@ -250,6 +249,32 @@ static cbm_store_t *gmt_open_sql_reference(const gmt_fixture_t *f) {
     }
     cbm_mem_set_budget_for_tests(saved);
     return s;
+}
+
+TEST(graph_mem_one_hop_does_not_build_layer) {
+    gmt_fixture_t f;
+    ASSERT_TRUE(gmt_fixture_build(&f));
+    cbm_store_t *sql = gmt_open_sql_reference(&f);
+    size_t saved = gmt_budget_pin(gmt_budget_roomy());
+    uint64_t builds = cbm_graph_mem_build_count();
+    cbm_store_t *query = cbm_store_open_path_query(f.db);
+    bool same = sql && query &&
+                gmt_bfs_same(sql, query, f.ids[5], "outbound", &gmt_typesets[0], 1, 100, 4) &&
+                gmt_bfs_same(sql, query, f.ids[4], "inbound", &gmt_typesets[3], 1, 100, 4) &&
+                gmt_bfs_same(sql, query, f.ids[1], "inbound", &gmt_typesets[1], 1, 3, 4);
+    uint64_t one_hop_builds = cbm_graph_mem_build_count() - builds;
+    int deep_visited = query ? gmt_visited(query, f.ids[0]) : -1;
+    uint64_t deep_builds = cbm_graph_mem_build_count() - builds;
+    cbm_mem_set_budget_for_tests(saved);
+    cbm_store_close(sql);
+    cbm_store_close(query);
+    gmt_fixture_free(&f);
+
+    ASSERT_TRUE(same);
+    ASSERT_EQ(one_hop_builds, 0);
+    ASSERT_GT(deep_visited, 0);
+    ASSERT_EQ(deep_builds, 1);
+    PASS();
 }
 
 typedef struct {
@@ -726,6 +751,7 @@ TEST(graph_mem_next_request_evicts_expired_layers) {
 }
 
 SUITE(graph_mem) {
+    RUN_TEST(graph_mem_one_hop_does_not_build_layer);
     RUN_TEST(graph_mem_bfs_matches_sql_on_every_shape);
     RUN_TEST(graph_mem_degree_search_matches_sql);
     RUN_TEST(graph_mem_generation_change_invalidates);

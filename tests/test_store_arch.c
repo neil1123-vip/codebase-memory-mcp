@@ -23,6 +23,7 @@
 #include "test_framework.h"
 #include <store/store.h>
 #include "foundation/mem_core.h"
+#include "sqlite3.h"
 #include <string.h>
 #include <stdlib.h>
 #include <stdint.h>
@@ -617,6 +618,61 @@ TEST(adr_store_and_retrieve) {
 
     cbm_store_adr_free(&adr);
     cbm_store_close(s);
+    PASS();
+}
+
+static bool is_adr_table_probe(sqlite3_stmt *stmt) {
+    const char *sql = sqlite3_sql(stmt);
+    return sql && strstr(sql, "name='project_summaries' LIMIT 1;") != NULL;
+}
+
+static int adr_probe_trace(unsigned type, void *context, void *stmt, void *sql) {
+    (void)sql;
+    if (type == SQLITE_TRACE_STMT && is_adr_table_probe(stmt)) {
+        *(bool *)context = true;
+    }
+    return 0;
+}
+
+static int adr_interrupt_probe(void *context) {
+    return *(bool *)context;
+}
+
+TEST(adr_interrupted_table_probe_releases_statement) {
+    cbm_store_t *store = cbm_store_open_memory();
+    ASSERT_NOT_NULL(store);
+    ASSERT_EQ(cbm_store_adr_store(store, "test", "retained ADR"), CBM_STORE_OK);
+    sqlite3 *db = cbm_store_get_db(store);
+    bool probe_started = false;
+    ASSERT_EQ(sqlite3_trace_v2(db, SQLITE_TRACE_STMT, adr_probe_trace, &probe_started), SQLITE_OK);
+    /* Arm only as SQLite starts stepping the probe. Preparation can also
+     * invoke a progress callback in recent SQLite versions. */
+    sqlite3_progress_handler(db, 1, adr_interrupt_probe, &probe_started);
+    cbm_adr_t adr = {0};
+    int interrupted = cbm_store_adr_get(store, "test", &adr);
+    cbm_store_adr_free(&adr);
+    sqlite3_progress_handler(db, 0, NULL, NULL);
+    (void)sqlite3_trace_v2(db, 0, NULL, NULL);
+
+    bool released = true;
+    for (sqlite3_stmt *stmt = sqlite3_next_stmt(db, NULL); stmt;) {
+        sqlite3_stmt *next = sqlite3_next_stmt(db, stmt);
+        if (is_adr_table_probe(stmt)) {
+            released = false;
+            sqlite3_finalize(stmt);
+        }
+        stmt = next;
+    }
+    int retried = cbm_store_adr_get(store, "test", &adr);
+    bool intact =
+        retried == CBM_STORE_OK && adr.content && strcmp(adr.content, "retained ADR") == 0;
+    cbm_store_adr_free(&adr);
+    cbm_store_close(store);
+
+    ASSERT_TRUE(probe_started);
+    ASSERT_EQ(interrupted, CBM_STORE_ERR);
+    ASSERT_TRUE(released);
+    ASSERT_TRUE(intact);
     PASS();
 }
 
@@ -2112,6 +2168,7 @@ SUITE(store_arch) {
 
     /* ADR */
     RUN_TEST(adr_store_and_retrieve);
+    RUN_TEST(adr_interrupted_table_probe_releases_statement);
     RUN_TEST(adr_upsert);
     RUN_TEST(adr_restore_from_graph_if_absent_memory_is_noop);
     RUN_TEST(adr_delete);

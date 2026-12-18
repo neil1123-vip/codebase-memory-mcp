@@ -16,7 +16,7 @@
 
 enum {
     GM_MAX_TYPES = 64,   /* one bit each in cbm_graph_mem_types_t */
-    GM_VERSION_MAX = 96, /* generation + file state, see store_graph_mem */
+    GM_VERSION_MAX = 128, /* generation + file identity and commit state */
     GM_CAP_DIVISOR = 4,  /* all layers together: at most budget / 4 */
     GM_SET_MIN_CAP = 64, /* BFS visited set: initial slots (power of two) */
     GM_SET_LOAD_NUM = 7, /* grow the visited set past 7/10 load */
@@ -204,6 +204,8 @@ static size_t gm_evict_expired_locked(uint64_t now) {
 
 static void gm_log_evicted(size_t freed) {
     if (freed > 0) {
+        /* An idle host thread may never run a request or read its counters. */
+        cbm_mem_class_flush_thread();
         char bytes[CBM_SZ_32];
         (void)snprintf(bytes, sizeof(bytes), "%zu", freed);
         cbm_log_info("graph_mem.evict", "reason", "idle", "bytes", bytes);
