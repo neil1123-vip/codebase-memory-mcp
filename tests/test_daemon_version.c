@@ -7,6 +7,7 @@
  * tests.
  */
 #include "test_framework.h"
+#include "test_helpers.h"
 
 #include "daemon/daemon.h"
 #include "daemon/runtime.h"
@@ -15,6 +16,7 @@
 #include "foundation/compat.h"
 #include "foundation/compat_fs.h"
 #include "foundation/compat_thread.h"
+#include "foundation/platform.h"
 
 #include <stdint.h>
 #include <stdatomic.h>
@@ -48,9 +50,8 @@ static cbm_daemon_build_identity_t version_test_identity(const char *version, co
 }
 
 static bool version_test_temp_dir(char out[VERSION_TEST_PATH_CAP], const char *tag) {
-    int written =
-        snprintf(out, VERSION_TEST_PATH_CAP, "%s/cbm-daemon-%s-XXXXXX", cbm_tmpdir(), tag);
-    return written > 0 && written < VERSION_TEST_PATH_CAP && cbm_mkdtemp(out) != NULL;
+    /* Conflict logs check the same directory ancestry as runtime IPC. */
+    return th_secure_runtime_parent_new(out, VERSION_TEST_PATH_CAP, tag);
 }
 
 static bool version_test_child_path(char out[VERSION_TEST_PATH_CAP], const char *dir,
@@ -132,12 +133,6 @@ static void version_test_cleanup(const char *dir, const char *path, const char *
     }
 }
 
-#ifndef _WIN32
-typedef struct {
-    atomic_int lock_attempts;
-    atomic_bool first_lock_acquired;
-} version_test_rotation_race_t;
-
 typedef struct {
     const char *path;
     const cbm_daemon_conflict_t *conflict;
@@ -155,6 +150,18 @@ static bool version_test_wait_atomic_bool(atomic_bool *value) {
     }
     return atomic_load_explicit(value, memory_order_acquire);
 }
+
+static void *version_test_append_thread(void *opaque) {
+    version_test_append_call_t *call = opaque;
+    call->result = cbm_daemon_conflict_log_append(call->path, call->conflict, call->cap_bytes);
+    return NULL;
+}
+
+#ifndef _WIN32
+typedef struct {
+    atomic_int lock_attempts;
+    atomic_bool first_lock_acquired;
+} version_test_rotation_race_t;
 
 static void version_test_rotation_race_hook(void *opaque,
                                             cbm_daemon_conflict_log_test_stage_t stage) {
@@ -174,11 +181,6 @@ static void version_test_rotation_race_hook(void *opaque,
     }
 }
 
-static void *version_test_append_thread(void *opaque) {
-    version_test_append_call_t *call = opaque;
-    call->result = cbm_daemon_conflict_log_append(call->path, call->conflict, call->cap_bytes);
-    return NULL;
-}
 #endif
 
 static cbm_daemon_hello_status_t version_test_compare(const cbm_daemon_build_identity_t *active,
@@ -455,6 +457,65 @@ TEST(daemon_conflict_log_is_durable_private_and_rotates) {
     PASS();
 }
 
+typedef struct {
+    atomic_bool lock_acquired;
+    atomic_bool release;
+    bool released_by_test;
+} version_test_lock_wait_t;
+
+static void version_test_lock_wait_hook(void *opaque, cbm_daemon_conflict_log_test_stage_t stage) {
+    version_test_lock_wait_t *wait = opaque;
+    if (stage == CBM_DAEMON_CONFLICT_LOG_AFTER_SERIALIZATION_LOCK &&
+        !atomic_exchange_explicit(&wait->lock_acquired, true, memory_order_acq_rel)) {
+        uint64_t deadline = cbm_now_ms() + 4000;
+        do {
+            if (atomic_load_explicit(&wait->release, memory_order_acquire)) {
+                wait->released_by_test = true;
+                return;
+            }
+            cbm_usleep(5000);
+        } while (cbm_now_ms() < deadline);
+    }
+}
+
+TEST(daemon_conflict_log_lock_wait_has_deadline) {
+    char dir[VERSION_TEST_PATH_CAP] = {0};
+    char path[VERSION_TEST_PATH_CAP] = {0};
+    cbm_daemon_build_identity_t active = version_test_identity("2.3.1", BUILD_A);
+    cbm_daemon_build_identity_t requested = version_test_identity("2.4.0", BUILD_B);
+    cbm_daemon_conflict_t conflict;
+    bool setup_ok = version_test_temp_dir(dir, "log-lock-deadline") &&
+                    version_test_child_path(path, dir, "daemon.log") &&
+                    version_test_compare(&active, &requested, &conflict) ==
+                        CBM_DAEMON_HELLO_VERSION_CONFLICT;
+    if (!setup_ok) {
+        version_test_cleanup(dir, path, NULL, NULL);
+        FAIL("could not create conflict-log lock deadline fixture");
+    }
+
+    version_test_lock_wait_t wait = {0};
+    version_test_append_call_t owner = {.path = path, .conflict = &conflict, .cap_bytes = 8192};
+    cbm_thread_t thread;
+    cbm_daemon_conflict_log_set_test_hook(version_test_lock_wait_hook, &wait);
+    bool started = cbm_thread_create(&thread, 0, version_test_append_thread, &owner) == 0;
+    bool locked = started && version_test_wait_atomic_bool(&wait.lock_acquired);
+    bool timed_out = locked && !cbm_daemon_conflict_log_append(path, &conflict, 8192);
+    atomic_store_explicit(&wait.release, true, memory_order_release);
+    if (started) {
+        cbm_thread_join_required(&thread);
+    }
+    cbm_daemon_conflict_log_set_test_hook(NULL, NULL);
+    bool reusable = cbm_daemon_conflict_log_append(path, &conflict, 8192);
+    version_test_cleanup(dir, path, NULL, NULL);
+
+    ASSERT_TRUE(locked);
+    ASSERT_TRUE(timed_out);
+    ASSERT_TRUE(wait.released_by_test);
+    ASSERT_TRUE(owner.result);
+    ASSERT_TRUE(reusable);
+    PASS();
+}
+
 #ifndef _WIN32
 TEST(daemon_conflict_log_rotation_serializes_on_stable_sidecar) {
     enum { ROTATION_CAP = 4096, PADDED_LOG_SIZE = 4000 };
@@ -703,6 +764,7 @@ SUITE(daemon_version) {
     RUN_TEST(daemon_hello_rejects_each_abi_mismatch);
     RUN_TEST(daemon_hello_fails_closed_without_an_exact_build_fingerprint);
     RUN_TEST(daemon_conflict_log_is_durable_private_and_rotates);
+    RUN_TEST(daemon_conflict_log_lock_wait_has_deadline);
 #ifndef _WIN32
     RUN_TEST(daemon_conflict_log_rotation_serializes_on_stable_sidecar);
     RUN_TEST(daemon_conflict_log_rejects_symlink_destination);

@@ -27,6 +27,7 @@
 
 enum {
     CBM_DAEMON_IPC_SEND_TIMEOUT_MS = 5000,
+    CBM_DAEMON_IPC_READ_IDLE_MS = 100,
     CBM_DAEMON_IPC_PATH_CAP = 4096,
     CBM_DAEMON_IPC_RETRY_INTERVAL_MS = 10,
     CBM_DAEMON_IPC_COORDINATION_CLEANUP_MS = 500,
@@ -34,6 +35,12 @@ enum {
     CBM_DAEMON_IPC_RELEASE_ERROR = -1,
     CBM_DAEMON_IPC_RELEASE_COMPLETE = 1,
 };
+
+typedef struct {
+    cbm_daemon_ipc_idle_fn run;
+    void *context;
+    uint32_t frame_timeout_ms;
+} ipc_read_idle_t;
 
 /* Last private-namespace validation refusal, set at the exact failing check.
  * A bare "cache-private" status is undiagnosable in the field; the refusal
@@ -799,11 +806,6 @@ static bool fd_set_cloexec(int fd) {
     return flags >= 0 && fcntl(fd, F_SETFD, flags | FD_CLOEXEC) == 0;
 }
 
-static bool fd_set_nonblocking(int fd) {
-    int flags = fcntl(fd, F_GETFL);
-    return flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
-}
-
 static bool socket_disable_sigpipe(int fd) {
 #ifdef SO_NOSIGPIPE
     int enabled = 1;
@@ -814,13 +816,41 @@ static bool socket_disable_sigpipe(int fd) {
 #endif
 }
 
-static int local_socket_new(void) {
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+#ifdef CBM_ENABLE_TEST_SEAMS
+bool cbm_daemon_ipc_socket_flags_for_test(const cbm_daemon_ipc_listener_t *listener,
+                                          const cbm_daemon_ipc_connection_t *connection) {
+    int fds[] = {listener->fd, connection->fd};
+    for (size_t i = 0; i < sizeof(fds) / sizeof(fds[0]); i++) {
+        int flags = fcntl(fds[i], F_GETFD);
+        int status = fcntl(fds[i], F_GETFL);
+        if (flags < 0 || !(flags & FD_CLOEXEC) || status < 0 || !(status & O_NONBLOCK)) {
+            return false;
+        }
+    }
+    return true;
+}
+#endif
+
+static int local_socket_open(int listener_fd) {
+#if defined(__linux__) || defined(__FreeBSD__)
+    int flags = SOCK_CLOEXEC | SOCK_NONBLOCK;
+    int fd = listener_fd < 0 ? socket(AF_UNIX, SOCK_STREAM | flags, 0)
+                             : accept4(listener_fd, NULL, NULL, flags);
+#else
+    int fd = listener_fd < 0 ? socket(AF_UNIX, SOCK_STREAM, 0) : accept(listener_fd, NULL, NULL);
+#endif
     if (fd < 0) {
         return -1;
     }
-    if (!fd_set_cloexec(fd) || !fd_set_nonblocking(fd) || !socket_disable_sigpipe(fd)) {
+    bool configured = true;
+#if !defined(__linux__) && !defined(__FreeBSD__)
+    int flags = fcntl(fd, F_GETFL);
+    configured = fd_set_cloexec(fd) && flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
+#endif
+    if (!configured || !socket_disable_sigpipe(fd)) {
+        int error = errno;
         (void)close(fd);
+        errno = error;
         return -1;
     }
     return fd;
@@ -977,13 +1007,26 @@ static bool socket_peer_is_current_user(int fd) {
 }
 
 static int connection_read_full(cbm_daemon_ipc_connection_t *connection, void *buffer,
-                                size_t length, uint64_t deadline_ms) {
+                                size_t length, uint64_t *deadline_ms, ipc_read_idle_t *idle) {
     if (!connection || atomic_load_explicit(&connection->poisoned, memory_order_acquire)) {
         return -1;
     }
     size_t offset = 0;
     while (offset < length) {
-        int ready = poll_until(connection->fd, POLLIN, deadline_ms);
+        if (idle && *deadline_ms != UINT64_MAX && ipc_now_ms() >= *deadline_ms) {
+            atomic_store_explicit(&connection->poisoned, true, memory_order_release);
+            return 0;
+        }
+        bool tick = idle && idle->run && *deadline_ms == UINT64_MAX;
+        int ready =
+            poll_until(connection->fd, POLLIN,
+                       tick ? ipc_deadline_after(CBM_DAEMON_IPC_READ_IDLE_MS) : *deadline_ms);
+        if (tick && ready == 0) {
+            if (idle->run(idle->context)) {
+                idle->run = NULL;
+            }
+            continue;
+        }
         if (ready != 1) {
             /* Framing is fail-stop across platforms.  Even at offset zero a
              * deadline may race transport progress (notably OVERLAPPED I/O on
@@ -994,6 +1037,9 @@ static int connection_read_full(cbm_daemon_ipc_connection_t *connection, void *b
         }
         ssize_t received = recv(connection->fd, (uint8_t *)buffer + offset, length - offset, 0);
         if (received > 0) {
+            if (idle && *deadline_ms == UINT64_MAX) {
+                *deadline_ms = ipc_deadline_after(idle->frame_timeout_ms);
+            }
             offset += (size_t)received;
             continue;
         }
@@ -2307,8 +2353,9 @@ FILE *cbm_daemon_ipc_private_log_open(const char *directory_path, const char *ba
                           S_ISREG(current.st_mode) && current.st_uid == geteuid() &&
                           current.st_nlink == 1 && current.st_dev == status.st_dev &&
                           current.st_ino == status.st_ino;
-        ok = destination_ok && current_ok && close(fd) == 0;
+        bool closed = close(fd) == 0;
         fd = -1;
+        ok = destination_ok && current_ok && closed;
         if (ok) {
             ok = renameat(directory_fd, base_name, directory_fd, rotated) == 0;
         }
@@ -3352,7 +3399,7 @@ cbm_daemon_ipc_listener_t *cbm_daemon_ipc_listen_reserved(
         return NULL;
     }
 
-    int fd = local_socket_new();
+    int fd = local_socket_open(-1);
     if (fd < 0) {
         ipc_listen_failed(runtime_dir, "socket_creation", errno, NULL);
         return NULL;
@@ -3777,15 +3824,14 @@ int cbm_daemon_ipc_accept(cbm_daemon_ipc_listener_t *listener, uint32_t timeout_
         if (ready != 1) {
             return ready;
         }
-        int fd = accept(listener->fd, NULL, NULL);
+        int fd = local_socket_open(listener->fd);
         if (fd < 0) {
             if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
                 continue;
             }
             return -1;
         }
-        if (!fd_set_cloexec(fd) || !fd_set_nonblocking(fd) || !socket_disable_sigpipe(fd) ||
-            !socket_peer_is_current_user(fd)) {
+        if (!socket_peer_is_current_user(fd)) {
             (void)close(fd);
             return -1;
         }
@@ -3813,7 +3859,7 @@ int cbm_daemon_ipc_endpoint_probe(const cbm_daemon_ipc_endpoint_t *endpoint, uin
         return -1;
     }
 
-    int fd = local_socket_new();
+    int fd = local_socket_open(-1);
     if (fd < 0) {
         return -1;
     }
@@ -3903,7 +3949,7 @@ cbm_daemon_ipc_connection_t *cbm_daemon_ipc_connect(const cbm_daemon_ipc_endpoin
             return NULL;
         }
 
-        int fd = local_socket_new();
+        int fd = local_socket_open(-1);
         if (fd < 0) {
             return NULL;
         }
@@ -4811,6 +4857,7 @@ struct win_legacy_mutex_guard {
     HANDLE stop_event;
     cbm_thread_t owner_thread;
     bool owner_started;
+    bool stop_signaled;
     atomic_bool release_ok;
     atomic_int acquire_result;
 };
@@ -4838,11 +4885,7 @@ static void *win_legacy_mutex_owner(void *opaque) {
     return NULL;
 }
 
-static bool win_legacy_mutex_guard_release(win_legacy_mutex_guard_t **guard_io) {
-    if (!guard_io || !*guard_io) {
-        return true;
-    }
-    win_legacy_mutex_guard_t *guard = *guard_io;
+static bool win_legacy_mutex_signal_stop(HANDLE event) {
     unsigned int failures = atomic_load_explicit(&g_windows_legacy_guard_release_failures_for_test,
                                                  memory_order_acquire);
     while (failures > 0) {
@@ -4852,22 +4895,43 @@ static bool win_legacy_mutex_guard_release(win_legacy_mutex_guard_t **guard_io) 
             return false;
         }
     }
-    bool stopped = !guard->owner_started || SetEvent(guard->stop_event) != 0;
-    bool joined = !guard->owner_started || cbm_thread_join(&guard->owner_thread) == 0;
-    bool released =
-        stopped && joined && atomic_load_explicit(&guard->release_ok, memory_order_acquire);
-    if (!joined) {
+    return SetEvent(event) != 0;
+}
+
+static bool win_legacy_mutex_close_handle(HANDLE *handle) {
+    if (*handle && !CloseHandle(*handle)) {
         return false;
     }
-    if (guard->ready_event) {
-        (void)CloseHandle(guard->ready_event);
+    *handle = NULL;
+    return true;
+}
+
+static bool win_legacy_mutex_guard_release(win_legacy_mutex_guard_t **guard_io) {
+    if (!guard_io || !*guard_io) {
+        return true;
     }
-    if (guard->stop_event) {
-        (void)CloseHandle(guard->stop_event);
+    win_legacy_mutex_guard_t *guard = *guard_io;
+    if (guard->owner_started) {
+        if (!guard->stop_signaled) {
+            if (!win_legacy_mutex_signal_stop(guard->stop_event)) {
+                return false;
+            }
+            /* The owner can release the mutex before wait or detach finishes. */
+            guard->stop_signaled = true;
+        }
+        if (WaitForSingleObject(guard->owner_thread.handle,
+                                CBM_DAEMON_IPC_COORDINATION_CLEANUP_MS) != WAIT_OBJECT_0 ||
+            cbm_thread_detach(&guard->owner_thread) != 0) {
+            return false;
+        }
+        guard->owner_started = false;
     }
-    if (guard->mutex) {
-        (void)CloseHandle(guard->mutex);
+    if (!win_legacy_mutex_close_handle(&guard->ready_event) ||
+        !win_legacy_mutex_close_handle(&guard->stop_event) ||
+        !win_legacy_mutex_close_handle(&guard->mutex)) {
+        return false;
     }
+    bool released = atomic_load_explicit(&guard->release_ok, memory_order_acquire);
     free(guard);
     *guard_io = NULL;
     return released;
@@ -6500,6 +6564,21 @@ static void win_participant_group_release_complete(cbm_private_file_lock_t **gro
     }
 }
 
+static bool win_legacy_mutex_guard_holds_mutex(const win_legacy_mutex_guard_t *guard) {
+    return guard && guard->owner_started && !guard->stop_signaled;
+}
+
+static int win_legacy_mutex_guard_ensure_held(const cbm_daemon_ipc_endpoint_t *endpoint,
+                                              win_legacy_mutex_guard_t **guard_io) {
+    if (win_legacy_mutex_guard_holds_mutex(*guard_io)) {
+        return 1;
+    }
+    if (!win_legacy_mutex_guard_release(guard_io)) {
+        return CBM_DAEMON_IPC_RELEASE_ERROR;
+    }
+    return win_legacy_mutex_guard_try_acquire(endpoint, guard_io);
+}
+
 static int win_participant_state_release(const cbm_daemon_ipc_endpoint_t *endpoint,
                                          cbm_private_lock_directory_t *directory,
                                          cbm_private_file_lock_t **startup_v2_io,
@@ -6509,28 +6588,37 @@ static int win_participant_state_release(const cbm_daemon_ipc_endpoint_t *endpoi
         !sentinel_io) {
         return CBM_DAEMON_IPC_RELEASE_ERROR;
     }
-    if (!*startup_v2_io) {
-        int startup = win_startup_v2_try_acquire(directory, startup_v2_io);
-        if (startup != 1) {
-            return startup;
+    if (*group_io || *sentinel_io != INVALID_HANDLE_VALUE) {
+        /* Unlock can succeed while closing its handle fails. Finish closing
+         * that handle before using startup-v2 to guard participant teardown. */
+        if (cbm_private_file_lock_unlock_complete(*startup_v2_io) &&
+            cbm_private_file_lock_release(startup_v2_io) != CBM_PRIVATE_FILE_LOCK_OK) {
+            return CBM_DAEMON_IPC_RELEASE_ERROR;
         }
-    }
-    if (!*legacy_guard_io) {
-        int legacy = win_legacy_mutex_guard_try_acquire(endpoint, legacy_guard_io);
+        bool acquire_startup = !*startup_v2_io;
+        if (acquire_startup) {
+            int startup = win_startup_v2_try_acquire(directory, startup_v2_io);
+            if (startup != 1) {
+                return startup;
+            }
+        }
+        int legacy = win_legacy_mutex_guard_ensure_held(endpoint, legacy_guard_io);
         if (legacy != 1) {
-            if (cbm_private_file_lock_release(startup_v2_io) != CBM_PRIVATE_FILE_LOCK_OK) {
+            if (acquire_startup &&
+                cbm_private_file_lock_release(startup_v2_io) != CBM_PRIVATE_FILE_LOCK_OK) {
                 return CBM_DAEMON_IPC_RELEASE_ERROR;
             }
             return legacy;
         }
-    }
-    if (!win_participant_group_release_locked(group_io, sentinel_io)) {
-        return CBM_DAEMON_IPC_RELEASE_ERROR;
+        if (!win_participant_group_release_locked(group_io, sentinel_io)) {
+            return CBM_DAEMON_IPC_RELEASE_ERROR;
+        }
     }
     if (!win_legacy_mutex_guard_release(legacy_guard_io)) {
         return CBM_DAEMON_IPC_RELEASE_ERROR;
     }
-    return cbm_private_file_lock_release(startup_v2_io) == CBM_PRIVATE_FILE_LOCK_OK
+    return !*startup_v2_io ||
+                   cbm_private_file_lock_release(startup_v2_io) == CBM_PRIVATE_FILE_LOCK_OK
                ? CBM_DAEMON_IPC_RELEASE_COMPLETE
                : CBM_DAEMON_IPC_RELEASE_ERROR;
 }
@@ -6581,8 +6669,8 @@ cbm_daemon_ipc_listener_t *cbm_daemon_ipc_listen(const cbm_daemon_ipc_endpoint_t
         cbm_daemon_ipc_participant_guard_try_join(endpoint, &participant_guard) != 1 ||
         cbm_daemon_ipc_lifetime_reservation_try_acquire(endpoint, &reservation) != 1) {
         cbm_daemon_ipc_lifetime_reservation_release(reservation);
-        ipc_participant_guard_release_complete(&participant_guard);
         ipc_startup_lock_release_complete(&startup);
+        ipc_participant_guard_release_complete(&participant_guard);
         return NULL;
     }
     cbm_daemon_ipc_listener_t *listener = cbm_daemon_ipc_listen_reserved(endpoint, &reservation);
@@ -6591,20 +6679,34 @@ cbm_daemon_ipc_listener_t *cbm_daemon_ipc_listen(const cbm_daemon_ipc_endpoint_t
         participant_guard = NULL;
     }
     cbm_daemon_ipc_lifetime_reservation_release(reservation);
-    ipc_participant_guard_release_complete(&participant_guard);
     ipc_startup_lock_release_complete(&startup);
+    ipc_participant_guard_release_complete(&participant_guard);
     return listener;
+}
+
+static void win_listener_close_pipe(cbm_daemon_ipc_listener_t *listener) {
+    if (listener->pipe == INVALID_HANDLE_VALUE) {
+        return;
+    }
+    if (listener->connect_pending) {
+        /* CancelIoEx only requests cancellation. A client may already have
+         * completed the connect. Collect either outcome before releasing the
+         * pipe or freeing or reusing the OVERLAPPED and its event. */
+        DWORD unused = 0;
+        (void)CancelIoEx(listener->pipe, &listener->connect_overlapped);
+        (void)GetOverlappedResult(listener->pipe, &listener->connect_overlapped, &unused, TRUE);
+        listener->connect_pending = false;
+    }
+    (void)DisconnectNamedPipe(listener->pipe);
+    (void)CloseHandle(listener->pipe);
+    listener->pipe = INVALID_HANDLE_VALUE;
 }
 
 void cbm_daemon_ipc_listener_close(cbm_daemon_ipc_listener_t *listener) {
     if (!listener) {
         return;
     }
-    if (listener->pipe != INVALID_HANDLE_VALUE) {
-        (void)CancelIoEx(listener->pipe, NULL);
-        (void)DisconnectNamedPipe(listener->pipe);
-        (void)CloseHandle(listener->pipe);
-    }
+    win_listener_close_pipe(listener);
     if (listener->connect_event) {
         (void)CloseHandle(listener->connect_event);
     }
@@ -6738,7 +6840,6 @@ int cbm_daemon_ipc_accept(cbm_daemon_ipc_listener_t *listener, uint32_t timeout_
     if (listener->pipe == INVALID_HANDLE_VALUE) {
         listener->pipe = win_pipe_instance_new(listener->pipe_name, listener->first_instance);
         listener->first_instance = false;
-        listener->connect_pending = false;
         if (listener->pipe == INVALID_HANDLE_VALUE) {
             return -1;
         }
@@ -6761,9 +6862,7 @@ int cbm_daemon_ipc_accept(cbm_daemon_ipc_listener_t *listener, uint32_t timeout_
         if (connect_error == ERROR_IO_PENDING) {
             listener->connect_pending = true;
         } else if (connect_error != ERROR_PIPE_CONNECTED) {
-            (void)DisconnectNamedPipe(listener->pipe);
-            (void)CloseHandle(listener->pipe);
-            listener->pipe = INVALID_HANDLE_VALUE;
+            win_listener_close_pipe(listener);
             return -1;
         }
     }
@@ -6777,24 +6876,17 @@ int cbm_daemon_ipc_accept(cbm_daemon_ipc_listener_t *listener, uint32_t timeout_
         }
         DWORD transferred = 0;
         if (wait != WAIT_OBJECT_0 ||
-            !GetOverlappedResult(listener->pipe, &listener->connect_overlapped, &transferred,
-                                 FALSE)) {
-            DWORD connect_error = GetLastError();
-            listener->connect_pending = false;
-            if (connect_error != ERROR_PIPE_CONNECTED) {
-                (void)DisconnectNamedPipe(listener->pipe);
-                (void)CloseHandle(listener->pipe);
-                listener->pipe = INVALID_HANDLE_VALUE;
-                return -1;
-            }
+            (!GetOverlappedResult(listener->pipe, &listener->connect_overlapped, &transferred,
+                                  FALSE) &&
+             GetLastError() != ERROR_PIPE_CONNECTED)) {
+            win_listener_close_pipe(listener);
+            return -1;
         }
         listener->connect_pending = false;
     }
     cbm_daemon_ipc_connection_t *connection = malloc(sizeof(*connection));
     if (!connection) {
-        (void)DisconnectNamedPipe(listener->pipe);
-        (void)CloseHandle(listener->pipe);
-        listener->pipe = INVALID_HANDLE_VALUE;
+        win_listener_close_pipe(listener);
         return -1;
     }
     connection->handle = listener->pipe;
@@ -6805,9 +6897,7 @@ int cbm_daemon_ipc_accept(cbm_daemon_ipc_listener_t *listener, uint32_t timeout_
     if (!win_pipe_client_is_current_user(listener->pipe)) {
         cbm_log_warn("daemon.accept.client_rejected", "stage", "client_identity");
         free(connection);
-        (void)DisconnectNamedPipe(listener->pipe);
-        (void)CloseHandle(listener->pipe);
-        listener->pipe = INVALID_HANDLE_VALUE;
+        win_listener_close_pipe(listener);
         return -1;
     }
     listener->pipe = INVALID_HANDLE_VALUE;
@@ -7066,7 +7156,8 @@ void cbm_daemon_ipc_connection_close(cbm_daemon_ipc_connection_t *connection) {
 }
 
 static int win_io_once(cbm_daemon_ipc_connection_t *connection, void *buffer, DWORD length,
-                       bool writing, uint64_t deadline_ms, DWORD *transferred_out);
+                       bool writing, uint64_t deadline_ms, DWORD *transferred_out,
+                       ipc_read_idle_t *idle);
 
 bool cbm_daemon_ipc_connection_peek_empty_response(cbm_daemon_ipc_connection_t *connection,
                                                    uint16_t flags) {
@@ -7098,11 +7189,11 @@ void cbm_daemon_ipc_connection_drain(cbm_daemon_ipc_connection_t *connection, ui
      * interrupted connection returns immediately above/below, so ordinary
      * EOF-triggered teardown pays nothing here. */
     uint64_t deadline_ms = ipc_deadline_after(timeout_ms);
-    for (;;) {
+    while (win_deadline_remaining(deadline_ms) != 0) {
         uint8_t discard[256];
         DWORD transferred = 0;
-        int result =
-            win_io_once(connection, discard, sizeof(discard), false, deadline_ms, &transferred);
+        int result = win_io_once(connection, discard, sizeof(discard), false, deadline_ms,
+                                 &transferred, NULL);
         if (result != 1 || transferred == 0) {
             return;
         }
@@ -7143,7 +7234,7 @@ bool cbm_daemon_ipc_connection_drain_evicted(cbm_daemon_ipc_connection_t *connec
     DWORD length = available < sizeof(discard) ? available : (DWORD)sizeof(discard);
     DWORD transferred = 0;
     int result =
-        win_io_once(connection, discard, length, false, ipc_deadline_after(0), &transferred);
+        win_io_once(connection, discard, length, false, ipc_deadline_after(0), &transferred, NULL);
     if (result == 1) {
         return transferred == 0;
     }
@@ -7185,7 +7276,8 @@ uint64_t cbm_daemon_ipc_connection_peer_pid(const cbm_daemon_ipc_connection_t *c
 }
 
 static int win_io_once(cbm_daemon_ipc_connection_t *connection, void *buffer, DWORD length,
-                       bool writing, uint64_t deadline_ms, DWORD *transferred_out) {
+                       bool writing, uint64_t deadline_ms, DWORD *transferred_out,
+                       ipc_read_idle_t *idle) {
     OVERLAPPED overlapped;
     memset(&overlapped, 0, sizeof(overlapped));
     overlapped.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
@@ -7201,6 +7293,15 @@ static int win_io_once(cbm_daemon_ipc_connection_t *connection, void *buffer, DW
         if (GetLastError() != ERROR_IO_PENDING) {
             result = -1;
         } else {
+            /* Keep this same OVERLAPPED live. Only a transport deadline may
+             * cancel it. The manual-reset event stays signalled on completion. */
+            while (idle && idle->run && deadline_ms == UINT64_MAX &&
+                   WaitForSingleObject(overlapped.hEvent, CBM_DAEMON_IPC_READ_IDLE_MS) ==
+                       WAIT_TIMEOUT) {
+                if (idle->run(idle->context)) {
+                    idle->run = NULL;
+                }
+            }
             result = win_overlapped_wait(connection->handle, &overlapped,
                                          win_deadline_remaining(deadline_ms), &transferred);
         }
@@ -7213,16 +7314,20 @@ static int win_io_once(cbm_daemon_ipc_connection_t *connection, void *buffer, DW
 }
 
 static int connection_read_full(cbm_daemon_ipc_connection_t *connection, void *buffer,
-                                size_t length, uint64_t deadline_ms) {
+                                size_t length, uint64_t *deadline_ms, ipc_read_idle_t *idle) {
     if (!connection || atomic_load_explicit(&connection->poisoned, memory_order_acquire)) {
         return -1;
     }
     size_t offset = 0;
     while (offset < length) {
+        if (idle && *deadline_ms != UINT64_MAX && win_deadline_remaining(*deadline_ms) == 0) {
+            atomic_store_explicit(&connection->poisoned, true, memory_order_release);
+            return 0;
+        }
         DWORD chunk = length - offset > MAXDWORD ? MAXDWORD : (DWORD)(length - offset);
         DWORD transferred = 0;
-        int result = win_io_once(connection, (uint8_t *)buffer + offset, chunk, false, deadline_ms,
-                                 &transferred);
+        int result = win_io_once(connection, (uint8_t *)buffer + offset, chunk, false, *deadline_ms,
+                                 &transferred, idle);
         if (result != 1) {
             atomic_store_explicit(&connection->poisoned, true, memory_order_release);
             return result;
@@ -7230,6 +7335,9 @@ static int connection_read_full(cbm_daemon_ipc_connection_t *connection, void *b
         if (transferred == 0) {
             atomic_store_explicit(&connection->poisoned, true, memory_order_release);
             return -1;
+        }
+        if (idle && *deadline_ms == UINT64_MAX) {
+            *deadline_ms = ipc_deadline_after(idle->frame_timeout_ms);
         }
         offset += transferred;
     }
@@ -7246,7 +7354,7 @@ static int connection_write_full(cbm_daemon_ipc_connection_t *connection, const 
         DWORD chunk = length - offset > MAXDWORD ? MAXDWORD : (DWORD)(length - offset);
         DWORD transferred = 0;
         int result = win_io_once(connection, (void *)((const uint8_t *)buffer + offset), chunk,
-                                 true, deadline_ms, &transferred);
+                                 true, deadline_ms, &transferred, NULL);
         if (result != 1) {
             atomic_store_explicit(&connection->poisoned, true, memory_order_release);
             return result;
@@ -7309,9 +7417,9 @@ int cbm_daemon_ipc_startup_lock_try_acquire(const cbm_daemon_ipc_endpoint_t *end
 int cbm_daemon_ipc_generation_probe_under_startup_lock(
     const cbm_daemon_ipc_endpoint_t *endpoint, const cbm_daemon_ipc_startup_lock_t *startup_lock) {
     if (!endpoint || !startup_lock || startup_lock->endpoint != endpoint ||
-        !startup_lock->directory || !startup_lock->startup_v2_lock || !startup_lock->legacy_guard ||
-        startup_lock->prepared || startup_lock->group_lock ||
-        startup_lock->legacy_sentinel != INVALID_HANDLE_VALUE) {
+        !startup_lock->directory || !startup_lock->startup_v2_lock ||
+        !win_legacy_mutex_guard_holds_mutex(startup_lock->legacy_guard) || startup_lock->prepared ||
+        startup_lock->group_lock || startup_lock->legacy_sentinel != INVALID_HANDLE_VALUE) {
         return -1;
     }
     int lifetime = cbm_daemon_ipc_lifetime_reservation_probe(endpoint);
@@ -7333,7 +7441,8 @@ bool cbm_daemon_ipc_startup_lock_prepare_handoff(cbm_daemon_ipc_startup_lock_t *
         return lock->group_lock && lock->legacy_sentinel != INVALID_HANDLE_VALUE &&
                !lock->legacy_guard;
     }
-    if (!lock->legacy_guard || lock->group_lock || lock->legacy_sentinel != INVALID_HANDLE_VALUE) {
+    if (!win_legacy_mutex_guard_holds_mutex(lock->legacy_guard) || lock->group_lock ||
+        lock->legacy_sentinel != INVALID_HANDLE_VALUE) {
         return false;
     }
     int joined = win_participant_group_join_locked(lock->endpoint, lock->directory, true,
@@ -7403,6 +7512,14 @@ int cbm_daemon_ipc_participant_guard_try_join(const cbm_daemon_ipc_endpoint_t *e
     bool mutex_released = win_legacy_mutex_guard_release(&legacy_guard);
     if (joined != 1 || !mutex_released) {
         if (group || sentinel != INVALID_HANDLE_VALUE) {
+            /* Bootstrap can already own startup-v2. Restore the legacy gate
+             * before undoing the claim, using only the gate the join acquired. */
+            uint64_t deadline = ipc_deadline_after(CBM_DAEMON_IPC_COORDINATION_CLEANUP_MS);
+            while (win_legacy_mutex_guard_ensure_held(endpoint, &legacy_guard) != 1) {
+                if (!win_retry_pause(deadline)) {
+                    ipc_coordination_cleanup_fail_stop("participant_join_cleanup");
+                }
+            }
             win_participant_group_release_complete(&group, &sentinel);
         }
         win_legacy_mutex_guard_release_complete(&legacy_guard);
@@ -7486,12 +7603,18 @@ int cbm_daemon_ipc_local_transition_try_acquire(
 
 int cbm_daemon_ipc_local_transition_seal_legacy(cbm_daemon_ipc_local_transition_t *transition) {
     if (!transition || !transition->endpoint || !transition->directory ||
-        !transition->startup_v2_lock || transition->work_begun) {
+        !transition->startup_v2_lock ||
+        cbm_private_file_lock_unlock_complete(transition->startup_v2_lock) ||
+        transition->work_begun) {
         return -1;
     }
     if (transition->sealed) {
         return transition->group_lock && transition->legacy_sentinel != INVALID_HANDLE_VALUE ? 1
                                                                                              : -1;
+    }
+    if (transition->teardown_legacy_guard || transition->group_lock ||
+        transition->legacy_sentinel != INVALID_HANDLE_VALUE) {
+        return -1;
     }
     win_legacy_mutex_guard_t *legacy_guard = NULL;
     int legacy = win_legacy_mutex_guard_try_acquire(transition->endpoint, &legacy_guard);
@@ -7517,8 +7640,10 @@ int cbm_daemon_ipc_local_transition_lifetime_probe(
     const cbm_daemon_ipc_endpoint_t *endpoint,
     const cbm_daemon_ipc_local_transition_t *transition) {
     if (!endpoint || !transition || transition->endpoint != endpoint || !transition->directory ||
-        !transition->startup_v2_lock || !transition->sealed || transition->work_begun ||
-        !transition->group_lock || transition->legacy_sentinel == INVALID_HANDLE_VALUE) {
+        !transition->startup_v2_lock ||
+        cbm_private_file_lock_unlock_complete(transition->startup_v2_lock) || !transition->sealed ||
+        transition->work_begun || !transition->group_lock ||
+        transition->legacy_sentinel == INVALID_HANDLE_VALUE) {
         return -1;
     }
     return cbm_daemon_ipc_lifetime_reservation_probe(endpoint);
@@ -7526,8 +7651,10 @@ int cbm_daemon_ipc_local_transition_lifetime_probe(
 
 bool cbm_daemon_ipc_local_transition_begin_work(cbm_daemon_ipc_local_transition_t *transition) {
     if (!transition || !transition->endpoint || !transition->directory ||
-        !transition->startup_v2_lock || !transition->sealed || transition->work_begun ||
-        !transition->group_lock || transition->legacy_sentinel == INVALID_HANDLE_VALUE) {
+        !transition->startup_v2_lock ||
+        cbm_private_file_lock_unlock_complete(transition->startup_v2_lock) || !transition->sealed ||
+        transition->work_begun || !transition->group_lock ||
+        transition->legacy_sentinel == INVALID_HANDLE_VALUE) {
         return false;
     }
     if (cbm_private_file_lock_release(&transition->startup_v2_lock) != CBM_PRIVATE_FILE_LOCK_OK) {
@@ -7536,6 +7663,14 @@ bool cbm_daemon_ipc_local_transition_begin_work(cbm_daemon_ipc_local_transition_
     transition->work_begun = true;
     return true;
 }
+
+#ifdef CBM_ENABLE_TEST_SEAMS
+bool cbm_daemon_ipc_local_transition_fail_startup_close_for_testing(
+    cbm_daemon_ipc_local_transition_t *transition) {
+    return transition && cbm_private_file_lock_fail_next_release_step_for_test(
+                             transition->startup_v2_lock, CBM_PRIVATE_FILE_LOCK_RELEASE_CLOSE);
+}
+#endif
 
 int cbm_daemon_ipc_local_transition_try_release(cbm_daemon_ipc_local_transition_t **transition_io) {
     if (!transition_io) {
@@ -7600,6 +7735,17 @@ bool cbm_daemon_ipc_send_frame(cbm_daemon_ipc_connection_t *connection,
     return true;
 }
 
+#ifdef CBM_ENABLE_TEST_SEAMS
+bool cbm_daemon_ipc_send_header_prefix_for_testing(cbm_daemon_ipc_connection_t *connection,
+                                                   size_t prefix_length) {
+    uint8_t header[CBM_DAEMON_FRAME_HEADER_SIZE];
+    return prefix_length > 0 && prefix_length <= sizeof(header) &&
+           cbm_daemon_frame_header_encode(header, CBM_DAEMON_FRAME_REQUEST, 0, 1) &&
+           connection_write_full(connection, header, prefix_length,
+                                 ipc_deadline_after(CBM_DAEMON_IPC_SEND_TIMEOUT_MS)) == 1;
+}
+#endif
+
 bool cbm_daemon_ipc_send_terminal_response(cbm_daemon_ipc_connection_t *connection,
                                            uint16_t flags) {
     if (!connection) {
@@ -7611,9 +7757,9 @@ bool cbm_daemon_ipc_send_terminal_response(cbm_daemon_ipc_connection_t *connecti
     return sent;
 }
 
-int cbm_daemon_ipc_receive_frame_bounded(cbm_daemon_ipc_connection_t *connection,
-                                         uint32_t timeout_ms, uint32_t max_payload_length,
-                                         cbm_daemon_frame_t *frame_out, uint8_t **payload_out) {
+static int ipc_receive_frame(cbm_daemon_ipc_connection_t *connection, uint32_t timeout_ms,
+                             uint32_t max_payload_length, cbm_daemon_frame_t *frame_out,
+                             uint8_t **payload_out, ipc_read_idle_t *idle) {
     if (payload_out) {
         *payload_out = NULL;
     }
@@ -7624,7 +7770,7 @@ int cbm_daemon_ipc_receive_frame_bounded(cbm_daemon_ipc_connection_t *connection
     memset(frame_out, 0, sizeof(*frame_out));
     uint64_t deadline_ms = ipc_deadline_after(timeout_ms);
     uint8_t header[CBM_DAEMON_FRAME_HEADER_SIZE];
-    int result = connection_read_full(connection, header, sizeof(header), deadline_ms);
+    int result = connection_read_full(connection, header, sizeof(header), &deadline_ms, idle);
     if (result != 1) {
         return result;
     }
@@ -7647,7 +7793,7 @@ int cbm_daemon_ipc_receive_frame_bounded(cbm_daemon_ipc_connection_t *connection
             atomic_store_explicit(&connection->poisoned, true, memory_order_release);
             return -1;
         }
-        result = connection_read_full(connection, payload, frame.length, deadline_ms);
+        result = connection_read_full(connection, payload, frame.length, &deadline_ms, idle);
         if (result != 1) {
             atomic_store_explicit(&connection->poisoned, true, memory_order_release);
             free(payload);
@@ -7657,6 +7803,23 @@ int cbm_daemon_ipc_receive_frame_bounded(cbm_daemon_ipc_connection_t *connection
     *frame_out = frame;
     *payload_out = payload;
     return 1;
+}
+
+int cbm_daemon_ipc_receive_frame_bounded(cbm_daemon_ipc_connection_t *connection,
+                                         uint32_t timeout_ms, uint32_t max_payload_length,
+                                         cbm_daemon_frame_t *frame_out, uint8_t **payload_out) {
+    return ipc_receive_frame(connection, timeout_ms, max_payload_length, frame_out, payload_out,
+                             NULL);
+}
+
+int cbm_daemon_ipc_receive_frame_idle(cbm_daemon_ipc_connection_t *connection,
+                                      uint32_t frame_timeout_ms, cbm_daemon_frame_t *frame_out,
+                                      uint8_t **payload_out, cbm_daemon_ipc_idle_fn on_idle,
+                                      void *context) {
+    ipc_read_idle_t idle = {
+        .run = on_idle, .context = context, .frame_timeout_ms = frame_timeout_ms};
+    return ipc_receive_frame(connection, CBM_DAEMON_IPC_WAIT_FOREVER, CBM_DAEMON_MAX_FRAME_SIZE,
+                             frame_out, payload_out, &idle);
 }
 
 int cbm_daemon_ipc_receive_frame(cbm_daemon_ipc_connection_t *connection, uint32_t timeout_ms,

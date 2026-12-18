@@ -396,8 +396,9 @@ bool cbm_daemon_runtime_service_job_reaped(cbm_daemon_runtime_service_t *service
  * bound, and exits automatically. stop is itself bounded by timeout_ms. */
 bool cbm_daemon_runtime_service_stop(cbm_daemon_runtime_service_t *service, uint32_t timeout_ms);
 /* Before wait_exited or a successful stop this returns false without teardown.
- * Otherwise it returns true only after every thread is joined, the owned
- * participant guard is released, and the service allocation is destroyed. A
+ * Otherwise it returns true after service-owned threads are joined, the owned
+ * participant guard is released, and the service allocation is destroyed.
+ * An isolated image check can finish separately using its own references. A
  * false return retains the service and all retry authority; the caller must
  * retry or fail-stop the owning process. */
 bool cbm_daemon_runtime_service_free(cbm_daemon_runtime_service_t *service);
@@ -498,6 +499,13 @@ void cbm_daemon_runtime_force_peer_image_mismatch_for_testing(bool force);
  * HELLO path has computed in this process. */
 void cbm_daemon_runtime_force_peer_image_distinct_copy_for_testing(bool force);
 uint64_t cbm_daemon_runtime_peer_image_hashes_for_testing(void);
+/* Park the full-image verifier and shorten its HELLO deadline for tests.
+ * Release the park and pass zero to restore the normal deadline. */
+void cbm_daemon_runtime_hold_peer_image_hash_for_testing(bool hold, uint32_t timeout_ms);
+unsigned cbm_daemon_runtime_peer_image_jobs_for_testing(void);
+/* Called on the joining thread before waiting and after releasing the request. */
+typedef void (*cbm_daemon_runtime_join_hook_t)(bool released);
+void cbm_daemon_runtime_set_join_hook_for_testing(cbm_daemon_runtime_join_hook_t hook);
 /* Fail the post-hash identity re-check of every fingerprinting image
  * acquisition after its digest was computed (the in-process peer's re-check
  * otherwise always holds). */

@@ -121,9 +121,18 @@ cbm_version_cohort_maintenance_presence_t cbm_version_cohort_maintenance_presenc
  * cleanup cannot be completed. It returns MAINTENANCE_IO instead; callers must
  * then terminate immediately without touching borrowed manager state. A
  * REQUESTED result owns no observer lock and may first use a bounded
- * cooperative-cancellation grace period. */
+ * cooperative-cancellation grace period. A Windows client can pass its
+ * notification event so the observer can clear expired signals under SH.
+ * All other callers pass NULL. */
 cbm_version_cohort_maintenance_presence_t cbm_version_cohort_maintenance_presence_terminal(
-    cbm_version_cohort_manager_t *manager);
+    cbm_version_cohort_manager_t *manager, void *notification);
+
+#ifdef _WIN32
+/* Optional waitable hint for this runtime directory in the Windows session.
+ * Close the returned HANDLE after joining the observer. It can miss signals
+ * from old versions or other sessions, so callers must still probe the lock. */
+void *cbm_version_cohort_maintenance_event_open(cbm_version_cohort_manager_t *manager);
+#endif
 
 /* The daemon holds this separate EX marker for its generation after taking
  * the stable daemon lifetime reservation. A local CLI can therefore

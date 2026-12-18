@@ -8,6 +8,8 @@
 #include "daemon/ipc.h"
 #endif
 
+#include "foundation/compat.h"
+#include "foundation/platform.h"
 #include "foundation/sha256.h"
 
 #include <errno.h>
@@ -39,6 +41,8 @@ enum {
     DAEMON_SERVICE_IO_CAP = 64 * 1024,
     DAEMON_SERVICE_ESCAPED_VERSION_CAP = (CBM_DAEMON_VERSION_TEXT_SIZE - 1) * 6 + 1,
     DAEMON_SERVICE_LOG_RECORD_CAP = 1536,
+    DAEMON_SERVICE_LOG_LOCK_TIMEOUT_MS = 500,
+    DAEMON_SERVICE_LOG_LOCK_RETRY_US = 5000,
 };
 
 static cbm_daemon_conflict_log_test_hook_fn g_conflict_log_test_hook;
@@ -525,12 +529,17 @@ static int posix_lock_file_open(const posix_log_path_t *path, bool *created_out)
 }
 
 static bool posix_lock_exclusive(int fd) {
-    while (flock(fd, LOCK_EX) != 0) {
-        if (errno != EINTR) {
+    uint64_t deadline = cbm_now_ms() + DAEMON_SERVICE_LOG_LOCK_TIMEOUT_MS;
+    do {
+        if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
+            return true;
+        }
+        if (errno != EINTR && errno != EWOULDBLOCK && errno != EAGAIN) {
             return false;
         }
-    }
-    return true;
+        cbm_usleep(DAEMON_SERVICE_LOG_LOCK_RETRY_US);
+    } while (cbm_now_ms() < deadline);
+    return false;
 }
 
 static int posix_log_file_open(const posix_log_path_t *path, struct stat *status_out,
@@ -929,8 +938,19 @@ static HANDLE windows_lock_open(const wchar_t *path) {
 }
 
 static bool windows_lock_exclusive(HANDLE file, OVERLAPPED *range) {
-    memset(range, 0, sizeof(*range));
-    return LockFileEx(file, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, range) != 0;
+    uint64_t deadline = cbm_now_ms() + DAEMON_SERVICE_LOG_LOCK_TIMEOUT_MS;
+    do {
+        memset(range, 0, sizeof(*range));
+        if (LockFileEx(file, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0,
+                       range)) {
+            return true;
+        }
+        if (GetLastError() != ERROR_LOCK_VIOLATION) {
+            return false;
+        }
+        cbm_usleep(DAEMON_SERVICE_LOG_LOCK_RETRY_US);
+    } while (cbm_now_ms() < deadline);
+    return false;
 }
 
 static bool windows_complete_write(HANDLE file, const char *record, size_t length,

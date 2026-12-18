@@ -13,6 +13,7 @@
 #include "foundation/platform.h"
 #include "foundation/win_utf8.h"
 
+#include <errno.h>
 #include <limits.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -44,8 +45,14 @@ void cbm_daemon_runtime_force_peer_image_mismatch_for_testing(bool force) {
  * test asserts how often the O(image size) hash runs instead of timing it. */
 static atomic_bool runtime_force_peer_image_distinct_copy_seam;
 static atomic_uint_fast64_t runtime_peer_image_hash_count_seam;
+static atomic_bool runtime_hold_peer_image_hash_seam;
+static _Atomic uint32_t runtime_peer_image_timeout_seam;
 void cbm_daemon_runtime_force_peer_image_distinct_copy_for_testing(bool force) {
     atomic_store(&runtime_force_peer_image_distinct_copy_seam, force);
+}
+void cbm_daemon_runtime_hold_peer_image_hash_for_testing(bool hold, uint32_t timeout_ms) {
+    atomic_store(&runtime_peer_image_timeout_seam, timeout_ms);
+    atomic_store(&runtime_hold_peer_image_hash_seam, hold);
 }
 uint64_t cbm_daemon_runtime_peer_image_hashes_for_testing(void) {
     return (uint64_t)atomic_load(&runtime_peer_image_hash_count_seam);
@@ -76,6 +83,10 @@ void cbm_daemon_runtime_set_abandoned_request_join_timeout_for_testing(uint32_t 
     atomic_store(&runtime_abandoned_request_join_timeout_seam, timeout_ms);
 }
 static _Atomic(cbm_daemon_runtime_containment_hook_t) runtime_containment_hook_seam;
+static _Atomic(cbm_daemon_runtime_join_hook_t) runtime_join_hook_seam;
+void cbm_daemon_runtime_set_join_hook_for_testing(cbm_daemon_runtime_join_hook_t hook) {
+    atomic_store(&runtime_join_hook_seam, hook);
+}
 void cbm_daemon_runtime_set_containment_hook_for_testing(
     cbm_daemon_runtime_containment_hook_t hook) {
     atomic_store(&runtime_containment_hook_seam, hook);
@@ -149,6 +160,10 @@ enum {
      * inode, so the bound is small; a full table only means later copies are
      * hashed per admission, exactly as before the table existed. */
     RUNTIME_VERIFIED_PEER_IMAGE_CAPACITY = 8,
+    /* A blocked local or remote filesystem must not pin connection slots.
+     * Bound detached image I/O across all daemon generations in this process. */
+    RUNTIME_PEER_IMAGE_IO_CAPACITY = 8,
+    RUNTIME_PEER_IMAGE_STOP_POLL_MS = 25,
     /* Bounds the drain-before-close wait for a peer consuming its final
      * response; interrupted or already-poisoned connections skip it. */
     RUNTIME_WORKER_DRAIN_TIMEOUT_MS = 2000,
@@ -268,8 +283,22 @@ typedef struct {
 #endif
 } runtime_process_image_reference_t;
 
+typedef struct {
+    atomic_uint references;
+    cbm_mutex_t mutex;
+    runtime_process_image_reference_t active;
+    char active_build[CBM_DAEMON_BUILD_FINGERPRINT_SIZE];
+    /* Entries never move or close until the last owner releases this cache.
+     * Keep each file alive so the OS cannot reuse its identity. */
+    runtime_process_image_reference_t verified[RUNTIME_VERIFIED_PEER_IMAGE_CAPACITY];
+    size_t verified_count;
+} runtime_peer_images_t;
+
+static _Noreturn void runtime_cleanup_fail_stop(const char *component);
+
 struct cbm_daemon_runtime_service {
     cbm_mutex_t mutex;
+    cbm_cond_t exited;
     cbm_daemon_ipc_listener_t *listener;
     cbm_daemon_coordinator_t *coordinator;
     cbm_daemon_runtime_worker_t *workers;
@@ -301,7 +330,7 @@ struct cbm_daemon_runtime_service {
     cbm_thread_t accept_thread;
     bool accept_thread_started;
     bool accept_thread_joined;
-    atomic_bool accept_thread_done;
+    bool accept_thread_done;
 
     cbm_daemon_runtime_service_state_t state;
     uint64_t stop_deadline_ms;
@@ -312,11 +341,7 @@ struct cbm_daemon_runtime_service {
     char semantic_version[CBM_DAEMON_VERSION_TEXT_SIZE];
     char build_fingerprint[CBM_DAEMON_BUILD_FINGERPRINT_SIZE];
     cbm_daemon_build_identity_t identity;
-    runtime_process_image_reference_t active_image;
-    /* Guarded by mutex. Retained references keep each verified inode alive,
-     * so its stat identity cannot be reused by a different file. */
-    runtime_process_image_reference_t verified_peer_images[RUNTIME_VERIFIED_PEER_IMAGE_CAPACITY];
-    size_t verified_peer_image_count;
+    runtime_peer_images_t *peer_images;
     char *conflict_log_path;
     size_t conflict_log_cap_bytes;
     uint64_t lease_timeout_ms;
@@ -362,6 +387,7 @@ struct cbm_daemon_runtime_worker {
     bool application_thread_started;
     atomic_bool application_response_inflight;
     atomic_bool application_thread_done;
+    atomic_bool application_send_finished;
     cbm_daemon_runtime_application_token_t application_request_token;
     cbm_daemon_runtime_application_token_t last_application_request_token;
     uint8_t *application_request;
@@ -1377,21 +1403,6 @@ static bool runtime_process_image_reference_same(const runtime_process_image_ref
 #endif
 }
 
-/* A false result means only "not proven identical". The caller must use the
- * full fingerprint fallback before rejecting the peer. */
-static bool runtime_process_image_reference_matches_process(
-    const runtime_process_image_reference_t *active, uint64_t process_id) {
-    if (!active || !active->held || process_id == 0) {
-        return false;
-    }
-    runtime_process_image_reference_t peer;
-    runtime_process_image_reference_init(&peer);
-    bool same = runtime_process_image_reference_acquire(process_id, &peer, NULL) &&
-                runtime_process_image_reference_same(active, &peer);
-    bool released = runtime_process_image_reference_release(&peer);
-    return same && released;
-}
-
 bool cbm_daemon_runtime_process_build_fingerprint(uint64_t process_id,
                                                   char out[CBM_DAEMON_BUILD_FINGERPRINT_SIZE]) {
     if (!out) {
@@ -1414,16 +1425,58 @@ typedef enum {
     RUNTIME_PEER_IMAGE_VERIFIED,
     RUNTIME_PEER_IMAGE_UNVERIFIABLE,
     RUNTIME_PEER_IMAGE_MISMATCH,
+    RUNTIME_PEER_IMAGE_INCOMPLETE,
 } runtime_peer_image_verdict_t;
 
-static bool runtime_verified_peer_image_known_locked(
-    const cbm_daemon_runtime_service_t *service, const runtime_process_image_reference_t *peer) {
-    for (size_t i = 0; i < service->verified_peer_image_count; i++) {
-        if (runtime_process_image_reference_same(&service->verified_peer_images[i], peer)) {
+typedef enum {
+    RUNTIME_IMAGE_HELLO,
+    RUNTIME_IMAGE_CONTROL,
+} runtime_image_check_t;
+
+static void runtime_peer_images_release(runtime_peer_images_t *images) {
+    if (!images || atomic_fetch_sub_explicit(&images->references, 1, memory_order_acq_rel) != 1) {
+        return;
+    }
+    (void)runtime_process_image_reference_release(&images->active);
+    for (size_t i = 0; i < images->verified_count; i++) {
+        (void)runtime_process_image_reference_release(&images->verified[i]);
+    }
+    cbm_mutex_destroy(&images->mutex);
+    free(images);
+}
+
+static bool runtime_verified_peer_image_known(runtime_peer_images_t *images,
+                                              const runtime_process_image_reference_t *peer,
+                                              size_t *checked) {
+    cbm_mutex_lock(&images->mutex);
+    size_t count = images->verified_count;
+    cbm_mutex_unlock(&images->mutex);
+    for (size_t i = *checked; i < count; i++) {
+        if (runtime_process_image_reference_same(&images->verified[i], peer)) {
             return true;
         }
     }
+    *checked = count;
     return false;
+}
+
+static void runtime_verified_peer_image_remember(runtime_peer_images_t *images,
+                                                 runtime_process_image_reference_t *peer) {
+    size_t checked = 0;
+    while (!runtime_verified_peer_image_known(images, peer, &checked)) {
+        cbm_mutex_lock(&images->mutex);
+        if (images->verified_count == RUNTIME_VERIFIED_PEER_IMAGE_CAPACITY) {
+            cbm_mutex_unlock(&images->mutex);
+            return;
+        }
+        if (checked == images->verified_count) {
+            images->verified[images->verified_count++] = *peer;
+            runtime_process_image_reference_init(peer);
+            cbm_mutex_unlock(&images->mutex);
+            return;
+        }
+        cbm_mutex_unlock(&images->mutex);
+    }
 }
 
 /* #1955: the HELLO must prove the peer runs this daemon's build. The cheap
@@ -1435,29 +1488,30 @@ static bool runtime_verified_peer_image_known_locked(
  * daemon. A copy is now hashed once: its verified reference is retained and
  * later admissions of the same unchanged file match it by metadata, exactly
  * like the active image. The accepted set of images is unchanged. */
-static runtime_peer_image_verdict_t runtime_peer_image_verify(cbm_daemon_runtime_service_t *service,
+static runtime_peer_image_verdict_t runtime_peer_image_verify(runtime_peer_images_t *images,
                                                               uint64_t process_id,
-                                                              const char *requested_build) {
+                                                              const char *requested_build,
+                                                              runtime_image_check_t check) {
     runtime_process_image_reference_t peer;
     runtime_process_image_reference_init(&peer);
     bool peer_held = runtime_process_image_reference_acquire(process_id, &peer, NULL);
     bool known = false;
     if (peer_held) {
-        known = runtime_process_image_reference_same(&service->active_image, &peer);
+        known = runtime_process_image_reference_same(&images->active, &peer);
 #ifdef CBM_ENABLE_TEST_SEAMS
         if (atomic_load(&runtime_force_peer_image_distinct_copy_seam)) {
             known = false;
         }
 #endif
-        if (!known) {
-            cbm_mutex_lock(&service->mutex);
-            known = runtime_verified_peer_image_known_locked(service, &peer);
-            cbm_mutex_unlock(&service->mutex);
+        if (!known && check == RUNTIME_IMAGE_HELLO) {
+            size_t checked = 0;
+            known = runtime_verified_peer_image_known(images, &peer, &checked);
         }
     }
     bool released = runtime_process_image_reference_release(&peer);
+    bool active_build = strcmp(requested_build, images->active_build) == 0;
     if (known && released) {
-        return RUNTIME_PEER_IMAGE_VERIFIED;
+        return active_build ? RUNTIME_PEER_IMAGE_VERIFIED : RUNTIME_PEER_IMAGE_MISMATCH;
     }
 
     char fingerprint[CBM_DAEMON_BUILD_FINGERPRINT_SIZE];
@@ -1465,20 +1519,26 @@ static runtime_peer_image_verdict_t runtime_peer_image_verify(cbm_daemon_runtime
     runtime_process_image_reference_t hashed;
     runtime_process_image_reference_init(&hashed);
     runtime_note_peer_image_hash();
+#ifdef CBM_ENABLE_TEST_SEAMS
+    if (atomic_load(&runtime_hold_peer_image_hash_seam)) {
+        do {
+            cbm_usleep(1000);
+        } while (atomic_load(&runtime_hold_peer_image_hash_seam));
+        return RUNTIME_PEER_IMAGE_UNVERIFIABLE;
+    }
+#endif
     bool fingerprinted = runtime_process_image_reference_acquire_observed(process_id, &hashed,
                                                                           fingerprint, observed);
+    /* Control requests may come from a different build during an upgrade.
+     * Authenticate its own claim, without adding it to the HELLO cache. */
     bool verified = fingerprinted && strcmp(fingerprint, requested_build) == 0 &&
-                    strcmp(fingerprint, service->identity.build_fingerprint) == 0;
-    if (verified) {
-        cbm_mutex_lock(&service->mutex);
-        if (service->verified_peer_image_count < RUNTIME_VERIFIED_PEER_IMAGE_CAPACITY &&
-            !runtime_verified_peer_image_known_locked(service, &hashed)) {
-            service->verified_peer_images[service->verified_peer_image_count++] = hashed;
-            runtime_process_image_reference_init(&hashed);
-        }
-        cbm_mutex_unlock(&service->mutex);
+                    (check == RUNTIME_IMAGE_CONTROL || active_build);
+    if (verified && check == RUNTIME_IMAGE_HELLO) {
+        runtime_verified_peer_image_remember(images, &hashed);
     }
-    (void)runtime_process_image_reference_release(&hashed);
+    if (!runtime_process_image_reference_release(&hashed) && check == RUNTIME_IMAGE_CONTROL) {
+        return RUNTIME_PEER_IMAGE_UNVERIFIABLE;
+    }
     if (verified) {
         return RUNTIME_PEER_IMAGE_VERIFIED;
     }
@@ -1487,17 +1547,129 @@ static runtime_peer_image_verdict_t runtime_peer_image_verify(cbm_daemon_runtime
      * be hashed at all, or whose digest matched before its re-check failed,
      * stays unverifiable. */
     bool observed_differs = strcmp(observed, requested_build) != 0 ||
-                            strcmp(observed, service->identity.build_fingerprint) != 0;
+                            strcmp(observed, images->active_build) != 0;
     bool observed_mismatch = observed[0] != '\0' && observed_differs;
     return fingerprinted || observed_mismatch ? RUNTIME_PEER_IMAGE_MISMATCH
                                               : RUNTIME_PEER_IMAGE_UNVERIFIABLE;
 }
 
-static void runtime_verified_peer_images_release(cbm_daemon_runtime_service_t *service) {
-    for (size_t i = 0; i < service->verified_peer_image_count; i++) {
-        (void)runtime_process_image_reference_release(&service->verified_peer_images[i]);
+typedef struct {
+    atomic_uint references;
+    cbm_mutex_t mutex;
+    cbm_cond_t finished;
+    runtime_peer_images_t *images;
+    runtime_image_check_t check;
+    uint64_t process_id;
+    char requested_build[CBM_DAEMON_BUILD_FINGERPRINT_SIZE];
+    bool done;
+    runtime_peer_image_verdict_t verdict;
+} runtime_peer_image_job_t;
+
+static atomic_uint runtime_peer_image_jobs;
+
+#ifdef CBM_ENABLE_TEST_SEAMS
+unsigned cbm_daemon_runtime_peer_image_jobs_for_testing(void) {
+    return atomic_load(&runtime_peer_image_jobs);
+}
+#endif
+
+static void runtime_peer_image_job_release(runtime_peer_image_job_t *job) {
+    if (atomic_fetch_sub_explicit(&job->references, 1, memory_order_acq_rel) == 1) {
+        cbm_cond_destroy(&job->finished);
+        cbm_mutex_destroy(&job->mutex);
+        free(job);
     }
-    service->verified_peer_image_count = 0;
+}
+
+static void *runtime_peer_image_job_run(void *opaque) {
+    runtime_peer_image_job_t *job = opaque;
+    runtime_peer_image_verdict_t verdict =
+        runtime_peer_image_verify(job->images, job->process_id, job->requested_build, job->check);
+    runtime_peer_images_release(job->images);
+    cbm_mutex_lock(&job->mutex);
+    job->verdict = verdict;
+    job->done = true;
+    cbm_cond_broadcast(&job->finished);
+    cbm_mutex_unlock(&job->mutex);
+    runtime_peer_image_job_release(job);
+    (void)atomic_fetch_sub(&runtime_peer_image_jobs, 1);
+    return NULL;
+}
+
+static runtime_peer_image_verdict_t runtime_peer_image_verify_bounded(
+    cbm_daemon_runtime_service_t *service, uint64_t process_id, const char *requested_build,
+    runtime_image_check_t check) {
+    uint32_t timeout_ms = service->request_timeout_ms;
+#ifdef CBM_ENABLE_TEST_SEAMS
+    uint32_t override = atomic_load(&runtime_peer_image_timeout_seam);
+    if (override != 0) {
+        timeout_ms = override;
+    }
+#endif
+    uint64_t deadline = runtime_deadline_after(timeout_ms);
+    /* Wait briefly for a slot during normal startup bursts. Hung jobs can
+     * reduce capacity until their I/O returns, but cannot create more jobs. */
+    do {
+        if (cbm_daemon_runtime_service_state(service) != CBM_DAEMON_RUNTIME_SERVICE_RUNNING ||
+            cbm_now_ms() >= deadline) {
+            return RUNTIME_PEER_IMAGE_INCOMPLETE;
+        }
+        if (atomic_fetch_add(&runtime_peer_image_jobs, 1) < RUNTIME_PEER_IMAGE_IO_CAPACITY) {
+            break;
+        }
+        (void)atomic_fetch_sub(&runtime_peer_image_jobs, 1);
+        cbm_usleep(5000);
+    } while (true);
+
+    runtime_peer_image_job_t *job = calloc(1, sizeof(*job));
+    if (!job) {
+        (void)atomic_fetch_sub(&runtime_peer_image_jobs, 1);
+        return RUNTIME_PEER_IMAGE_INCOMPLETE;
+    }
+    cbm_mutex_init(&job->mutex);
+    if (cbm_cond_init(&job->finished) != 0) {
+        cbm_mutex_destroy(&job->mutex);
+        free(job);
+        (void)atomic_fetch_sub(&runtime_peer_image_jobs, 1);
+        return RUNTIME_PEER_IMAGE_INCOMPLETE;
+    }
+    atomic_init(&job->references, 2);
+    job->images = service->peer_images;
+    (void)atomic_fetch_add(&job->images->references, 1);
+    job->process_id = process_id;
+    job->check = check;
+    memcpy(job->requested_build, requested_build, sizeof(job->requested_build));
+    cbm_thread_t thread;
+    if (cbm_thread_create(&thread, RUNTIME_WORKER_STACK_SIZE, runtime_peer_image_job_run, job) !=
+        0) {
+        runtime_peer_images_release(job->images);
+        runtime_peer_image_job_release(job);
+        runtime_peer_image_job_release(job);
+        (void)atomic_fetch_sub(&runtime_peer_image_jobs, 1);
+        return RUNTIME_PEER_IMAGE_INCOMPLETE;
+    }
+    if (cbm_thread_detach(&thread) != 0 && cbm_thread_detach(&thread) != 0) {
+        runtime_cleanup_fail_stop("peer_image_thread_detach");
+    }
+
+    runtime_peer_image_verdict_t verdict = RUNTIME_PEER_IMAGE_INCOMPLETE;
+    cbm_mutex_lock(&job->mutex);
+    while (!job->done && cbm_now_ms() < deadline &&
+           cbm_daemon_runtime_service_state(service) == CBM_DAEMON_RUNTIME_SERVICE_RUNNING) {
+        uint64_t wake = runtime_deadline_after(RUNTIME_PEER_IMAGE_STOP_POLL_MS);
+        int rc = cbm_cond_wait_until(&job->finished, &job->mutex, wake < deadline ? wake : deadline);
+        if (rc != 0 && rc != ETIMEDOUT) {
+            break;
+        }
+    }
+    if (job->done && cbm_now_ms() < deadline) {
+        verdict = job->verdict;
+    }
+    cbm_mutex_unlock(&job->mutex);
+    /* The detached job owns only its cache reference and fixed-size inputs.
+     * Service teardown can continue while the filesystem finishes that I/O. */
+    runtime_peer_image_job_release(job);
+    return verdict;
 }
 
 static bool runtime_hello_response_encode(uint8_t out[CBM_DAEMON_RENDEZVOUS_RESPONSE_SIZE],
@@ -1954,10 +2126,10 @@ static void *runtime_application_worker(void *opaque) {
         cbm_daemon_ipc_connection_interrupt(worker->connection);
     }
     atomic_store_explicit(&worker->application_response_inflight, false, memory_order_release);
+    /* An idle read must remain interruptible while the peer drains the reply. */
+    atomic_store_explicit(&worker->application_send_finished, true, memory_order_release);
     return NULL;
 }
-
-static _Noreturn void runtime_cleanup_fail_stop(const char *component);
 
 static void runtime_contain_unresponsive_application(cbm_daemon_runtime_worker_t *worker) {
     char peer_pid[32];
@@ -1977,6 +2149,7 @@ static void runtime_contain_unresponsive_application(cbm_daemon_runtime_worker_t
     runtime_cleanup_fail_stop("application_request_join");
 }
 
+/* The connection worker is the sole owner of its request thread. */
 static bool runtime_worker_reap_application(cbm_daemon_runtime_worker_t *worker, bool wait) {
     if (!worker->application_thread_started) {
         return true;
@@ -2013,16 +2186,32 @@ static bool runtime_worker_reap_application(cbm_daemon_runtime_worker_t *worker,
             runtime_wait_tick(deadline);
         }
     }
-    if (cbm_thread_join(&worker->application_thread) != 0) {
-        return false;
+#ifdef CBM_ENABLE_TEST_SEAMS
+    cbm_daemon_runtime_join_hook_t hook = atomic_load(&runtime_join_hook_seam);
+    if (hook) {
+        hook(false);
     }
+#endif
+    cbm_thread_join_required(&worker->application_thread);
     worker->application_thread_started = false;
     free(worker->application_request);
     worker->application_request = NULL;
     worker->application_request_length = 0;
     worker->application_request_token = CBM_DAEMON_RUNTIME_APPLICATION_TOKEN_INVALID;
     atomic_store_explicit(&worker->application_thread_done, false, memory_order_release);
+    atomic_store_explicit(&worker->application_send_finished, false, memory_order_release);
+#ifdef CBM_ENABLE_TEST_SEAMS
+    if (hook) {
+        hook(true);
+    }
+#endif
     return true;
+}
+
+static bool runtime_worker_idle_reap(void *opaque) {
+    cbm_daemon_runtime_worker_t *worker = opaque;
+    return atomic_load_explicit(&worker->application_send_finished, memory_order_acquire) &&
+           runtime_worker_reap_application(worker, false);
 }
 
 static bool runtime_worker_handle_application(cbm_daemon_runtime_worker_t *worker,
@@ -2047,8 +2236,7 @@ static bool runtime_worker_handle_application(cbm_daemon_runtime_worker_t *worke
         return runtime_worker_send_application_response(
             worker, request_token, CBM_DAEMON_RUNTIME_APPLICATION_UNAVAILABLE, NULL, 0, false);
     }
-    (void)runtime_worker_reap_application(worker, false);
-    if (worker->application_thread_started) {
+    if (!runtime_worker_reap_application(worker, false)) {
         return runtime_worker_send_application_response(
             worker, request_token, CBM_DAEMON_RUNTIME_APPLICATION_BUSY, NULL, 0, false);
     }
@@ -2074,6 +2262,7 @@ static bool runtime_worker_handle_application(cbm_daemon_runtime_worker_t *worke
         free(worker->application_request);
         worker->application_request = NULL;
         worker->application_request_length = 0;
+        worker->application_request_token = CBM_DAEMON_RUNTIME_APPLICATION_TOKEN_INVALID;
         return runtime_worker_send_application_response(
             worker, request_token, CBM_DAEMON_RUNTIME_APPLICATION_HANDLER_ERROR, NULL, 0, false);
     }
@@ -2131,12 +2320,7 @@ static bool runtime_worker_handle_disconnect(cbm_daemon_runtime_worker_t *worker
 static void runtime_worker_finish(cbm_daemon_runtime_worker_t *worker) {
     cbm_daemon_runtime_service_t *service = worker->service;
     runtime_worker_disconnect(worker);
-    if (!runtime_worker_reap_application(worker, true)) {
-        /* Fail closed on an impossible/invalid join rather than closing the
-         * session or freeing storage a callback could still reference. The
-         * service intentionally remains non-terminal for diagnosis. */
-        return;
-    }
+    (void)runtime_worker_reap_application(worker, true);
     if (worker->application_session_opened) {
         service->application.session_close(service->application.context,
                                            worker->application_session);
@@ -2178,14 +2362,8 @@ static bool runtime_activation_peer_matches_claim(cbm_daemon_runtime_service_t *
     if (!service || process_id == 0 || !claimed_build) {
         return false;
     }
-    bool active_image =
-        runtime_process_image_reference_matches_process(&service->active_image, process_id);
-    if (active_image) {
-        return strcmp(claimed_build, service->identity.build_fingerprint) == 0;
-    }
-    char peer_fingerprint[CBM_DAEMON_BUILD_FINGERPRINT_SIZE];
-    return cbm_daemon_runtime_process_build_fingerprint(process_id, peer_fingerprint) &&
-           strcmp(peer_fingerprint, claimed_build) == 0;
+    return runtime_peer_image_verify_bounded(service, process_id, claimed_build,
+                                             RUNTIME_IMAGE_CONTROL) == RUNTIME_PEER_IMAGE_VERIFIED;
 }
 
 static bool runtime_control_request_decode(const uint8_t *payload, uint32_t length,
@@ -2587,7 +2765,16 @@ static void *runtime_connection_worker(void *opaque) {
     }
 
     runtime_peer_image_verdict_t peer_image =
-        runtime_peer_image_verify(service, worker->peer_process_id, requested_build);
+        runtime_peer_image_verify_bounded(service, worker->peer_process_id, requested_build,
+                                          RUNTIME_IMAGE_HELLO);
+    if (peer_image == RUNTIME_PEER_IMAGE_INCOMPLETE) {
+        cbm_log_warn("daemon.client_image_rejected", "reason", "verification_incomplete");
+        runtime_result_rejected(
+            &hello_result, "CBM daemon could not finish client image verification. Retry shortly.");
+        (void)runtime_send_hello_response(worker->connection, &hello_result);
+        runtime_worker_finish(worker);
+        return NULL;
+    }
     bool peer_image_verified = peer_image == RUNTIME_PEER_IMAGE_VERIFIED;
     bool peer_image_fingerprinted = peer_image != RUNTIME_PEER_IMAGE_UNVERIFIABLE;
 #ifdef CBM_ENABLE_TEST_SEAMS
@@ -2724,8 +2911,11 @@ static void *runtime_connection_worker(void *opaque) {
         cbm_mutex_lock(&service->mutex);
         worker->waiting_for_request = true;
         cbm_mutex_unlock(&service->mutex);
-        received = cbm_daemon_ipc_receive_frame(worker->connection, CBM_DAEMON_IPC_WAIT_FOREVER,
-                                                &frame, &payload);
+        /* Idle cleanup belongs here, never on the shared accept loop. Even
+         * after the response, a native join may wait for TLS destructors. */
+        received = cbm_daemon_ipc_receive_frame_idle(
+            worker->connection, service->request_timeout_ms, &frame, &payload,
+            worker->application_thread_started ? runtime_worker_idle_reap : NULL, worker);
         cbm_mutex_lock(&service->mutex);
         worker->waiting_for_request = false;
         bool evicted = service->eviction_victim == worker;
@@ -3021,7 +3211,10 @@ static void *runtime_accept_loop(void *opaque) {
         }
     }
     runtime_reap_completed_workers(service);
-    atomic_store_explicit(&service->accept_thread_done, true, memory_order_release);
+    cbm_mutex_lock(&service->mutex);
+    service->accept_thread_done = true;
+    cbm_cond_broadcast(&service->exited);
+    cbm_mutex_unlock(&service->mutex);
     return NULL;
 }
 
@@ -3098,13 +3291,13 @@ static void runtime_service_destroy_unstarted(cbm_daemon_runtime_service_t *serv
     }
     cbm_daemon_ipc_listener_close(service->listener);
     cbm_daemon_coordinator_free(service->coordinator);
-    (void)runtime_process_image_reference_release(&service->active_image);
-    runtime_verified_peer_images_release(service);
+    runtime_peer_images_release(service->peer_images);
     free(service->conflict_log_path);
     for (size_t i = 0; i < service->worker_mutexes_initialized; i++) {
         cbm_mutex_destroy(&service->workers[i].send_mutex);
     }
     free(service->workers);
+    cbm_cond_destroy(&service->exited);
     cbm_mutex_destroy(&service->mutex);
     free(service);
 }
@@ -3147,10 +3340,25 @@ cbm_daemon_runtime_service_t *cbm_daemon_runtime_service_start_reserved(
         (void)runtime_process_image_reference_release(&active_image);
         return NULL;
     }
-    service->active_image = active_image;
+    service->peer_images = calloc(1, sizeof(*service->peer_images));
+    if (!service->peer_images) {
+        (void)runtime_process_image_reference_release(&active_image);
+        free(service);
+        return NULL;
+    }
+    atomic_init(&service->peer_images->references, 1);
+    cbm_mutex_init(&service->peer_images->mutex);
+    service->peer_images->active = active_image;
+    memcpy(service->peer_images->active_build, active_process_fingerprint,
+           sizeof(service->peer_images->active_build));
     runtime_process_image_reference_init(&active_image);
     cbm_mutex_init(&service->mutex);
-    atomic_init(&service->accept_thread_done, false);
+    if (cbm_cond_init(&service->exited) != 0) {
+        runtime_peer_images_release(service->peer_images);
+        cbm_mutex_destroy(&service->mutex);
+        free(service);
+        return NULL;
+    }
     service->client_capacity = config->max_clients;
     service->worker_capacity = config->max_clients + (size_t)config->reserve_control_connection;
     service->evict_idle_on_capacity = config->evict_idle_on_capacity;
@@ -3198,6 +3406,7 @@ cbm_daemon_runtime_service_t *cbm_daemon_runtime_service_start_reserved(
         atomic_init(&service->workers[i].done, false);
         atomic_init(&service->workers[i].disconnecting, false);
         atomic_init(&service->workers[i].application_thread_done, false);
+        atomic_init(&service->workers[i].application_send_finished, false);
         atomic_init(&service->workers[i].application_response_inflight, false);
     }
     service->listener = cbm_daemon_ipc_listen_reserved(config->endpoint, reservation_io);
@@ -3239,27 +3448,21 @@ cbm_daemon_runtime_service_t *cbm_daemon_runtime_service_start(
         return NULL;
     }
     cbm_daemon_ipc_lifetime_reservation_t *reservation = NULL;
-    if (cbm_daemon_ipc_lifetime_reservation_try_acquire(config->endpoint, &reservation) != 1) {
-        if (!runtime_participant_guard_release_complete(&participant_guard,
-                                                        config->shutdown_timeout_ms)) {
-            runtime_cleanup_fail_stop("participant_guard_cleanup");
-        }
-        runtime_startup_lock_release_complete(&startup_lock, config->shutdown_timeout_ms);
-        return NULL;
+    cbm_daemon_runtime_service_t *service = NULL;
+    if (cbm_daemon_ipc_lifetime_reservation_try_acquire(config->endpoint, &reservation) == 1) {
+        service = cbm_daemon_runtime_service_start_reserved(config, &reservation);
     }
-    cbm_daemon_runtime_service_t *service =
-        cbm_daemon_runtime_service_start_reserved(config, &reservation);
     cbm_daemon_ipc_lifetime_reservation_release(reservation);
-    if (!service) {
-        if (!runtime_participant_guard_release_complete(&participant_guard,
-                                                        config->shutdown_timeout_ms)) {
-            runtime_cleanup_fail_stop("participant_guard_cleanup");
-        }
-        runtime_startup_lock_release_complete(&startup_lock, config->shutdown_timeout_ms);
-        return NULL;
+    if (service) {
+        service->owned_participant_guard = participant_guard;
+        participant_guard = NULL;
     }
-    service->owned_participant_guard = participant_guard;
+    /* On Windows participant release must acquire startup-v2 itself. */
     runtime_startup_lock_release_complete(&startup_lock, config->shutdown_timeout_ms);
+    if (!runtime_participant_guard_release_complete(&participant_guard,
+                                                    config->shutdown_timeout_ms)) {
+        runtime_cleanup_fail_stop("participant_guard_cleanup");
+    }
     return service;
 }
 
@@ -3399,16 +3602,16 @@ bool cbm_daemon_runtime_service_wait_exited(cbm_daemon_runtime_service_t *servic
         return false;
     }
     uint64_t deadline = runtime_deadline_after(timeout_ms);
-    for (;;) {
-        if (cbm_daemon_runtime_service_state(service) == CBM_DAEMON_RUNTIME_SERVICE_EXITED &&
-            atomic_load_explicit(&service->accept_thread_done, memory_order_acquire)) {
-            return true;
+    cbm_mutex_lock(&service->mutex);
+    while (!service->accept_thread_done && cbm_now_ms() < deadline) {
+        if (cbm_cond_wait_until(&service->exited, &service->mutex, deadline) != 0) {
+            break;
         }
-        if (cbm_now_ms() >= deadline) {
-            return false;
-        }
-        runtime_wait_tick(deadline);
     }
+    bool exited = service->accept_thread_done &&
+                  service->state == CBM_DAEMON_RUNTIME_SERVICE_EXITED;
+    cbm_mutex_unlock(&service->mutex);
+    return exited;
 }
 
 bool cbm_daemon_runtime_service_job_reaped(cbm_daemon_runtime_service_t *service,
@@ -3463,13 +3666,13 @@ bool cbm_daemon_runtime_service_free(cbm_daemon_runtime_service_t *service) {
         return false;
     }
     cbm_daemon_coordinator_free(service->coordinator);
-    (void)runtime_process_image_reference_release(&service->active_image);
-    runtime_verified_peer_images_release(service);
+    runtime_peer_images_release(service->peer_images);
     free(service->conflict_log_path);
     for (size_t i = 0; i < service->worker_mutexes_initialized; i++) {
         cbm_mutex_destroy(&service->workers[i].send_mutex);
     }
     free(service->workers);
+    cbm_cond_destroy(&service->exited);
     cbm_mutex_destroy(&service->mutex);
     free(service);
     return true;

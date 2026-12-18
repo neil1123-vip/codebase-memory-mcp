@@ -72,6 +72,7 @@ bool cbm_daemon_frontend_test_monitor_waiting(void);
 uint64_t cbm_daemon_frontend_test_monitor_observations(void);
 uint64_t cbm_daemon_frontend_test_worker_observations(void);
 uint64_t cbm_daemon_frontend_test_worker_idle_cycles(void);
+uint64_t cbm_daemon_frontend_test_detached_waits(void);
 uint64_t cbm_daemon_frontend_test_idle_evictions(void);
 /* Counts matching cancellations marked under the frontend mutex.
  * Tests snapshot this monotonic

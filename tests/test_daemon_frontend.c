@@ -13,15 +13,16 @@
 #include "foundation/compat_thread.h"
 #include "foundation/platform.h"
 #include "foundation/sanitized.h"
+#include "mcp/mcp.h"
 
 #include <stdint.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 
+#include <fcntl.h>
 #ifndef _WIN32
 #include <errno.h>
-#include <fcntl.h>
 #include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -130,7 +131,8 @@ static uint64_t frontend_test_process_id(void) {
 #endif
 }
 
-static bool frontend_idle_fixture_start(frontend_idle_fixture_t *fixture) {
+static bool frontend_idle_fixture_start(frontend_idle_fixture_t *fixture,
+                                        cbm_daemon_application_t *application) {
     static const char cache[] = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
     memset(fixture, 0, sizeof(*fixture));
     if (!frontend_maintenance_fixture_start(&fixture->maintenance, "idle-observer")) {
@@ -168,7 +170,8 @@ static bool frontend_idle_fixture_start(frontend_idle_fixture_t *fixture) {
         .lease_timeout_ms = 5000,
         .request_timeout_ms = 30000,
         .shutdown_timeout_ms = 30000,
-        .application = callbacks,
+        .application = application ? cbm_daemon_application_runtime_callbacks(application)
+                                   : callbacks,
     };
     fixture->service = cbm_daemon_runtime_service_start(&config);
     cbm_daemon_runtime_connect_result_t connect_result = {0};
@@ -1058,6 +1061,7 @@ static int frontend_eviction_replay_child_run(const char *parent) {
     atomic_store_explicit(&fixture.application.block_first_request, false, memory_order_release);
     atomic_store_explicit(&fixture.application.stdio_protocol, true, memory_order_release);
     uint64_t idle_evictions_before = cbm_daemon_frontend_test_idle_evictions();
+    uint64_t waits_before = cbm_daemon_frontend_test_detached_waits();
     int input_pipe[2] = {-1, -1};
     int output_pipe[2] = {-1, -1};
     bool pipes_ready = pipe(input_pipe) == 0 && pipe(output_pipe) == 0;
@@ -1148,14 +1152,14 @@ static int frontend_eviction_replay_child_run(const char *parent) {
     bool old_session_evicted =
         cbm_daemon_frontend_test_idle_evictions() == idle_evictions_before + 1U &&
         atomic_load_explicit(&fixture.application.session_cancels, memory_order_acquire) == 1;
-    uint64_t idle_cycles = cbm_daemon_frontend_test_worker_idle_cycles();
+    /* The detached worker can enter its indefinite wait before we observe eviction. */
     idle_deadline = cbm_now_ms() + FRONTEND_EOF_TEST_REQUEST_TIMEOUT_MS;
-    while (old_session_evicted && cbm_daemon_frontend_test_worker_idle_cycles() == idle_cycles &&
+    while (old_session_evicted && cbm_daemon_frontend_test_detached_waits() == waits_before &&
            cbm_now_ms() < idle_deadline) {
         cbm_usleep(1000);
     }
     bool no_idle_reconnect =
-        cbm_daemon_frontend_test_worker_idle_cycles() > idle_cycles &&
+        cbm_daemon_frontend_test_detached_waits() > waits_before &&
         atomic_load_explicit(&fixture.application.sessions_opened, memory_order_acquire) == 2 &&
         atomic_load_explicit(&fixture.application.session_cancels, memory_order_acquire) == 1 &&
         atomic_load_explicit(&fixture.application.initialize_requests, memory_order_acquire) == 1;
@@ -1741,6 +1745,59 @@ TEST(daemon_frontend_recognizes_exact_cancellation_notification) {
     PASS();
 }
 
+TEST(daemon_frontend_parses_only_request_identity_and_cancellation_params) {
+    cbm_jsonrpc_request_t request;
+    bool cancellation;
+    ASSERT_EQ(cbm_jsonrpc_parse_frontend("{\"method\":\"initialize\",\"id\":1}",
+                                         &request, &cancellation), 0);
+    ASSERT_TRUE(request.initialize);
+    ASSERT_FALSE(cancellation);
+    cbm_jsonrpc_request_free(&request);
+    ASSERT_EQ(cbm_jsonrpc_parse_frontend("{\"method\":\"initialize\"}",
+                                         &request, &cancellation), 0);
+    ASSERT_FALSE(request.initialize);
+    cbm_jsonrpc_request_free(&request);
+    ASSERT_EQ(cbm_jsonrpc_parse_frontend(
+                  "{\"method\":\"ping\",\"id\":\"call-\\u0037\",\"params\":{\"requestId\":7}}",
+                  &request, &cancellation),
+              0);
+    ASSERT_FALSE(cancellation);
+    ASSERT_TRUE(request.has_id);
+    ASSERT_STR_EQ(request.id_str, "call-7");
+    ASSERT_FALSE(request.initialize);
+    ASSERT_NULL(request.params_raw);
+    cbm_jsonrpc_request_free(&request);
+
+    ASSERT_TRUE(cbm_daemon_frontend_cancellation_matches_request(
+        "{\"method\":\"notifications\\u002fcancelled\",\"params\":{\"requestId\":\"call-7\"}}", -1,
+        "call-7"));
+    ASSERT_FALSE(cbm_daemon_frontend_is_cancellation_notification(
+        "{\"method\":\"notifications/cancelled\",\"id\":null,\"params\":{\"requestId\":7}}"));
+
+    char padded_notification[512];
+    int length = snprintf(padded_notification, sizeof(padded_notification),
+                          "{\"method\":\"notifications/cancelled\"}%300s", "");
+    ASSERT_TRUE(length > 300 && (size_t)length < sizeof(padded_notification));
+    ASSERT_TRUE(cbm_daemon_frontend_is_cancellation_notification(padded_notification));
+    padded_notification[length - 1] = 'x';
+    ASSERT_FALSE(cbm_daemon_frontend_is_cancellation_notification(padded_notification));
+
+    char dense[512];
+    length = snprintf(dense, sizeof(dense),
+                      "{\"method\":\"ping\",\"params\":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16],"
+                      "\"id\":77}%300s", "");
+    ASSERT_TRUE(length > 300 && (size_t)length < sizeof(dense));
+    ASSERT_EQ(cbm_jsonrpc_parse_frontend(dense, &request, &cancellation), 0);
+    ASSERT_FALSE(cancellation);
+    ASSERT_EQ(request.id, 77);
+    ASSERT_NULL(request.params_raw);
+    cbm_jsonrpc_request_free(&request);
+    dense[length - 1] = 'x';
+    ASSERT_TRUE(cbm_jsonrpc_parse_frontend(dense, &request, &cancellation) != 0);
+    cbm_jsonrpc_request_free(&request);
+    PASS();
+}
+
 /* RED on the whole-session cancellation shortcut: merely recognizing the
  * notification method is not authority to close a session.  The requestId
  * must match the exact numeric/string identity currently being executed. */
@@ -1822,13 +1879,82 @@ TEST(daemon_frontend_rejects_non_notification_cancellation_shapes) {
 }
 
 #if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS
+TEST(daemon_frontend_notifications_emit_no_stdout_frame) {
+    static const char notification[] =
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}";
+    static const char line_ping[] = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}";
+    static const char framed_ping[] = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}";
+    static const char line_reply[] = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}";
+    static const char framed_reply[] = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}";
+    cbm_daemon_application_t *application = cbm_daemon_application_new(NULL);
+    ASSERT_NOT_NULL(application);
+    frontend_idle_fixture_t fixture;
+    bool fixture_ready = frontend_idle_fixture_start(&fixture, application);
+    FILE *input = fixture_ready ? tmpfile() : NULL;
+    FILE *output = input ? tmpfile() : NULL;
+    bool streams_ready = output != NULL;
+#ifdef _WIN32
+    streams_ready = streams_ready && _setmode(_fileno(input), _O_BINARY) != -1 &&
+                    _setmode(_fileno(output), _O_BINARY) != -1;
+#endif
+    bool input_ready = streams_ready &&
+        fprintf(input, "%s\n%s\nContent-Length: %zu\r\n\r\n%sContent-Length: %zu\r\n\r\n%s",
+                notification, line_ping, sizeof(notification) - 1, notification,
+                sizeof(framed_ping) - 1, framed_ping) > 0 && fflush(input) == 0;
+    const char *root = fixture.maintenance.parent;
+    cbm_daemon_frontend_session_config_t session = {
+        .bootstrap = {.role = CBM_DAEMON_PROCESS_MCP_CLIENT,
+                      .endpoint = fixture.maintenance.endpoint,
+                      .identity = &fixture.identity,
+                      .executable_path = "unused",
+                      .connect_timeout_ms = 30000,
+                      .startup_timeout_ms = 30000},
+        .session_root = root,
+        .tool_profile = CBM_MCP_TOOL_PROFILE_ALL,
+    };
+    bool context_ready = input_ready && cbm_daemon_application_client_set_context(
+        fixture.client, root, NULL, session.tool_profile, NULL, NULL, 30000) ==
+        CBM_DAEMON_RUNTIME_APPLICATION_OK;
+    int run_result = -1;
+    char actual[256] = {0};
+    size_t actual_size = 0;
+    if (context_ready) {
+        rewind(input);
+        cbm_daemon_runtime_client_t *client = fixture.client;
+        fixture.client = NULL; /* cbm_daemon_frontend_mcp_run consumes it. */
+        run_result = cbm_daemon_frontend_mcp_run(client, fixture.maintenance.manager,
+                                                &session, input, output);
+        rewind(output);
+        actual_size = fread(actual, 1, sizeof(actual) - 1, output);
+    }
+    if (input) {
+        fclose(input);
+    }
+    if (output) {
+        fclose(output);
+    }
+    bool fixture_closed = frontend_idle_fixture_finish(&fixture);
+    bool application_closed = cbm_daemon_application_free(application);
+
+    ASSERT_TRUE(context_ready);
+    ASSERT_EQ(run_result, 0);
+    ASSERT_TRUE(fixture_closed);
+    ASSERT_TRUE(application_closed);
+    char expected[256];
+    int expected_size = snprintf(expected, sizeof(expected), "%s\nContent-Length: %zu\r\n\r\n%s",
+                                 line_reply, sizeof(framed_reply) - 1, framed_reply);
+    ASSERT_STR_EQ(actual, expected);
+    ASSERT_EQ(actual_size, (size_t)expected_size);
+    PASS();
+}
+
 /* An idle frontend has one independent maintenance observer. Hold that
  * observer before its first secure presence read, then require the real worker
  * to complete an idle cycle. Any worker-side presence read is therefore an
  * exact duplicate, independent of elapsed time or scheduler cadence. */
 TEST(daemon_frontend_idle_uses_one_maintenance_observer) {
     frontend_idle_fixture_t fixture;
-    bool fixture_ready = frontend_idle_fixture_start(&fixture);
+    bool fixture_ready = frontend_idle_fixture_start(&fixture, NULL);
     int input_pipe[2] = {-1, -1};
     bool pipe_ready = fixture_ready && cbm_pipe(input_pipe) == 0;
     FILE *input = pipe_ready ? frontend_test_fdopen_read(input_pipe[0]) : NULL;
@@ -1869,6 +1995,13 @@ TEST(daemon_frontend_idle_uses_one_maintenance_observer) {
     uint64_t worker_observations = cbm_daemon_frontend_test_worker_observations();
     uint64_t idle_cycles = cbm_daemon_frontend_test_worker_idle_cycles();
     cbm_daemon_frontend_test_observer_release();
+    /* Close the input only after the independent monitor has armed its
+     * idle wait. EOF must still wake the queue and let the monitor join. */
+    while (thread_started && cbm_now_ms() < deadline &&
+           cbm_daemon_frontend_test_monitor_idle_sleep_ms() == 0) {
+        cbm_usleep(1000);
+    }
+    uint32_t idle_ms = cbm_daemon_frontend_test_monitor_idle_sleep_ms();
     bool input_closed = !pipe_ready || frontend_test_close_fd(input_pipe[1]) == 0;
     bool joined = thread_started && cbm_thread_join(&frontend_thread) == 0;
     bool input_stream_closed = !input || fclose(input) == 0;
@@ -1881,6 +2014,11 @@ TEST(daemon_frontend_idle_uses_one_maintenance_observer) {
     ASSERT_TRUE(monitor_waiting);
     ASSERT_EQ(monitor_observations, 1);
     ASSERT_TRUE(idle_cycles > 0);
+#ifdef _WIN32
+    ASSERT_EQ(idle_ms, 5000);
+#else
+    ASSERT_EQ(idle_ms, 250);
+#endif
     ASSERT_EQ(worker_observations, 0);
     ASSERT_TRUE(input_closed);
     ASSERT_TRUE(joined);
@@ -2290,11 +2428,13 @@ SUITE(daemon_frontend) {
     cbm_daemon_runtime_fingerprint_cache_set_hash_stub_for_testing(frontend_stub_digest);
 #endif
     RUN_TEST(daemon_frontend_recognizes_exact_cancellation_notification);
+    RUN_TEST(daemon_frontend_parses_only_request_identity_and_cancellation_params);
     RUN_TEST(daemon_frontend_correlates_cancellation_to_exact_request);
     RUN_TEST(daemon_frontend_cancelled_index_reply_offers_async_issue2144);
     RUN_TEST(daemon_frontend_ignores_cancellation_text_in_string_content);
     RUN_TEST(daemon_frontend_rejects_non_notification_cancellation_shapes);
 #if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS
+    RUN_TEST(daemon_frontend_notifications_emit_no_stdout_frame);
     RUN_TEST(daemon_frontend_idle_uses_one_maintenance_observer);
     RUN_TEST(daemon_frontend_idle_maintenance_probe_is_bounded);
 #endif
