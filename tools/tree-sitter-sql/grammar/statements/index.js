@@ -16,32 +16,67 @@ import select_rules from "./select.js";
 import set_rules from "./set.js";
 import refresh_rules from "./refresh.js";
 
+const block = ($, statement) => seq(
+  $.keyword_begin,
+  optional(';'),
+  repeat(seq(statement, ';')),
+  $.keyword_end,
+);
+
+const explainPrefix = $ => optional(seq(
+  $.keyword_explain,
+  choice(
+    seq($.keyword_query, $.keyword_plan), // SQLite
+    seq(optional($.keyword_analyze), optional($.keyword_verbose)),
+  ),
+));
+
+const statementBody = $ => choice(
+  $._ddl_statement,
+  $._dml_write,
+  optional_parenthesis($._dml_read),
+  $.while_statement,
+);
+
 export default {
 
-  block: $ => seq(
-    $.keyword_begin,
-    optional(';'),
-    repeat(
+  block: $ => block($, $.statement),
+
+  _program_block: $ => block($, alias($._program_statement, $.statement)),
+
+  statement: $ => seq(explainPrefix($), statementBody($)),
+
+  _program_statement: $ => seq(
+    explainPrefix($),
+    choice(
+      statementBody($),
       seq(
-        $.statement,
-        ';'
+        optional($._cte),
+        choice($._sqlite_indexed_delete_statement, $._sqlite_indexed_update_statement),
       ),
     ),
-    $.keyword_end,
   ),
 
-  statement: $ => seq(
-    optional(seq(
-      $.keyword_explain,
-      optional($.keyword_analyze),
-      optional($.keyword_verbose),
-    )),
-    choice(
-      $._ddl_statement,
-      $._dml_write,
-      optional_parenthesis($._dml_read),
-      $.while_statement,
-    ),
+  _sqlite_table_target: $ => choice(
+    alias($._sqlite_dml_table, $.object_reference),
+    alias($._bracket_relation, $.object_reference),
+    alias($._sqlite_single_quoted_relation, $.object_reference),
+  ),
+
+  _sqlite_indexed_target: $ => seq(
+    $._sqlite_table_target,
+    optional($._sqlite_dml_alias),
+    $.sqlite_index_selection,
+  ),
+
+  _sqlite_dml_alias: $ => seq(
+    $.keyword_as,
+    field('alias', choice($._schema_identifier, alias($._single_quoted_ddl_name, $.identifier))),
+  ),
+
+  _sqlite_dml_table: $ => choice(
+    seq(field('schema', $.identifier), '.', field('name', $.identifier)),
+    field('name', $.identifier),
   ),
 
   while_statement: $ => prec.left(seq(

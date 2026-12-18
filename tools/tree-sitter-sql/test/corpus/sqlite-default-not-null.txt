@@ -1,0 +1,98 @@
+==================
+SQLite DEFAULT literals followed by NOT NULL
+==================
+
+CREATE TABLE t (
+  count INT DEFAULT 0 NOT NULL,
+  enabled BOOLEAN DEFAULT FALSE /* literal ends */ NOT /* constraint */ NULL
+);
+
+---
+
+(program
+  (statement
+    (create_table
+      (keyword_create)
+      (keyword_table)
+      (object_reference
+        (identifier))
+      (column_definitions
+        (column_definition
+          (identifier)
+          (int
+            (keyword_int))
+          (keyword_default)
+          (literal)
+          (keyword_not)
+          (keyword_null))
+        (column_definition
+          (identifier)
+          (keyword_boolean)
+          (keyword_default)
+          (literal
+            (keyword_false))
+          (marginalia)
+          (keyword_not)
+          (marginalia)
+          (keyword_null))))))
+
+==================
+SQLite ALTER TABLE with a signed DEFAULT literal and NOT NULL
+==================
+
+ALTER TABLE t ADD COLUMN balance REAL DEFAULT -1.25 NOT -- constraint
+  NULL;
+
+---
+
+(program
+  (statement
+    (alter_table
+      (keyword_alter)
+      (keyword_table)
+      (object_reference
+        (identifier))
+      (add_column
+        (keyword_add)
+        (keyword_column)
+        (column_definition
+          (identifier)
+          (double
+            (keyword_real))
+          (keyword_default)
+          (literal)
+          (keyword_not)
+          (comment)
+          (keyword_null))))))
+
+==================
+SQLite truncated column list keeps DEFAULT recovery after a trailing comment
+==================
+
+CREATE TABLE t (a INT DEFAULT 0 NOT NULL /* end */
+
+---
+
+(program
+  (statement
+    (create_table
+      (keyword_create)
+      (keyword_table)
+      (object_reference
+        (identifier))
+      (column_definitions
+        (column_definition
+          (identifier)
+          (int
+            (keyword_int))
+          (keyword_default)
+          (binary_expression
+            (literal)
+            (not_like
+              (keyword_not)
+              (keyword_like
+                (MISSING "keyword_like_token1")))
+            (literal
+              (keyword_null))))
+        (marginalia)
+        (MISSING ")")))))

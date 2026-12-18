@@ -1,5 +1,23 @@
 import { comma_list, optional_parenthesis, paren_list, wrapped_in_parenthesis } from "../helpers.js";
 
+const outer_join_type = $ => choice(
+  $.keyword_left,
+  seq($.keyword_full, $.keyword_outer),
+  seq($.keyword_left, $.keyword_outer),
+  $.keyword_right,
+  seq($.keyword_right, $.keyword_outer),
+  $.keyword_full,
+);
+
+const join_type = $ => choice(outer_join_type($), $.keyword_inner);
+
+const join_target = $ => seq(
+  optional(join_type($)),
+  $.keyword_join,
+  $._relation_source,
+  optional($.index_hint),
+);
+
 export default {
 
   _cte: $ => seq(
@@ -15,7 +33,7 @@ export default {
   ),
 
   cte: $ => seq(
-    $.identifier,
+    $._schema_identifier,
     optional(paren_list(field("argument", $.identifier))),
     $.keyword_as,
     optional(
@@ -49,17 +67,12 @@ export default {
     ),
   ),
 
-  _select_statement: $ => optional_parenthesis(
-    seq(
-      $.select,
-      optional(
-        seq(
-          $.keyword_into,
-          $.select_expression,
-        ),
-      ),
-      optional($.from),
-    ),
+  _select_statement: $ => optional_parenthesis($._bare_select_statement),
+
+  _bare_select_statement: $ => seq(
+    $.select,
+    optional(seq($.keyword_into, $.select_expression)),
+    optional($.from),
   ),
 
   select: $ => seq(
@@ -71,14 +84,32 @@ export default {
   ),
 
   select_expression: $ => seq(
-    $.term,
+    $._select_term,
     repeat(
       seq(
         ',',
-        $.term,
+        $._select_term,
       ),
     ),
   ),
+
+  _select_term: $ => choice($.term, alias($._quoted_projection_term, $.term)),
+
+  _quoted_projection_term: $ => choice(
+    seq(field('value', $._expression), $.keyword_as, $._quoted_projection_alias),
+    seq(field('value', choice(
+      alias($._number_or_boolean_literal, $.literal),
+      $.case,
+      $.cast,
+      $.parenthesized_expression,
+    )), $._quoted_projection_alias),
+  ),
+
+  _number_or_boolean_literal: $ => choice(
+    $._integer, $._decimal_number, $.keyword_true, $.keyword_false, $.keyword_null,
+  ),
+
+  _quoted_projection_alias: $ => field('alias', alias($._single_quoted_ddl_name, $.identifier)),
 
   term: $ => seq(
     field(
@@ -94,7 +125,7 @@ export default {
   all_fields: $ => seq(
     optional(
       seq(
-        $.object_reference,
+        choice($.object_reference, alias($.sqlite_quoted_table_qualifier, $.object_reference)),
         '.',
       ),
     ),
@@ -201,19 +232,38 @@ export default {
 
   _alias: $ => seq(
     optional($.keyword_as),
-    field('alias', $.identifier),
+    field('alias', choice(
+      $.identifier,
+      prec.dynamic(1, alias($.keyword_glob, $.identifier)),
+      prec.dynamic(1, alias($.keyword_match, $.identifier)),
+      prec.dynamic(1, alias($.keyword_collate, $.identifier)),
+    )),
   ),
 
-  from: $ => seq(
+  _relation_alias: $ => choice(
+    $._relation_alias_with_columns,
+    $._implicit_string_relation_alias,
+  ),
+
+  _relation_alias_with_columns: $ => choice(
+    seq(optional($.keyword_as), field('alias', $._schema_identifier)),
+    seq($.keyword_as, field('alias', alias($._single_quoted_ddl_name, $.identifier))),
+  ),
+
+  _implicit_string_relation_alias: $ =>
+    field('alias', alias($._single_quoted_ddl_name, $.identifier)),
+
+  from: $ => prec.right(seq(
     $.keyword_from,
     optional(
       $.keyword_only,
     ),
-    comma_list($.relation, true),
+    comma_list($._relation_source, true),
     optional($.index_hint),
     repeat(
       choice(
         $.join,
+        alias($._join_without_constraint, $.join),
         $.cross_join,
         $.lateral_join,
         $.lateral_cross_join,
@@ -225,23 +275,95 @@ export default {
     optional($.window_clause),
     optional($.order_by),
     optional($.limit),
+  )),
+
+  _relation_source: $ => choice($.relation, alias($._sqlite_grouped_relation, $.relation)),
+
+  _sqlite_grouped_relation: $ => seq($.sqlite_relation_group, optional($._relation_alias)),
+
+  sqlite_relation_group: $ => wrapped_in_parenthesis(choice(
+    seq($._relation_source, repeat($._sqlite_group_tail)),
+    seq(alias($._sqlite_group_subquery_relation, $.relation), repeat1($._sqlite_group_tail)),
+    seq(alias($._sqlite_group_aliased_subquery, $.relation), repeat($._sqlite_group_tail)),
+  )),
+
+  _sqlite_group_tail: $ => choice(
+    seq(',', $._relation_source, optional($._join_constraint)),
+    alias($._sqlite_group_join, $.join),
+    alias($._sqlite_group_cross_join, $.cross_join),
   ),
 
-  relation: $ => prec.right(
+  // The alias or join distinguishes a grouped SELECT from a doubly parenthesized subquery.
+  _sqlite_group_subquery: $ => wrapped_in_parenthesis(
+    choice($._bare_select_statement, $.set_operation),
+  ),
+
+  _sqlite_group_subquery_relation: $ => alias($._sqlite_group_subquery, $.subquery),
+
+  _sqlite_group_aliased_subquery: $ => seq(
+    alias($._sqlite_group_subquery, $.subquery), $._relation_alias,
+  ),
+
+  _sqlite_group_join: $ => choice(
+    seq($.keyword_natural, optional(choice(join_type($), $.keyword_cross)), $.keyword_join,
+      $._relation_source),
+    seq(optional(join_type($)), $.keyword_join, $._relation_source, optional($._join_constraint)),
+  ),
+
+  _sqlite_group_cross_join: $ => seq(
+    $.keyword_cross, $.keyword_join, $._relation_source, optional($._join_constraint),
+  ),
+
+  relation: $ => prec.right(choice($._unindexed_relation, $._sqlite_indexed_relation)),
+
+  _sqlite_indexed_relation: $ => seq(
+    $._table_relation,
+    optional($._relation_alias),
+    $.sqlite_index_selection,
+  ),
+
+  _unindexed_relation: $ => prec.right(seq(
+    choice($.subquery, $.invocation, $._table_relation, wrapped_in_parenthesis($.values)),
+    optional(choice(
+      seq(
+        choice($._relation_alias_with_columns, field('alias', alias($.keyword_indexed, $.identifier))),
+        optional(alias($._column_list, $.list)),
+      ),
+      $._implicit_string_relation_alias,
+    )),
+  )),
+
+  _table_relation: $ => choice(
+    $.object_reference, alias($._bracket_relation, $.object_reference),
+    alias($._sqlite_single_quoted_relation, $.object_reference),
+  ),
+
+  _sqlite_single_quoted_relation: $ => choice(
+    field('name', alias($._single_quoted_ddl_name, $.identifier)),
+    seq(field('schema', choice($.identifier, alias($._bracket_name, $.identifier))), '.',
+      field('name', alias($._single_quoted_ddl_name, $.identifier))),
+    seq(field('schema', alias($._single_quoted_ddl_name, $.identifier)), '.',
+      field('name', choice($._schema_identifier, alias($._single_quoted_ddl_name, $.identifier)))),
+  ),
+
+  sqlite_index_selection: $ => choice(
+    seq($.keyword_indexed, $.keyword_by,
+      field('index', choice($._schema_identifier, alias($._single_quoted_ddl_name, $.identifier)))),
+    seq($.keyword_not, $.keyword_indexed),
+  ),
+
+  _bracket_relation: $ => choice(
     seq(
-      choice(
-        $.subquery,
-        $.invocation,
-        $.object_reference,
-        wrapped_in_parenthesis($.values),
-      ),
-      optional(
-        seq(
-          $._alias,
-          optional(alias($._column_list, $.list)),
-        ),
-      ),
+      field('schema', alias($._bracket_name, $.identifier)),
+      '.',
+      field('name', $._schema_identifier),
     ),
+    seq(
+      field('schema', $.identifier),
+      '.',
+      field('name', alias($._bracket_name, $.identifier)),
+    ),
+    field('name', alias($._bracket_name, $.identifier)),
   ),
 
   values: $ => seq(
@@ -275,54 +397,51 @@ export default {
     ),
   ),
 
-  join: $ => seq(
-    optional($.keyword_natural),
-    optional(
-      choice(
-        $.keyword_left,
-        seq($.keyword_full, $.keyword_outer),
-        seq($.keyword_left, $.keyword_outer),
-        $.keyword_right,
-        seq($.keyword_right, $.keyword_outer),
-        $.keyword_inner,
-        $.keyword_full,
-      ),
-    ),
-    $.keyword_join,
-    $.relation,
-    optional($.index_hint),
-    optional($.join),
-    choice(
-      seq(
-        $.keyword_on,
-        field("predicate", $._expression),
-      ),
-      seq(
-        $.keyword_using,
-        alias($._column_list, $.list),
-      )
-    )
+  join: $ => choice(
+    // Prefer the JOIN constraint over an INSERT SELECT ON CONFLICT clause.
+    prec(1, seq(join_target($), $._join_constraint)),
+    seq($.keyword_natural, join_target($), $._join_constraint),
+    seq(optional($.keyword_natural), join_target($), $.join, $._join_constraint),
   ),
 
-  cross_join: $ => prec.right(
+  _join_without_constraint: $ => choice(
     seq(
-      $.keyword_cross,
-      $.keyword_join,
-      $.relation,
-      optional(
-        seq(
-          $.keyword_with,
-          $.keyword_ordinality,
-          optional(
-            seq(
-              $.keyword_as,
-              field("alias", $.identifier),
-              paren_list($.identifier),
-            )
-          )
-        )
-      )
-    )
+      choice(
+        seq($.keyword_natural, optional(choice(join_type($), $.keyword_cross)), $.keyword_join),
+        seq(optional($.keyword_inner), $.keyword_join),
+      ),
+      $._relation_source,
+      optional($.index_hint),
+    ),
+    prec.right(seq(outer_join_type($), $.keyword_join,
+      alias($._sqlite_indexed_relation, $.relation), optional($._join_constraint))),
+    seq(outer_join_type($), $.keyword_join, choice(
+      alias($._unindexed_relation, $.relation),
+      alias($._sqlite_grouped_relation, $.relation),
+    )),
+  ),
+
+  _join_constraint: $ => choice(
+    seq($.keyword_on, field("predicate", $._expression)),
+    seq($.keyword_using, alias($._column_list, $.list)),
+  ),
+
+  cross_join: $ => seq(
+    $.keyword_cross,
+    $.keyword_join,
+    $._relation_source,
+    optional(choice(
+      $._join_constraint,
+      prec.right(seq(
+        $.keyword_with,
+        $.keyword_ordinality,
+        optional(seq(
+          $.keyword_as,
+          field("alias", $.identifier),
+          paren_list($.identifier),
+        )),
+      )),
+    )),
   ),
 
   lateral_join: $ => seq(

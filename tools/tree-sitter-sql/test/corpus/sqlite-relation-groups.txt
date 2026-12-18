@@ -1,0 +1,218 @@
+================================================================================
+SQLite parenthesized table source
+================================================================================
+
+SELECT * FROM (t);
+
+--------------------------------------------------------------------------------
+
+(program
+  (statement
+    (select
+      (keyword_select)
+      (select_expression
+        (term
+          value: (all_fields))))
+    (from
+      (keyword_from)
+      (relation
+        (sqlite_relation_group
+          (relation
+            (object_reference
+              name: (identifier))))))))
+
+================================================================================
+SQLite grouped table index selection and relation alias
+================================================================================
+
+CREATE VIEW vt AS SELECT length(a.n) FROM ([main].[t] INDEXED BY t_n) AS [a] JOIN (u) ON a.id=u.id;
+
+--------------------------------------------------------------------------------
+
+(program
+  (statement
+    (create_view
+      (keyword_create)
+      (keyword_view)
+      (object_reference
+        name: (identifier))
+      (keyword_as)
+      (create_query
+        (select
+          (keyword_select)
+          (select_expression
+            (term
+              value: (invocation
+                (object_reference
+                  name: (identifier))
+                parameter: (term
+                  value: (field
+                    (object_reference
+                      name: (identifier))
+                    name: (identifier)))))))
+        (from
+          (keyword_from)
+          (relation
+            (sqlite_relation_group
+              (relation
+                (object_reference
+                  schema: (identifier)
+                  name: (identifier))
+                (sqlite_index_selection
+                  (keyword_indexed)
+                  (keyword_by)
+                  index: (identifier))))
+            (keyword_as)
+            alias: (identifier))
+          (join
+            (keyword_join)
+            (relation
+              (sqlite_relation_group
+                (relation
+                  (object_reference
+                    name: (identifier)))))
+            (keyword_on)
+            predicate: (binary_expression
+              left: (field
+                (object_reference
+                  name: (identifier))
+                name: (identifier))
+              right: (field
+                (object_reference
+                  name: (identifier))
+                name: (identifier)))))))))
+
+================================================================================
+SQLite parenthesized JOIN with no constraint
+================================================================================
+
+SELECT t.n FROM (t JOIN u);
+
+--------------------------------------------------------------------------------
+
+(program
+  (statement
+    (select
+      (keyword_select)
+      (select_expression
+        (term
+          value: (field
+            (object_reference
+              name: (identifier))
+            name: (identifier)))))
+    (from
+      (keyword_from)
+      (relation
+        (sqlite_relation_group
+          (relation
+            (object_reference
+              name: (identifier)))
+          (join
+            (keyword_join)
+            (relation
+              (object_reference
+                name: (identifier)))))))))
+
+================================================================================
+SQLite grouped compound subquery with an alias
+================================================================================
+
+SELECT * FROM ((SELECT id FROM t UNION SELECT id FROM v) a JOIN u USING (id));
+
+--------------------------------------------------------------------------------
+
+(program
+  (statement
+    (select
+      (keyword_select)
+      (select_expression
+        (term
+          value: (all_fields))))
+    (from
+      (keyword_from)
+      (relation
+        (sqlite_relation_group
+          (relation
+            (subquery
+              (set_operation
+                (select
+                  (keyword_select)
+                  (select_expression
+                    (term
+                      value: (field
+                        name: (identifier)))))
+                (from
+                  (keyword_from)
+                  (relation
+                    (object_reference
+                      name: (identifier))))
+                operation: (keyword_union)
+                (select
+                  (keyword_select)
+                  (select_expression
+                    (term
+                      value: (field
+                        name: (identifier)))))
+                (from
+                  (keyword_from)
+                  (relation
+                    (object_reference
+                      name: (identifier))))))
+            alias: (identifier))
+          (join
+            (keyword_join)
+            (relation
+              (object_reference
+                name: (identifier)))
+            (keyword_using)
+            (list
+              (column
+                (identifier)))))))))
+
+================================================================================
+SQLite grouped UPDATE FROM source
+================================================================================
+
+UPDATE t INDEXED BY t_n SET n = a.m FROM (u) AS a WHERE a.id=t.id;
+
+--------------------------------------------------------------------------------
+
+(program
+  (statement
+    (update
+      (keyword_update)
+      (relation
+        (object_reference
+          name: (identifier))
+        (sqlite_index_selection
+          (keyword_indexed)
+          (keyword_by)
+          index: (identifier)))
+      (keyword_set)
+      (assignment
+        left: (field
+          name: (identifier))
+        right: (field
+          (object_reference
+            name: (identifier))
+          name: (identifier)))
+      (from
+        (keyword_from)
+        (relation
+          (sqlite_relation_group
+            (relation
+              (object_reference
+                name: (identifier))))
+          (keyword_as)
+          alias: (identifier))
+        (where
+          (keyword_where)
+          predicate: (binary_expression
+            left: (field
+              (object_reference
+                name: (identifier))
+              name: (identifier))
+            right: (field
+              (object_reference
+                name: (identifier))
+              name: (identifier))))))))

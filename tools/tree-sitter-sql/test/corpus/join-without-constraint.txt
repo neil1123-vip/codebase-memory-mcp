@@ -1,0 +1,199 @@
+================================================================================
+SQLite JOIN with a grouped source and no constraint
+================================================================================
+
+SELECT t.n FROM t JOIN (u);
+
+--------------------------------------------------------------------------------
+
+(program
+  (statement
+    (select
+      (keyword_select)
+      (select_expression
+        (term
+          value: (field
+            (object_reference
+              name: (identifier))
+            name: (identifier)))))
+    (from
+      (keyword_from)
+      (relation
+        (object_reference
+          name: (identifier)))
+      (join
+        (keyword_join)
+        (relation
+          (sqlite_relation_group
+            (relation
+              (object_reference
+                name: (identifier)))))))))
+
+================================================================================
+NATURAL RIGHT OUTER JOIN
+================================================================================
+
+SELECT t.n FROM t NATURAL RIGHT OUTER JOIN u;
+
+--------------------------------------------------------------------------------
+
+(program
+  (statement
+    (select
+      (keyword_select)
+      (select_expression
+        (term
+          value: (field
+            (object_reference
+              name: (identifier))
+            name: (identifier)))))
+    (from
+      (keyword_from)
+      (relation
+        (object_reference
+          name: (identifier)))
+      (join
+        (keyword_natural)
+        (keyword_right)
+        (keyword_outer)
+        (keyword_join)
+        (relation
+          (object_reference
+            name: (identifier)))))))
+
+================================================================================
+SQLite JOIN without a constraint followed by a constrained JOIN
+================================================================================
+
+SELECT t.n FROM t JOIN u JOIN v ON u.id = v.id;
+
+--------------------------------------------------------------------------------
+
+(program
+  (statement
+    (select
+      (keyword_select)
+      (select_expression
+        (term
+          value: (field
+            (object_reference
+              name: (identifier))
+            name: (identifier)))))
+    (from
+      (keyword_from)
+      (relation
+        (object_reference
+          name: (identifier)))
+      (join
+        (keyword_join)
+        (relation
+          (object_reference
+            name: (identifier))))
+      (join
+        (keyword_join)
+        (relation
+          (object_reference
+            name: (identifier)))
+        (keyword_on)
+        predicate: (binary_expression
+          left: (field
+            (object_reference
+              name: (identifier))
+            name: (identifier))
+          right: (field
+            (object_reference
+              name: (identifier))
+            name: (identifier)))))))
+
+================================================================================
+SQLite INSERT SELECT with a bare JOIN and a disambiguating WHERE
+================================================================================
+
+INSERT INTO t SELECT u.id, m FROM u JOIN v WHERE true ON CONFLICT(id) DO NOTHING;
+
+--------------------------------------------------------------------------------
+
+(program
+  (statement
+    (insert
+      (keyword_insert)
+      (keyword_into)
+      (object_reference
+        name: (identifier))
+      (select
+        (keyword_select)
+        (select_expression
+          (term
+            value: (field
+              (object_reference
+                name: (identifier))
+              name: (identifier)))
+          (term
+            value: (field
+              name: (identifier)))))
+      (from
+        (keyword_from)
+        (relation
+          (object_reference
+            name: (identifier)))
+        (join
+          (keyword_join)
+          (relation
+            (object_reference
+              name: (identifier))))
+        (where
+          (keyword_where)
+          predicate: (literal
+            (keyword_true))))
+      (keyword_on)
+      (keyword_conflict)
+      (ordered_columns
+        (column
+          name: (identifier)))
+      (keyword_do)
+      (keyword_nothing))))
+
+================================================================================
+PostgreSQL INSERT SELECT with NATURAL JOIN and ON CONFLICT
+================================================================================
+
+INSERT INTO t SELECT u.id, m FROM u NATURAL JOIN v ON CONFLICT(id) DO NOTHING;
+
+--------------------------------------------------------------------------------
+
+(program
+  (statement
+    (insert
+      (keyword_insert)
+      (keyword_into)
+      (object_reference
+        name: (identifier))
+      (select
+        (keyword_select)
+        (select_expression
+          (term
+            value: (field
+              (object_reference
+                name: (identifier))
+              name: (identifier)))
+          (term
+            value: (field
+              name: (identifier)))))
+      (from
+        (keyword_from)
+        (relation
+          (object_reference
+            name: (identifier)))
+        (join
+          (keyword_natural)
+          (keyword_join)
+          (relation
+            (object_reference
+              name: (identifier)))))
+      (keyword_on)
+      (keyword_conflict)
+      (ordered_columns
+        (column
+          name: (identifier)))
+      (keyword_do)
+      (keyword_nothing))))

@@ -1,0 +1,32 @@
+==================
+Named table foreign key with a quoted name and referential action
+==================
+
+CREATE TABLE child (
+  `parent_id` INT,
+  CONSTRAINT `fk_child_parent` FOREIGN KEY (`parent_id`) REFERENCES `parent`(`id`) ON DELETE CASCADE
+);
+
+---
+
+(program
+  (statement
+    (create_table
+      (keyword_create)
+      (keyword_table)
+      (object_reference name: (identifier))
+      (column_definitions
+        (column_definition name: (identifier) type: (int (keyword_int)))
+        (constraints
+          (constraint
+            (keyword_constraint)
+            name: (identifier)
+            (keyword_foreign)
+            (keyword_key)
+            (ordered_columns (column name: (identifier)))
+            (keyword_references)
+            (object_reference name: (identifier))
+            (identifier)
+            (keyword_on)
+            (keyword_delete)
+            (keyword_cascade)))))))

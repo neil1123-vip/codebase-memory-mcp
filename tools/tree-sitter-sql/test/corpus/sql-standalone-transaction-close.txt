@@ -1,0 +1,39 @@
+==================
+Standalone commit
+==================
+
+COMMIT
+
+---
+
+(program
+  (commit_transaction (keyword_commit)))
+
+==================
+Standalone rollback with transaction keyword
+==================
+
+rollback /* finish */ transaction;
+
+---
+
+(program
+  (rollback_transaction (keyword_rollback) (marginalia) (keyword_transaction)))
+
+==================
+Standalone rollback leaves savepoint syntax as a diagnostic
+:error
+==================
+
+ROLLBACK TO missing;
+
+---
+
+==================
+Standalone commit does not consume following queries
+:error
+==================
+
+COMMIT; SELECT 1;
+
+---

@@ -6,7 +6,10 @@
 enum TokenType {
   DOLLAR_QUOTED_STRING_START_TAG,
   DOLLAR_QUOTED_STRING_END_TAG,
-  DOLLAR_QUOTED_STRING
+  DOLLAR_QUOTED_STRING,
+  SQLITE_QUOTED_QUALIFIER,
+  COLUMN_CONSTRAINT_NOT,
+  DEFAULT_ERROR_SENTINEL
 };
 
 #define MALLOC_STRING_SIZE 1024
@@ -80,8 +83,89 @@ static char* scan_dollar_string_tag(TSLexer *lexer) {
   }
 }
 
+static bool skip_sql_trivia(TSLexer *lexer) {
+  for (;;) {
+    while (iswspace(lexer->lookahead)) lexer->advance(lexer, false);
+    if (lexer->lookahead == '-') {
+      lexer->advance(lexer, false);
+      if (lexer->lookahead != '-') return false;
+      while (lexer->lookahead != '\n' && !lexer->eof(lexer)) lexer->advance(lexer, false);
+    } else if (lexer->lookahead == '/') {
+      lexer->advance(lexer, false);
+      if (lexer->lookahead != '*') return false;
+      lexer->advance(lexer, false);
+      for (;;) {
+        if (lexer->eof(lexer)) return false;
+        bool star = lexer->lookahead == '*';
+        lexer->advance(lexer, false);
+        if (star && lexer->lookahead == '/') break;
+      }
+      lexer->advance(lexer, false);
+    } else {
+      return true;
+    }
+  }
+}
+
+static bool scan_sqlite_quoted_qualifier(TSLexer *lexer) {
+  int32_t delimiter = lexer->lookahead == '[' ? ']' : '\'';
+  // A qualifier may contain up to 15 additional '[' characters. Stop at the
+  // 16th so failed scans at nested array or subscript starts cannot repeatedly
+  // traverse the same long suffix.
+  unsigned bracket_lookahead = 16;
+  lexer->advance(lexer, false);
+  for (;;) {
+    if (lexer->eof(lexer)) return false;
+    if (lexer->lookahead != delimiter) {
+      if (delimiter == ']' && lexer->lookahead == '[' && --bracket_lookahead == 0) return false;
+      lexer->advance(lexer, false);
+      continue;
+    }
+    lexer->advance(lexer, false);
+    if (delimiter != '\'' || lexer->lookahead != delimiter) break;
+    lexer->advance(lexer, false);
+  }
+
+  // Keep the identifier byte range even when whitespace or comments precede the dot.
+  lexer->mark_end(lexer);
+  if (!skip_sql_trivia(lexer) || lexer->lookahead != '.') return false;
+  lexer->result_symbol = SQLITE_QUOTED_QUALIFIER;
+  return true;
+}
+
+static bool scan_keyword(TSLexer *lexer, const char *keyword) {
+  while (*keyword) {
+    int32_t c = lexer->lookahead;
+    if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+    if (c != *keyword++) return false;
+    lexer->advance(lexer, false);
+  }
+  int32_t c = lexer->lookahead;
+  return !iswalnum(c) && c != '_' && c != '$' && c < 0x80;
+}
+
+static bool scan_column_constraint_not(TSLexer *lexer) {
+  if (!scan_keyword(lexer, "not")) return false;
+  // Leave the NULL and any intervening comments to the regular lexer.
+  lexer->mark_end(lexer);
+  if (!skip_sql_trivia(lexer) || !scan_keyword(lexer, "null")) return false;
+  // Preserve recovery when the input ends inside a CREATE TABLE column list.
+  if (!skip_sql_trivia(lexer) || lexer->eof(lexer)) return false;
+  lexer->result_symbol = COLUMN_CONSTRAINT_NOT;
+  return true;
+}
+
 bool tree_sitter_sql_external_scanner_scan(void *payload, TSLexer *lexer, const bool *valid_symbols) {
   LexerState *state = (LexerState*)payload;
+  if (valid_symbols[COLUMN_CONSTRAINT_NOT] && !valid_symbols[DEFAULT_ERROR_SENTINEL]) {
+    while (iswspace(lexer->lookahead)) lexer->advance(lexer, true);
+    if (lexer->lookahead == 'N' || lexer->lookahead == 'n')
+      return scan_column_constraint_not(lexer);
+  }
+  if (valid_symbols[SQLITE_QUOTED_QUALIFIER]) {
+    while (iswspace(lexer->lookahead)) lexer->advance(lexer, true);
+    if (lexer->lookahead == '\'' || lexer->lookahead == '[') return scan_sqlite_quoted_qualifier(lexer);
+  }
   if (valid_symbols[DOLLAR_QUOTED_STRING_START_TAG] && state->start_tag == NULL) {
     while (iswspace(lexer->lookahead)) lexer->advance(lexer, true);
 

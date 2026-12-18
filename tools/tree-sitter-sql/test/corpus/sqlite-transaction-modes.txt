@@ -1,0 +1,58 @@
+==================
+SQLite standalone immediate begin
+==================
+
+BEGIN IMMEDIATE
+
+---
+
+(program
+  (begin_transaction (keyword_begin) (keyword_immediate)))
+
+==================
+SQLite standalone deferred begin with comment and delimiter
+==================
+
+begin /* mode */ deferred transaction;
+
+---
+
+(program
+  (begin_transaction (keyword_begin) (marginalia) (keyword_deferred) (keyword_transaction)))
+
+==================
+SQLite exclusive transaction ending at EOF
+==================
+
+BEGIN EXCLUSIVE TRANSACTION;
+CREATE TABLE t (x);
+END
+
+---
+
+(program
+  (transaction
+    (keyword_begin) (keyword_exclusive) (keyword_transaction)
+    (statement
+      (create_table (keyword_create) (keyword_table)
+        (object_reference (identifier))
+        (column_definitions (column_definition (identifier)))))
+    (keyword_commit)))
+
+==================
+SQLite mode cannot replace a statement separator
+:error
+==================
+
+BEGIN IMMEDIATE SELECT 1; COMMIT;
+
+---
+
+==================
+SQLite mode is a complete keyword
+:error
+==================
+
+BEGIN IMMEDIATELY;
+
+---
