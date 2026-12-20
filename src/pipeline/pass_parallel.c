@@ -4356,10 +4356,11 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
                                                                    lsp->callee_qn, allow_tail)
                              : cbm_pipeline_lsp_target_node(rc->main_gbuf, rc->project_name,
                                                             lsp->callee_qn, allow_tail);
-            if (lsp_target && ((call->is_macro_invocation && strcmp(lsp_target->label, "Macro") == 0) ||
-                               (rc->pctx->mixed_declarations &&
-                                cbm_pipeline_mixed_declaration(rc->main_gbuf, lsp_target)) ||
-                               !cbm_call_string_identity_matches(call, lsp_target->qualified_name)))
+            if (lsp_target &&
+                ((call->is_macro_invocation && strcmp(lsp_target->label, "Macro") == 0) ||
+                 (rc->pctx->mixed_declarations &&
+                  cbm_pipeline_mixed_declaration(rc->main_gbuf, lsp_target)) ||
+                 !cbm_call_string_identity_matches(call, lsp_target->qualified_name)))
                 lsp_target = NULL;
             if (lsp_target) {
                 res.qualified_name = lsp_target->qualified_name;

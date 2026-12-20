@@ -532,28 +532,28 @@ typedef struct {
         int js_producer_call; // 1 + producer call index, or a negative import origin
         uint32_t macro_file;  // 1 = this translation unit, 2 + header index otherwise
     };
-    int16_t arg_count;                   // captured arguments (<= CBM_MAX_CALL_ARGS)
-    uint8_t source_origin;               // CBMSourceOrigin; avoid a 4-byte Windows enum bitfield
-    bool is_method : 1;                  // method/member call with an UNRESOLVED receiver. Perl:
-                                         // arrow/method call ($obj->m). TS/JS/TSX: member call
-                                         // x.foo() whose receiver is not this/super. Python:
-                                         // x.foo() where x is not self/cls/super() and is not
-                                         // rooted in an imported name. Read by the weak-member
-                                         // guard and by the pxc synthetic-carrier dedup key in
-                                         // pass_lsp_cross.c. Default false.
-    bool requires_lsp_resolution : 1;    // C++ operator or JS contextual name, no textual fallback
-    bool suppress_name_fallback : 1;     // keep service classification, require typed CALLS evidence
-    bool callee_is_locally_bound : 1;    // bare call foo() whose callee identifier is bound as a
-                                         // parameter of an enclosing function, so it cannot be the
-                                         // module-level foo. Python, and Dart: there set at the end
-                                         // of the walk when a local binding (a parameter, local,
-                                         // loop, pattern or catch variable, local function) hides
-                                         // the name at the call. JS/TS/TSX/ArkTS: a parameter, or a
-                                         // local whose initializer clearly makes a value (a call,
-                                         // `new`, a literal; never an alias such as `const h = g`),
-                                         // or an array-pattern element. Read by the
-                                         // weak-local-binding guard (Python, JS family) and by the
-                                         // site hook's Dart answers (site_bind.c). Default false.
+    int16_t arg_count;                // captured arguments (<= CBM_MAX_CALL_ARGS)
+    uint8_t source_origin;            // CBMSourceOrigin; avoid a 4-byte Windows enum bitfield
+    bool is_method : 1;               // method/member call with an UNRESOLVED receiver. Perl:
+                                      // arrow/method call ($obj->m). TS/JS/TSX: member call
+                                      // x.foo() whose receiver is not this/super. Python:
+                                      // x.foo() where x is not self/cls/super() and is not
+                                      // rooted in an imported name. Read by the weak-member
+                                      // guard and by the pxc synthetic-carrier dedup key in
+                                      // pass_lsp_cross.c. Default false.
+    bool requires_lsp_resolution : 1; // C++ operator or JS contextual name, no textual fallback
+    bool suppress_name_fallback : 1;  // keep service classification, require typed CALLS evidence
+    bool callee_is_locally_bound : 1; // bare call foo() whose callee identifier is bound as a
+                                      // parameter of an enclosing function, so it cannot be the
+                                      // module-level foo. Python, and Dart: there set at the end
+                                      // of the walk when a local binding (a parameter, local,
+                                      // loop, pattern or catch variable, local function) hides
+                                      // the name at the call. JS/TS/TSX/ArkTS: a parameter, or a
+                                      // local whose initializer clearly makes a value (a call,
+                                      // `new`, a literal; never an alias such as `const h = g`),
+                                      // or an array-pattern element. Read by the
+                                      // weak-local-binding guard (Python, JS family) and by the
+                                      // site hook's Dart answers (site_bind.c). Default false.
     bool receiver_is_amd_dependency : 1; // JS/TS member call x.foo() whose receiver root x is a
                                          // parameter the factory of an enclosing AMD
                                          // define([...], fn) / require([...], fn) binds to a
@@ -590,7 +590,8 @@ typedef struct {
     /* Only the corresponding file-local or import strategy may use this evidence. */
     bool js_local_target : 1;
     bool js_loader : 1;
-    bool callee_has_string_identity : 1; // IRIS dispatch requires the full class and method identity
+    // IRIS dispatch requires the full class and method identity.
+    bool callee_has_string_identity : 1;
     bool is_macro_invocation : 1;
     /* Dart only (CBM_CALL_CLASS_UNKNOWN for every other language): the
      * class-like declaration around a call inside one of its members' bodies,
@@ -805,8 +806,8 @@ typedef struct {
     bool may_be_call_reference : 1;    // syntactic candidate; exact LSP proof may upgrade its edge
     bool semantic_reference_blocked : 1; // lexical evidence blocks only unproven textual fallback
     bool semantic_reference_local_shadow : 1; // blocker belongs to a non-module lexical scope
-    bool is_member_access : 1;    // field_identifier or JS property_identifier
-    bool is_object_pair_key : 1;  // static JS object literal key (`{ key: value }`)
+    bool is_member_access : 1;                // field_identifier or JS property_identifier
+    bool is_object_pair_key : 1;              // static JS object literal key (`{ key: value }`)
 } CBMUsage;
 
 typedef struct {

@@ -918,8 +918,8 @@ static int sb_named_cmp(const void *a, const void *b) {
  * of shadows are their names (`by_name`). */
 static bool sb_link(void *items, int n, size_t size, int **parent_out, bool by_name) {
     *parent_out = NULL;
-    if (n == 0) {
-        return true;
+    if (n <= 0 || !items) {
+        return n == 0;
     }
     int *parent = cbm_alloc(CBM_MEM_CLASS_RESOLVE, (size_t)n * sizeof(int));
     int *stack = cbm_alloc(CBM_MEM_CLASS_RESOLVE, (size_t)n * sizeof(int));

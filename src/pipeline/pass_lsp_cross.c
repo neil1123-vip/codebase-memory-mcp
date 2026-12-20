@@ -4347,10 +4347,10 @@ static bool pxc_ts_run_defs(const pxc_file_t *f, pxc_walk_t *w) {
     bool jsx;
     bool dts;
     cbm_pxc_ts_modes(f->lang, f->rel_path, &js, &jsx, &dts);
-    cbm_run_ts_lsp_cross_for_file_scoped(
-        w->scratch, f->source, f->source_len, f->module_qn, pxc_ts_symbol_scope(f, w->scratch), js,
-        jsx, dts, w->defs, w->def_count, f->imp_keys, f->imp_vals, f->imp_count,
-        f->result->cached_tree, w->out, &f->result->defs);
+    cbm_run_ts_lsp_cross_for_file_scoped(w->scratch, f->source, f->source_len, f->module_qn,
+                                         pxc_ts_symbol_scope(f, w->scratch), js, jsx, dts, w->defs,
+                                         w->def_count, f->imp_keys, f->imp_vals, f->imp_count,
+                                         f->result->cached_tree, w->out, &f->result->defs);
     if (jsx)
         pxc_ts_check_jsx_locals(&f->result->imports, w->out);
     return true;

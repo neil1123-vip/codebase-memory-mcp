@@ -2787,8 +2787,7 @@ bool cbm_js_binding_contradicts(const cbm_registry_t *r, CBMLanguage lang, const
     if (!file_match && !weak_short_name_strategy(res->strategy))
         return false;
 
-    if (!calls || !calls->items || index < 1 || index > calls->count ||
-        !calls->items[index - 1].callee_name)
+    if (!calls->items || index < 1 || index > calls->count || !calls->items[index - 1].callee_name)
         return true;
     const char *producer = calls->items[index - 1].callee_name;
     const char *module = import_map_lookup(producer, keys, vals, count);
