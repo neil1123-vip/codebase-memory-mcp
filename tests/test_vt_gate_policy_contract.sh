@@ -22,22 +22,33 @@ hash_file() {
 # Public policy surfaces must not promise a stricter/different gate than the
 # one actually enforced here. Native ClamAV/Defender jobs remain separate and
 # may still use an any-detection-fails rule.
-for surface in "$ROOT/README.md" "$ROOT/SECURITY.md" "$ROOT/docs/index.html"; do
+for path in README.md SECURITY.md docs/index.html; do
+  surface="$FIX/${path##*/}"
+  if [[ -f "$ROOT/$path" ]]; then
+    cat "$ROOT/$path" > "$surface"
+  elif [[ ! -e "$ROOT/$path" && ! -L "$ROOT/$path" &&
+          "$(git -C "$ROOT" ls-files -t -- "$path" 2>/dev/null)" == "S $path" ]]; then
+    git -C "$ROOT" show ":$path" > "$surface"
+  else
+    fail "cannot read public policy surface: $path"
+  fi
   if grep -Eqi '(zero malicious( and| or) zero suspicious (required|verdicts required)|zero malicious or suspicious verdicts (are )?required|no exception path in this release gate)' "$surface"; then
-    fail "stale zero-tolerance VirusTotal promise contradicts the Microsoft !ml policy: $surface"
+    fail "stale zero-tolerance VirusTotal promise contradicts the Microsoft !ml policy: $path"
+  elif [[ $? -ne 1 ]]; then
+    fail "cannot read public policy surface: $path"
   fi
 done
-grep -Fq 'Microsoft `!ml` tolerance' "$ROOT/README.md" || \
+grep -Fq 'Microsoft `!ml` tolerance' "$FIX/README.md" || \
   fail "README must link the exact documented Microsoft !ml tolerance"
-grep -Fq 'Policy identifier: `cbm-vt-candidate-selection-v2`' "$ROOT/SECURITY.md" || \
+grep -Fq 'Policy identifier: `cbm-vt-candidate-selection-v2`' "$FIX/SECURITY.md" || \
   fail "SECURITY.md must name the versioned candidate-selection policy"
-grep -Fq 'built in two conventional forms' "$ROOT/SECURITY.md" && \
+grep -Fq 'built in two conventional forms' "$FIX/SECURITY.md" && \
   fail "SECURITY.md still describes the two-candidate policy"
-grep -Fq 'built in three conventional forms' "$ROOT/SECURITY.md" && \
+grep -Fq 'built in three conventional forms' "$FIX/SECURITY.md" && \
   fail "SECURITY.md still describes one three-form set for every platform"
-grep -Fq 'There is no unstripped Windows' "$ROOT/SECURITY.md" || \
+grep -Fq 'There is no unstripped Windows' "$FIX/SECURITY.md" || \
   fail "SECURITY.md must state the per-platform form sets the release scripts enforce"
-grep -Fq '**isolated**' "$ROOT/SECURITY.md" || \
+grep -Fq '**isolated**' "$FIX/SECURITY.md" || \
   fail "SECURITY.md must define the isolated class the gate enforces"
 
 # Every marker publish-vt-evidence.sh validates must be one the gate actually

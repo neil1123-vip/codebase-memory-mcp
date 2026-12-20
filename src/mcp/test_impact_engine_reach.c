@@ -249,7 +249,8 @@ static bool te_scan_text(te_ctx_t *c, const char *needle, bool ident, int depth,
     for (int f = 0; f < files; f++) {
         const char *path = cbm_ti_source_path(c->source, f);
         bool test_file = te_test_file(c, path);
-        if (!test_file && !(excluded_hits && te_runner_file(c, path))) {
+        bool runner = runner_cases && te_runner_file(c, path);
+        if (!test_file && !(excluded_hits && runner)) {
             continue;
         }
         int lines = cbm_ti_source_line_count(c->source, f);
@@ -297,8 +298,13 @@ static bool te_scan_text(te_ctx_t *c, const char *needle, bool ident, int depth,
             if (!d || te_ids_has(exclude, d->id)) {
                 continue;
             }
+            /* A role registration is read by main, but does not spawn the child. */
+            if (runner && !te_is_function(d) &&
+                te_line_names(text, len, TE_ROLE_MACRO, sizeof(TE_ROLE_MACRO) - 1, false)) {
+                continue;
+            }
             int ci = te_is_function(d) ? te_case_index(c, path, d->name) : -1;
-            if (!runner_cases || !te_runner_file(c, path) || te_ids_has(runner_cases, d->id)) {
+            if (!runner || te_ids_has(runner_cases, d->id)) {
                 *hit = true;
             }
             if (ci >= 0) {

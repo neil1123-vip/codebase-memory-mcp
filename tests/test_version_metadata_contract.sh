@@ -148,30 +148,36 @@ EXEMPT=(
 # form at all; that is fine, the anti-vacuity check below is per FILE, not per
 # form.
 versions_in() {
-    local path="$1"
+    local contents="$1"
     {
         # shellcheck disable=SC2016  # the literal text $version is what the
         # PowerShell surface writes, so this regex must NOT expand it
-        grep -oiE '(pkgver|packageversion|\$version|"version"|<version>|^[[:space:]]*version)[^0-9]{0,16}[0-9]+\.[0-9]+\.[0-9]+' "$path" |
+        grep -oiE '(pkgver|packageversion|\$version|"version"|<version>|^[[:space:]]*version)[^0-9]{0,16}[0-9]+\.[0-9]+\.[0-9]+' <<<"$contents" |
             grep -oE '[0-9]+\.[0-9]+\.[0-9]+$'
-        grep -oE 'releases/(download|tag)/v[0-9]+\.[0-9]+\.[0-9]+' "$path" |
+        grep -oE 'releases/(download|tag)/v[0-9]+\.[0-9]+\.[0-9]+' <<<"$contents" |
             grep -oE '[0-9]+\.[0-9]+\.[0-9]+$'
-        grep -oE -- '-[0-9]+\.[0-9]+\.[0-9]+-(linux|darwin|windows)' "$path" |
+        grep -oE -- '-[0-9]+\.[0-9]+\.[0-9]+-(linux|darwin|windows)' <<<"$contents" |
             grep -oE '[0-9]+\.[0-9]+\.[0-9]+'
         # Bare literal form: pkg/pypi returns a hardcoded fallback from
         # _version() when importlib.metadata cannot resolve the installed
         # distribution, and that string is what `--version` then prints. The
         # anti-vacuity check below caught this one: the declaration form above
         # cannot see it, because the version keyword is in the function NAME.
-        grep -oE 'return "[0-9]+\.[0-9]+\.[0-9]+"' "$path" |
+        grep -oE 'return "[0-9]+\.[0-9]+\.[0-9]+"' <<<"$contents" |
             grep -oE '[0-9]+\.[0-9]+\.[0-9]+'
         # npm package-spec form: the Claude Code plugin launches the server as
         # `npx -y codebase-memory-mcp@X.Y.Z`, and that pin is the version every
         # plugin user actually runs. No declaration keyword sits next to it, so
         # without this form plugin/.mcp.json reads as a surface with no claim.
-        grep -oE 'codebase-memory-mcp@[0-9]+\.[0-9]+\.[0-9]+' "$path" |
+        grep -oE 'codebase-memory-mcp@[0-9]+\.[0-9]+\.[0-9]+' <<<"$contents" |
             grep -oE '[0-9]+\.[0-9]+\.[0-9]+$'
     } | sort -u
+}
+
+sparse_path_missing() {
+    local path="$1"
+    [[ ! -e "$path" && ! -L "$path" &&
+        "$(git ls-files -t -- "$path" 2>/dev/null)" == "S $path" ]]
 }
 
 pin_reason_for() {
@@ -188,17 +194,22 @@ pin_reason_for() {
 # ── 4. Every registered surface ─────────────────────────────────────
 release_surface_count=0
 checked_values=0
+release_values=""
 
 for entry in "${SURFACES[@]}"; do
     path="${entry%%|*}"
     rule="${entry#*|}"
 
-    if [[ ! -f "$path" ]]; then
+    if [[ -f "$path" ]]; then
+        contents=$(cat -- "$path")
+    elif sparse_path_missing "$path"; then
+        contents=$(git show ":$path")
+    else
         fail "registered surface $path does not exist — update SURFACES"
         continue
     fi
 
-    hits=$(versions_in "$path" || true)
+    hits=$(versions_in "$contents" || true)
 
     # Anti-vacuity. A surface that states no version is either no longer a
     # surface or has changed wording in a way this contract can no longer read.
@@ -213,6 +224,7 @@ for entry in "${SURFACES[@]}"; do
 
     if [[ "$rule" == "release" ]]; then
         release_surface_count=$((release_surface_count + 1))
+        release_values+="$hits"$'\n'
     else
         pinned="${rule#pin:}"
         reason="$(pin_reason_for "$path")"
@@ -257,19 +269,6 @@ done
 # This is the half that still works in a shallow clone. If the tag comparison
 # above was unavailable, this is the only thing standing between the repo and
 # silent drift, so it must never be conditional on git.
-release_values=""
-for entry in "${SURFACES[@]}"; do
-    path="${entry%%|*}"
-    [[ "${entry#*|}" == "release" ]] || continue
-    [[ -f "$path" ]] || continue
-    # `|| true` is load-bearing: versions_in ends in a pipeline and runs under
-    # pipefail, so a claim form absent from THIS file (server.json has no bare
-    # return form) makes it exit non-zero and set -e would kill the contract
-    # mid-run — exiting 1 with no message, which reads exactly like a failure
-    # that forgot to explain itself.
-    release_values="$release_values$(versions_in "$path" || true)
-"
-done
 distinct=$(printf '%s' "$release_values" | grep -vE '^$' | sort -u || true)
 distinct_count=$(printf '%s\n' "$distinct" | grep -cE '^[0-9]' || true)
 
@@ -291,6 +290,8 @@ fi
 # to the sweep as well. The Claude Code plugin tree (plugin/, .claude-plugin/) is
 # swept too: a later plugin file that pins `codebase-memory-mcp@X.Y.Z` (a hook
 # command, say) must be registered here, or it would go stale unchecked.
+claim_pattern='(version|pkgver|releases/(download|tag)/v)[^0-9]{0,16}[0-9]+\.[0-9]+\.[0-9]+|return "[0-9]+\.[0-9]+\.[0-9]+"|codebase-memory-mcp@[0-9]+\.[0-9]+\.[0-9]+'
+claim_paths=(server.json pkg plugin .claude-plugin tests/test_version_metadata_contract.sh)
 while IFS= read -r path; do
     [[ -z "$path" ]] && continue
     for entry in "${SURFACES[@]}"; do
@@ -303,8 +304,13 @@ while IFS= read -r path; do
         "SURFACES so it stays in step with the release, or to EXEMPT with a" \
         "note saying what its number actually is."
 done < <(
-    git grep -IlE '(version|pkgver|releases/(download|tag)/v)[^0-9]{0,16}[0-9]+\.[0-9]+\.[0-9]+|return "[0-9]+\.[0-9]+\.[0-9]+"|codebase-memory-mcp@[0-9]+\.[0-9]+\.[0-9]+' \
-        -- server.json pkg plugin .claude-plugin tests/test_version_metadata_contract.sh 2>/dev/null || true
+    git grep -IlE "$claim_pattern" -- "${claim_paths[@]}" 2>/dev/null || true
+    git grep --cached -IlE "$claim_pattern" -- "${claim_paths[@]}" 2>/dev/null |
+        while IFS= read -r path; do
+            if sparse_path_missing "$path"; then
+                printf '%s\n' "$path"
+            fi
+        done || true
 )
 
 if ((failures > 0)); then

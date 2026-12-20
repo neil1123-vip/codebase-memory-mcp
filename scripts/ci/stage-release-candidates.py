@@ -121,12 +121,18 @@ def require_regular(path: pathlib.Path, *, ceiling: int, label: str) -> os.stat_
     return status
 
 
+def is_link(status: os.stat_result) -> bool:
+    return stat.S_ISLNK(status.st_mode) or (
+        os.name == "nt" and status.st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT
+    )
+
+
 def ensure_clean_source_tree(source: pathlib.Path) -> list[pathlib.Path]:
     try:
         root_status = source.lstat()
     except FileNotFoundError as error:
         raise ContractError(f"candidate source directory does not exist: {source}") from error
-    if not stat.S_ISDIR(root_status.st_mode):
+    if not stat.S_ISDIR(root_status.st_mode) or is_link(root_status):
         raise ContractError(f"candidate source is not a regular directory: {source}")
 
     manifests: list[pathlib.Path] = []
@@ -134,8 +140,8 @@ def ensure_clean_source_tree(source: pathlib.Path) -> list[pathlib.Path]:
         parent = pathlib.Path(directory)
         for name in names:
             child = parent / name
-            if child.is_symlink():
-                raise ContractError(f"symlinked directory in candidate source: {child}")
+            if is_link(child.lstat()):
+                raise ContractError(f"linked directory in candidate source: {child}")
         for name in files:
             child = parent / name
             if child.is_symlink():

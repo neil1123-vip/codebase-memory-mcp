@@ -995,6 +995,7 @@ TEST(test_impact_engine_runner_helper_names_no_spawner) {
     json = tie_answer_runner(&fx, runner, true);
     ASSERT_NOT_NULL(json);
     ASSERT_NULL(strstr(json, "RUNNER_REACHED"));
+    ASSERT_TRUE(tie_suite_has(json, "runner_isolation", "STATIC"));
     free(json);
     tie_close(&fx);
     PASS();
