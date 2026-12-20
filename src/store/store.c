@@ -5210,12 +5210,25 @@ static int coverage_query_rows(cbm_store_t *s, const char *project, const char *
 
 int cbm_store_coverage_get_path(cbm_store_t *s, const char *project, const char *rel_path,
                                 cbm_coverage_row_t **out, int *count) {
-    static const char sql[] = "SELECT rel_path, kind, detail FROM index_coverage "
-                              "WHERE project = ?1 AND (rel_path = ?2 OR "
-                              " (kind = 'not_indexed_dir' AND length(rel_path) < length(?2) "
-                              "  AND substr(?2, 1, length(rel_path)) = rel_path "
-                              "  AND substr(?2, length(rel_path) + 1, 1) = '/')) "
+    /* Each branch can seek by its own index before sorting the matched rows. */
+    static const char sql[] = "SELECT rel_path, kind, detail FROM ("
+                              "SELECT rel_path, kind, detail FROM index_coverage "
+                              "WHERE project = ?1 AND rel_path = ?2 "
+                              "UNION ALL "
+                              "SELECT rel_path, kind, detail FROM index_coverage "
+                              "WHERE project = ?1 AND kind = 'not_indexed_dir' "
+                              "AND length(rel_path) < length(?2) "
+                              "AND substr(?2, 1, length(rel_path)) = rel_path "
+                              "AND substr(?2, length(rel_path) + 1, 1) = '/') "
                               "ORDER BY length(rel_path) DESC, rel_path, kind;";
+    return coverage_query_rows(s, project, rel_path, sql, out, count);
+}
+
+int cbm_store_coverage_get_parse_path(cbm_store_t *s, const char *project, const char *rel_path,
+                                      cbm_coverage_row_t **out, int *count) {
+    static const char sql[] = "SELECT rel_path, kind, detail FROM index_coverage "
+                              "WHERE project = ?1 AND rel_path = ?2 "
+                              "AND kind IN ('parse_partial', 'parse_unusable') ORDER BY kind;";
     return coverage_query_rows(s, project, rel_path, sql, out, count);
 }
 

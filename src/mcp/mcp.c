@@ -29,6 +29,7 @@ enum {
     MCP_BFS_LIMIT_MAX = 5000,       /* hard ceiling for the limit param (context-bomb guard) */
     MCP_DEFAULT_IMPACT_LIMIT = 200, /* detect_changes per-symbol rows; rollup stays complete */
     MCP_SNIPPET_MAX_LINES = 500,    /* get_code_snippet line cap (whole-file Module guard) */
+    MCP_SNIPPET_MAX_MEMBERS = 500,
     MCP_N_DEFAULTS_2 = 2,
     MCP_URI_PREFIX = 7,      /* strlen("file://") */
     MCP_CONTENT_PREFIX = 15, /* strlen("Content-Length:") */
@@ -8029,31 +8030,30 @@ static bool mcp_read_file_bytes(const char *abs_path, cbm_sb_t *bytes) {
     return valid;
 }
 
+static const char *mcp_skip_lines(const char *p, const char *end, int count) {
+    for (int i = 0; i < count && p < end; i++) {
+        const char *nl = memchr(p, '\n', (size_t)(end - p));
+        if (!nl) {
+            return end;
+        }
+        p = nl + SKIP_ONE;
+    }
+    return p;
+}
+
 /* Lines [start, end] of an in-memory file, with read_file_lines' semantics
  * (text-mode line endings, NULL when the range is empty). */
-static char *mcp_slice_lines(cbm_sb_t *bytes, int start, int end) {
-    size_t begin = bytes->len;
-    size_t stop = bytes->len;
-    int lineno = 1;
-    for (size_t i = 0; i < bytes->len; i++) {
-        if (lineno >= start && begin == bytes->len) {
-            begin = i;
-        }
-        if (bytes->buf[i] == '\n') {
-            if (lineno >= end) {
-                stop = i + 1;
-                break;
-            }
-            lineno++;
-        }
-    }
-    if (begin >= stop) {
+static char *mcp_slice_lines(const cbm_sb_t *bytes, int start, int end) {
+    if (!bytes->len || start <= 0 || end < start) {
         return NULL;
     }
-    char saved = bytes->buf[stop];
-    bytes->buf[stop] = '\0';
-    char *slice = heap_strdup(bytes->buf + begin);
-    bytes->buf[stop] = saved;
+    const char *limit = bytes->buf + bytes->len;
+    const char *begin = mcp_skip_lines(bytes->buf, limit, start - SKIP_ONE);
+    if (begin == limit) {
+        return NULL;
+    }
+    const char *stop = mcp_skip_lines(begin, limit, end - start + SKIP_ONE);
+    char *slice = cbm_strndup(begin, (size_t)(stop - begin));
 #ifdef _WIN32
     /* read_file_lines opens in text mode. */
     if (slice) {
@@ -18383,14 +18383,11 @@ static void add_snippet_coverage_note(yyjson_mut_doc *doc, yyjson_mut_val *root_
     }
     cbm_coverage_row_t *rows = NULL;
     int count = 0;
-    if (cbm_store_coverage_get_path(store, node->project, node->file_path, &rows, &count) !=
+    if (cbm_store_coverage_get_parse_path(store, node->project, node->file_path, &rows, &count) !=
         CBM_STORE_OK) {
         return;
     }
     for (int i = 0; i < count; i++) {
-        if (!rows[i].rel_path || strcmp(rows[i].rel_path, node->file_path) != 0 || !rows[i].kind) {
-            continue;
-        }
         char note[CBM_SZ_1K];
         if (strcmp(rows[i].kind, "parse_unusable") == 0) {
             snprintf(note, sizeof(note),
@@ -18460,9 +18457,8 @@ static void snippet_obj_set_bool(yyjson_mut_doc *doc, yyjson_mut_val *obj, const
     yyjson_mut_obj_add_bool(doc, obj, key, value);
 }
 
-static char *snippet_render_payload(yyjson_mut_doc *doc, const char *args) {
-    char *json = yy_doc_to_str(doc);
-    if (!json || mcp_wants_json(args)) {
+static char *snippet_render_payload(char *json, bool json_format) {
+    if (!json || json_format) {
         return json;
     }
     char *tree = cbm_json_to_tree(json);
@@ -18470,63 +18466,13 @@ static char *snippet_render_payload(yyjson_mut_doc *doc, const char *args) {
     return tree;
 }
 
-static int snippet_source_line_count(const char *source) {
-    if (!source || !source[0]) {
-        return 0;
-    }
-    int lines = 1;
-    for (const char *p = source; *p; p++) {
-        if (*p == '\n' && p[1] != '\0') {
-            lines++;
-        }
-    }
-    return lines;
-}
-
-/* Copy at most `line_limit` complete physical lines. A single over-budget
- * line therefore yields no source instead of a corrupt byte prefix. */
-static char *snippet_source_line_prefix(const char *source, int line_limit) {
-    if (!source || line_limit <= 0) {
-        return NULL;
-    }
-    const char *end = source;
-    int lines = 0;
-    while (*end && lines < line_limit) {
-        const char *newline = strchr(end, '\n');
-        if (!newline) {
-            end += strlen(end);
-            break;
-        }
-        end = newline + 1;
-        lines++;
-    }
-    size_t len = (size_t)(end - source);
-    char *copy = malloc(len + 1U);
-    if (!copy) {
-        return NULL;
-    }
-    memcpy(copy, source, len);
-    copy[len] = '\0';
-    return copy;
-}
-
-static void snippet_set_source_prefix(yyjson_mut_doc *doc, yyjson_mut_val *root,
-                                      const char *whole_source, int line_count, int start,
-                                      int original_end) {
+static void snippet_set_source_prefix(yyjson_mut_doc *doc, yyjson_mut_val *root, const char *source,
+                                      size_t len, int line_count, int start, int original_end) {
     (void)yyjson_mut_obj_remove_key(root, "source");
-    (void)yyjson_mut_obj_remove_key(root, "source_omitted");
     (void)yyjson_mut_obj_remove_key(root, "next_start_line");
-    (void)yyjson_mut_obj_remove_key(root, "continuation_requires_higher_budget");
-    (void)yyjson_mut_obj_remove_key(root, "continuation");
     if (line_count > 0) {
-        char *prefix = snippet_source_line_prefix(whole_source, line_count);
-        if (prefix) {
-            yyjson_mut_obj_add_strcpy(doc, root, "source", prefix);
-            free(prefix);
-        } else {
-            yyjson_mut_obj_add_bool(doc, root, "source_omitted", true);
-            line_count = 0;
-        }
+        const char *stop = mcp_skip_lines(source, source + len, line_count);
+        yyjson_mut_obj_add_strn(doc, root, "source", source, (size_t)(stop - source));
     } else {
         yyjson_mut_obj_add_bool(doc, root, "source_omitted", true);
     }
@@ -18746,6 +18692,71 @@ static int mcp_count_bytes_lines(const char *buf, size_t len) {
     return buf[len - 1U] == '\n' ? newlines : newlines + 1;
 }
 
+/* The first render normalized all strings in place. Reuse those bytes and
+ * measure whole rows in the requested format without escaping them again. */
+static char *snippet_fit_page(yyjson_mut_doc *doc, bool json, size_t budget, int member_offset,
+                              int start, int original_end) {
+    yyjson_mut_val *root = yyjson_mut_doc_get_root(doc);
+    yyjson_mut_val *members = yyjson_mut_obj_get(root, "members");
+    yyjson_mut_val *rows[MCP_SNIPPET_MAX_MEMBERS];
+    yyjson_mut_val *source = yyjson_mut_obj_get(root, "source");
+    const char *text = yyjson_mut_get_str(source);
+    size_t len = yyjson_mut_get_len(source);
+    int count;
+    if (members) {
+        size_t i;
+        size_t n;
+        yyjson_mut_val *row;
+        yyjson_mut_arr_foreach(members, i, n, row) {
+            rows[i] = row;
+        }
+        count = (int)yyjson_mut_arr_size(members);
+        yyjson_mut_obj_add_str(doc, root, "truncation_reason", "output_budget");
+    } else {
+        count = mcp_count_bytes_lines(text, len);
+    }
+
+    /* The full page already failed. Zero rows need a different retry hint,
+     * so only render that case once no positive prefix fits. */
+    if (!count) {
+        return NULL;
+    }
+    int low = 0;
+    int high = count - SKIP_ONE;
+    for (;;) {
+        int take = low + ((high - low + SKIP_ONE) / PAIR_LEN);
+        if (members) {
+            yyjson_mut_arr_clear(members);
+            for (int i = 0; i < take; i++) {
+                yyjson_mut_arr_append(members, rows[i]);
+            }
+            snippet_obj_set_int(doc, root, "members_returned", take);
+            snippet_obj_set_bool(doc, root, "members_has_more", true);
+            yyjson_mut_obj_remove_key(root, "next_member_offset");
+            if (take) {
+                yyjson_mut_obj_add_int(doc, root, "next_member_offset", member_offset + take);
+            } else {
+                yyjson_mut_obj_add_bool(doc, root, "continuation_requires_higher_budget", true);
+            }
+        } else {
+            snippet_set_source_prefix(doc, root, text, len, take, start, original_end);
+        }
+        char *page = snippet_render_payload(yyjson_mut_write(doc, 0, NULL), json);
+        if (!page || low == high) {
+            return page;
+        }
+        if (strlen(page) <= budget) {
+            if (take == high) {
+                return page;
+            }
+            low = take;
+        } else {
+            high = take - SKIP_ONE;
+        }
+        free(page);
+    }
+}
+
 /* Count physical lines in an in-root file without heap allocation (-1 if outside/unreadable). */
 static int mcp_count_file_lines(const char *root_path, const char *file_path) {
     if (!root_path || !root_path[0] || !file_path) {
@@ -18854,7 +18865,7 @@ static char *snippet_render_block(cbm_mcp_server_t *srv, yyjson_mut_doc *page, c
     if (block->source.end < last &&
         !yyjson_mut_obj_add_int(doc, root, "next_start_line", block->source.end + 1))
         goto done;
-    payload = snippet_render_payload(doc, args);
+    payload = snippet_render_payload(yy_doc_to_str(doc), json);
     /* A discarded block must not register evidence for a later candidate. */
     if (srv->snippet_batch_cache && payload && strlen(payload) > budget) {
         free(payload);
@@ -19103,10 +19114,7 @@ static char *build_snippet_response(cbm_mcp_server_t *srv, cbm_node_t *node,
         }
     }
 
-    yyjson_mut_val *outline_members = NULL;
-    int outline_member_offset = 0;
-    int outline_members_total = 0;
-    int outline_members_returned = 0;
+    int member_offset = 0;
     if (outline) {
         cbm_node_t *members = NULL;
         int member_count = 0;
@@ -19116,11 +19124,11 @@ static char *build_snippet_response(cbm_mcp_server_t *srv, cbm_node_t *node,
             qsort(members, (size_t)member_count, sizeof(*members), snippet_member_cmp);
         }
         int member_limit = cbm_mcp_get_int_arg(args, "member_limit", 50);
-        int member_offset = cbm_mcp_get_int_arg(args, "member_offset", 0);
+        member_offset = cbm_mcp_get_int_arg(args, "member_offset", 0);
         if (member_limit < 1) {
             member_limit = 1;
-        } else if (member_limit > 500) {
-            member_limit = 500;
+        } else if (member_limit > MCP_SNIPPET_MAX_MEMBERS) {
+            member_limit = MCP_SNIPPET_MAX_MEMBERS;
         }
         if (member_offset < 0) {
             member_offset = 0;
@@ -19163,10 +19171,6 @@ static char *build_snippet_response(cbm_mcp_server_t *srv, cbm_node_t *node,
             yyjson_mut_obj_add_int(doc, root_obj, "next_member_offset", member_offset + emitted);
         }
         yyjson_mut_obj_add_bool(doc, root_obj, "full_source_available", true);
-        outline_members = member_rows;
-        outline_member_offset = member_offset;
-        outline_members_total = eligible;
-        outline_members_returned = emitted;
         cbm_store_free_nodes(members, member_count);
     } else if (source) {
         yyjson_mut_obj_add_str(doc, root_obj, "source_mode", "full");
@@ -19280,68 +19284,13 @@ static char *build_snippet_response(cbm_mcp_server_t *srv, cbm_node_t *node,
     }
     bool used_block = payload != NULL;
     if (!used_block)
-        payload = snippet_render_payload(doc, args);
+        payload = snippet_render_payload(yy_doc_to_str(doc), json_format);
 
-    /* An outline is already the quality-preserving alternative to dumping a
-     * large container. If its member page is still too large, page whole
-     * member rows before considering the minimal floor; retain symbol identity
-     * and an exact continuation offset throughout. */
-    if (bounded_default && payload && strlen(payload) > snippet_byte_budget && outline &&
-        outline_members) {
-        (void)yyjson_mut_obj_remove_key(root_obj, "truncation_reason");
-        yyjson_mut_obj_add_str(doc, root_obj, "truncation_reason", "output_budget");
-        while (strlen(payload) > snippet_byte_budget && outline_members_returned > 0) {
-            free(payload);
-            outline_members_returned--;
-            yyjson_mut_arr_remove(outline_members, (size_t)outline_members_returned);
-            snippet_obj_set_int(doc, root_obj, "members_returned", outline_members_returned);
-            snippet_obj_set_bool(doc, root_obj, "members_has_more",
-                                 outline_member_offset + outline_members_returned <
-                                     outline_members_total);
-            (void)yyjson_mut_obj_remove_key(root_obj, "next_member_offset");
-            if (outline_member_offset + outline_members_returned < outline_members_total) {
-                yyjson_mut_obj_add_int(doc, root_obj, "next_member_offset",
-                                       outline_member_offset + outline_members_returned);
-            }
-            payload = snippet_render_payload(doc, args);
-            if (!payload) {
-                break;
-            }
-        }
-    }
-
-    if (bounded_default && payload && strlen(payload) > snippet_byte_budget && !outline && source) {
-        char *safe_whole_source = sanitize_utf8_lossy(source);
-        int available_lines = snippet_source_line_count(safe_whole_source);
-        int low = 0;
-        int high = available_lines;
-        int best_lines = -1;
-        char *best_payload = NULL;
-        while (low <= high) {
-            int middle = low + (high - low) / 2;
-            snippet_set_source_prefix(doc, root_obj, safe_whole_source, middle, start,
-                                      original_end);
-            char *candidate = snippet_render_payload(doc, args);
-            if (candidate && strlen(candidate) <= snippet_byte_budget) {
-                free(best_payload);
-                best_payload = candidate;
-                best_lines = middle;
-                low = middle + 1;
-            } else {
-                free(candidate);
-                high = middle - 1;
-            }
-        }
+    if (bounded_default && payload && strlen(payload) > snippet_byte_budget &&
+        (outline || source)) {
         free(payload);
-        if (best_payload) {
-            snippet_set_source_prefix(doc, root_obj, safe_whole_source, best_lines, start,
-                                      original_end);
-            payload = best_payload;
-        } else {
-            snippet_set_source_prefix(doc, root_obj, safe_whole_source, 0, start, original_end);
-            payload = snippet_render_payload(doc, args);
-        }
-        free(safe_whole_source);
+        payload = snippet_fit_page(doc, json_format, snippet_byte_budget, member_offset, start,
+                                   original_end);
     }
 
     /* Large outlines/neighbor/alternative metadata still obey the default

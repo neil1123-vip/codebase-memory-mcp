@@ -1225,6 +1225,11 @@ method by default. Pass `next_start_line` as `start_line` to continue and set `m
 to choose a page size. Use `source_mode="full"` to read source up to the
 500-line cap. Large containers still return an outline in auto mode.
 
+For an outline, pass `next_member_offset` as `member_offset` to read the next
+page. If no complete member fits, the response sets
+`continuation_requires_higher_budget` and omits the cursor. Increase
+`max_output_tokens` and retry the same offset.
+
 Pass `qualified_names` in place of `qualified_name` to read 1–8 symbols with
 shared options. Each item has its zero-based input `index` and its source,
 alternatives, or error. `max_output_tokens` bounds the whole page and defaults

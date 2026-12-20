@@ -4498,6 +4498,8 @@ TEST(tool_get_code_snippet_previews_long_functions_and_keeps_explicit_reads) {
         {",\"focus_line\":75,\"max_lines\":2", "marker_75", "marker_76", "marker_77", false},
         {",\"focus_line\":80", "start_line: 80\n", "original_start_line: 1\n",
          "next_start_line", false},
+        {",\"focus_line\":57,\"max_output_tokens\":256", "marker_59", "next_start_line: 60\n",
+         "marker_60", false},
         {",\"focus_line\":60,\"max_output_tokens\":512", "source_omitted: true",
          "continuation_requires_higher_budget: true", "marker_61", false},
         {",\"focus_line\":81", "focus_line must be an integer within the symbol", NULL, NULL,
@@ -4762,6 +4764,14 @@ TEST(tool_get_code_snippet_file_node_uses_actual_line_count_issue2791) {
     ASSERT_EQ(yyjson_get_int(yyjson_obj_get(r, "end_line")), 3);
     ASSERT_FALSE(yyjson_get_bool(yyjson_obj_get(r, "content_verified")));
     ASSERT_NOT_NULL(strstr(yyjson_get_str(yyjson_obj_get(r, "source")), "const c = 3;"));
+    yyjson_doc_free(doc);
+    free(s);
+
+    ASSERT_EQ(record_hash_2791(st, proj, dir, "no_nl.ts", true), CBM_STORE_OK);
+    s = snippet_json_2791(srv, proj, "p2791.no_nl.ts.__file__", ",\"start_line\":3", &doc);
+    r = yyjson_doc_get_root(doc);
+    ASSERT_TRUE(yyjson_is_true(yyjson_obj_get(r, "content_verified")));
+    ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(r, "source")), "const c = 3;");
     yyjson_doc_free(doc);
     free(s);
 
@@ -5345,7 +5355,7 @@ TEST(tool_get_code_snippet_pages_outline_rows_to_exact_budget) {
     snprintf(src_path, sizeof(src_path), "%s/module.py", tmp);
     FILE *fp = fopen(src_path, "wb");
     ASSERT_NOT_NULL(fp);
-    for (int i = 0; i < 400; i++) {
+    for (int i = 0; i < 500; i++) {
         fprintf(fp, "# line %d\n", i + 1);
     }
     fclose(fp);
@@ -5362,40 +5372,98 @@ TEST(tool_get_code_snippet_pages_outline_rows_to_exact_budget) {
                          .qualified_name = "snippet-outline.very.long.package.module",
                          .file_path = "module.py",
                          .start_line = 1,
-                         .end_line = 400};
+                         .end_line = 500};
     ASSERT_GT(cbm_store_upsert_node(store, &module), 0);
-    for (int i = 0; i < 80; i++) {
+    for (int i = 0; i < 500; i++) {
         char name[64];
         char qn[512];
-        snprintf(name, sizeof(name), "member_%02d", i);
-        snprintf(qn, sizeof(qn),
-                 "snippet-outline.very.long.package.module.subsystem.component.member_%02d", i);
+        snprintf(name, sizeof(name), "member_%03d", i);
+        if (i == 0)
+            snprintf(qn, sizeof(qn), "@bytes:%0400d", i);
+        else
+            snprintf(qn, sizeof(qn), "%s.subsystem.component.%s", module.qualified_name, name);
         cbm_node_t member = {.project = project,
                              .label = "Function",
                              .name = name,
                              .qualified_name = qn,
                              .file_path = "module.py",
-                             .start_line = i * 4 + 2,
-                             .end_line = i * 4 + 4};
+                             .start_line = i + 1,
+                             .end_line = i + 1};
         ASSERT_GT(cbm_store_upsert_node(store, &member), 0);
+    }
+
+    /* A retry with the same offset and budget would never make progress. */
+    const char *formats[] = {"tree", "json"};
+    for (int i = 0; i < 2; i++) {
+        char args[512];
+        snprintf(args, sizeof(args),
+                 "{\"project\":\"%s\",\"qualified_name\":\"%s\",\"member_limit\":500,"
+                 "\"max_output_tokens\":128,\"format\":\"%s\"}",
+                 project, module.qualified_name, formats[i]);
+        char *response = cbm_mcp_handle_tool(srv, "get_code_snippet", args);
+        char *inner = extract_text_content(response);
+        ASSERT_NOT_NULL(inner);
+        ASSERT_TRUE(strlen(inner) <= 128U * 4U);
+        ASSERT_NOT_NULL(strstr(inner, module.qualified_name));
+        ASSERT_NOT_NULL(strstr(inner, "continuation_requires_higher_budget"));
+        ASSERT_NULL(strstr(inner, "next_member_offset"));
+        free(inner);
+        free(response);
     }
 
     char *response =
         cbm_mcp_handle_tool(srv, "get_code_snippet",
                             "{\"project\":\"snippet-outline\","
                             "\"qualified_name\":\"snippet-outline.very.long.package.module\","
-                            "\"max_output_tokens\":128,\"format\":\"json\"}");
-    char *inner = extract_text_content(response);
-    ASSERT_NOT_NULL(inner);
-    ASSERT_TRUE(strlen(inner) <= 128U * 4U);
-    ASSERT_NOT_NULL(strstr(inner, "snippet-outline.very.long.package.module"));
-    ASSERT_NOT_NULL(strstr(inner, "\"source_mode\":\"outline\""));
-    ASSERT_NOT_NULL(strstr(inner, "\"members_has_more\":true"));
-    ASSERT_NOT_NULL(strstr(inner, "\"next_member_offset\":"));
-    ASSERT_NOT_NULL(strstr(inner, "\"truncation_reason\":\"output_budget\""));
-
-    free(inner);
+                            "\"member_offset\":1,\"member_limit\":500,\"max_output_tokens\":256}");
+    char *tree = extract_text_content(response);
+    ASSERT_NOT_NULL(tree);
+    ASSERT_TRUE(strlen(tree) <= 256U * 4U);
+    ASSERT_NOT_NULL(strstr(tree, "member_001"));
+    const char *cursor = strstr(tree, "next_member_offset: ");
+    ASSERT_NOT_NULL(cursor);
+    int offset = 0;
+    ASSERT_EQ(sscanf(cursor, "next_member_offset: %d", &offset), 1);
+    ASSERT_GT(offset, 1);
+    char missing[32];
+    snprintf(missing, sizeof(missing), "member_%03d", offset);
+    ASSERT_NULL(strstr(tree, missing));
+    free(tree);
     free(response);
+
+    yyjson_doc *doc = NULL;
+    char *inner = snippet_json_2791(srv, project, module.qualified_name,
+                                    ",\"member_limit\":500,\"max_output_tokens\":512", &doc);
+    ASSERT_NOT_NULL(doc);
+    ASSERT_TRUE(strlen(inner) <= 512U * 4U);
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    yyjson_val *members = yyjson_obj_get(root, "members");
+    int next = yyjson_get_int(yyjson_obj_get(root, "next_member_offset"));
+    ASSERT_GT(next, 1);
+    ASSERT_EQ(yyjson_arr_size(members), (size_t)next);
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(root, "members_returned")), next);
+    ASSERT_TRUE(yyjson_equals_str(yyjson_obj_get(root, "source_mode"), "outline"));
+    ASSERT_TRUE(yyjson_is_true(yyjson_obj_get(root, "members_has_more")));
+    ASSERT_TRUE(yyjson_equals_str(yyjson_obj_get(root, "truncation_reason"), "output_budget"));
+    ASSERT_NOT_NULL(strstr(inner, "@utf8:@bytes:"));
+    ASSERT_NULL(strstr(inner, "@utf8:@utf8:"));
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(yyjson_arr_get_last(members), "end_line")), next);
+    yyjson_doc_free(doc);
+    free(inner);
+
+    char extra[128];
+    snprintf(extra, sizeof(extra),
+             ",\"member_offset\":%d,\"member_limit\":500,\"max_output_tokens\":256", next);
+    inner = snippet_json_2791(srv, project, module.qualified_name, extra, &doc);
+    ASSERT_NOT_NULL(doc);
+    root = yyjson_doc_get_root(doc);
+    members = yyjson_obj_get(root, "members");
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(yyjson_arr_get_first(members), "start_line")),
+              next + 1);
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(root, "next_member_offset")),
+              next + (int)yyjson_arr_size(members));
+    yyjson_doc_free(doc);
+    free(inner);
     cbm_mcp_server_free(srv);
     cbm_unlink(src_path);
     cbm_rmdir(tmp);

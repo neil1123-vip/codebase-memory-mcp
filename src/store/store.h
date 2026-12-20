@@ -868,6 +868,10 @@ int cbm_store_coverage_get(cbm_store_t *s, const char *project, cbm_coverage_row
 int cbm_store_coverage_get_path(cbm_store_t *s, const char *project, const char *rel_path,
                                 cbm_coverage_row_t **out, int *count);
 
+/* Fetch partial and unusable parse diagnostics for one exact file, ordered by kind. */
+int cbm_store_coverage_get_parse_path(cbm_store_t *s, const char *project, const char *rel_path,
+                                      cbm_coverage_row_t **out, int *count);
+
 /* Fetch coverage rows at/below a directory scope, plus a not_indexed_dir
  * ancestor that covers the scope. Prefix matching is segment-boundary safe. */
 int cbm_store_coverage_get_scope(cbm_store_t *s, const char *project, const char *scope,

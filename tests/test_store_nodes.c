@@ -2407,15 +2407,22 @@ TEST(store_coverage_targeted_path_and_scope_lookup) {
               CBM_STORE_OK);
     ASSERT_EQ(cbm_store_upsert_file_hash(s, "coverage-targeted", "src2/other.c", "", 12, 22),
               CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_upsert_file_hash(s, "coverage-targeted", "generated/known.c", "", 13, 23),
+              CBM_STORE_OK);
 
     cbm_coverage_row_t rows[] = {
         {.rel_path = "src/partial.c", .kind = "parse_partial", .detail = "7-9"},
         {.rel_path = "src/skipped.c", .kind = "oversized", .detail = "too large"},
         {.rel_path = "src2/other.c", .kind = "extract", .detail = "parser failed"},
         {.rel_path = "generated", .kind = "not_indexed_dir", .detail = "excluded subtree"},
+        {.rel_path = "generated/known.c", .kind = "parse_unusable", .detail = ""},
+        {.rel_path = "generated/known.c", .kind = "parse_partial", .detail = "2-5"},
+        {.rel_path = "generated/known.c", .kind = "test_declarations", .detail = ""},
         {.rel_path = "secret.c", .kind = "not_indexed_file", .detail = "gitignore"},
     };
-    ASSERT_EQ(cbm_store_coverage_replace(s, "coverage-targeted", rows, 5), CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_coverage_replace(s, "coverage-targeted", rows,
+                                         (int)(sizeof(rows) / sizeof(rows[0]))),
+              CBM_STORE_OK);
 
     cbm_coverage_row_t *got = NULL;
     int count = 0;
@@ -2436,6 +2443,25 @@ TEST(store_coverage_targeted_path_and_scope_lookup) {
     ASSERT_EQ(count, 1);
     ASSERT_STR_EQ(got[0].rel_path, "generated");
     ASSERT_STR_EQ(got[0].kind, "not_indexed_dir");
+    cbm_store_free_coverage(got, count);
+
+    ASSERT_EQ(
+        cbm_store_coverage_get_path(s, "coverage-targeted", "generated/known.c", &got, &count),
+        CBM_STORE_OK);
+    ASSERT_EQ(count, 4);
+    ASSERT_STR_EQ(got[0].kind, "parse_partial");
+    ASSERT_STR_EQ(got[1].kind, "parse_unusable");
+    ASSERT_STR_EQ(got[2].kind, "test_declarations");
+    ASSERT_STR_EQ(got[3].rel_path, "generated");
+    cbm_store_free_coverage(got, count);
+
+    ASSERT_EQ(cbm_store_coverage_get_parse_path(s, "coverage-targeted", "generated/known.c", &got,
+                                                &count),
+              CBM_STORE_OK);
+    ASSERT_EQ(count, 2);
+    ASSERT_STR_EQ(got[0].kind, "parse_partial");
+    ASSERT_STR_EQ(got[0].detail, "2-5");
+    ASSERT_STR_EQ(got[1].kind, "parse_unusable");
     cbm_store_free_coverage(got, count);
 
     /* Prefixes must stop at path-segment boundaries. */
