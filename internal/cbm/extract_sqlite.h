@@ -49,8 +49,7 @@ static void cbm_sqlite_next(CBMSQLiteScan *s) {
         } else if (c == '/' && s->at + 1 < s->len && src[s->at + 1] == '*') {
             uint32_t start = s->at;
             s->at += 2;
-            while (s->at + 1 < s->len &&
-                   !(src[s->at] == '*' && src[s->at + 1] == '/')) {
+            while (s->at + 1 < s->len && !(src[s->at] == '*' && src[s->at + 1] == '/')) {
                 if (s->bracket_recovery && src[s->at] == '/' && src[s->at + 1] == '*') {
                     s->token = (CBMSQLiteToken){start, s->at, s->line, '\x01'};
                     return;
@@ -72,8 +71,7 @@ static void cbm_sqlite_next(CBMSQLiteScan *s) {
         unsigned char c = (unsigned char)src[s->at++];
         uint32_t tag_end = s->at;
         if (c == '$' && tag_end < s->len &&
-            (src[tag_end] == '$' || isalpha((unsigned char)src[tag_end]) ||
-             src[tag_end] == '_')) {
+            (src[tag_end] == '$' || isalpha((unsigned char)src[tag_end]) || src[tag_end] == '_')) {
             while (tag_end < s->len &&
                    (isalnum((unsigned char)src[tag_end]) || src[tag_end] == '_'))
                 tag_end++;
@@ -83,8 +81,7 @@ static void cbm_sqlite_next(CBMSQLiteScan *s) {
             s->at = tag_end + 1;
             t.kind = '\x01';
             while (s->at < s->len) {
-                if (s->len - s->at >= tag_len &&
-                    memcmp(src + s->at, src + t.start, tag_len) == 0) {
+                if (s->len - s->at >= tag_len && memcmp(src + s->at, src + t.start, tag_len) == 0) {
                     s->at += tag_len;
                     t.kind = 's';
                     break;
@@ -103,8 +100,8 @@ static void cbm_sqlite_next(CBMSQLiteScan *s) {
                 s->line += ch == '\n';
                 /* A quote after a backslash can close the SQLite string or
                  * continue an escape string in the shared grammar. */
-                if (s->bracket_recovery && c != '[' && ch == '\\' &&
-                    s->at < s->len && src[s->at] == close)
+                if (s->bracket_recovery && c != '[' && ch == '\\' && s->at < s->len &&
+                    src[s->at] == close)
                     break;
                 if (ch == close) {
                     if (c != '[' && s->at < s->len && src[s->at] == close) {
@@ -150,7 +147,8 @@ static void cbm_sqlite_discard_unproven_schema_usages(CBMExtractCtx *ctx) {
     bool has_schema_usage = false;
     for (int i = 0; i < usages->count && !has_schema_usage; i++) {
         CBMUsageKind kind = usages->items[i].kind;
-        has_schema_usage = kind == CBM_USAGE_SQL_FOREIGN_TABLE || cbm_usage_is_sql_trigger_column(kind);
+        has_schema_usage =
+            kind == CBM_USAGE_SQL_FOREIGN_TABLE || cbm_usage_is_sql_trigger_column(kind);
     }
     if (!has_schema_usage)
         return;
@@ -180,7 +178,8 @@ static void cbm_sqlite_discard_unproven_schema_usages(CBMExtractCtx *ctx) {
     int kept = 0;
     for (int i = 0; i < usages->count; i++) {
         CBMUsage usage = usages->items[i];
-        if (usage.kind != CBM_USAGE_SQL_FOREIGN_TABLE && !cbm_usage_is_sql_trigger_column(usage.kind))
+        if (usage.kind != CBM_USAGE_SQL_FOREIGN_TABLE &&
+            !cbm_usage_is_sql_trigger_column(usage.kind))
             usages->items[kept++] = usage;
     }
     usages->count = kept;
@@ -203,22 +202,21 @@ static bool cbm_sqlite_name_is_keyword(const char *source, CBMSQLiteToken name) 
            sqlite3_keyword_check(source + name.start, (int)(name.end - name.start));
 }
 
-static int cbm_sqlite_prepare_default(sqlite3 **db, const char *source, uint32_t len,
-                                      bool column, int *error_offset);
+static int cbm_sqlite_prepare_default(sqlite3 **db, const char *source, uint32_t len, bool column,
+                                      int *error_offset);
 
 static bool cbm_sqlite_name_is_reserved(const char *source, CBMSQLiteToken name) {
     if (!cbm_sqlite_name_is_keyword(source, name))
         return false;
     /* SQLite allows keyword fallback names such as KEY and INDEXED. */
     sqlite3 *db = NULL;
-    int rc = cbm_sqlite_prepare_default(&db, source + name.start, name.end - name.start,
-                                       true, NULL);
+    int rc =
+        cbm_sqlite_prepare_default(&db, source + name.start, name.end - name.start, true, NULL);
     sqlite3_close(db);
     return rc != SQLITE_OK;
 }
 
-static bool cbm_sqlite_object_name(CBMSQLiteScan *s, CBMSQLiteToken *name,
-                                    CBMSQLiteToken *schema) {
+static bool cbm_sqlite_object_name(CBMSQLiteScan *s, CBMSQLiteToken *name, CBMSQLiteToken *schema) {
     if (!cbm_sqlite_identifier(s, name))
         return false;
     if (s->token.kind == '.') {
@@ -239,8 +237,7 @@ static bool cbm_sqlite_trigger_name(CBMSQLiteScan *s, CBMSQLiteTrigger *t) {
     t->temporary = cbm_sqlite_take(s, "TEMP") || cbm_sqlite_take(s, "TEMPORARY");
     if (!cbm_sqlite_take(s, "TRIGGER"))
         return false;
-    if (cbm_sqlite_take(s, "IF") &&
-        (!cbm_sqlite_take(s, "NOT") || !cbm_sqlite_take(s, "EXISTS")))
+    if (cbm_sqlite_take(s, "IF") && (!cbm_sqlite_take(s, "NOT") || !cbm_sqlite_take(s, "EXISTS")))
         return false;
     if (!cbm_sqlite_object_name(s, &t->name, &t->schema))
         return false;
@@ -290,7 +287,8 @@ static bool cbm_sqlite_trigger_target_indexed(CBMSQLiteScan scan, CBMSQLiteTrigg
         return false;
     if (!indexable) {
         CBMSQLiteToken first = scan.token;
-        if (!trigger->invalid_dml.end && cbm_sqlite_take(&scan, "DEFAULT") && cbm_sqlite_is(&scan, "VALUES"))
+        if (!trigger->invalid_dml.end && cbm_sqlite_take(&scan, "DEFAULT") &&
+            cbm_sqlite_is(&scan, "VALUES"))
             trigger->invalid_dml = first;
         return false;
     }
@@ -336,8 +334,7 @@ static bool cbm_sqlite_trigger(CBMSQLiteScan *s, CBMSQLiteTrigger *trigger) {
     }
     if (!cbm_sqlite_take(s, "ON") || !cbm_sqlite_object_name(s, &t.table, &t.table_schema))
         return false;
-    if (cbm_sqlite_take(s, "FOR") &&
-        (!cbm_sqlite_take(s, "EACH") || !cbm_sqlite_take(s, "ROW")))
+    if (cbm_sqlite_take(s, "FOR") && (!cbm_sqlite_take(s, "EACH") || !cbm_sqlite_take(s, "ROW")))
         return false;
     int parens = 0, cases = 0;
     if (cbm_sqlite_take(s, "WHEN")) {
@@ -419,8 +416,8 @@ static void cbm_sqlite_mask(char *source, uint32_t start, uint32_t end) {
     }
 }
 
-static bool cbm_sqlite_default_not_null_column(TSNode column, const char *source,
-                                               int source_len, char *masked) {
+static bool cbm_sqlite_default_not_null_column(TSNode column, const char *source, int source_len,
+                                               char *masked) {
     uint32_t children = ts_node_named_child_count(column);
     for (uint32_t i = 0; i + 1 < children; i++) {
         if (strcmp(ts_node_type(ts_node_named_child(column, i)), "keyword_default") != 0)
@@ -511,7 +508,7 @@ static bool cbm_sqlite_has_autoincrement(const char *source, uint32_t len) {
 }
 
 static int cbm_sqlite_prepare_table(sqlite3 **db, const char *prefix, const char *source,
-                                   uint32_t len, const char *suffix, int *error_offset) {
+                                    uint32_t len, const char *suffix, int *error_offset) {
     size_t prefix_len = strlen(prefix);
     size_t suffix_len = strlen(suffix);
     if (error_offset)
@@ -520,9 +517,9 @@ static int cbm_sqlite_prepare_table(sqlite3 **db, const char *prefix, const char
         return SQLITE_MISUSE;
     if (!*db) {
         int rc = sqlite3_open_v2(":memory:", db,
-                                  SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_MEMORY |
-                                      SQLITE_OPEN_NOMUTEX,
-                                  NULL);
+                                 SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_MEMORY |
+                                     SQLITE_OPEN_NOMUTEX,
+                                 NULL);
         if (rc != SQLITE_OK) {
             sqlite3_close(*db);
             *db = NULL;
@@ -531,7 +528,7 @@ static int cbm_sqlite_prepare_table(sqlite3 **db, const char *prefix, const char
         (void)sqlite3_db_config(*db, SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION, 0, NULL);
     }
     size_t sql_len = prefix_len + len + suffix_len;
-    char *sql = malloc(sql_len + 1);
+    char *sql = cbm_alloc(CBM_MEM_CLASS_EXTRACT, sql_len + 1);
     if (!sql)
         return SQLITE_NOMEM;
     memcpy(sql, prefix, prefix_len);
@@ -543,21 +540,20 @@ static int cbm_sqlite_prepare_table(sqlite3 **db, const char *prefix, const char
      * default function is executed, and no table is created. */
     int rc = sqlite3_prepare_v3(*db, sql, (int)sql_len, SQLITE_PREPARE_NO_VTAB, &statement, &tail);
     int offset = sqlite3_error_offset(*db);
-    if (error_offset && offset >= (int)prefix_len &&
-        (size_t)offset < prefix_len + len)
+    if (error_offset && offset >= (int)prefix_len && (size_t)offset < prefix_len + len)
         *error_offset = offset - (int)prefix_len;
     if (rc == SQLITE_OK && (!statement || tail != sql + sql_len))
         rc = SQLITE_MISUSE;
     sqlite3_finalize(statement);
-    free(sql);
+    cbm_free(CBM_MEM_CLASS_EXTRACT, sql);
     return rc;
 }
 
-static int cbm_sqlite_prepare_default(sqlite3 **db, const char *source, uint32_t len,
-                                      bool column, int *error_offset) {
-    return cbm_sqlite_prepare_table(db, column ? "CREATE TABLE cbm_default("
-                                              : "CREATE TABLE cbm_default(x DEFAULT ",
-                                    source, len, ")", error_offset);
+static int cbm_sqlite_prepare_default(sqlite3 **db, const char *source, uint32_t len, bool column,
+                                      int *error_offset) {
+    return cbm_sqlite_prepare_table(
+        db, column ? "CREATE TABLE cbm_default(" : "CREATE TABLE cbm_default(x DEFAULT ", source,
+        len, ")", error_offset);
 }
 
 static char *cbm_sqlite_index_name(CBMExtractCtx *ctx, CBMSQLiteScan *scan) {
@@ -614,8 +610,7 @@ static const char *cbm_sqlite_bare_index(CBMExtractCtx *ctx, CBMSQLiteScan scan,
     if (!db || !cbm_sqlite_take(&scan, "INDEX"))
         return NULL;
     const char *index = cbm_sqlite_index_name(ctx, &scan);
-    if (!index || !index[0] || strncmp(index, "sqlite_", 7) == 0 ||
-        !cbm_sqlite_take(&scan, "ON"))
+    if (!index || !index[0] || strncmp(index, "sqlite_", 7) == 0 || !cbm_sqlite_take(&scan, "ON"))
         return NULL;
     const char *target = cbm_sqlite_index_name(ctx, &scan);
     CBMSQLiteSchemaObject *object = target ? cbm_ht_get(objects, target) : NULL;
@@ -704,39 +699,43 @@ typedef struct {
     bool changes_existing_column;
 } CBMSQLiteReplayAlter;
 
+// sqlite3_set_authorizer requires void * for the callback context.
+// cppcheck-suppress constParameterCallback
 static int cbm_sqlite_replay_authorizer(void *userdata, int action, const char *arg,
-                                       const char *detail, const char *database, const char *scope) {
+                                        const char *detail, const char *database,
+                                        const char *scope) {
     const CBMSQLiteReplayAlter *alter = userdata;
     if (scope)
         return SQLITE_DENY;
     if (action == SQLITE_ALTER_TABLE)
         return alter && arg && strcmp(arg, "main") == 0 && detail &&
-               sqlite3_stricmp(alter->table, detail) == 0 &&
-               ((!database && !alter->dropped_column) ||
-                (database && alter->dropped_column &&
-                 sqlite3_stricmp(database, alter->dropped_column) == 0))
-                   ? SQLITE_OK : SQLITE_DENY;
+                       sqlite3_stricmp(alter->table, detail) == 0 &&
+                       ((!database && !alter->dropped_column) ||
+                        (database && alter->dropped_column &&
+                         sqlite3_stricmp(database, alter->dropped_column) == 0))
+                   ? SQLITE_OK
+                   : SQLITE_DENY;
     if (database && strcmp(database, "main") != 0) {
         /* SQLite reparses both catalogs when changing an existing column. */
-        return alter && alter->changes_existing_column && strcmp(database, "temp") == 0 &&
-               arg && strcmp(arg, "sqlite_temp_master") == 0 &&
-               (action == SQLITE_READ ||
-                (action == SQLITE_UPDATE && detail && strcmp(detail, "sql") == 0))
-                   ? SQLITE_OK : SQLITE_DENY;
+        return alter && alter->changes_existing_column && strcmp(database, "temp") == 0 && arg &&
+                       strcmp(arg, "sqlite_temp_master") == 0 &&
+                       (action == SQLITE_READ ||
+                        (action == SQLITE_UPDATE && detail && strcmp(detail, "sql") == 0))
+                   ? SQLITE_OK
+                   : SQLITE_DENY;
     }
     switch (action) {
     case SQLITE_TRANSACTION:
     case SQLITE_CREATE_TABLE:
     case SQLITE_CREATE_INDEX:
-    case SQLITE_REINDEX:  /* `CREATE INDEX` compiles an internal refill. */
+    case SQLITE_REINDEX: /* `CREATE INDEX` compiles an internal refill. */
     case SQLITE_INSERT:
     case SQLITE_READ:
-    case SQLITE_SELECT:  /* SQLite compiles multiple literal rows as an internal SELECT. */
+    case SQLITE_SELECT: /* SQLite compiles multiple literal rows as an internal SELECT. */
         return SQLITE_OK;
     case SQLITE_PRAGMA:
         /* The closed replay loop issues this fixed check after COMMIT. */
-        return arg && strcmp(arg, "foreign_key_check") == 0 && !detail
-                   ? SQLITE_OK : SQLITE_DENY;
+        return arg && strcmp(arg, "foreign_key_check") == 0 && !detail ? SQLITE_OK : SQLITE_DENY;
     case SQLITE_UPDATE:
         return arg && strcmp(arg, "sqlite_master") == 0 ? SQLITE_OK : SQLITE_DENY;
     case SQLITE_FUNCTION:
@@ -744,11 +743,15 @@ static int cbm_sqlite_replay_authorizer(void *userdata, int action, const char *
             return SQLITE_DENY;
         if (!alter->changes_existing_column)
             return strcmp(detail, "printf") == 0 || strcmp(detail, "substr") == 0 ||
-                   strcmp(detail, "length") == 0 ? SQLITE_OK : SQLITE_DENY;
+                           strcmp(detail, "length") == 0
+                       ? SQLITE_OK
+                       : SQLITE_DENY;
         return strcmp(detail, "like") == 0 || strcmp(detail, "sqlite_rename_test") == 0 ||
-               strcmp(detail, "sqlite_rename_quotefix") == 0 ||
-               strcmp(detail, "sqlite_rename_column") == 0 ||
-               strcmp(detail, "sqlite_drop_column") == 0 ? SQLITE_OK : SQLITE_DENY;
+                       strcmp(detail, "sqlite_rename_quotefix") == 0 ||
+                       strcmp(detail, "sqlite_rename_column") == 0 ||
+                       strcmp(detail, "sqlite_drop_column") == 0
+                   ? SQLITE_OK
+                   : SQLITE_DENY;
     default:
         return SQLITE_DENY;
     }
@@ -771,8 +774,10 @@ static bool cbm_sqlite_replay_step(sqlite3 *db, const char *sql, int size) {
 }
 
 static bool cbm_sqlite_replay_open(sqlite3 **db, int *budget) {
-    if (sqlite3_open_v2(":memory:", db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE |
-                        SQLITE_OPEN_MEMORY | SQLITE_OPEN_NOMUTEX, NULL) != SQLITE_OK ||
+    if (sqlite3_open_v2(":memory:", db,
+                        SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_MEMORY |
+                            SQLITE_OPEN_NOMUTEX,
+                        NULL) != SQLITE_OK ||
         sqlite3_db_config(*db, SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION, 0, NULL) != SQLITE_OK ||
         sqlite3_db_config(*db, SQLITE_DBCONFIG_TRUSTED_SCHEMA, 0, NULL) != SQLITE_OK ||
         sqlite3_db_config(*db, SQLITE_DBCONFIG_DEFENSIVE, 1, NULL) != SQLITE_OK ||
@@ -802,8 +807,9 @@ static bool cbm_sqlite_replay_column_alter(CBMExtractCtx *ctx, sqlite3 *db, TSNo
     if (!table || ts_node_is_null(table->table) || !cbm_sqlite_index_columns(ctx, table) ||
         (old_key && !cbm_ht_has(table->columns, old_key)))
         return false;
-    CBMSQLiteReplayAlter permission = {.table = target, .dropped_column = new_key ? NULL : old_key,
-                                      .changes_existing_column = old_key != NULL};
+    CBMSQLiteReplayAlter permission = {.table = target,
+                                       .dropped_column = new_key ? NULL : old_key,
+                                       .changes_existing_column = old_key != NULL};
     if (sqlite3_set_authorizer(db, cbm_sqlite_replay_authorizer, &permission) != SQLITE_OK)
         return false;
     uint32_t from = ts_node_start_byte(alter), to = ts_node_end_byte(alter);
@@ -950,7 +956,7 @@ static bool cbm_sqlite_long_bracket(CBMSQLiteToken token, const char *source) {
 }
 
 static CBMSQLiteBracketProjection cbm_sqlite_bracket_projection(TSNode raw, const char *source,
-                                                               const char *view, uint32_t len) {
+                                                                const char *view, uint32_t len) {
     CBMSQLiteBracketProjection projection = {0};
     if (memchr(source, '\0', len))
         return projection;
@@ -970,8 +976,8 @@ static CBMSQLiteBracketProjection cbm_sqlite_bracket_projection(TSNode raw, cons
             failed = true;
             break;
         }
-        if (dot.kind == '.' && (tail.kind == '*' ||
-                               (tail.kind == 'q' && source[tail.start] == '[')) &&
+        if (dot.kind == '.' &&
+            (tail.kind == '*' || (tail.kind == 'q' && source[tail.start] == '[')) &&
             cbm_sqlite_long_bracket(qualifier, source)) {
             while (!ts_node_is_null(error) && ts_node_end_byte(error) <= qualifier.start)
                 error = cbm_sqlite_next_parse_error(&errors, false);
@@ -982,7 +988,8 @@ static CBMSQLiteBracketProjection cbm_sqlite_bracket_projection(TSNode raw, cons
                     size_t next = capacity ? capacity * 2 : 8;
                     CBMSQLiteBracketEdit *edits =
                         next <= SIZE_MAX / sizeof(*edits)
-                            ? realloc(projection.edits, next * sizeof(*edits))
+                            ? cbm_realloc(CBM_MEM_CLASS_EXTRACT, projection.edits,
+                                          next * sizeof(*edits))
                             : NULL;
                     if (!edits) {
                         failed = true;
@@ -991,8 +998,8 @@ static CBMSQLiteBracketProjection cbm_sqlite_bracket_projection(TSNode raw, cons
                     projection.edits = edits;
                     capacity = next;
                 }
-                projection.edits[projection.count++] = (CBMSQLiteBracketEdit){
-                    qualifier.start, qualifier.end, tail.start, tail.end};
+                projection.edits[projection.count++] =
+                    (CBMSQLiteBracketEdit){qualifier.start, qualifier.end, tail.start, tail.end};
             }
         }
         qualifier = dot;
@@ -1001,7 +1008,7 @@ static CBMSQLiteBracketProjection cbm_sqlite_bracket_projection(TSNode raw, cons
     ts_tree_cursor_delete(&errors);
 
     if (!failed && projection.count) {
-        projection.source = malloc((size_t)len + 1);
+        projection.source = cbm_alloc(CBM_MEM_CLASS_EXTRACT, (size_t)len + 1);
         if (projection.source) {
             memcpy(projection.source, view, len);
             projection.source[len] = '\0';
@@ -1015,7 +1022,7 @@ static CBMSQLiteBracketProjection cbm_sqlite_bracket_projection(TSNode raw, cons
             return projection;
         }
     }
-    free(projection.edits);
+    cbm_free(CBM_MEM_CLASS_EXTRACT, projection.edits);
     return (CBMSQLiteBracketProjection){0};
 }
 
@@ -1074,7 +1081,8 @@ static bool cbm_sqlite_replay_literal(TSNode node, const char *source) {
     return true;
 }
 
-static bool cbm_sqlite_name_matches(TSNode name, const char *source, const char *text, uint32_t len);
+static bool cbm_sqlite_name_matches(TSNode name, const char *source, const char *text,
+                                    uint32_t len);
 
 static bool cbm_sqlite_replay_insert(sqlite3 *db, TSNode op, CBMSQLiteScan scan) {
     uint32_t from = ts_node_start_byte(op), to = ts_node_end_byte(op);
@@ -1122,13 +1130,15 @@ static bool cbm_sqlite_replay_insert(sqlite3 *db, TSNode op, CBMSQLiteScan scan)
         return false;
     enum { MAX_REPLAY_VALUES = 128 };
     int rows = 0, values = 0;
-    for (node = cbm_sqlite_next_named(node); !ts_node_is_null(node); node = cbm_sqlite_next_named(node)) {
+    for (node = cbm_sqlite_next_named(node); !ts_node_is_null(node);
+         node = cbm_sqlite_next_named(node)) {
         if (!cbm_sqlite_node_is(node, "list"))
             return false;
         ++rows;
         for (uint32_t i = 0; i < ts_node_named_child_count(node); ++i) {
             TSNode value = ts_node_named_child(node, i);
-            if (!ts_node_is_extra(value) && (++values > MAX_REPLAY_VALUES || !cbm_sqlite_replay_literal(value, scan.source)))
+            if (!ts_node_is_extra(value) &&
+                (++values > MAX_REPLAY_VALUES || !cbm_sqlite_replay_literal(value, scan.source)))
                 return false;
         }
     }
@@ -1171,13 +1181,12 @@ static bool cbm_sqlite_migration_same_name(const CBMSQLiteMigrationCatalog *cata
     uint32_t length = left.end - left.start;
     return length && length == right.end - right.start &&
            sqlite3_strnicmp(catalog->files[left.file_index].source + left.start,
-                           catalog->files[right.file_index].source + right.start,
-                           (int)length) == 0;
+                            catalog->files[right.file_index].source + right.start,
+                            (int)length) == 0;
 }
 
-static const CBMSQLiteMigrationTable *
-cbm_sqlite_migration_find_table(const CBMSQLiteMigrationCatalog *catalog,
-                                CBMSQLiteMigrationSpan name) {
+static const CBMSQLiteMigrationTable *cbm_sqlite_migration_find_table(
+    const CBMSQLiteMigrationCatalog *catalog, CBMSQLiteMigrationSpan name) {
     for (uint32_t i = 0; i < catalog->table_count; ++i) {
         if (cbm_sqlite_migration_same_name(catalog, catalog->tables[i].name, name))
             return &catalog->tables[i];
@@ -1185,9 +1194,8 @@ cbm_sqlite_migration_find_table(const CBMSQLiteMigrationCatalog *catalog,
     return NULL;
 }
 
-static bool cbm_sqlite_migration_record_fk(CBMSQLiteMigrationCatalog *catalog,
-                                           CBMSQLiteScan scan, TSNode reference,
-                                           CBMSQLiteMigrationSpan table,
+static bool cbm_sqlite_migration_record_fk(CBMSQLiteMigrationCatalog *catalog, CBMSQLiteScan scan,
+                                           TSNode reference, CBMSQLiteMigrationSpan table,
                                            CBMSQLiteMigrationSpan column) {
     TSNode object = cbm_sqlite_next_named(reference);
     TSNode name = ts_node_child_by_field_name(object, "name", 4);
@@ -1220,14 +1228,18 @@ static bool cbm_sqlite_migration_record_fk(CBMSQLiteMigrationCatalog *catalog,
     if (catalog->proof_count == CBM_SQLITE_MIGRATION_MAX_PROOFS)
         return false;
     catalog->proofs[catalog->proof_count++] = (CBMSQLiteMigrationFK){
-        .source_table = table, .source_column = column, .site = site,
-        .target_table = parent->name, .target_column = parent->primary_key, .implicit = implicit,
+        .source_table = table,
+        .source_column = column,
+        .site = site,
+        .target_table = parent->name,
+        .target_column = parent->primary_key,
+        .implicit = implicit,
     };
     return true;
 }
 
-static bool cbm_sqlite_migration_record_table(CBMSQLiteMigrationCatalog *catalog,
-                                              uint32_t file, TSNode create, CBMSQLiteScan scan) {
+static bool cbm_sqlite_migration_record_table(CBMSQLiteMigrationCatalog *catalog, uint32_t file,
+                                              TSNode create, CBMSQLiteScan scan) {
     TSNode object = cbm_find_child_by_kind(create, "object_reference");
     TSNode name = ts_node_child_by_field_name(object, "name", 4);
     TSNode columns = cbm_find_child_by_kind(create, "column_definitions");
@@ -1236,7 +1248,8 @@ static bool cbm_sqlite_migration_record_table(CBMSQLiteMigrationCatalog *catalog
         !cbm_sqlite_take(&scan, "CREATE") || !cbm_sqlite_take(&scan, "TABLE") ||
         scan.token.kind != 'w' || !cbm_sqlite_identifier(&scan, &table_token) ||
         !cbm_sqlite_node_is(name, "identifier") || scan.token.kind != '(' ||
-        table_token.start != ts_node_start_byte(name) || table_token.end != ts_node_end_byte(name) ||
+        table_token.start != ts_node_start_byte(name) ||
+        table_token.end != ts_node_end_byte(name) ||
         ts_node_start_byte(columns) != scan.token.start || !cbm_sqlite_replay_table_defaults(scan))
         return false;
     CBMSQLiteMigrationTable table = {.name = cbm_sqlite_migration_span(file, name)};
@@ -1248,7 +1261,8 @@ static bool cbm_sqlite_migration_record_table(CBMSQLiteMigrationCatalog *catalog
             continue;
         TSNode local = ts_node_child_by_field_name(col, "name", 4);
         // shortcut: bind bare inline keys until replay can prove quoted and table constraints.
-        if (!cbm_sqlite_node_is(col, "column_definition") || !cbm_sqlite_migration_name(scan, local))
+        if (!cbm_sqlite_node_is(col, "column_definition") ||
+            !cbm_sqlite_migration_name(scan, local))
             return false;
         CBMSQLiteMigrationSpan column = cbm_sqlite_migration_span(file, local);
         for (TSNode item = cbm_sqlite_next_named(local); !ts_node_is_null(item);
@@ -1286,11 +1300,12 @@ static bool cbm_sqlite_migration_replay_file(sqlite3 *db, CBMSQLiteMigrationCata
     cbm_sqlite_next(&scan);
     if (ts_node_has_error(root) || ts_node_is_null(transaction) ||
         !cbm_sqlite_take_foreign_keys_pragma(&scan) ||
-        scan.token.start != ts_node_start_byte(transaction) ||
-        !cbm_sqlite_take_begin(&scan) || !cbm_sqlite_replay_step(db, "BEGIN", 5))
+        scan.token.start != ts_node_start_byte(transaction) || !cbm_sqlite_take_begin(&scan) ||
+        !cbm_sqlite_replay_step(db, "BEGIN", 5))
         return false;
     TSNode statement = cbm_sqlite_transaction_body(transaction);
-    for (; cbm_sqlite_node_is(statement, "statement"); statement = cbm_sqlite_next_named(statement)) {
+    for (; cbm_sqlite_node_is(statement, "statement");
+         statement = cbm_sqlite_next_named(statement)) {
         uint32_t from = ts_node_start_byte(statement), to = ts_node_end_byte(statement);
         if (scan.token.start != from || to <= from || to >= scan.len)
             return false;
@@ -1327,15 +1342,16 @@ static bool cbm_sqlite_migration_replay_file(sqlite3 *db, CBMSQLiteMigrationCata
 
 /* Creating the trigger records its definition without executing its body. */
 static int cbm_sqlite_replay_trigger_authorizer(void *userdata, int action, const char *arg,
-                                               const char *detail, const char *database,
-                                               const char *scope) {
+                                                const char *detail, const char *database,
+                                                const char *scope) {
     (void)userdata;
     (void)detail;
     if (scope || !database || strcmp(database, "main") != 0)
         return SQLITE_DENY;
     return action == SQLITE_CREATE_TRIGGER ||
-           (action == SQLITE_INSERT && arg && strcmp(arg, "sqlite_master") == 0)
-               ? SQLITE_OK : SQLITE_DENY;
+                   (action == SQLITE_INSERT && arg && strcmp(arg, "sqlite_master") == 0)
+               ? SQLITE_OK
+               : SQLITE_DENY;
 }
 
 static bool cbm_sqlite_replay_triggers(sqlite3 *db, CBMSQLiteScan scan, CBMSQLiteTrigger trigger) {
@@ -1363,7 +1379,7 @@ static bool cbm_sqlite_has_trigger_columns(CBMExtractCtx *ctx) {
 
 /* shortcut: require any prior schema to be declared by supported DDL in this file. */
 static TSNode cbm_sqlite_verified_schema(CBMExtractCtx *ctx, bool *require_replay,
-                                        TSNode *verified_top_level_alter) {
+                                         TSNode *verified_top_level_alter) {
     TSNode none = {0};
     TSNode block = cbm_find_child_by_kind(ctx->root, "block");
     TSNode transaction = cbm_find_child_by_kind(ctx->root, "transaction");
@@ -1389,8 +1405,7 @@ static TSNode cbm_sqlite_verified_schema(CBMExtractCtx *ctx, bool *require_repla
     if (*require_replay && !ts_node_is_null(transaction) &&
         (ts_node_is_null(block) || ts_node_start_byte(transaction) < ts_node_start_byte(block)))
         block = transaction;
-    if (top_level ? !fk_enforced || !cbm_sqlite_has_trigger_columns(ctx)
-                  : ts_node_is_null(block))
+    if (top_level ? !fk_enforced || !cbm_sqlite_has_trigger_columns(ctx) : ts_node_is_null(block))
         return none;
 
     const uint32_t start = top_level ? 0 : ts_node_start_byte(block);
@@ -1403,8 +1418,7 @@ static TSNode cbm_sqlite_verified_schema(CBMExtractCtx *ctx, bool *require_repla
 
     bool replay = top_level || prefix || cbm_sqlite_node_is(block, "transaction");
     for (TSNode stmt = replay ? none : ts_node_named_child(block, 0);
-         !replay && !ts_node_is_null(stmt);
-         stmt = ts_node_next_named_sibling(stmt)) {
+         !replay && !ts_node_is_null(stmt); stmt = ts_node_next_named_sibling(stmt)) {
         if (cbm_sqlite_node_is(stmt, "statement") &&
             (!ts_node_is_null(cbm_find_child_by_kind(stmt, "insert")) ||
              !ts_node_is_null(cbm_find_child_by_kind(stmt, "alter_table")))) {
@@ -1459,7 +1473,8 @@ static TSNode cbm_sqlite_verified_schema(CBMExtractCtx *ctx, bool *require_repla
             prefix = false;
             child = body;
         }
-        if (cbm_sqlite_node_is(child, "keyword_end") || cbm_sqlite_node_is(child, "keyword_commit")) {
+        if (cbm_sqlite_node_is(child, "keyword_end") ||
+            cbm_sqlite_node_is(child, "keyword_commit")) {
             if (scan.token.start != ts_node_start_byte(child) ||
                 !(cbm_sqlite_is(&scan, "END") || cbm_sqlite_is(&scan, "COMMIT")))
                 break;
@@ -1474,7 +1489,8 @@ static TSNode cbm_sqlite_verified_schema(CBMExtractCtx *ctx, bool *require_repla
             if (scan.token.kind == ';')
                 cbm_sqlite_next(&scan);
             valid = count > prefix_count && !scan.token.kind && scan.token.start == length &&
-                    (!replay || (cbm_sqlite_replay_step(db, "COMMIT", 6) && sqlite3_get_autocommit(db)));
+                    (!replay ||
+                     (cbm_sqlite_replay_step(db, "COMMIT", 6) && sqlite3_get_autocommit(db)));
             if (valid && (altered || prefix_count))
                 valid = cbm_sqlite_replay_step(db, check, (int)sizeof(check) - 1);
             break;
@@ -1483,10 +1499,12 @@ static TSNode cbm_sqlite_verified_schema(CBMExtractCtx *ctx, bool *require_repla
         const bool table = !ts_node_is_null(create);
         if (!table)
             create = cbm_find_child_by_kind(child, "create_index");
-        TSNode insert = replay && !prefix && !top_level
-                            ? cbm_find_child_by_kind(child, "insert") : none;
+        TSNode insert =
+            replay && !prefix && !top_level ? cbm_find_child_by_kind(child, "insert") : none;
         TSNode alter = replay && !prefix ? cbm_find_child_by_kind(child, "alter_table") : none;
-        TSNode operation = !ts_node_is_null(insert) ? insert : !ts_node_is_null(alter) ? alter : create;
+        TSNode operation = !ts_node_is_null(insert)  ? insert
+                           : !ts_node_is_null(alter) ? alter
+                                                     : create;
         uint32_t from = ts_node_start_byte(child), to = ts_node_end_byte(child);
         if (strcmp(ts_node_type(child), "statement") != 0 || ts_node_is_null(operation) ||
             ts_node_start_byte(operation) != from || ts_node_end_byte(operation) != to ||
@@ -1507,19 +1525,22 @@ static TSNode cbm_sqlite_verified_schema(CBMExtractCtx *ctx, bool *require_repla
             break;
         } else if (table) {
             CBMSQLiteToken name;
-            if (!cbm_sqlite_take(&statement, "TABLE") || !cbm_sqlite_identifier(&statement, &name) ||
-                statement.token.kind != '(')
+            if (!cbm_sqlite_take(&statement, "TABLE") ||
+                !cbm_sqlite_identifier(&statement, &name) || statement.token.kind != '(')
                 break;
             if (replay) {
                 TSNode columns = cbm_find_child_by_kind(create, "column_definitions");
-                if (ts_node_is_null(columns) || ts_node_start_byte(columns) != statement.token.start ||
+                if (ts_node_is_null(columns) ||
+                    ts_node_start_byte(columns) != statement.token.start ||
                     !cbm_sqlite_replay_table_defaults(statement) ||
                     !cbm_sqlite_replay_step(db, ctx->source + from, (int)(to - from)))
                     break;
-            } else if (cbm_sqlite_prepare_table(&db, "", ctx->source + from, to - from, "", NULL) != SQLITE_OK) {
+            } else if (cbm_sqlite_prepare_table(&db, "", ctx->source + from, to - from, "", NULL) !=
+                       SQLITE_OK) {
                 break;
             }
-            key = cbm_sql_identifier_key(ctx->arena, ctx->source + name.start, name.end - name.start);
+            key =
+                cbm_sql_identifier_key(ctx->arena, ctx->source + name.start, name.end - name.start);
             declarations[count].table = create;
         } else {
             key = cbm_sqlite_bare_index(ctx, statement, objects, db);
@@ -1641,10 +1662,10 @@ static bool cbm_sqlite_column_compat(const char *source, uint32_t start, uint32_
             CBMSQLiteScan candidate = s;
             /* SQLite accepts some keywords as default strings; preparing
              * the complete original column list validates their context. */
-            bool grammar_literal =
-                cbm_sqlite_is(&candidate, "NULL") || cbm_sqlite_is(&candidate, "TRUE") ||
-                cbm_sqlite_is(&candidate, "FALSE") ||
-                cbm_sqlite_is(&candidate, "CURRENT_TIMESTAMP");
+            bool grammar_literal = cbm_sqlite_is(&candidate, "NULL") ||
+                                   cbm_sqlite_is(&candidate, "TRUE") ||
+                                   cbm_sqlite_is(&candidate, "FALSE") ||
+                                   cbm_sqlite_is(&candidate, "CURRENT_TIMESTAMP");
             if (!grammar_literal && candidate.token.kind == 'w' &&
                 cbm_sqlite_identifier(&candidate, &value) &&
                 (!candidate.token.kind || candidate.token.kind == 'w')) {
@@ -1673,7 +1694,7 @@ static bool cbm_sqlite_column_compat(const char *source, uint32_t start, uint32_
 }
 
 static bool cbm_sqlite_fk_deferral(TSNode error, uint32_t definitions_end, const char *source,
-                                    CBMSQLiteScan *clause) {
+                                   CBMSQLiteScan *clause) {
     TSNode parent = ts_node_parent(error);
     const char *parent_kind = ts_node_type(parent);
     bool inline_constraint = strcmp(parent_kind, "column_definition") == 0;
@@ -1682,8 +1703,8 @@ static bool cbm_sqlite_fk_deferral(TSNode error, uint32_t definitions_end, const
         return false;
     uint32_t start = ts_node_start_byte(error), end = ts_node_end_byte(error);
     TSNode wrapped = ts_node_named_child(error, 0);
-    bool split = ts_node_named_child_count(error) == 1 &&
-                 ts_node_start_byte(wrapped) == start && ts_node_end_byte(wrapped) == end &&
+    bool split = ts_node_named_child_count(error) == 1 && ts_node_start_byte(wrapped) == start &&
+                 ts_node_end_byte(wrapped) == end &&
                  (strcmp(ts_node_type(wrapped), "column_definition") == 0 ||
                   strcmp(ts_node_type(wrapped), "constraint") == 0);
     TSNode owner = wrapped;
@@ -1734,7 +1755,7 @@ static bool cbm_sqlite_fk_deferral(TSNode error, uint32_t definitions_end, const
 }
 
 static bool cbm_sqlite_fk_constraint_name(TSNode error, uint32_t definitions_end,
-                                           const char *source, CBMSQLiteScan *clause) {
+                                          const char *source, CBMSQLiteScan *clause) {
     TSNode owner = ts_node_parent(error);
     const char *parent = ts_node_type(owner);
     uint32_t start = ts_node_start_byte(error);
@@ -1798,8 +1819,8 @@ static bool cbm_sqlite_conflict_clause(TSNode error, uint32_t definitions_end, c
         return false;
     uint32_t start = ts_node_start_byte(error), end = ts_node_end_byte(error);
     TSNode wrapped = ts_node_named_child(error, 0);
-    bool split = ts_node_named_child_count(error) == 1 &&
-                 ts_node_start_byte(wrapped) == start && ts_node_end_byte(wrapped) == end &&
+    bool split = ts_node_named_child_count(error) == 1 && ts_node_start_byte(wrapped) == start &&
+                 ts_node_end_byte(wrapped) == end &&
                  (strcmp(ts_node_type(wrapped), "column_definition") == 0 ||
                   strcmp(ts_node_type(wrapped), "constraint") == 0);
     if (!sqlite_dialect) {
@@ -1836,9 +1857,8 @@ static bool cbm_sqlite_conflict_clause(TSNode error, uint32_t definitions_end, c
     return true;
 }
 
-static bool cbm_sqlite_constraints_compat(TSNode definitions, const char *source,
-                                          int source_len, bool sqlite_dialect, sqlite3 **db,
-                                          char *masked) {
+static bool cbm_sqlite_constraints_compat(TSNode definitions, const char *source, int source_len,
+                                          bool sqlite_dialect, sqlite3 **db, char *masked) {
     bool changed = false;
     TSTreeCursor cursor = ts_tree_cursor_new(definitions);
     uint32_t end = ts_node_end_byte(definitions);
@@ -1847,7 +1867,7 @@ static bool cbm_sqlite_constraints_compat(TSNode definitions, const char *source
         CBMSQLiteScan clause;
         if (ts_node_is_error(node) && masked[ts_node_start_byte(node)] != ' ' &&
             ((sqlite_dialect && (cbm_sqlite_fk_deferral(node, end, source, &clause) ||
-                                cbm_sqlite_fk_constraint_name(node, end, source, &clause))) ||
+                                 cbm_sqlite_fk_constraint_name(node, end, source, &clause))) ||
              cbm_sqlite_conflict_clause(node, end, source, sqlite_dialect, &clause))) {
             if (!changed) {
                 uint32_t start = ts_node_start_byte(ts_node_parent(definitions));
@@ -1862,8 +1882,8 @@ static bool cbm_sqlite_constraints_compat(TSNode definitions, const char *source
                 while (scan.token.kind && scan.token.kind != ';' && scan.token.kind != '\x01')
                     cbm_sqlite_next(&scan);
                 if (scan.token.kind == '\x01' ||
-                    cbm_sqlite_prepare_table(db, "", source + start, scan.token.end - start,
-                                             "", NULL) != SQLITE_OK)
+                    cbm_sqlite_prepare_table(db, "", source + start, scan.token.end - start, "",
+                                             NULL) != SQLITE_OK)
                     break;
             }
             for (cbm_sqlite_next(&clause); clause.token.kind; cbm_sqlite_next(&clause))
@@ -1882,8 +1902,8 @@ done:
     return changed;
 }
 
-static bool cbm_sqlite_columns_compat(TSNode definitions, const char *source,
-                                      int source_len, sqlite3 **db, char *masked) {
+static bool cbm_sqlite_columns_compat(TSNode definitions, const char *source, int source_len,
+                                      sqlite3 **db, char *masked) {
     uint32_t start = ts_node_start_byte(definitions), end = ts_node_end_byte(definitions);
     if (start >= end || end > (uint32_t)source_len)
         return false;
@@ -1903,9 +1923,8 @@ static bool cbm_sqlite_columns_compat(TSNode definitions, const char *source,
     }
     /* Preparing the whole original list resolves sibling CHECK references
      * and prevents valid columns from hiding invalid sibling declarations. */
-    if (parens ||
-        cbm_sqlite_prepare_default(db, source + column_start, s.token.start - column_start,
-                                   true, NULL) != SQLITE_OK)
+    if (parens || cbm_sqlite_prepare_default(db, source + column_start,
+                                             s.token.start - column_start, true, NULL) != SQLITE_OK)
         return false;
     s = columns;
     cbm_sqlite_next(&s);
@@ -1931,8 +1950,8 @@ static bool cbm_sqlite_columns_compat(TSNode definitions, const char *source,
 static bool cbm_sqlite_name_span(TSNode node, const char *source, CBMSQLiteToken *name) {
     if (ts_node_is_null(node))
         return false;
-    CBMSQLiteScan s = {.source = source, .len = ts_node_end_byte(node),
-                       .at = ts_node_start_byte(node)};
+    CBMSQLiteScan s = {
+        .source = source, .len = ts_node_end_byte(node), .at = ts_node_start_byte(node)};
     cbm_sqlite_next(&s);
     if (!cbm_sqlite_identifier(&s, name) || s.token.kind)
         return false;
@@ -1946,7 +1965,8 @@ static bool cbm_sqlite_name_span(TSNode node, const char *source, CBMSQLiteToken
     return name->end > name->start;
 }
 
-static bool cbm_sqlite_name_matches(TSNode name, const char *source, const char *text, uint32_t len) {
+static bool cbm_sqlite_name_matches(TSNode name, const char *source, const char *text,
+                                    uint32_t len) {
     if (ts_node_is_null(name))
         return false;
     uint32_t start = ts_node_start_byte(name), end = ts_node_end_byte(name);
@@ -1969,8 +1989,8 @@ static TSNode cbm_sqlite_added_column(TSNode add) {
     if (ts_node_is_null(add))
         return (TSNode){0};
     uint32_t count = ts_node_named_child_count(add);
-    if (count != 2 && (count != 3 ||
-                      strcmp(ts_node_type(ts_node_named_child(add, 1)), "keyword_column") != 0))
+    if (count != 2 &&
+        (count != 3 || strcmp(ts_node_type(ts_node_named_child(add, 1)), "keyword_column") != 0))
         return (TSNode){0};
     TSNode column = ts_node_named_child(add, count - 1);
     if (strcmp(ts_node_type(column), "column_definition") != 0)
@@ -1995,10 +2015,12 @@ static bool cbm_sqlite_prior_columns(sqlite3_str *columns, const char *source, T
     TSNode current = ts_node_parent(target);
     TSNode root = ts_node_parent(current);
     if (ts_node_is_null(current) || ts_node_is_null(root) ||
-        strcmp(ts_node_type(current), "statement") != 0 || strcmp(ts_node_type(root), "program") != 0)
+        strcmp(ts_node_type(current), "statement") != 0 ||
+        strcmp(ts_node_type(root), "program") != 0)
         return false;
     bool found = false, temp_shadow = false;
-    for (TSNode stmt = ts_node_named_child(root, 0); !ts_node_is_null(stmt) && !ts_node_eq(stmt, current);
+    for (TSNode stmt = ts_node_named_child(root, 0);
+         !ts_node_is_null(stmt) && !ts_node_eq(stmt, current);
          stmt = ts_node_next_named_sibling(stmt)) {
         if (ts_node_has_error(stmt))
             return false;
@@ -2006,8 +2028,8 @@ static bool cbm_sqlite_prior_columns(sqlite3_str *columns, const char *source, T
             continue;
         if (strcmp(ts_node_type(stmt), "statement") != 0)
             return false;
-        CBMSQLiteScan s = {.source = source, .len = ts_node_end_byte(stmt),
-                           .at = ts_node_start_byte(stmt)};
+        CBMSQLiteScan s = {
+            .source = source, .len = ts_node_end_byte(stmt), .at = ts_node_start_byte(stmt)};
         cbm_sqlite_next(&s);
         if (cbm_sqlite_is(&s, "ATTACH") || cbm_sqlite_is(&s, "DETACH") ||
             cbm_sqlite_is(&s, "ROLLBACK") || cbm_sqlite_is(&s, "RENAME"))
@@ -2066,8 +2088,8 @@ static bool cbm_sqlite_prior_columns(sqlite3_str *columns, const char *source, T
                 return false;
             uint32_t start = ts_node_start_byte(definitions), end = ts_node_end_byte(definitions);
             if (end - start <= 2 || source[start] != '(' || source[end - 1] != ')' ||
-                cbm_sqlite_prepare_default(db, source + start + 1, end - start - 2,
-                                           true, NULL) != SQLITE_OK)
+                cbm_sqlite_prepare_default(db, source + start + 1, end - start - 2, true, NULL) !=
+                    SQLITE_OK)
                 return false;
             for (TSNode col = ts_node_named_child(definitions, 0); !ts_node_is_null(col);
                  col = ts_node_next_named_sibling(col)) {
@@ -2083,12 +2105,14 @@ static bool cbm_sqlite_prior_columns(sqlite3_str *columns, const char *source, T
             if (ts_node_is_null(col))
                 return false;
             uint32_t n = ts_node_named_child_count(col);
-            if (n != 1 && n != 2 && (n != 4 ||
-                           strcmp(ts_node_type(ts_node_named_child(col, 2)), "keyword_default") != 0 ||
-                           strcmp(ts_node_type(ts_node_named_child(col, 3)), "literal") != 0))
+            if (n != 1 && n != 2 &&
+                (n != 4 ||
+                 strcmp(ts_node_type(ts_node_named_child(col, 2)), "keyword_default") != 0 ||
+                 strcmp(ts_node_type(ts_node_named_child(col, 3)), "literal") != 0))
                 return false;
             uint32_t start = ts_node_start_byte(col), end = ts_node_end_byte(col);
-            if (cbm_sqlite_prepare_default(db, source + start, end - start, true, NULL) != SQLITE_OK ||
+            if (cbm_sqlite_prepare_default(db, source + start, end - start, true, NULL) !=
+                    SQLITE_OK ||
                 !cbm_sqlite_append_column_name(columns, source, col))
                 return false;
         } else {
@@ -2109,7 +2133,8 @@ static bool cbm_sqlite_check_added_column(TSNode alter, const char *source, uint
         sqlite3_str_append(columns, source + start, (int)(end - start));
     int len = sqlite3_str_length(columns);
     char *list = sqlite3_str_finish(columns);
-    bool ok = prior && list && cbm_sqlite_prepare_default(db, list, (uint32_t)len, true, NULL) == SQLITE_OK;
+    bool ok = prior && list &&
+              cbm_sqlite_prepare_default(db, list, (uint32_t)len, true, NULL) == SQLITE_OK;
     sqlite3_free(list);
     return ok;
 }
@@ -2144,8 +2169,8 @@ static bool cbm_sqlite_add_column_compat(TSNode add, const char *source, int sou
     return true;
 }
 
-static bool cbm_sqlite_column_compat_source(TSNode root, const char *source,
-                                            int source_len, bool sqlite_dialect, char *masked) {
+static bool cbm_sqlite_column_compat_source(TSNode root, const char *source, int source_len,
+                                            bool sqlite_dialect, char *masked) {
     sqlite3 *db = NULL;
     TSTreeCursor cursor = ts_tree_cursor_new(root);
     bool changed = false;
@@ -2155,10 +2180,10 @@ static bool cbm_sqlite_column_compat_source(TSNode root, const char *source,
         if (ts_node_has_error(node) && strcmp(kind, "column_definitions") == 0) {
             TSNode table = ts_node_parent(node);
             if (cbm_sqlite_node_is(table, "create_table")) {
-                changed |= sqlite_dialect ? cbm_sqlite_columns_compat(node, source, source_len,
-                                                                       &db, masked)
-                                          : cbm_sqlite_constraints_compat(node, source, source_len,
-                                                                           false, &db, masked);
+                changed |= sqlite_dialect
+                               ? cbm_sqlite_columns_compat(node, source, source_len, &db, masked)
+                               : cbm_sqlite_constraints_compat(node, source, source_len, false, &db,
+                                                               masked);
             }
         } else if (sqlite_dialect && ts_node_has_error(node) && strcmp(kind, "add_column") == 0) {
             changed |= cbm_sqlite_add_column_compat(node, source, source_len, &db, masked);
@@ -2201,14 +2226,15 @@ static bool cbm_sqlite_has_generated_column(TSNode definitions) {
 }
 
 static bool cbm_sqlite_typeless_add_error(TSNode add, const char *source, int source_len,
-                                        bool dialect, sqlite3 **db) {
+                                          bool dialect, sqlite3 **db) {
     TSNode alter = ts_node_parent(add);
-    if (ts_node_is_null(alter) || ts_node_has_error(add) || strcmp(ts_node_type(alter), "alter_table") != 0 ||
-        ts_node_named_child_count(alter) != 4 ||
+    if (ts_node_is_null(alter) || ts_node_has_error(add) ||
+        strcmp(ts_node_type(alter), "alter_table") != 0 || ts_node_named_child_count(alter) != 4 ||
         strcmp(ts_node_type(ts_node_named_child(add, 0)), "keyword_add") != 0)
         return false;
     TSNode column = cbm_sqlite_added_column(add);
-    if (ts_node_is_null(column) || !ts_node_is_null(ts_node_child_by_field_name(column, "type", 4)) ||
+    if (ts_node_is_null(column) ||
+        !ts_node_is_null(ts_node_child_by_field_name(column, "type", 4)) ||
         !ts_node_is_null(ts_node_child_by_field_name(column, "custom_type", 11)) ||
         !ts_node_is_null(cbm_find_child_by_kind(column, "keyword_as")))
         return false;
@@ -2222,8 +2248,8 @@ static bool cbm_sqlite_typeless_add_error(TSNode add, const char *source, int so
     return prior && strict;
 }
 
-static bool cbm_sqlite_column_list_error(sqlite3 **db, TSNode definitions,
-                                          const char *source, int source_len) {
+static bool cbm_sqlite_column_list_error(sqlite3 **db, TSNode definitions, const char *source,
+                                         int source_len) {
     uint32_t start = ts_node_start_byte(definitions), end = ts_node_end_byte(definitions);
     if (start + 1 >= end || end > (uint32_t)source_len || source[start] != '(' ||
         source[end - 1] != ')' ||
@@ -2247,7 +2273,7 @@ static bool cbm_sqlite_column_list_error(sqlite3 **db, TSNode definitions,
                 !cbm_sqlite_default_syntax_error(db, expr, source, source_len))
                 continue;
             if (!masked) {
-                masked = malloc(len);
+                masked = cbm_alloc(CBM_MEM_CLASS_EXTRACT, len);
                 if (!masked)
                     return false;
                 memcpy(masked, source + list_start, len);
@@ -2257,16 +2283,15 @@ static bool cbm_sqlite_column_list_error(sqlite3 **db, TSNode definitions,
             masked[expr_start - list_start] = '0';
         }
     }
-    int rc = cbm_sqlite_prepare_default(db, masked ? masked : source + list_start,
-                                       len, true, NULL);
-    free(masked);
+    int rc = cbm_sqlite_prepare_default(db, masked ? masked : source + list_start, len, true, NULL);
+    cbm_free(CBM_MEM_CLASS_EXTRACT, masked);
     if (rc != SQLITE_ERROR)
         return false;
     /* The isolated database cannot resolve application extensions. */
     const char *error = sqlite3_errmsg(*db);
     return strncmp(error, "no such function:", sizeof("no such function:") - 1) != 0 &&
-           strncmp(error, "no such collation sequence:",
-                   sizeof("no such collation sequence:") - 1) != 0;
+           strncmp(error,
+                   "no such collation sequence:", sizeof("no such collation sequence:") - 1) != 0;
 }
 
 static TSNode cbm_sqlite_last_semantic_child(TSNode node) {
@@ -2280,9 +2305,9 @@ static TSNode cbm_sqlite_last_semantic_child(TSNode node) {
 
 static TSNode cbm_sqlite_insert_error_site(TSNode insert, const char *source, bool dialect) {
     TSNode first = ts_node_named_child(insert, 0);
-    bool sqlite_insert = dialect ||
-                         (cbm_sqlite_node_is(first, "keyword_insert") &&
-                          cbm_sqlite_node_is(cbm_sqlite_next_named(first), "keyword_or"));
+    bool sqlite_insert =
+        dialect || (cbm_sqlite_node_is(first, "keyword_insert") &&
+                    cbm_sqlite_node_is(cbm_sqlite_next_named(first), "keyword_or"));
     TSNode query = {0};
     for (TSNode child = first; !ts_node_is_null(child); child = cbm_sqlite_next_named(child)) {
         if (cbm_sqlite_node_is(child, "keyword_default")) {
@@ -2292,7 +2317,8 @@ static TSNode cbm_sqlite_insert_error_site(TSNode insert, const char *source, bo
             TSNode schema = ts_node_child_by_field_name(object, "schema", 6);
             TSNode name = ts_node_child_by_field_name(object, "name", 4);
             TSNode alias = ts_node_child_by_field_name(insert, "alias", 5);
-            bool sqlite_defaults = sqlite_insert || cbm_sqlite_node_is(first, "keyword_replace") ||
+            bool sqlite_defaults =
+                sqlite_insert || cbm_sqlite_node_is(first, "keyword_replace") ||
                 (!ts_node_is_null(schema) && source[ts_node_start_byte(schema)] == '\'') ||
                 (!ts_node_is_null(name) && source[ts_node_start_byte(name)] == '\'') ||
                 (!ts_node_is_null(alias) && source[ts_node_start_byte(alias)] == '\'');
@@ -2325,8 +2351,8 @@ static TSNode cbm_sqlite_insert_error_site(TSNode insert, const char *source, bo
                 break;
             /* SQLite takes an immediate ON as a FROM constraint. An outer join
              * also requires a predicate before PostgreSQL's ON CONFLICT. */
-            CBMSQLiteScan scan = {.source = source, .at = ts_node_end_byte(tail),
-                                  .len = ts_node_end_byte(child)};
+            CBMSQLiteScan scan = {
+                .source = source, .at = ts_node_end_byte(tail), .len = ts_node_end_byte(child)};
             cbm_sqlite_next(&scan);
             if (scan.token.start == ts_node_start_byte(child) && cbm_sqlite_is(&scan, "ON"))
                 return child;
@@ -2540,7 +2566,8 @@ static TSNode cbm_sqlite_operator_tail(TSNode node) {
     return ts_node_is_null(escape) ? cbm_sqlite_right_operand(node) : escape;
 }
 
-static TSNode cbm_sqlite_operator_binding_error(TSNode expression, const char *source, bool dialect) {
+static TSNode cbm_sqlite_operator_binding_error(TSNode expression, const char *source,
+                                                bool dialect) {
     TSNode pattern = {0};
     TSNode postfix = {0};
     bool shared_unparenthesized_comparison = false;
@@ -2583,13 +2610,14 @@ static TSNode cbm_sqlite_operator_binding_error(TSNode expression, const char *s
                 int inner = cbm_sqlite_operator_precedence(left, source, &ignored);
                 /* Other dialects may bind LIKE before a bare comparison or IN. */
                 shared_unparenthesized_comparison |=
-                    inner == 5 || (inner == 4 && (!ts_node_is_named(left_op) ||
-                        cbm_sqlite_node_is(left_op, "keyword_in") ||
-                        cbm_sqlite_node_is(left_op, "not_in") ||
-                        cbm_sqlite_node_is(left_op, "keyword_is") ||
-                        cbm_sqlite_node_is(left_op, "is_not") ||
-                        cbm_sqlite_node_is(left_op, "distinct_from") ||
-                        cbm_sqlite_node_is(left_op, "not_distinct_from")));
+                    inner == 5 ||
+                    (inner == 4 &&
+                     (!ts_node_is_named(left_op) || cbm_sqlite_node_is(left_op, "keyword_in") ||
+                      cbm_sqlite_node_is(left_op, "not_in") ||
+                      cbm_sqlite_node_is(left_op, "keyword_is") ||
+                      cbm_sqlite_node_is(left_op, "is_not") ||
+                      cbm_sqlite_node_is(left_op, "distinct_from") ||
+                      cbm_sqlite_node_is(left_op, "not_distinct_from")));
             }
             while (cbm_sqlite_operator_expression(left)) {
                 if (cbm_sqlite_node_is(left, "unary_expression") &&
@@ -2605,7 +2633,8 @@ static TSNode cbm_sqlite_operator_binding_error(TSNode expression, const char *s
         while (!ts_tree_cursor_goto_next_sibling(&cursor)) {
             if (!ts_tree_cursor_goto_parent(&cursor)) {
                 ts_tree_cursor_delete(&cursor);
-                if (shared_unparenthesized_comparison && cbm_sqlite_node_is(pattern, "keyword_escape"))
+                if (shared_unparenthesized_comparison &&
+                    cbm_sqlite_node_is(pattern, "keyword_escape"))
                     return pattern;
                 if (!incompatible)
                     return (TSNode){0};
@@ -2618,17 +2647,17 @@ static TSNode cbm_sqlite_operator_binding_error(TSNode expression, const char *s
 static bool cbm_sql_like_operand_is_clause(TSNode node, const char *source) {
     /* The shared identifier rule can consume clause keywords as operands. */
     static const char *const blocked[] = {
-        "AND", "AS", "CHECK", "COLLATE", "CONSTRAINT", "DISTINCT", "ELSE", "EXCEPT", "FROM",
-        "GROUP", "HAVING", "IN", "INTERSECT", "INTO", "LIMIT", "ON", "OR", "ORDER", "SELECT",
-        "THEN", "UNION", "USING", "WHEN", "WHERE",
+        "AND",  "AS",    "CHECK",  "COLLATE", "CONSTRAINT", "DISTINCT", "ELSE",  "EXCEPT",
+        "FROM", "GROUP", "HAVING", "IN",      "INTERSECT",  "INTO",     "LIMIT", "ON",
+        "OR",   "ORDER", "SELECT", "THEN",    "UNION",      "USING",    "WHEN",  "WHERE",
     };
     bool field = cbm_sqlite_node_is(node, "field");
     if (!field && !cbm_sqlite_node_is(node, "invocation") &&
         !(cbm_sqlite_node_is(node, "literal") &&
           !ts_node_is_null(cbm_find_child_by_kind(node, "identifier"))))
         return false;
-    CBMSQLiteScan scan = {.source = source, .at = ts_node_start_byte(node),
-                          .len = ts_node_end_byte(node)};
+    CBMSQLiteScan scan = {
+        .source = source, .at = ts_node_start_byte(node), .len = ts_node_end_byte(node)};
     cbm_sqlite_next(&scan);
     /* PostgreSQL and DuckDB allow these words as functions or typed literal names. */
     if (field && (cbm_sqlite_is(&scan, "IS") || cbm_sqlite_is(&scan, "JOIN")))
@@ -2673,8 +2702,8 @@ static TSNode cbm_sql_like_escape_error(TSNode operand, const char *source) {
 }
 
 static bool cbm_sqlite_sign_keyword(TSNode operand, const char *source, bool dialect) {
-    CBMSQLiteScan scan = {.source = source, .at = ts_node_start_byte(operand),
-                          .len = ts_node_end_byte(operand)};
+    CBMSQLiteScan scan = {
+        .source = source, .at = ts_node_start_byte(operand), .len = ts_node_end_byte(operand)};
     cbm_sqlite_next(&scan);
     if (scan.token.kind != 'w' || scan.token.end != scan.len)
         return false;
@@ -2685,12 +2714,13 @@ static bool cbm_sqlite_sign_keyword(TSNode operand, const char *source, bool dia
     }
     /* A shared expression can consume one of these words as a missing operand. */
     static const char *const blocked[] = {
-        "ALL", "AND", "ANY", "AS", "ASC", "BETWEEN", "CASE", "CAST", "CHECK", "COLLATE",
-        "CONSTRAINT", "CROSS", "DESC", "DISTINCT", "DO", "ELSE", "END", "EXCEPT", "EXISTS",
-        "FETCH", "FOR", "FROM", "FULL", "GROUP", "HAVING", "IN", "INNER", "INTERSECT",
-        "INTO", "IS", "JOIN", "LATERAL", "LEFT", "LIKE", "LIMIT", "NOT", "OFFSET", "ON",
-        "OR", "ORDER", "OUTER", "RETURNING", "RIGHT", "SELECT", "SOME", "THEN", "UNION",
-        "USING", "WHEN", "WHERE", "WINDOW", "WITH",
+        "ALL",    "AND",       "ANY",        "AS",        "ASC",    "BETWEEN",  "CASE",  "CAST",
+        "CHECK",  "COLLATE",   "CONSTRAINT", "CROSS",     "DESC",   "DISTINCT", "DO",    "ELSE",
+        "END",    "EXCEPT",    "EXISTS",     "FETCH",     "FOR",    "FROM",     "FULL",  "GROUP",
+        "HAVING", "IN",        "INNER",      "INTERSECT", "INTO",   "IS",       "JOIN",  "LATERAL",
+        "LEFT",   "LIKE",      "LIMIT",      "NOT",       "OFFSET", "ON",       "OR",    "ORDER",
+        "OUTER",  "RETURNING", "RIGHT",      "SELECT",    "SOME",   "THEN",     "UNION", "USING",
+        "WHEN",   "WHERE",     "WINDOW",     "WITH",
     };
     for (size_t i = 0; i < sizeof(blocked) / sizeof(blocked[0]); i++) {
         if (cbm_sqlite_is(&scan, blocked[i]))
@@ -2700,14 +2730,13 @@ static bool cbm_sqlite_sign_keyword(TSNode operand, const char *source, bool dia
 }
 
 static bool cbm_sqlite_sign_operator_conflict(TSNode sign, TSNode other, const char *source,
-                                               bool dialect) {
+                                              bool dialect) {
     if (ts_node_is_null(other))
         return false;
     uint32_t start = ts_node_start_byte(other), end = ts_node_end_byte(other);
     if (dialect) {
-        return cbm_sqlite_node_is(other, "bang") ||
-               (cbm_sqlite_node_is(other, "op_unary_other") &&
-                (end != start + 1 || source[start] != '~'));
+        return cbm_sqlite_node_is(other, "bang") || (cbm_sqlite_node_is(other, "op_unary_other") &&
+                                                     (end != start + 1 || source[start] != '~'));
     }
     /* PostgreSQL combines adjacent operators with these symbolic characters. */
     if (end != ts_node_start_byte(sign) && start != ts_node_end_byte(sign))
@@ -2747,7 +2776,7 @@ static TSNode cbm_sqlite_sign_error(TSNode unary, TSNode parent, const char *sou
 }
 
 static void cbm_sqlite_diagnostics(TSNode root, const char *source, int source_len,
-                                    void (*report)(TSNode, void *), void *arg) {
+                                   void (*report)(TSNode, void *), void *arg) {
     if (!source || source_len <= 0 || ts_node_is_null(root) || !report)
         return;
     bool dialect = cbm_sqlite_dialect_evidence(source, source_len);
@@ -2782,10 +2811,13 @@ static void cbm_sqlite_diagnostics(TSNode root, const char *source, int source_l
                 uint32_t start = ts_node_start_byte(op), end = ts_node_end_byte(op);
                 if (end - start >= 5 && sqlite3_strnicmp(source + end - 5, "ILIKE", 5) == 0) {
                     TSNode parent_op = ts_node_child_by_field_name(parent, "operator", 8);
-                    /* Shared ILIKE precedence is only established at explicit operand boundaries. */
+                    /* Shared ILIKE precedence is only established at explicit operand boundaries.
+                     */
                     if (dialect || cbm_sqlite_operator_expression(escape) ||
-                        cbm_sqlite_operator_expression(ts_node_child_by_field_name(node, "left", 4)) ||
-                        cbm_sqlite_operator_expression(ts_node_child_by_field_name(node, "right", 5)) ||
+                        cbm_sqlite_operator_expression(
+                            ts_node_child_by_field_name(node, "left", 4)) ||
+                        cbm_sqlite_operator_expression(
+                            ts_node_child_by_field_name(node, "right", 5)) ||
                         (cbm_sqlite_operator_expression(parent) &&
                          !cbm_sqlite_node_is(parent_op, "keyword_and") &&
                          !cbm_sqlite_node_is(parent_op, "keyword_or")))
@@ -2793,7 +2825,8 @@ static void cbm_sqlite_diagnostics(TSNode root, const char *source, int source_l
                 }
                 static const char *const fields[] = {"left", "right", "escape"};
                 for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
-                    TSNode operand = ts_node_child_by_field_name(node, fields[i], (uint32_t)strlen(fields[i]));
+                    TSNode operand =
+                        ts_node_child_by_field_name(node, fields[i], (uint32_t)strlen(fields[i]));
                     TSNode site = cbm_sql_like_escape_error(operand, source);
                     if (!ts_node_is_null(site))
                         report(site, arg);
@@ -2851,13 +2884,14 @@ static void cbm_sqlite_diagnostics(TSNode root, const char *source, int source_l
                     strcmp(ts_node_type(ts_node_named_child(child, 0)), "keyword_begin") == 0)
                     sqlite_body = true;
             }
-            CBMSQLiteScan s = {.source = source, .len = (uint32_t)source_len,
-                               .at = ts_node_start_byte(node), .line = 1};
+            CBMSQLiteScan s = {.source = source,
+                               .len = (uint32_t)source_len,
+                               .at = ts_node_start_byte(node),
+                               .line = 1};
             cbm_sqlite_next(&s);
             CBMSQLiteScan prefix = s;
             if (sqlite_body && dialect && cbm_sqlite_take(&prefix, "CREATE")) {
-                (void)(cbm_sqlite_take(&prefix, "TEMP") ||
-                       cbm_sqlite_take(&prefix, "TEMPORARY"));
+                (void)(cbm_sqlite_take(&prefix, "TEMP") || cbm_sqlite_take(&prefix, "TEMPORARY"));
                 CBMSQLiteTrigger trigger = {0};
                 CBMSQLiteScan name_scan = s;
                 if (cbm_sqlite_is(&prefix, "TRIGGER") &&
@@ -2894,7 +2928,7 @@ static void cbm_sqlite_diagnostics(TSNode root, const char *source, int source_l
                     report(expr, arg);
             }
         }
-sqlite_default_next:
+    sqlite_default_next:
         if (ts_tree_cursor_goto_first_child(&cursor))
             continue;
         while (!ts_tree_cursor_goto_next_sibling(&cursor)) {
@@ -2907,8 +2941,8 @@ sqlite_default_next:
     }
 }
 
-static void cbm_sqlite_table_usage(CBMExtractCtx *ctx, const char *qn,
-                                 uint32_t start, uint32_t end, CBMUsageKind kind) {
+static void cbm_sqlite_table_usage(CBMExtractCtx *ctx, const char *qn, uint32_t start, uint32_t end,
+                                   CBMUsageKind kind) {
     for (int i = 0; i < ctx->result->usages.count; i++) {
         CBMUsage *usage = &ctx->result->usages.items[i];
         if (usage->site_start_byte == start && usage->site_end_byte == end) {
@@ -2941,7 +2975,8 @@ static bool cbm_sqlite_trigger_table_visible(CBMExtractCtx *ctx, TSNode object, 
     if (!ts_node_is_null(schema)) {
         const char *kind = ts_node_type(parent);
         if ((strcmp(kind, "insert") == 0 || strcmp(kind, "from") == 0 ||
-             (strcmp(kind, "relation") == 0 && cbm_sqlite_node_is(ts_node_parent(parent), "update"))) &&
+             (strcmp(kind, "relation") == 0 &&
+              cbm_sqlite_node_is(ts_node_parent(parent), "update"))) &&
             (ctx->source[ts_node_start_byte(schema)] == '\'' ||
              ctx->source[ts_node_start_byte(name)] == '\''))
             return false;
@@ -2951,10 +2986,9 @@ static bool cbm_sqlite_trigger_table_visible(CBMExtractCtx *ctx, TSNode object, 
            !cbm_sql_relation_is_cte(ctx, parent, name, ctx->root);
 }
 
-static void cbm_sqlite_body_tables(CBMExtractCtx *ctx, TSNode node,
-                                    const CBMSQLiteTrigger *trigger, const char *qn) {
-    if (ts_node_end_byte(node) <= trigger->start ||
-        ts_node_start_byte(node) >= trigger->end)
+static void cbm_sqlite_body_tables(CBMExtractCtx *ctx, TSNode node, const CBMSQLiteTrigger *trigger,
+                                   const char *qn) {
+    if (ts_node_end_byte(node) <= trigger->start || ts_node_start_byte(node) >= trigger->end)
         return;
     if (strcmp(ts_node_type(node), "object_reference") == 0) {
         TSNode relation = ts_node_parent(node);
@@ -2970,7 +3004,7 @@ static void cbm_sqlite_body_tables(CBMExtractCtx *ctx, TSNode node,
                                 cbm_sqlite_node_is(update, "update") &&
                                 !ts_node_is_null(cbm_find_child_by_kind(update, "keyword_or"));
                 cbm_sqlite_table_usage(ctx, qn, ts_node_start_byte(name), ts_node_end_byte(name),
-                                      conflict ? CBM_USAGE_SQL_TABLE_TARGET : CBM_USAGE_VALUE);
+                                       conflict ? CBM_USAGE_SQL_TABLE_TARGET : CBM_USAGE_VALUE);
             }
         }
         return;
@@ -3000,8 +3034,9 @@ static unsigned cbm_sqlite_row_image(const char *source, uint32_t start, uint32_
 }
 
 static unsigned cbm_sqlite_node_row_image(const char *source, TSNode node) {
-    return ts_node_is_null(node) ? 0 :
-           cbm_sqlite_row_image(source, ts_node_start_byte(node), ts_node_end_byte(node));
+    return ts_node_is_null(node)
+               ? 0
+               : cbm_sqlite_row_image(source, ts_node_start_byte(node), ts_node_end_byte(node));
 }
 
 /* Preserve offsets for SQLite row names the grammar cannot parse.
@@ -3080,12 +3115,15 @@ static void cbm_sqlite_row_columns(CBMExtractCtx *ctx, TSNode node, unsigned row
         if (!ts_node_is_null(qualifier) && ts_node_named_child_count(qualifier) == 1) {
             TSNode prefix = ts_node_child_by_field_name(qualifier, "name", 4);
             TSNode column = ts_node_child_by_field_name(node, "name", 4);
-            if (!ts_node_is_null(column) && (visible & cbm_sqlite_node_row_image(ctx->source, prefix))) {
+            if (!ts_node_is_null(column) &&
+                (visible & cbm_sqlite_node_row_image(ctx->source, prefix))) {
                 CBMUsage usage = {
-                    .ref_name = table, .enclosing_func_qn = owner,
+                    .ref_name = table,
+                    .enclosing_func_qn = owner,
                     .site_start_byte = ts_node_start_byte(column),
                     .site_end_byte = ts_node_end_byte(column),
-                    .kind = CBM_USAGE_SQL_TRIGGER_COLUMN, .source_origin = CBM_SOURCE_ORIGIN_RAW,
+                    .kind = CBM_USAGE_SQL_TRIGGER_COLUMN,
+                    .source_origin = CBM_SOURCE_ORIGIN_RAW,
                 };
                 cbm_usages_push(&ctx->result->usages, ctx->arena, usage);
             }
@@ -3094,18 +3132,18 @@ static void cbm_sqlite_row_columns(CBMExtractCtx *ctx, TSNode node, unsigned row
     }
     uint32_t n = ts_node_named_child_count(node);
     for (uint32_t i = 0; i < n; i++)
-        cbm_sqlite_row_columns(ctx, ts_node_named_child(node, i), row_images, visible, table, owner);
+        cbm_sqlite_row_columns(ctx, ts_node_named_child(node, i), row_images, visible, table,
+                               owner);
 }
 
-static void cbm_sqlite_statement_columns(CBMExtractCtx *ctx, TSNode node,
-                                          const CBMSQLiteTrigger *t, const char *table,
-                                          const char *owner) {
+static void cbm_sqlite_statement_columns(CBMExtractCtx *ctx, TSNode node, const CBMSQLiteTrigger *t,
+                                         const char *table, const char *owner) {
     unsigned visible = t->row_images & ~cbm_sqlite_shadowed_images(ctx->source, node);
     cbm_sqlite_row_columns(ctx, node, t->row_images, visible, table, owner);
 }
 
 static void cbm_sqlite_trigger_where_columns(CBMExtractCtx *ctx, TSNode where, const char *table,
-                                            const char *owner) {
+                                             const char *owner) {
     if (ts_node_is_null(where))
         return;
     TSNode predicate = ts_node_child_by_field_name(where, "predicate", 9);
@@ -3119,12 +3157,16 @@ static void cbm_sqlite_trigger_where_columns(CBMExtractCtx *ctx, TSNode where, c
         if (!cbm_sqlite_node_is(field, "field") || ts_node_named_child_count(field) != 1)
             continue;
         TSNode name = ts_node_child_by_field_name(field, "name", 4);
-        if (!cbm_sqlite_node_is(name, "identifier") || ctx->source[ts_node_start_byte(name)] == '\'')
+        if (!cbm_sqlite_node_is(name, "identifier") ||
+            ctx->source[ts_node_start_byte(name)] == '\'')
             continue;
         CBMUsage usage = {
-            .ref_name = table, .enclosing_func_qn = owner,
-            .site_start_byte = ts_node_start_byte(name), .site_end_byte = ts_node_end_byte(name),
-            .kind = CBM_USAGE_SQL_TRIGGER_WHERE_COLUMN, .source_origin = CBM_SOURCE_ORIGIN_RAW,
+            .ref_name = table,
+            .enclosing_func_qn = owner,
+            .site_start_byte = ts_node_start_byte(name),
+            .site_end_byte = ts_node_end_byte(name),
+            .kind = CBM_USAGE_SQL_TRIGGER_WHERE_COLUMN,
+            .source_origin = CBM_SOURCE_ORIGIN_RAW,
         };
         cbm_usages_push(&ctx->result->usages, ctx->arena, usage);
     }
@@ -3132,8 +3174,8 @@ static void cbm_sqlite_trigger_where_columns(CBMExtractCtx *ctx, TSNode where, c
 
 /* Prove a single-target UPDATE on the trigger's own unqualified table. */
 static void cbm_sqlite_trigger_update_columns(CBMExtractCtx *ctx, TSNode statement,
-                                            const CBMSQLiteTrigger *t, const char *table,
-                                            const char *owner) {
+                                              const CBMSQLiteTrigger *t, const char *table,
+                                              const char *owner) {
     TSNode update = ts_node_named_child(statement, 0);
     if (!cbm_sqlite_node_is(update, "update") || t->indexed_write || t->invalid_dml.end ||
         !ts_node_is_null(cbm_sqlite_next_named(update)))
@@ -3178,9 +3220,12 @@ static void cbm_sqlite_trigger_update_columns(CBMExtractCtx *ctx, TSNode stateme
         TSNode left = ts_node_child_by_field_name(entry, "left", 4);
         TSNode column = ts_node_child_by_field_name(left, "name", 4);
         CBMUsage usage = {
-            .ref_name = table, .enclosing_func_qn = owner,
-            .site_start_byte = ts_node_start_byte(column), .site_end_byte = ts_node_end_byte(column),
-            .kind = CBM_USAGE_SQL_TRIGGER_SET_COLUMN, .source_origin = CBM_SOURCE_ORIGIN_RAW,
+            .ref_name = table,
+            .enclosing_func_qn = owner,
+            .site_start_byte = ts_node_start_byte(column),
+            .site_end_byte = ts_node_end_byte(column),
+            .kind = CBM_USAGE_SQL_TRIGGER_SET_COLUMN,
+            .source_origin = CBM_SOURCE_ORIGIN_RAW,
         };
         cbm_usages_push(&ctx->result->usages, ctx->arena, usage);
     }
@@ -3188,8 +3233,8 @@ static void cbm_sqlite_trigger_update_columns(CBMExtractCtx *ctx, TSNode stateme
 }
 
 static void cbm_sqlite_native_trigger_columns(CBMExtractCtx *ctx, TSNode node,
-                                               const CBMSQLiteTrigger *t, const char *table,
-                                               const char *owner) {
+                                              const CBMSQLiteTrigger *t, const char *table,
+                                              const char *owner) {
     TSNode block = cbm_find_child_by_kind(node, "block");
     if (ts_node_is_null(block) || ts_node_start_byte(block) != t->begin)
         return;
@@ -3229,8 +3274,8 @@ static void cbm_sqlite_trigger_columns(CBMExtractCtx *ctx, const CBMSQLiteTrigge
         if (ts_node_has_error(statement))
             return;
     }
-    const char *table = cbm_arena_strndup(ctx->arena, ctx->source + t->table.start,
-                                         t->table.end - t->table.start);
+    const char *table =
+        cbm_arena_strndup(ctx->arena, ctx->source + t->table.start, t->table.end - t->table.start);
     if (!table)
         return;
     if (t->update_of_end) {
@@ -3239,14 +3284,18 @@ static void cbm_sqlite_trigger_columns(CBMExtractCtx *ctx, const CBMSQLiteTrigge
             if (scan.token.kind == ',')
                 continue;
             CBMUsage usage = {
-                .ref_name = table, .enclosing_func_qn = owner,
-                .site_start_byte = scan.token.start, .site_end_byte = scan.token.end,
-                .kind = CBM_USAGE_SQL_TRIGGER_OF_COLUMN, .source_origin = CBM_SOURCE_ORIGIN_RAW,
+                .ref_name = table,
+                .enclosing_func_qn = owner,
+                .site_start_byte = scan.token.start,
+                .site_end_byte = scan.token.end,
+                .kind = CBM_USAGE_SQL_TRIGGER_OF_COLUMN,
+                .source_origin = CBM_SOURCE_ORIGIN_RAW,
             };
             cbm_usages_push(&ctx->result->usages, ctx->arena, usage);
         }
     }
-    for (statement = first; !ts_node_is_null(statement) && ts_node_start_byte(statement) < t->closing;
+    for (statement = first;
+         !ts_node_is_null(statement) && ts_node_start_byte(statement) < t->closing;
          statement = ts_node_next_named_sibling(statement)) {
         if (strcmp(ts_node_type(statement), "statement") != 0 ||
             !cbm_sqlite_in_trigger(ts_node_start_byte(statement), ts_node_end_byte(statement), t))
@@ -3264,14 +3313,14 @@ static void cbm_sqlite_trigger_columns(CBMExtractCtx *ctx, const CBMSQLiteTrigge
 }
 
 static void cbm_sqlite_extract_trigger(CBMExtractCtx *ctx, const CBMSQLiteTrigger *t) {
-    const char *name = cbm_arena_strndup(ctx->arena, ctx->source + t->name.start,
-                                        t->name.end - t->name.start);
+    const char *name =
+        cbm_arena_strndup(ctx->arena, ctx->source + t->name.start, t->name.end - t->name.start);
     const char *schema = t->schema.end > t->schema.start
                              ? cbm_arena_strndup(ctx->arena, ctx->source + t->schema.start,
-                                                t->schema.end - t->schema.start)
-                             : t->temporary ? "temp" : "main";
-    const char *qn =
-        cbm_arena_sprintf(ctx->arena, "%s.%s.%s", ctx->module_qn, schema, name);
+                                                 t->schema.end - t->schema.start)
+                         : t->temporary ? "temp"
+                                        : "main";
+    const char *qn = cbm_arena_sprintf(ctx->arena, "%s.%s.%s", ctx->module_qn, schema, name);
     CBMDefinition def = {
         .name = name,
         .qualified_name = qn,
@@ -3294,15 +3343,15 @@ static void cbm_sqlite_extract_trigger(CBMExtractCtx *ctx, const CBMSQLiteTrigge
     for (int i = 0; i < usages->count; i++) {
         CBMUsage usage = usages->items[i];
         if (cbm_sqlite_in_trigger(usage.site_start_byte, usage.site_end_byte, t)) {
-            TSNode name = ts_node_named_descendant_for_byte_range(ctx->root, usage.site_start_byte,
-                                                                 usage.site_end_byte);
-            TSNode parent = ts_node_parent(name);
+            TSNode usage_name = ts_node_named_descendant_for_byte_range(
+                ctx->root, usage.site_start_byte, usage.site_end_byte);
+            TSNode parent = ts_node_parent(usage_name);
             if (!ts_node_is_null(parent) && strcmp(ts_node_type(parent), "cte") == 0 &&
-                ts_node_eq(name, cbm_find_child_by_kind(parent, "identifier")))
+                ts_node_eq(usage_name, cbm_find_child_by_kind(parent, "identifier")))
                 continue;
             if (!ts_node_is_null(parent) && strcmp(ts_node_type(parent), "object_reference") == 0 &&
-                ts_node_eq(name, ts_node_child_by_field_name(parent, "name", 4)) &&
-                !cbm_sqlite_trigger_table_visible(ctx, parent, name))
+                ts_node_eq(usage_name, ts_node_child_by_field_name(parent, "name", 4)) &&
+                !cbm_sqlite_trigger_table_visible(ctx, parent, usage_name))
                 continue;
             usage.enclosing_func_qn = qn;
         }
@@ -3320,7 +3369,7 @@ static void cbm_sqlite_extract_trigger(CBMExtractCtx *ctx, const CBMSQLiteTrigge
 }
 
 static bool cbm_sqlite_walk_triggers(const char *source, int source_len, char *masked,
-                                      CBMExtractCtx *ctx) {
+                                     CBMExtractCtx *ctx) {
     if (!source || source_len <= 0)
         return false;
     CBMSQLiteScan s = {.source = source, .len = (uint32_t)source_len, .line = 1};
@@ -3333,9 +3382,8 @@ static bool cbm_sqlite_walk_triggers(const char *source, int source_len, char *m
             cbm_sqlite_trigger(&candidate, &trigger)) {
             /* Projecting a trigger as top-level SQL would accept forbidden DML forms. */
             if (masked && !trigger.indexed_write && !trigger.invalid_dml.end) {
-                uint32_t header_end = trigger.condition == UINT32_MAX
-                                          ? trigger.begin + 5
-                                          : trigger.condition;
+                uint32_t header_end =
+                    trigger.condition == UINT32_MAX ? trigger.begin + 5 : trigger.condition;
                 cbm_sqlite_mask(masked, trigger.start, header_end);
                 if (trigger.condition != UINT32_MAX) {
                     memcpy(masked + trigger.start, "SELECT", 6);
@@ -3348,10 +3396,10 @@ static bool cbm_sqlite_walk_triggers(const char *source, int source_len, char *m
                     memcpy(masked + trigger.begin, ");", 2);
                 }
                 cbm_sqlite_mask(masked, trigger.closing, trigger.end);
-                uint32_t qualifier_start = trigger.condition == UINT32_MAX ? trigger.begin + 5
-                                                                           : trigger.condition;
+                uint32_t qualifier_start =
+                    trigger.condition == UINT32_MAX ? trigger.begin + 5 : trigger.condition;
                 cbm_sqlite_project_row_names(source, qualifier_start, trigger.begin + 5,
-                                              trigger.closing, masked);
+                                             trigger.closing, masked);
                 changed = true;
             }
             if (ctx)

@@ -2591,8 +2591,12 @@ static int toml_merge_named_table(const char *existing, size_t existing_len,
         if (line.start >= scan->direct_end) {
             break;
         }
-        int replaced = 0;
-        if (multiline_state == TOML_STRING_NONE) {
+        bool starts_outside_multiline = multiline_state == TOML_STRING_NONE;
+        if (toml_scan_line_strings(existing, &line, &multiline_state) != TOML_EDIT_OK) {
+            free(emitted);
+            return TOML_EDIT_ERR;
+        }
+        if (starts_outside_multiline) {
             toml_assignment_t assignment;
             if (toml_parse_assignment(existing, &line, &assignment) != TOML_EDIT_OK) {
                 free(emitted);
@@ -2609,17 +2613,14 @@ static int toml_merge_named_table(const char *existing, size_t existing_len,
                         return TOML_EDIT_ERR;
                     }
                     emitted[desired] = 1U;
-                    replaced = 1;
+                    toml_assignment_dispose(&assignment);
+                    continue;
                 }
             }
             toml_assignment_dispose(&assignment);
         }
-        if (!replaced && toml_buffer_append(output, existing + line.start,
-                                            line.full_end - line.start) != TOML_EDIT_OK) {
-            free(emitted);
-            return TOML_EDIT_ERR;
-        }
-        if (toml_scan_line_strings(existing, &line, &multiline_state) != TOML_EDIT_OK) {
+        if (toml_buffer_append(output, existing + line.start, line.full_end - line.start) !=
+            TOML_EDIT_OK) {
             free(emitted);
             return TOML_EDIT_ERR;
         }
@@ -3283,7 +3284,8 @@ static void toml_codex_skip_space(const char *data, size_t len, size_t *position
 static int toml_codex_take(const char *data, size_t len, size_t *position, const char *expected) {
     toml_codex_skip_space(data, len, position);
     size_t expected_len = strlen(expected);
-    if (expected_len > len - *position || memcmp(data + *position, expected, expected_len) != 0)
+    if (*position > len || expected_len > len - *position ||
+        memcmp(data + *position, expected, expected_len) != 0)
         return TOML_EDIT_ERR;
     *position += expected_len;
     return TOML_EDIT_OK;
@@ -3537,6 +3539,9 @@ static int toml_codex_add_edit(toml_codex_edit_t *edits, size_t *count, size_t s
 static int toml_codex_scan_inline(const char *data, size_t len, toml_codex_edit_t *edits,
                                   size_t *edit_count, int found[3], int *foreign_pretool,
                                   cbm_toml_codex_hook_failure_t *failure) {
+    if (!len) {
+        return TOML_EDIT_OK;
+    }
     toml_key_path_t wanted[3] = {{0}};
     toml_key_path_t scope = {0};
     if (toml_parse_key_path("hooks.SessionStart", 0U, strlen("hooks.SessionStart"), &wanted[0]) !=

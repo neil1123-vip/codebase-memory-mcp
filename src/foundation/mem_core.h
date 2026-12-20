@@ -91,6 +91,8 @@ const char *cbm_mem_class_name(cbm_mem_class_t cls);
  * the same way a custom deleter would. */
 void *cbm_alloc(cbm_mem_class_t cls, size_t bytes);
 void *cbm_calloc(cbm_mem_class_t cls, size_t bytes);
+/* As calloc(count, size), including overflow rejection before charging the class. */
+void *cbm_calloc_array(cbm_mem_class_t cls, size_t count, size_t size);
 void *cbm_realloc(cbm_mem_class_t cls, void *block, size_t bytes);
 char *cbm_mem_strdup(cbm_mem_class_t cls, const char *s);
 void cbm_free(cbm_mem_class_t cls, void *block);

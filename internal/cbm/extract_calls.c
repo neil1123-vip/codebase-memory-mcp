@@ -4879,8 +4879,8 @@ static bool is_dynamic_callee_expr(const CBMExtractCtx *ctx, TSNode expr) {
     }
     const char *kind = ts_node_type(expr);
     if (ctx->language == CBM_LANG_GO &&
-        (strcmp(kind, "call_expression") == 0 ||
-         strcmp(kind, "type_conversion_expression") == 0 || strcmp(kind, "func_literal") == 0)) {
+        (strcmp(kind, "call_expression") == 0 || strcmp(kind, "type_conversion_expression") == 0 ||
+         strcmp(kind, "func_literal") == 0)) {
         return true;
     }
     if (strstr(kind, "subscript") || strstr(kind, "element_access") ||
@@ -5462,20 +5462,18 @@ CBMInvocationDescriptor handle_calls(CBMExtractCtx *ctx, TSNode node, const CBML
     if (!callable_reference && spec->call_node_types && spec->call_node_types[0] &&
         cbm_is_call_site(ctx->language, node, spec->call_node_types)) {
         CBMPrimaryCalleeSelection callee = select_primary_callee(ctx, node, state);
-        bool go_builtin = ctx->language == CBM_LANG_GO && callee.name &&
-                          cbm_go_is_builtin_func(callee.name);
+        bool go_builtin =
+            ctx->language == CBM_LANG_GO && callee.name && cbm_go_is_builtin_func(callee.name);
         // Keyword-filter callees, but keep builtins we mint a node for (len, str,
         // ...) so the LSP-resolved builtin call still forms a CALLS edge.
         bool ts_family = ctx->language == CBM_LANG_JAVASCRIPT ||
                          ctx->language == CBM_LANG_TYPESCRIPT || ctx->language == CBM_LANG_TSX ||
                          ctx->language == CBM_LANG_ARKTS;
         bool contextual_identifier =
-            ts_family &&
-            !ts_node_is_null(callee.expr) &&
+            ts_family && !ts_node_is_null(callee.expr) &&
             strcmp(ts_node_type(callee.expr), "identifier") == 0 &&
             /* TS LSP distinguishes await operators from real await bindings. */
-            strcmp(callee.name, "await") != 0 &&
-            cbm_is_keyword(callee.name, ctx->language) &&
+            strcmp(callee.name, "await") != 0 && cbm_is_keyword(callee.name, ctx->language) &&
             !cbm_is_resolvable_builtin(callee.name, ctx->language);
         if (contextual_identifier || go_builtin || primary_callee_name_is_allowed(ctx, &callee)) {
             CBMCall call = {0};
@@ -5701,7 +5699,8 @@ CBMInvocationDescriptor handle_calls(CBMExtractCtx *ctx, TSNode node, const CBML
             if (go_conversion) {
                 TSNode parent = ts_node_parent(node);
                 TSNode type = ts_node_child_by_field_name(node, TS_FIELD("type"));
-                bool legacy_generic_head = !ts_node_is_null(parent) && !ts_node_is_null(type) &&
+                bool legacy_generic_head =
+                    !ts_node_is_null(parent) && !ts_node_is_null(type) &&
                     strcmp(ts_node_type(type), "generic_type") == 0 &&
                     strcmp(ts_node_type(parent), "call_expression") == 0 &&
                     ts_node_eq(ts_node_child_by_field_name(parent, TS_FIELD("function")), node);

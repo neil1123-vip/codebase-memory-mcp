@@ -15,11 +15,11 @@
 #include <string.h>
 
 enum {
-    GM_MAX_TYPES = 64,   /* one bit each in cbm_graph_mem_types_t */
+    GM_MAX_TYPES = 64,    /* one bit each in cbm_graph_mem_types_t */
     GM_VERSION_MAX = 128, /* generation + file identity and commit state */
-    GM_CAP_DIVISOR = 4,  /* all layers together: at most budget / 4 */
-    GM_SET_MIN_CAP = 64, /* BFS visited set: initial slots (power of two) */
-    GM_SET_LOAD_NUM = 7, /* grow the visited set past 7/10 load */
+    GM_CAP_DIVISOR = 4,   /* all layers together: at most budget / 4 */
+    GM_SET_MIN_CAP = 64,  /* BFS visited set: initial slots (power of two) */
+    GM_SET_LOAD_NUM = 7,  /* grow the visited set past 7/10 load */
     GM_SET_LOAD_DEN = 10,
     GM_GROWTH = 2,
     GM_COL_TARGET = 1,

@@ -790,9 +790,9 @@ static inline bool cbm_usage_is_sql_trigger_column(CBMUsageKind kind) {
 }
 
 typedef struct {
-    const char *ref_name;          // referenced identifier or bound SQL table QN
+    const char *ref_name; // referenced identifier or bound SQL table QN
     union {
-        const char *enclosing_func_qn; // QN of enclosing function (or module QN)
+        const char *enclosing_func_qn;    // QN of enclosing function (or module QN)
         const char *sql_index_properties; // declaration JSON for SQL_INDEX_DECLARATION only
     };
     /* Fixed-width fields grouped so the record packs to 32 bytes (was 40; the
@@ -2011,12 +2011,12 @@ typedef enum {
     CBM_SQLITE_MIGRATION_ERROR,
 } CBMSQLiteMigrationStatus;
 
-/* One database in migration order. Proofs hold zero-based file indices and raw half-open byte spans.
- * The caller provides CBM_SQLITE_MIGRATION_MAX_PROOFS slots. Failure returns zero proofs. */
+/* One database in migration order. Proofs hold zero-based file indices and raw half-open byte
+ * spans. The caller provides CBM_SQLITE_MIGRATION_MAX_PROOFS slots. Failure returns zero proofs. */
 CBMSQLiteMigrationStatus cbm_sqlite_replay_migrations(const CBMSQLiteMigrationInput *files,
-                                                     uint32_t file_count,
-                                                     CBMSQLiteMigrationFK *proofs,
-                                                     uint32_t *proof_count);
+                                                      uint32_t file_count,
+                                                      CBMSQLiteMigrationFK *proofs,
+                                                      uint32_t *proof_count);
 
 bool cbm_sql_relation_is_cte(CBMExtractCtx *ctx, TSNode relation, TSNode name, TSNode owner);
 // dbt lineage for Jinja-templated SQL models: emits a Model def plus one usage

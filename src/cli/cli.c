@@ -2510,8 +2510,10 @@ static const char *const released_skill_contents[] = {
     /* Guidance before automatic query ETags and combined graph lookup. */
     released_skill_content_batched_source,
 };
-enum { RELEASED_SKILL_CONTENT_COUNT = sizeof(released_skill_contents) /
-                                       sizeof(released_skill_contents[0]) };
+enum {
+    RELEASED_SKILL_CONTENT_COUNT =
+        sizeof(released_skill_contents) / sizeof(released_skill_contents[0])
+};
 
 static const char codex_instructions_content[] =
     "For structural codebase exploration, use the installed `codebase-memory` skill.\n";
@@ -2670,7 +2672,8 @@ int cbm_remove_skills(const char *skills_dir, bool dry_run) {
             continue;
         }
 
-        if (cbm_text_remove_owned_document_any(file_path, skills[i].content, released_skill_contents,
+        if (cbm_text_remove_owned_document_any(file_path, skills[i].content,
+                                               released_skill_contents,
                                                RELEASED_SKILL_CONTENT_COUNT) == 0) {
             (void)cbm_rmdir(skill_path); /* only succeeds when no user files remain */
             count++;
@@ -3115,7 +3118,7 @@ static cbm_json_mcp_command_availability_t cbm_json_mcp_probe_command_path(const
  * result. Bare/relative/templated commands and filesystem errors remain
  * fail-closed. POSIX never enters this classifier. */
 static cbm_json_mcp_command_availability_t cbm_json_mcp_command_availability(const char *command) {
-    if (!cbm_json_mcp_command_path_probe_safe(command) || strchr(command, '$') ||
+    if (!command || !cbm_json_mcp_command_path_probe_safe(command) || strchr(command, '$') ||
         strchr(command, '%')) {
         return CBM_JSON_MCP_COMMAND_UNKNOWN;
     }
@@ -4269,7 +4272,8 @@ static const char agent_instructions_content[] =
     "\n"
     "Check every evidence path. Request `include_coverage=\"compact\"` only on the last "
     "`search_graph`, `trace_path`, or `get_code_snippet` call for a path. Reuse `index_coverage` "
-    "only for paths it explicitly covers at the current generation with `generation_matches: true`. "
+    "only for paths it explicitly covers at the current generation with `generation_matches: "
+    "true`. "
     "Batch missing or omitted paths in `check_index_coverage`. For negative or exhaustive claims "
     "also check the relevant scopes. A clean check means no recorded gap and cannot establish "
     "completeness. For partial, skipped, excluded, stale, pending, or unknown coverage, read "
@@ -11271,13 +11275,12 @@ static void install_gemini_config(const char *home, const char *binary_path, boo
     }
     if (!g_install_hooks) {
         if (!dry_run) {
-            int tool_result = cbm_remove_gemini_hooks(cp);
-            int coverage_result = CLI_OK;
+            bool failed = cbm_remove_gemini_hooks(cp) != CLI_OK;
 #ifndef _WIN32
-            coverage_result = cbm_remove_gemini_coverage_hook(cp, binary_path);
+            failed |= cbm_remove_gemini_coverage_hook(cp, binary_path) != CLI_OK;
 #endif
-            int session_result = cbm_remove_gemini_session_hooks(cp);
-            if (tool_result != CLI_OK || coverage_result != CLI_OK || session_result != CLI_OK) {
+            failed |= cbm_remove_gemini_session_hooks(cp) != CLI_OK;
+            if (failed) {
                 record_agent_config_error(false, "Gemini CLI", "hook_disable", cp);
             }
         }
@@ -12363,8 +12366,7 @@ typedef struct {
     const char *display;
 } cli_client_def_t;
 
-#define CLI_CLIENT(field, token, display) \
-    { token, offsetof(cbm_detected_agents_t, field), display }
+#define CLI_CLIENT(field, token, display) {token, offsetof(cbm_detected_agents_t, field), display}
 
 static const cli_client_def_t CLI_CLIENTS[] = {
     CLI_CLIENT(claude_code, "claude", "Claude Code"),
@@ -12618,17 +12620,15 @@ static const char *cli_external_manager_name(const char *self_path) {
      *
      * LOCALBASE is configurable, so the port passes its real PREFIX via
      * -DCBM_PKG_PREFIX; when it is absent we fall back to the documented default. */
-#ifdef CBM_PKG_PREFIX
-    if (strncmp(self_path, CBM_PKG_PREFIX "/bin/", sizeof(CBM_PKG_PREFIX "/bin/") - 1) == 0 ||
-        strncmp(self_path, CBM_PKG_PREFIX "/sbin/", sizeof(CBM_PKG_PREFIX "/sbin/") - 1) == 0) {
-        return "FreeBSD pkg";
-    }
-#else
-    if (strncmp(self_path, "/usr/local/bin/", 15) == 0 ||
-        strncmp(self_path, "/usr/local/sbin/", 16) == 0) {
-        return "FreeBSD pkg";
-    }
+#ifndef CBM_PKG_PREFIX
+#define CBM_PKG_PREFIX "/usr/local"
 #endif
+    static const char pkg_bin[] = CBM_PKG_PREFIX "/bin/";
+    static const char pkg_sbin[] = CBM_PKG_PREFIX "/sbin/";
+    if (strncmp(self_path, pkg_bin, sizeof(pkg_bin) - 1) == 0 ||
+        strncmp(self_path, pkg_sbin, sizeof(pkg_sbin) - 1) == 0) {
+        return "FreeBSD pkg";
+    }
 #endif
     return NULL;
 }
@@ -14796,6 +14796,9 @@ static bool uninstall_decide_index_deletion(const char *home, bool requested, bo
 }
 
 int cbm_cmd_uninstall(int argc, char **argv) {
+    if (argc < 0 || (argc > 0 && !argv)) {
+        return CLI_ERR;
+    }
     /* `uninstall --help` used to UNINSTALL.
      *
      * The top-level dispatcher matches the subcommand at argv[1] and hands the
@@ -14807,7 +14810,10 @@ int cbm_cmd_uninstall(int argc, char **argv) {
      * Checked before parse_auto_answer so a `-y` sitting elsewhere on the line
      * cannot auto-confirm the destruction we are trying to prevent. */
     for (int i = 0; i < argc; i++) {
-        if (argv && argv[i] && (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0)) {
+        if (!argv[i]) {
+            return CLI_ERR;
+        }
+        if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
             printf(
                 "Usage: codebase-memory-mcp uninstall [options]\n\n"
                 "Removes the codebase-memory-mcp binary and its agent configurations.\n"
@@ -15072,7 +15078,7 @@ static int extract_and_install_binary(extract_install_args_t args) {
         cbm_unlink(tmp_archive);
         return CLI_TRUE;
     }
-    long fsize = ftell(f);
+    int64_t fsize = ftell(f);
     if (fsize <= 0 || fsize > INT_MAX || fseek(f, 0, SEEK_SET) != 0) {
         (void)fclose(f);
         cbm_unlink(tmp_archive);
@@ -15210,18 +15216,19 @@ static int extract_and_install_binary(extract_install_args_t args) {
     stage_status = cbm_activation_transaction_stage_bytes(bin_dest, bin_data, (size_t)bin_len,
                                                           &binary_transaction);
     /* POSIX only: Windows staging reports through GetLastError, not errno. */
-#ifdef _WIN32
-    int stage_error = 0;
-#else
+#ifndef _WIN32
     int stage_error = stage_status == CBM_ACTIVATION_TRANSACTION_IO ? errno : 0;
 #endif
     free(bin_data);
     if (stage_status != CBM_ACTIVATION_TRANSACTION_OK || !binary_transaction) {
+#ifndef _WIN32
         if (stage_error != 0) {
             (void)fprintf(stderr, "error: failed to stage verified update: %s: %s\n",
                           cbm_activation_transaction_status_message(stage_status),
                           strerror(stage_error));
-        } else {
+        } else
+#endif
+        {
             (void)fprintf(stderr, "error: failed to stage verified update: %s\n",
                           cbm_activation_transaction_status_message(stage_status));
         }

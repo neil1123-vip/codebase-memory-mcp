@@ -265,6 +265,9 @@ char *cbm_pipeline_resolve_relative_import(const char *source_rel, const char *m
  * Caller must free() the returned string. */
 char *cbm_project_name_from_path(const char *abs_path);
 
+/* Release the name returned by cbm_project_name_from_path or cbm_project_name_sanitize. */
+void cbm_project_name_free(char *name);
+
 /* The name-mapping half of cbm_project_name_from_path, WITHOUT path
  * canonicalization: maps any string to the stored project-name form (unsafe
  * ASCII -> '-', non-ASCII bytes -> two hex digits, dash/dot collapse, trim,

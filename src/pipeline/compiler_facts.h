@@ -16,17 +16,16 @@ typedef struct CBMCompilerFacts CBMCompilerFacts;
 /* Check stored dependencies beneath the configured compiler directory only.
  * Success alone never establishes that the stored facts are current. */
 bool cbm_compiler_facts_ts_dependencies_current(yyjson_val *context, const char *typescript);
-bool cbm_compiler_facts_ts_helper_sha256(const char *helper,
-                                         char digest[CBM_SHA256_HEX_LEN + 1]);
+bool cbm_compiler_facts_ts_helper_sha256(const char *helper, char digest[CBM_SHA256_HEX_LEN + 1]);
 
 /* Raw-source identities survive logical-QN aggregation without clearing
  * the aggregate's ambiguity. All fields are part of the stable physical key. */
 char *cbm_compiler_go_declaration_qn(CBMArena *arena, const char *logical, const char *path,
-                                    const char *label, const char *sha256, uint32_t start,
-                                    uint32_t end, uint32_t origin);
+                                     const char *label, const char *sha256, uint32_t start,
+                                     uint32_t end, uint32_t origin);
 char *cbm_compiler_js_declaration_qn(CBMArena *arena, const char *logical, const char *path,
-                                    const char *label, const char *sha256, uint32_t start,
-                                    uint32_t end, uint32_t origin);
+                                     const char *label, const char *sha256, uint32_t start,
+                                     uint32_t end, uint32_t origin);
 
 typedef struct {
     size_t argument;
@@ -47,10 +46,12 @@ typedef struct {
  * the selected absolute Node executable and the same fixed NODE_OPTIONS value.
  * NULL means all native input checks passed. Any error requires fallback.
  * After Node identity has passed, a known digest mismatch sets helper_changed. */
-const char *cbm_compiler_facts_check_ts_noop_inputs(
-    yyjson_val *row, const char *root, const char *manifest, size_t manifest_length,
-    const CBMCompilerInput *inputs, size_t input_count, const char *helper, const char *node,
-    const char *node_options, const char *typescript, bool *helper_changed);
+const char *cbm_compiler_facts_check_ts_noop_inputs(yyjson_val *row, const char *root,
+                                                    const char *manifest, size_t manifest_length,
+                                                    const CBMCompilerInput *inputs,
+                                                    size_t input_count, const char *helper,
+                                                    const char *node, const char *node_options,
+                                                    const char *typescript, bool *helper_changed);
 
 typedef struct {
     const char *path;
@@ -100,10 +101,11 @@ CBMCompilerFacts *cbm_compiler_facts_parse(const char *json, size_t length, cons
  * The directory is runner-owned. Every descriptor, fragment and manifest is
  * verified before any site is exposed. Partial indexes retain native fallback
  * for files with incomplete variants and never enrich the global registry. */
-CBMCompilerFacts *cbm_compiler_facts_parse_index(
-    const char *json, size_t length, const char *root, const CBMCompilerInput *inputs,
-    size_t input_count, const cbm_gbuf_t *gbuf, const char *fragment_directory, char *error,
-    size_t error_size);
+CBMCompilerFacts *cbm_compiler_facts_parse_index(const char *json, size_t length, const char *root,
+                                                 const CBMCompilerInput *inputs, size_t input_count,
+                                                 const cbm_gbuf_t *gbuf,
+                                                 const char *fragment_directory, char *error,
+                                                 size_t error_size);
 
 /* Explicit schema-3 chunk_index_v1 profile. All chunks are validated before
  * admission. The catalogue owns declaration names, so gbuf may be released.
@@ -111,10 +113,12 @@ CBMCompilerFacts *cbm_compiler_facts_parse_index(
  * A repeated file in the current chunk reuses its projection. After release,
  * finish_files verifies the complete manifest and compressed ledger again.
  * Any acquire/finish failure after admission must abort the staged index. */
-CBMCompilerFacts *cbm_compiler_facts_parse_chunk_index(
-    const char *json, size_t length, const char *root, const CBMCompilerInput *inputs,
-    size_t input_count, const cbm_gbuf_t *gbuf, const char *fragment_directory, char *error,
-    size_t error_size);
+CBMCompilerFacts *cbm_compiler_facts_parse_chunk_index(const char *json, size_t length,
+                                                       const char *root,
+                                                       const CBMCompilerInput *inputs,
+                                                       size_t input_count, const cbm_gbuf_t *gbuf,
+                                                       const char *fragment_directory, char *error,
+                                                       size_t error_size);
 /* Explicit schema-4/helper-5 chunk_index_v2. Fragment-local dictionaries are
  * read directly; the catalogue/view ownership contract is identical to v1. */
 CBMCompilerFacts *cbm_compiler_facts_parse_compact_chunk_index(
@@ -137,20 +141,19 @@ CBMCompilerFacts *cbm_compiler_facts_parse_ts_chunk_index(
 bool cbm_compiler_facts_is_chunk_index(const CBMCompilerFacts *facts);
 size_t cbm_compiler_facts_file_order(const CBMCompilerFacts *facts, const char *path);
 bool cbm_compiler_facts_file_matches(const CBMCompilerFacts *facts, const char *path,
-                                      const char *sha256);
+                                     const char *sha256);
 /* Selection evidence exists only for an exact source in a complete Go index. */
 bool cbm_compiler_facts_go_file_unselected(const CBMCompilerFacts *facts, const char *path,
-                                          const char *sha256);
+                                           const char *sha256);
 bool cbm_compiler_facts_go_selection_digest(const CBMCompilerFacts *facts, char digest[65]);
 bool cbm_compiler_facts_acquire_file(CBMCompilerFacts *facts, const char *path,
-                                      const CBMCompilerFacts **view, char *error,
-                                      size_t error_size);
+                                     const CBMCompilerFacts **view, char *error, size_t error_size);
 void cbm_compiler_facts_release_file(CBMCompilerFacts *facts);
 bool cbm_compiler_facts_finish_files(CBMCompilerFacts *facts, char *error, size_t error_size);
 /* Recheck admitted TypeScript inputs and ledger after transport cleanup. The
  * catalogue remains bound to the same declarations and can still be consumed. */
 bool cbm_compiler_facts_revalidate_ts_chunk(const CBMCompilerFacts *facts, const char *root,
-                                           char *error, size_t error_size);
+                                            char *error, size_t error_size);
 
 /* Re-parse the retained document against a fresh discovery manifest and graph.
  * Source hashes, TypeScript context observations and declaration spans are
@@ -161,8 +164,8 @@ CBMCompilerFacts *cbm_compiler_facts_rebind(const CBMCompilerFacts *facts, const
 
 /* Package-key membership used by the incremental planner. Inputs are a
  * previously verified manifest; this check never reads historical source bytes. */
-bool cbm_compiler_facts_go_package_manifest_valid(yyjson_val *cache,
-                                                  const CBMCompilerInput *inputs, size_t count);
+bool cbm_compiler_facts_go_package_manifest_valid(yyjson_val *cache, const CBMCompilerInput *inputs,
+                                                  size_t count);
 
 void cbm_compiler_facts_free(CBMCompilerFacts *facts);
 /* Chunk catalogues return their prevalidated consensus total. Their rows are
@@ -173,9 +176,9 @@ const CBMCompilerSite *cbm_compiler_facts_site(const CBMCompilerFacts *facts, si
 
 /* Only the complete AST call occurrence matches, never another call's callee
  * alias. Conflicting variants still return their verified unknown consensus. */
-const CBMCompilerSite *cbm_compiler_facts_find_occurrence(
-    const CBMCompilerFacts *facts, const char *path, const char *sha256, uint32_t start,
-    uint32_t end);
+const CBMCompilerSite *cbm_compiler_facts_find_occurrence(const CBMCompilerFacts *facts,
+                                                          const char *path, const char *sha256,
+                                                          uint32_t start, uint32_t end);
 
 /* Only exact whole-call or callee spans match, including variant aliases.
  * Conflicts return an unknown site so native fallback cannot erase ambiguity. */

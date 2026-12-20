@@ -3592,6 +3592,10 @@ static void scan_pattern_nodes(cbm_store_t *store, const char *project, cbm_node
     } else {
         cbm_store_find_nodes(store, project, out_nodes, out_count);
     }
+    if (!*out_nodes) {
+        *out_count = 0;
+        return;
+    }
     /* Apply inline property filters — free rejected nodes' strings */
     if (first->prop_count > 0) {
         int kept = 0;
@@ -4263,6 +4267,9 @@ static void rb_free(result_builder_t *rb) {
 
 /* Build a JSON list of a node's non-null property keys: keys(n). */
 static const char *node_keys_list(const cbm_node_t *n, char *buf, size_t buf_sz) {
+    if (buf_sz < 3) {
+        return "[]";
+    }
     const struct {
         const char *k;
         bool present;
@@ -4274,25 +4281,22 @@ static const char *node_keys_list(const cbm_node_t *n, char *buf, size_t buf_sz)
         {"start_line", n->start_line > 0},
         {"end_line", n->end_line > 0},
     };
-    size_t pos = 0;
+    size_t pos = 1;
     bool first = true;
-    if (pos < buf_sz - SKIP_ONE) {
-        buf[pos++] = '[';
-    }
-    for (size_t i = 0; i < sizeof(ks) / sizeof(ks[0]) && pos < buf_sz - SKIP_ONE; i++) {
+    buf[0] = '[';
+    for (size_t i = 0; i < sizeof(ks) / sizeof(ks[0]); i++) {
         if (!ks[i].present) {
             continue;
         }
-        int w = snprintf(buf + pos, buf_sz - pos, "%s\"%s\"", first ? "" : ",", ks[i].k);
-        if (w < 0 || (size_t)w >= buf_sz - pos) {
+        size_t room = buf_sz - pos - SKIP_ONE; /* Reserve the closing bracket. */
+        int w = snprintf(buf + pos, room, "%s\"%s\"", first ? "" : ",", ks[i].k);
+        if (w < 0 || (size_t)w >= room) {
             break;
         }
         pos += (size_t)w;
         first = false;
     }
-    if (pos < buf_sz - SKIP_ONE) {
-        buf[pos++] = ']';
-    }
+    buf[pos++] = ']';
     buf[pos] = '\0';
     return buf;
 }
@@ -4869,8 +4873,8 @@ static void with_agg_format(const char *func, with_agg_t *agg, int ci, char *buf
  * which no property accessor exposes. It used to live in .qualified_name, so
  * alias.qualified_name / keys(alias) returned the variable name as data (#2208). */
 static void with_add_vbinding_var(binding_t *vb, const char *alias, const char *val) {
-    cbm_node_t vn = {.name = heap_strdup(val), .project = heap_strdup(alias)};
-    if (vb->var_count < CYP_BUF_16) {
+    if (vb->var_count < CYP_MAX_VARS) {
+        cbm_node_t vn = {.name = heap_strdup(val), .project = heap_strdup(alias)};
         vb->var_names[vb->var_count] = vn.project;
         vb->var_nodes[vb->var_count] = vn;
         vb->var_count++;
@@ -5626,16 +5630,16 @@ static void ret_sink_feed_rows(ret_sink_t *s, binding_t *bindings, int bind_coun
 
 /* Build default 3-column headers (name, qualified_name, label) per variable */
 static void build_default_columns(result_builder_t *rb, const char **vars, int vc) {
-    int col_n = vc * CYP_EDGE_COLS;
+    int col_n = 0;
     const char *col_names[CYP_COL_BUF];
     for (int v = 0; v < vc; v++) {
         char buf[CBM_SZ_128];
         snprintf(buf, sizeof(buf), "%s.name", vars[v]);
-        col_names[(size_t)v * CYP_EDGE_COLS] = heap_strdup(buf);
+        col_names[col_n++] = heap_strdup(buf);
         snprintf(buf, sizeof(buf), "%s.qualified_name", vars[v]);
-        col_names[((size_t)v * CYP_EDGE_COLS) + SKIP_ONE] = heap_strdup(buf);
+        col_names[col_n++] = heap_strdup(buf);
         snprintf(buf, sizeof(buf), "%s.label", vars[v]);
-        col_names[((size_t)v * CYP_EDGE_COLS) + PAIR_LEN] = heap_strdup(buf);
+        col_names[col_n++] = heap_strdup(buf);
     }
     rb_set_columns(rb, col_names, col_n);
     for (int i = 0; i < col_n; i++) {

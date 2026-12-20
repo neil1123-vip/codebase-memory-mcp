@@ -108,6 +108,7 @@ enum { PP_CSHARP_M_PREFIX_LEN = 2 };
 
 #include <errno.h>
 #include <stdatomic.h>
+#include <inttypes.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -574,8 +575,7 @@ static void build_def_props(char *buf, size_t bufsize, const CBMDefinition *def,
                                 (unsigned)def->selector_param_count);
     }
     append_json_string(buf, bufsize, &pos, "call_selector", def->call_selector);
-    if (source_sha256 && strlen(source_sha256) == 64 &&
-        def->name_end_byte > def->name_start_byte) {
+    if (source_sha256 && strlen(source_sha256) == 64 && def->name_end_byte > def->name_start_byte) {
         int w = snprintf(buf + pos, bufsize - pos,
                          ",\"name_start_byte\":%u,\"name_end_byte\":%u,"
                          "\"name_source_origin\":%u,\"source_sha256\":\"%s\"",
@@ -872,8 +872,7 @@ static void insert_def_into_gbuf(extract_worker_state_t *ws, const cbm_stem_mark
     size_t props_size = sizeof(stack);
     char *props = pp_props_buf(def, stack, &props_size);
     const char *rel = def->file_path ? def->file_path : fi->rel_path;
-    build_def_props(props, props_size, def,
-                    strcmp(rel, fi->rel_path) == 0 ? source_sha256 : NULL);
+    build_def_props(props, props_size, def, strcmp(rel, fi->rel_path) == 0 ? source_sha256 : NULL);
     char marked[CBM_SZ_4K];
     const char *qn = def->label && strcmp(def->label, "Module") == 0
                          ? cbm_stem_marks_module_qn(marks, def->qualified_name, rel, fi->language,
@@ -1626,7 +1625,8 @@ static void merge_pkg_entries(cbm_pipeline_ctx_t *ctx, cbm_pkg_entries_t *pkg_en
      * IGNORED_JSON_FILES) still feed pkgmap. Append into worker 0's
      * array so the existing merge below sees them. */
     if (!cbm_pipeline_check_cancel(ctx)) {
-        cbm_pkgmap_scan_repo(ctx->repo_path, &pkg_entries[0], ctx->excluded_dirs, ctx->excluded_count);
+        cbm_pkgmap_scan_repo(ctx->repo_path, &pkg_entries[0], ctx->excluded_dirs,
+                             ctx->excluded_count);
         cbm_pipeline_set_pkgmap(cbm_pkgmap_build(pkg_entries, worker_count, ctx->project_name));
     }
     for (int i = 0; i < worker_count; i++) {
@@ -2615,10 +2615,9 @@ static bool emit_route_registration(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *sou
                                     const CBMCall *call, const char *route_path,
                                     const char *handler_ref, const char *proven_handler_qn,
                                     const char *module_qn, const char *project_name,
-                                    const CBMFileResult *result,
-                                    const cbm_registry_t *registry, const cbm_gbuf_t *main_gbuf,
-                                    const char **ik, const char **iv, int ic,
-                                    const char *route_mount, CBMLanguage lang) {
+                                    const CBMFileResult *result, const cbm_registry_t *registry,
+                                    const cbm_gbuf_t *main_gbuf, const char **ik, const char **iv,
+                                    int ic, const char *route_mount, CBMLanguage lang) {
     char mux_method[CBM_SZ_16];
     const char *method = cbm_pipeline_route_reg_method(call, lang, mux_method, sizeof(mux_method));
     char mounted[CBM_SZ_256];
@@ -2645,9 +2644,8 @@ static bool emit_route_registration(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *sou
             : cbm_pipeline_resolve_route_handler(registry, main_gbuf, project_name, source, call,
                                                  handler_ref, module_qn, result, ik, iv, ic, lang);
     if (handler && handler->qualified_name &&
-        (!proven_handler_qn ||
-         (handler->label && (strcmp(handler->label, "Function") == 0 ||
-                             strcmp(handler->label, "Method") == 0)))) {
+        (!proven_handler_qn || (handler->label && (strcmp(handler->label, "Function") == 0 ||
+                                                   strcmp(handler->label, "Method") == 0)))) {
         char handler_props[CBM_SZ_1K];
         char escaped_handler[CBM_SZ_512];
         cbm_json_escape(escaped_handler, sizeof(escaped_handler), handler->qualified_name);
@@ -2993,6 +2991,8 @@ bool cbm_pipeline_emit_service_edge(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *sou
                                     const char **imp_keys, const char **imp_vals, int imp_count,
                                     bool suppress_plain_calls, const char *route_mount,
                                     CBMLanguage lang, const char *rel, CBMCallEvidence *evidence) {
+    if (!source)
+        return false;
     cbm_resolution_t source_resolution = *res;
     /* A bare name cannot see another ES module's declarations by proximity. */
     if (lang == CBM_LANG_JAVASCRIPT && target && !call->is_method && res->strategy &&
@@ -3003,8 +3003,7 @@ bool cbm_pipeline_emit_service_edge(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *sou
             evidence->candidate_qn = NULL;
         suppress_plain_calls = true;
     }
-    if (lang == CBM_LANG_GO && target &&
-        !cbm_pipeline_go_reference_target_allowed(target)) {
+    if (lang == CBM_LANG_GO && target && !cbm_pipeline_go_reference_target_allowed(target)) {
         evidence->ambiguous_target = true;
         suppress_plain_calls = true;
     }
@@ -3100,13 +3099,14 @@ bool cbm_pipeline_emit_service_edge(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *sou
                        cbm_pipeline_node_is_callable_target(target) &&
                        cbm_service_pattern_is_global_fetch(call->callee_name);
     /* A build-variant binding establishes the declaration, not a route. */
-    bool go_build_variant = lang == CBM_LANG_GO && res->strategy &&
-                            strcmp(res->strategy, "lsp_go_build_variant") == 0;
+    bool go_build_variant =
+        lang == CBM_LANG_GO && res->strategy && strcmp(res->strategy, "lsp_go_build_variant") == 0;
     /* Rust folds allowlisted URL helpers into url_value even for unbound calls. */
     bool folded_url_only = suppress_plain_calls && !call->is_method;
     if (!http_edge_emitted && !local_fetch && !go_build_variant &&
         (!folded_url_only || lang == CBM_LANG_RUST)) {
-        detect_url_in_args(gbuf, source, call, svc, pp_client_navigation_lang(lang), folded_url_only);
+        detect_url_in_args(gbuf, source, call, svc, pp_client_navigation_lang(lang),
+                           folded_url_only);
     }
     return calls_emitted;
 }
@@ -3147,9 +3147,13 @@ static bool emit_xlang_refused_route(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *so
 /* Fragments from a concatenation do not prove the complete URL. */
 static bool emit_go_http_client(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source,
                                 const CBMCall *call, const char *target, const char *url) {
-    static const char *const clients[] = {
-        "net/http.Get", "net/http.Head", "net/http.Post",
-        "net/http.Client.Get", "net/http.Client.Head", "net/http.Client.Post", NULL};
+    static const char *const clients[] = {"net/http.Get",
+                                          "net/http.Head",
+                                          "net/http.Post",
+                                          "net/http.Client.Get",
+                                          "net/http.Client.Head",
+                                          "net/http.Client.Post",
+                                          NULL};
     for (int i = 0; clients[i]; i++) {
         if (strcmp(target, clients[i]) != 0)
             continue;
@@ -3167,19 +3171,19 @@ static bool emit_go_http_client(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source,
 
 static const char *go_complete_first_arg(const CBMCall *call) {
     return call->arg_count > 0 && call->args[0].index == 0 && !call->args[0].keyword
-               ? call->args[0].value : NULL;
+               ? call->args[0].value
+               : NULL;
 }
 
 static bool go_http_route_registration(const char *target) {
-    return strcmp(target, "net/http.Handle") == 0 ||
-           strcmp(target, "net/http.HandleFunc") == 0 ||
+    return strcmp(target, "net/http.Handle") == 0 || strcmp(target, "net/http.HandleFunc") == 0 ||
            strcmp(target, "net/http.ServeMux.Handle") == 0 ||
            strcmp(target, "net/http.ServeMux.HandleFunc") == 0;
 }
 
 bool cbm_pipeline_handle_native_go_http_call(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source,
-                                            const CBMCall *call, const CBMResolvedCall *lsp,
-                                            CBMLanguage lang) {
+                                             const CBMCall *call, const CBMResolvedCall *lsp,
+                                             CBMLanguage lang) {
     if (lang != CBM_LANG_GO || !lsp || !lsp->callee_qn || !lsp->strategy ||
         call->source_origin != CBM_SOURCE_ORIGIN_RAW ||
         strncmp(lsp->callee_qn, "net/http.", sizeof("net/http.") - 1) != 0 ||
@@ -3209,12 +3213,13 @@ bool cbm_pipeline_handle_browser_fetch(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *
     return true;
 }
 
-bool cbm_pipeline_emit_compiler_external(
-    cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source, const CBMCall *call,
-    const CBMResolvedCallArray *resolved, const char *module_qn,
-    const cbm_registry_t *registry, const cbm_gbuf_t *main_gbuf,
-    const char **imp_keys, const char **imp_vals, int imp_count,
-    const char *route_mount, CBMLanguage lang, CBMCallEvidence *evidence) {
+bool cbm_pipeline_emit_compiler_external(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source,
+                                         const CBMCall *call, const CBMResolvedCallArray *resolved,
+                                         const char *module_qn, const cbm_registry_t *registry,
+                                         const cbm_gbuf_t *main_gbuf, const char **imp_keys,
+                                         const char **imp_vals, int imp_count,
+                                         const char *route_mount, CBMLanguage lang,
+                                         CBMCallEvidence *evidence) {
     if (lang != CBM_LANG_GO || !call->requires_lsp_resolution ||
         call->source_origin != CBM_SOURCE_ORIGIN_RAW || !call->enclosing_func_qn ||
         !call->callee_name)
@@ -3241,8 +3246,7 @@ bool cbm_pipeline_emit_compiler_external(
         const cbm_spawn_api_t *api = cbm_spawn_match(lang, target, NULL, 0);
         bool complete_program = false;
         for (int i = 0; api && i < call->arg_count; i++) {
-            if (call->args[i].index == api->arg && !call->args[i].keyword &&
-                call->args[i].value)
+            if (call->args[i].index == api->arg && !call->args[i].keyword && call->args[i].value)
                 complete_program = true;
         }
         /* A leading literal does not prove the complete program argument. */
@@ -3259,9 +3263,8 @@ bool cbm_pipeline_emit_compiler_external(
         const char *route = argument ? find_route_path_in_args(&classified, &handler, lang) : NULL;
         if (route)
             evidence->calls_emitted |= emit_route_registration(
-                gbuf, source, &classified, route, NULL, call->compiler_route_handler_qn,
-                module_qn, NULL, NULL, registry, main_gbuf, imp_keys, imp_vals, imp_count,
-                route_mount, lang);
+                gbuf, source, &classified, route, NULL, call->compiler_route_handler_qn, module_qn,
+                NULL, NULL, registry, main_gbuf, imp_keys, imp_vals, imp_count, route_mount, lang);
         return true;
     }
     return emit_go_http_client(gbuf, source, call, target, argument);
@@ -3478,8 +3481,9 @@ static char *lsp_idx_key(const char *caller_qn, const char *leaf, bool exact_sit
     if (!key) {
         return NULL;
     }
-    int written = exact_site ? snprintf(key, cap, "%zu|%s|%s|%u:%u|%u", caller_len, caller_qn, leaf,
-                                        site_start_byte, site_end_byte, (unsigned)source_origin)
+    int written = exact_site ? snprintf(key, cap, "%zu|%s|%s|%" PRIu32 ":%" PRIu32 "|%u",
+                                        caller_len, caller_qn, leaf, site_start_byte, site_end_byte,
+                                        (unsigned)source_origin)
                              : snprintf(key, cap, "%zu|%s|%s|%u", caller_len, caller_qn, leaf,
                                         (unsigned)source_origin);
     if (written <= 0 || (size_t)written >= cap) {
@@ -3686,8 +3690,8 @@ static bool emit_go_grpc_const(cbm_gbuf_t *gbuf, const cbm_gbuf_t *graph,
 
     const char *props = constant->properties_json;
     yyjson_doc *doc = yyjson_read(props, strlen(props), 0);
-    const char *full = yyjson_get_str(yyjson_obj_get(yyjson_doc_get_root(doc),
-                                                   CBM_PROP_GRPC_FULL_METHOD));
+    const char *full =
+        yyjson_get_str(yyjson_obj_get(yyjson_doc_get_root(doc), CBM_PROP_GRPC_FULL_METHOD));
     char route[CBM_SZ_256];
     size_t full_len = full ? strlen(full) : 0;
     bool valid = full_len > 0 && full[0] == '/' && full_len < sizeof(route);
@@ -3753,12 +3757,14 @@ bool cbm_pipeline_emit_go_grpc_interface(cbm_gbuf_t *gbuf, const cbm_gbuf_t *gra
     const cbm_gbuf_edge_t **owners = NULL;
     int owner_count = 0;
     if (cbm_gbuf_find_edges_by_target_type(graph, method->id, "DEFINES_METHOD", &owners,
-                                           &owner_count) != 0 || owner_count != 1)
+                                           &owner_count) != 0 ||
+        owner_count != 1)
         return false;
     const cbm_gbuf_node_t *owner = cbm_gbuf_find_by_id(graph, owners[0]->source_id);
     if (!owner || strcmp(owner->label, "Interface") != 0 || !owner->file_path ||
         strcmp(owner->file_path, method->file_path) != 0 ||
-        !cbm_str_ends_with(owner->name, "Client") || !cbm_pipeline_go_reference_target_allowed(owner))
+        !cbm_str_ends_with(owner->name, "Client") ||
+        !cbm_pipeline_go_reference_target_allowed(owner))
         return false;
 
     // The interface proves the protocol route while concrete dispatch stays dynamic.
@@ -4175,8 +4181,8 @@ const CBMResolvedCall *cbm_pipeline_lsp_index_find(const cbm_pipeline_lsp_index_
             if (!idx->site_complete) {
                 return lsp_idx_scan(arr, call, allow_tail, gbuf, project_name);
             }
-            exact = lsp_idx_site_choice(idx, arr, call, false, allow_tail, gbuf,
-                                        project_name, &any);
+            exact =
+                lsp_idx_site_choice(idx, arr, call, false, allow_tail, gbuf, project_name, &any);
             if (any) {
                 return exact;
             }
@@ -4317,12 +4323,13 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
         atomic_fetch_add_explicit(&rc->time_ns_rc_lsp_lookup, extract_now_ns() - _rc_t0,
                                   memory_order_relaxed);
         if (cbm_pipeline_lsp_is_js_self(lsp, call)) {
-            if (source_node->qualified_name && strcmp(source_node->qualified_name, lsp->caller_qn) == 0)
+            if (source_node->qualified_name &&
+                strcmp(source_node->qualified_name, lsp->caller_qn) == 0)
                 site_evidence->compiler_self_qn = source_node->qualified_name;
             continue;
         }
         if (cbm_pipeline_handle_native_go_http_call(ws->local_edge_buf, source_node, call, lsp,
-                                                   lang) ||
+                                                    lang) ||
             cbm_pipeline_handle_browser_fetch(ws->local_edge_buf, source_node, call, lsp) ||
             (!lsp && lang == CBM_LANG_GO &&
              cbm_pipeline_emit_go_grpc_interface(ws->local_edge_buf, rc->main_gbuf, source_node,
@@ -4339,10 +4346,11 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
              * project name. */
             bool exact_external_target = call->requires_lsp_resolution &&
                                          cbm_pipeline_kotlin_external_target(lang, lsp->callee_qn);
-            bool compiler_static = lsp->strategy &&
-                                   strcmp(lsp->strategy, "lsp_compiler_static") == 0;
-            lsp_target = java_external || compiler_static ? cbm_pipeline_lsp_target_node_strict(
-                                             rc->main_gbuf, rc->project_name, lsp->callee_qn, false)
+            bool compiler_static =
+                lsp->strategy && strcmp(lsp->strategy, "lsp_compiler_static") == 0;
+            lsp_target = java_external || compiler_static
+                             ? cbm_pipeline_lsp_target_node_strict(rc->main_gbuf, rc->project_name,
+                                                                   lsp->callee_qn, false)
                          : exact_external_target
                              ? cbm_pipeline_lsp_target_node_strict(rc->main_gbuf, rc->project_name,
                                                                    lsp->callee_qn, allow_tail)
@@ -4441,10 +4449,10 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
          * route, or service heuristics manufacture a target for it. Exact
          * compiler external APIs use only their shared architecture path. */
         if (call->requires_lsp_resolution && !lsp_target) {
-            cbm_pipeline_emit_compiler_external(
-                ws->local_edge_buf, source_node, call, &result->resolved_calls, module_qn,
-                rc->registry, rc->main_gbuf, imp_keys, imp_vals, imp_count, route_mount,
-                lang, site_evidence);
+            cbm_pipeline_emit_compiler_external(ws->local_edge_buf, source_node, call,
+                                                &result->resolved_calls, module_qn, rc->registry,
+                                                rc->main_gbuf, imp_keys, imp_vals, imp_count,
+                                                route_mount, lang, site_evidence);
             continue;
         }
 
@@ -4702,7 +4710,8 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
         }
         atomic_fetch_add_explicit(&rc->time_ns_rc_target, extract_now_ns() - _rc_t0,
                                   memory_order_relaxed);
-        if (rc->pctx->mixed_declarations && cbm_pipeline_mixed_declaration(rc->main_gbuf, target_node))
+        if (rc->pctx->mixed_declarations &&
+            cbm_pipeline_mixed_declaration(rc->main_gbuf, target_node))
             continue;
         /* A call that resolved onto a struct Field: refused across languages
          * and for a bare C call; a C/C++ member call takes the Field its
@@ -4884,9 +4893,9 @@ static void resolve_file_usages(resolve_ctx_t *rc, resolve_worker_state_t *ws,
         bool sql_table = usage->kind == CBM_USAGE_SQL_FOREIGN_TABLE;
         if (sql_table) {
             tgt = cbm_gbuf_find_by_qn(rc->main_gbuf, usage->ref_name);
-            if (!tgt || !tgt->file_path || strcmp(tgt->file_path, rel) != 0 ||
-                !src->file_path || strcmp(src->file_path, rel) != 0 ||
-                strcmp(tgt->label, "Table") != 0 || strcmp(src->label, "Table") != 0)
+            if (!tgt || !tgt->file_path || strcmp(tgt->file_path, rel) != 0 || !src->file_path ||
+                strcmp(src->file_path, rel) != 0 || strcmp(tgt->label, "Table") != 0 ||
+                strcmp(src->label, "Table") != 0)
                 continue;
         }
         if (cbm_pipeline_usage_semantic_reference_candidate(usage)) {
@@ -4952,9 +4961,9 @@ static void resolve_file_usages(resolve_ctx_t *rc, resolve_worker_state_t *ws,
             }
             /* Mirror the sequential Go package-qualifier guard. */
             if (lang == CBM_LANG_GO && !usage->is_member_access &&
-                cbm_suppress_external_import_shadow(
-                    usage->ref_name, res.strategy, &result->imports, imp_keys, imp_count,
-                    cbm_pipeline_get_pkgmap(), cbm_pipeline_get_nsmap())) {
+                cbm_suppress_external_import_shadow(usage->ref_name, res.strategy, &result->imports,
+                                                    imp_keys, imp_count, cbm_pipeline_get_pkgmap(),
+                                                    cbm_pipeline_get_nsmap())) {
                 continue;
             }
             /* a plain value reference names the field twin of a same-named
@@ -4970,9 +4979,9 @@ static void resolve_file_usages(resolve_ctx_t *rc, resolve_worker_state_t *ws,
             if (tgt && cbm_suppress_cross_language_ref(lang, tgt->file_path)) {
                 continue;
             }
-            if (tgt && cbm_pipeline_suppress_esm_usage(usage, tgt, rel, lang, res.strategy,
-                                                       &result->imports, imp_keys, imp_vals,
-                                                       imp_count)) {
+            if (tgt &&
+                cbm_pipeline_suppress_esm_usage(usage, tgt, rel, lang, res.strategy,
+                                                &result->imports, imp_keys, imp_vals, imp_count)) {
                 continue;
             }
             /* #1942/#1962/#2666: a bare Go or C reference can never denote
@@ -5364,8 +5373,8 @@ static CBMFileResult *resolve_load_result(resolve_ctx_t *rc, resolve_worker_stat
 
 static void resolve_capture_coverage(const resolve_ctx_t *rc, const char *rel,
                                      const CBMFileResult *result, const CBMCallEvidence *evidence) {
-    cbm_pipeline_record_unresolved_calls(rc->pctx ? rc->pctx->pipeline : NULL, rc->main_gbuf,
-                                         rel, result, evidence,
+    cbm_pipeline_record_unresolved_calls(rc->pctx ? rc->pctx->pipeline : NULL, rc->main_gbuf, rel,
+                                         result, evidence,
                                          rc->pctx ? rc->pctx->compiler_run : NULL);
 }
 
@@ -5440,14 +5449,16 @@ static void resolve_worker_range(int worker_id, resolve_ctx_t *rc, int start, in
     file_node_cache_clear();
 
     while (SKIP_ONE) {
-        int work_idx = fixed_range ? next++ : atomic_fetch_add_explicit(
-            &rc->next_file_idx, SKIP_ONE, memory_order_relaxed);
+        int work_idx = fixed_range ? next++
+                                   : atomic_fetch_add_explicit(&rc->next_file_idx, SKIP_ONE,
+                                                               memory_order_relaxed);
         if (work_idx >= end) {
             break;
         }
         int file_idx = rc->file_order ? rc->file_order[work_idx] : work_idx;
-        int claimed = fixed_range ? atomic_fetch_add_explicit(
-            &rc->next_file_idx, SKIP_ONE, memory_order_relaxed) : work_idx;
+        int claimed = fixed_range ? atomic_fetch_add_explicit(&rc->next_file_idx, SKIP_ONE,
+                                                              memory_order_relaxed)
+                                  : work_idx;
         cbm_scale_tick(&rc->scale, claimed);
         if (cbm_pipeline_check_cancel(rc->pctx)) {
             break;
@@ -5690,8 +5701,7 @@ static void resolve_worker_range(int worker_id, resolve_ctx_t *rc, int start, in
             }
         }
 
-        if ((lang == CBM_LANG_GO &&
-             !cbm_pipeline_bind_go_callers(rc->main_gbuf, result, rel)) ||
+        if ((lang == CBM_LANG_GO && !cbm_pipeline_bind_go_callers(rc->main_gbuf, result, rel)) ||
             !cbm_pxc_apply_compiler_run(rc->pctx, result, &rc->files[file_idx])) {
             cbm_pipeline_mark_unresolved_capture_failed(rc->pctx->pipeline);
             atomic_store(&rc->pctx->test_declarations_failed, 1);
@@ -5714,7 +5724,7 @@ static void resolve_worker_range(int worker_id, resolve_ctx_t *rc, int start, in
         _ph_t0 = extract_now_ns();
         if (lang == CBM_LANG_SQL) {
             int foreign = cbm_pipeline_emit_grouped_sql_usages(rc->main_gbuf, ws->local_edge_buf,
-                                                              result, rel);
+                                                               result, rel);
             if (foreign < 0) {
                 cbm_log_error("pipeline.err", "phase", "sql_foreign_usages", "file", rel);
                 atomic_store(&rc->sql_foreign_usages_failed, true);
@@ -5797,6 +5807,8 @@ typedef struct {
     int bounds[3];
 } resolve_compiler_work_t;
 
+/* The shared worker pool takes a mutable void * payload. */
+// cppcheck-suppress constParameterCallback
 static void resolve_compiler_worker(int worker_id, void *ctx_ptr) {
     const resolve_compiler_work_t *work = ctx_ptr;
     int start = work->bounds[worker_id], end = work->bounds[worker_id + 1];
@@ -5849,14 +5861,14 @@ int cbm_parallel_resolve(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files, 
     resolve_worker_state_t *workers = NULL;
     if (cbm_aligned_alloc((void **)&workers, CBM_CACHE_LINE,
                           (size_t)worker_count * sizeof(resolve_worker_state_t)) != 0) {
-        free(file_order);
+        cbm_free(CBM_MEM_CLASS_RESOLVE, file_order);
         return CBM_NOT_FOUND;
     }
     memset(workers, 0, (size_t)worker_count * sizeof(resolve_worker_state_t));
     const char **lsp_failures =
         cbm_calloc(CBM_MEM_CLASS_OTHER, (size_t)file_count * sizeof(*lsp_failures));
     if (!lsp_failures) {
-        free(file_order);
+        cbm_free(CBM_MEM_CLASS_RESOLVE, file_order);
         cbm_aligned_free(workers);
         return CBM_NOT_FOUND;
     }
@@ -5920,7 +5932,7 @@ int cbm_parallel_resolve(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files, 
         int go_count = 0;
         while (chunk_count < file_count &&
                cbm_compiler_runner_language_has_chunk_index(
-                    ctx->compiler_run, files[file_order[chunk_count]].language)) {
+                   ctx->compiler_run, files[file_order[chunk_count]].language)) {
             if (files[file_order[chunk_count]].language == CBM_LANG_GO)
                 go_count++;
             chunk_count++;
@@ -5937,7 +5949,8 @@ int cbm_parallel_resolve(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files, 
         } else {
             rc.work_count = chunk_count;
             resolve_worker(0, &rc);
-            CBM_PROF_END_N("parallel_resolve", "compiler_files_serial", t_compiler_files, chunk_count);
+            CBM_PROF_END_N("parallel_resolve", "compiler_files_serial", t_compiler_files,
+                           chunk_count);
             rc.work_count = file_count;
         }
         CBM_PROF_START(t_finish_compiler_files);
@@ -5996,7 +6009,7 @@ int cbm_parallel_resolve(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files, 
                    total_calls + total_usages);
 
     cbm_aligned_free(workers);
-    free(file_order);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, file_order);
 
     if (atomic_load(&rc.sql_foreign_usages_failed))
         return CBM_PIPELINE_ABORT_PRESERVE_DB;

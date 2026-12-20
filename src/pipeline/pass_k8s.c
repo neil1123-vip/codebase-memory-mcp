@@ -4192,8 +4192,10 @@ static const cbm_helm_defines_t *k8s_helm_defines(cbm_pipeline_ctx_t *ctx, k8s_b
                     continue;
                 }
                 k8s_chart_family(b, dir, fam, sizeof(fam));
-                h->tpls[h->ntpl++] =
-                    (k8s_htpl_t){cbm_arena_strdup(&h->a, fp), cbm_arena_strdup(&h->a, fam)};
+                k8s_htpl_t tpl = {cbm_arena_strdup(&h->a, fp), cbm_arena_strdup(&h->a, fam)};
+                if (tpl.file && tpl.family) {
+                    h->tpls[h->ntpl++] = tpl;
+                }
             }
         }
     }
@@ -4201,7 +4203,7 @@ static const cbm_helm_defines_t *k8s_helm_defines(cbm_pipeline_ctx_t *ctx, k8s_b
     if (!d) {
         return NULL;
     }
-    for (int i = 0; i < h->ntpl; i++) {
+    for (int i = 0; h->tpls && i < h->ntpl; i++) {
         if (strcmp(h->tpls[i].family, family) != 0) {
             continue;
         }
@@ -4780,8 +4782,8 @@ static bool k8s_helm_has_host(const char *ref) {
 static void k8s_helm_convention(cbm_pipeline_ctx_t *ctx, k8s_helm_t *h, int64_t src,
                                 const char *via, yyjson_mut_val *v, const char *path,
                                 k8s_himgs_t *emitted) {
-    size_t idx, max;
     if (yyjson_mut_is_arr(v)) {
+        size_t idx, max;
         yyjson_mut_val *it;
         yyjson_mut_arr_foreach(v, idx, max, it) {
             k8s_helm_convention(ctx, h, src, via, it,
@@ -4834,9 +4836,9 @@ static void k8s_helm_convention(cbm_pipeline_ctx_t *ctx, k8s_helm_t *h, int64_t 
             }
         }
     }
-    yyjson_mut_val *k;
-    yyjson_mut_val *child;
-    yyjson_mut_obj_foreach(v, idx, max, k, child) {
+    yyjson_mut_obj_iter iter = yyjson_mut_obj_iter_with(v);
+    for (yyjson_mut_val *k; (k = yyjson_mut_obj_iter_next(&iter)) != NULL;) {
+        yyjson_mut_val *child = yyjson_mut_obj_iter_get_val(k);
         if (!yyjson_mut_is_obj(child) && !yyjson_mut_is_arr(child)) {
             continue;
         }
@@ -5242,11 +5244,14 @@ static void k8s_link_chart_refs(k8s_dep_link_t *l, const k8s_hr_t *oci) {
     while (start > 0 && url[start - SKIP_ONE] != '/') {
         start--;
     }
-    if (start == 0 || start == end || end - start >= CBM_SZ_256) {
+    if (start == 0 || start == end) {
         return;
     }
     char name[CBM_SZ_256];
-    snprintf(name, sizeof(name), "%.*s", (int)(end - start), url + start);
+    int written = snprintf(name, sizeof(name), "%.*s", (int)(end - start), url + start);
+    if (written < 0 || (size_t)written >= sizeof(name)) {
+        return;
+    }
     char esc_name[CBM_SZ_512];
     char esc_url[CBM_SZ_1K];
     cbm_json_escape(esc_name, (int)sizeof(esc_name), name);

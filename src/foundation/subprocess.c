@@ -869,13 +869,16 @@ static cbm_proc_tree_rss_status_t cbm_subprocess_tree_rss_platform(cbm_subproces
         pid_t session = 0;
         int64_t pages = 0;
         bool root_entry = strtol(entry->d_name, NULL, 10) == (long)process->pid;
-        int fault = 0;
+        cbm_linux_stat_t status;
 #ifdef CBM_ENABLE_TEST_SEAMS
-        fault = cbm_tree_rss_member_fault(root_entry);
+        int fault = cbm_tree_rss_member_fault(root_entry);
+        if (fault) {
+            status = cbm_linux_stat_failure(fault);
+        } else
 #endif
-        cbm_linux_stat_t status =
-            fault ? cbm_linux_stat_failure(fault)
-                  : cbm_linux_proc_stat(entry->d_name, &group, &session, &pages);
+        {
+            status = cbm_linux_proc_stat(entry->d_name, &group, &session, &pages);
+        }
         if (status != CBM_LINUX_STAT_OK) {
             failed = root_entry || status != CBM_LINUX_STAT_GONE;
             continue;
@@ -1537,7 +1540,7 @@ static void cbm_win_close_spawn_handles(HANDLE nul, HANDLE input, HANDLE log, HA
         if (attrs_init) {
             DeleteProcThreadAttributeList(attrs);
         }
-        free(attrs);
+        cbm_free(CBM_MEM_CLASS_OTHER, attrs);
     }
     if (stdout_capture != INVALID_HANDLE_VALUE) {
         CloseHandle(stdout_capture);
@@ -1609,7 +1612,7 @@ static int cbm_subprocess_spawn_win(cbm_subprocess_t *process, HANDLE stdout_han
     const DWORD attr_count = 2;
     SIZE_T attrs_size = 0;
     (void)InitializeProcThreadAttributeList(NULL, attr_count, 0, &attrs_size);
-    attrs = (LPPROC_THREAD_ATTRIBUTE_LIST)malloc(attrs_size);
+    attrs = cbm_alloc(CBM_MEM_CLASS_OTHER, attrs_size);
     attrs_init = attrs && InitializeProcThreadAttributeList(attrs, attr_count, 0, &attrs_size);
     if (!attrs_init) {
         goto fail;
@@ -2138,9 +2141,11 @@ cbm_fd_close_strategy_t cbm_posix_close_fds_from(int lowfd, long max_fd) {
     /* close() takes an int, so no descriptor lies above INT_MAX. The sweep is
      * exported, so it clamps here instead of trusting every caller's bound:
      * an int loop variable must never wrap in a fork child. */
+#if LONG_MAX > INT_MAX
     if (max_fd > INT_MAX) {
         max_fd = INT_MAX;
     }
+#endif
     for (int fd = lowfd; fd < max_fd; fd++) {
         (void)close(fd);
     }

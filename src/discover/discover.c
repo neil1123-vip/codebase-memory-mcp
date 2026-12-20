@@ -126,11 +126,10 @@ static const char *FAST_SKIP_DIRS[] = {
 /* ── Ignored suffixes ───────────────────────────────── */
 
 static const char *ALWAYS_IGNORED_SUFFIXES[] = {
-    ".tmp",    "~",       ".pyc",  ".pyo",  ".pickle",
-    ".o",      ".a",      ".so",   ".dll",
-    ".class",  ".png",     ".jpg",  ".jpeg",  ".gif", ".ico", ".bmp", ".tiff",
-    ".webp",   ".svg",     ".wasm", ".node",  ".exe", ".bin", ".dat", ".db",
-    ".sqlite", ".sqlite3", ".woff", ".woff2", ".ttf", ".eot", ".otf", NULL};
+    ".tmp",   "~",      ".pyc",  ".pyo",  ".pickle", ".o",   ".a",   ".so",     ".dll",
+    ".class", ".png",   ".jpg",  ".jpeg", ".gif",    ".ico", ".bmp", ".tiff",   ".webp",
+    ".svg",   ".wasm",  ".node", ".exe",  ".bin",    ".dat", ".db",  ".sqlite", ".sqlite3",
+    ".woff",  ".woff2", ".ttf",  ".eot",  ".otf",    NULL};
 
 /* SVG files that carry a diagram (diagram.c): read, not ignored as images. */
 static const char *DIAGRAM_SVG_SUFFIXES[] = {".drawio.svg", ".excalidraw.svg", NULL};
@@ -695,7 +694,8 @@ static void file_list_add_ignored(file_list_t *fl, const char *rel_path, const c
     }
     if (fl->ignored_count >= fl->ignored_cap) {
         int new_cap = fl->ignored_cap ? fl->ignored_cap * PAIR_LEN : CBM_SZ_64;
-        cbm_ignored_file_t *grown = realloc(fl->ignored, new_cap * sizeof(cbm_ignored_file_t));
+        cbm_ignored_file_t *grown =
+            cbm_realloc(CBM_MEM_CLASS_OTHER, fl->ignored, new_cap * sizeof(cbm_ignored_file_t));
         if (!grown) {
             fl->failed = true;
             return;
@@ -703,11 +703,11 @@ static void file_list_add_ignored(file_list_t *fl, const char *rel_path, const c
         fl->ignored = grown;
         fl->ignored_cap = new_cap;
     }
-    char *path_copy = strdup(rel_path);
-    char *reason_copy = strdup(reason ? reason : "");
+    char *path_copy = cbm_mem_strdup(CBM_MEM_CLASS_OTHER, rel_path);
+    char *reason_copy = cbm_mem_strdup(CBM_MEM_CLASS_OTHER, reason ? reason : "");
     if (!path_copy || !reason_copy) {
-        free(path_copy);
-        free(reason_copy);
+        cbm_free(CBM_MEM_CLASS_OTHER, path_copy);
+        cbm_free(CBM_MEM_CLASS_OTHER, reason_copy);
         fl->failed = true;
         return;
     }
@@ -1840,8 +1840,8 @@ static char *tracked_worktree_key(const char *repo_path, const char *path) {
         const char *slash = strchr(component, '/');
         size_t prefix_length = slash ? (size_t)(slash - path) : strlen(path);
         char absolute[CBM_SZ_4K];
-        int n = snprintf(absolute, sizeof(absolute), "%s/%.*s", repo_path,
-                         (int)prefix_length, path);
+        int n =
+            snprintf(absolute, sizeof(absolute), "%s/%.*s", repo_path, (int)prefix_length, path);
         if (n < 0 || (size_t)n >= sizeof(absolute)) {
             return NULL;
         }
@@ -1860,8 +1860,8 @@ static char *tracked_worktree_key(const char *repo_path, const char *path) {
         if (!name) {
             return NULL;
         }
-        n = snprintf(resolved + used, sizeof(resolved) - used, "%s%s",
-                     used ? "/" : "", name + SKIP_ONE);
+        n = snprintf(resolved + used, sizeof(resolved) - used, "%s%s", used ? "/" : "",
+                     name + SKIP_ONE);
         if (n < 0 || (size_t)n >= sizeof(resolved) - used) {
             return NULL;
         }
@@ -2469,8 +2469,8 @@ void cbm_discover_free_ignored(cbm_ignored_file_t *ignored, int count) {
         return;
     }
     for (int i = 0; i < count; i++) {
-        free(ignored[i].rel_path);
-        free(ignored[i].reason);
+        cbm_free(CBM_MEM_CLASS_OTHER, ignored[i].rel_path);
+        cbm_free(CBM_MEM_CLASS_OTHER, ignored[i].reason);
     }
-    free(ignored);
+    cbm_free(CBM_MEM_CLASS_OTHER, ignored);
 }

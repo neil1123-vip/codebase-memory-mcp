@@ -15,6 +15,7 @@
 #include "yyjson/yyjson.h"
 
 #include <stdatomic.h>
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -475,11 +476,11 @@ static void emit_mentions(cbm_doclinks_t *dl, const char *rel, doclink_mention_t
         char props[CBM_SZ_256];
         char lines[CBM_SZ_64] = "";
         if (m[i].target_first > 0) {
-            snprintf(lines, sizeof(lines), ",\"target_lines\":[%u,%u]", m[i].target_first,
-                     m[i].target_last);
+            snprintf(lines, sizeof(lines), ",\"target_lines\":[%" PRIu32 ",%" PRIu32 "]",
+                     m[i].target_first, m[i].target_last);
         }
         snprintf(props, sizeof(props),
-                 "{\"via\":\"%s\",\"syntax\":\"%s\",\"tier\":\"%s\",\"line\":%u,"
+                 "{\"via\":\"%s\",\"syntax\":\"%s\",\"tier\":\"%s\",\"line\":%" PRIu32 ","
                  "\"count\":%d%s}",
                  m[i].via, cbm_doclink_syntax_name(m[i].syntax), exact ? "exact" : "unique",
                  m[i].line, j - i, lines);

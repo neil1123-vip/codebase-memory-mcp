@@ -10,6 +10,7 @@
 #include "foundation/compat_thread.h"
 #include "foundation/log.h"
 #include "foundation/mem.h"
+#include "foundation/mem_core.h"
 #include "foundation/platform.h"
 #include "foundation/win_utf8.h"
 
@@ -1546,8 +1547,8 @@ static runtime_peer_image_verdict_t runtime_peer_image_verify(runtime_peer_image
      * whatever the post-hash re-check concluded. Only an image that could not
      * be hashed at all, or whose digest matched before its re-check failed,
      * stays unverifiable. */
-    bool observed_differs = strcmp(observed, requested_build) != 0 ||
-                            strcmp(observed, images->active_build) != 0;
+    bool observed_differs =
+        strcmp(observed, requested_build) != 0 || strcmp(observed, images->active_build) != 0;
     bool observed_mismatch = observed[0] != '\0' && observed_differs;
     return fingerprinted || observed_mismatch ? RUNTIME_PEER_IMAGE_MISMATCH
                                               : RUNTIME_PEER_IMAGE_UNVERIFIABLE;
@@ -1657,7 +1658,8 @@ static runtime_peer_image_verdict_t runtime_peer_image_verify_bounded(
     while (!job->done && cbm_now_ms() < deadline &&
            cbm_daemon_runtime_service_state(service) == CBM_DAEMON_RUNTIME_SERVICE_RUNNING) {
         uint64_t wake = runtime_deadline_after(RUNTIME_PEER_IMAGE_STOP_POLL_MS);
-        int rc = cbm_cond_wait_until(&job->finished, &job->mutex, wake < deadline ? wake : deadline);
+        int rc =
+            cbm_cond_wait_until(&job->finished, &job->mutex, wake < deadline ? wake : deadline);
         if (rc != 0 && rc != ETIMEDOUT) {
             break;
         }
@@ -1815,7 +1817,7 @@ static bool runtime_worker_send_application_response(
     if (wire_length > CBM_DAEMON_MAX_FRAME_SIZE || wire_length > UINT32_MAX) {
         return false;
     }
-    uint8_t *wire = malloc((size_t)wire_length);
+    uint8_t *wire = cbm_alloc(CBM_MEM_CLASS_OTHER, (size_t)wire_length);
     if (!wire) {
         return false;
     }
@@ -1834,7 +1836,7 @@ static bool runtime_worker_send_application_response(
                                           CBM_DAEMON_RUNTIME_OP_APPLICATION_REQUEST, wire,
                                           (uint32_t)wire_length);
     cbm_mutex_unlock(&worker->send_mutex);
-    free(wire);
+    cbm_free(CBM_MEM_CLASS_OTHER, wire);
     return sent;
 }
 
@@ -2764,9 +2766,8 @@ static void *runtime_connection_worker(void *opaque) {
         return NULL;
     }
 
-    runtime_peer_image_verdict_t peer_image =
-        runtime_peer_image_verify_bounded(service, worker->peer_process_id, requested_build,
-                                          RUNTIME_IMAGE_HELLO);
+    runtime_peer_image_verdict_t peer_image = runtime_peer_image_verify_bounded(
+        service, worker->peer_process_id, requested_build, RUNTIME_IMAGE_HELLO);
     if (peer_image == RUNTIME_PEER_IMAGE_INCOMPLETE) {
         cbm_log_warn("daemon.client_image_rejected", "reason", "verification_incomplete");
         runtime_result_rejected(
@@ -3608,8 +3609,8 @@ bool cbm_daemon_runtime_service_wait_exited(cbm_daemon_runtime_service_t *servic
             break;
         }
     }
-    bool exited = service->accept_thread_done &&
-                  service->state == CBM_DAEMON_RUNTIME_SERVICE_EXITED;
+    bool exited =
+        service->accept_thread_done && service->state == CBM_DAEMON_RUNTIME_SERVICE_EXITED;
     cbm_mutex_unlock(&service->mutex);
     return exited;
 }
@@ -3949,7 +3950,7 @@ static cbm_daemon_runtime_client_t *runtime_client_connect_op(
         return NULL;
     }
 
-    cbm_daemon_runtime_client_t *client = calloc(1, sizeof(*client));
+    cbm_daemon_runtime_client_t *client = cbm_calloc(CBM_MEM_CLASS_OTHER, sizeof(*client));
     if (!client) {
         cbm_daemon_ipc_connection_close(connection);
         memset(result_out, 0, sizeof(*result_out));
@@ -4232,7 +4233,7 @@ cbm_daemon_runtime_application_status_t cbm_daemon_runtime_client_application_re
     if (wire_length > CBM_DAEMON_MAX_FRAME_SIZE || wire_length > UINT32_MAX) {
         return CBM_DAEMON_RUNTIME_APPLICATION_TRANSPORT_ERROR;
     }
-    uint8_t *wire = malloc((size_t)wire_length);
+    uint8_t *wire = cbm_alloc(CBM_MEM_CLASS_OTHER, (size_t)wire_length);
     if (!wire) {
         return CBM_DAEMON_RUNTIME_APPLICATION_TRANSPORT_ERROR;
     }
@@ -4250,7 +4251,7 @@ cbm_daemon_runtime_application_status_t cbm_daemon_runtime_client_application_re
         client->active_application_token != CBM_DAEMON_RUNTIME_APPLICATION_TOKEN_INVALID) {
         cbm_mutex_unlock(&client->state_mutex);
         cbm_mutex_unlock(&client->exchange_mutex);
-        free(wire);
+        cbm_free(CBM_MEM_CLASS_OTHER, wire);
         return CBM_DAEMON_RUNTIME_APPLICATION_TRANSPORT_ERROR;
     }
     cbm_daemon_ipc_connection_t *connection = client->connection;
@@ -4299,7 +4300,7 @@ cbm_daemon_runtime_application_status_t cbm_daemon_runtime_client_application_re
         }
     }
     cbm_mutex_unlock(&client->send_mutex);
-    free(wire);
+    cbm_free(CBM_MEM_CLASS_OTHER, wire);
     cbm_daemon_frame_t frame = {0};
     uint8_t *payload = NULL;
     int received =
@@ -4486,7 +4487,7 @@ bool cbm_daemon_runtime_client_close_finish(cbm_daemon_runtime_client_t *client,
     cbm_mutex_destroy(&client->state_mutex);
     cbm_mutex_destroy(&client->send_mutex);
     cbm_mutex_destroy(&client->exchange_mutex);
-    free(client);
+    cbm_free(CBM_MEM_CLASS_OTHER, client);
     return acknowledged;
 }
 

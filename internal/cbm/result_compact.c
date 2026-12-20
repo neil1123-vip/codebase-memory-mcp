@@ -415,7 +415,7 @@ static void cr_walk(cr_ctx_t *c, CBMFileResult *r) {
         cr_str(c, &r->usages.items[i].ref_name);
         CBMUsage *usage = &r->usages.items[i];
         cr_str(c, usage->kind == CBM_USAGE_SQL_INDEX_DECLARATION ? &usage->sql_index_properties
-                                                            : &usage->enclosing_func_qn);
+                                                                 : &usage->enclosing_func_qn);
     }
     cr_array(c, (void **)&r->throws.items, r->throws.count, sizeof(CBMThrow));
     for (int i = 0; i < r->throws.count && r->throws.items; i++) {

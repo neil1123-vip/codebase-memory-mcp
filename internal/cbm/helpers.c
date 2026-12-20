@@ -8,7 +8,7 @@
 #include "foundation/log.h"      // cbm_log_error -- walker stack allocation failure
 #include "foundation/mem_core.h" // cbm_alloc/cbm_realloc/cbm_free -- walker stacks
 #include "foundation/platform.h"
-#include <stdlib.h>              // calloc/free for the symbol-set cache
+#include <stdlib.h> // calloc/free for the symbol-set cache
 #include <string.h>
 
 enum {
@@ -42,8 +42,8 @@ bool cbm_go_cgo_enabled(void) {
 
 bool cbm_cgo_preamble_qn(const char *qn) {
     const char *suffix = qn ? strrchr(qn, '.') : NULL;
-    return suffix && strncmp(suffix + 1, CBM_CGO_PREAMBLE_QN_PREFIX,
-                             SLEN(CBM_CGO_PREAMBLE_QN_PREFIX)) == 0;
+    return suffix &&
+           strncmp(suffix + 1, CBM_CGO_PREAMBLE_QN_PREFIX, SLEN(CBM_CGO_PREAMBLE_QN_PREFIX)) == 0;
 }
 #include <stdint.h> // uint32_t, SIZE_MAX
 #include <limits.h> // INT_MAX
@@ -1695,8 +1695,7 @@ static bool js_binding_binds_window(TSNode program, const char *source) {
         TSNode parent = ts_node_parent(node);
         const char *pk = ts_node_is_null(parent) ? "" : ts_node_type(parent);
         const char *field = NULL;
-        if (strcmp(pk, "variable_declarator") == 0 ||
-            strcmp(pk, "function_declaration") == 0 ||
+        if (strcmp(pk, "variable_declarator") == 0 || strcmp(pk, "function_declaration") == 0 ||
             strcmp(pk, "generator_function_declaration") == 0 ||
             strcmp(pk, "class_declaration") == 0) {
             field = "name";
@@ -1709,8 +1708,8 @@ static bool js_binding_binds_window(TSNode program, const char *source) {
             TSNode alias = ts_node_child_by_field_name(parent, TS_FIELD("alias"));
             field = ts_node_is_null(alias) ? "name" : "alias";
         }
-        TSNode binding = field ? ts_node_child_by_field_name(parent, field, (uint32_t)strlen(field))
-                               : node;
+        TSNode binding =
+            field ? ts_node_child_by_field_name(parent, field, (uint32_t)strlen(field)) : node;
         bool selected = !field || ts_node_eq(node, binding);
         if (selected &&
             (strcmp(kind, "identifier") == 0 ||
@@ -1720,23 +1719,21 @@ static bool js_binding_binds_window(TSNode program, const char *source) {
             found = true;
             break;
         }
-        bool descend = selected &&
-                       (strcmp(kind, "program") == 0 || strcmp(kind, "export_statement") == 0 ||
-                        strcmp(kind, "lexical_declaration") == 0 ||
-                        strcmp(kind, "variable_declaration") == 0 ||
-                        strcmp(kind, "variable_declarator") == 0 ||
-                        strcmp(kind, "function_declaration") == 0 ||
-                        strcmp(kind, "generator_function_declaration") == 0 ||
-                        strcmp(kind, "class_declaration") == 0 ||
-                        strcmp(kind, "import_statement") == 0 ||
-                        strcmp(kind, "import_clause") == 0 ||
-                        strcmp(kind, "namespace_import") == 0 ||
-                        strcmp(kind, "named_imports") == 0 ||
-                        strcmp(kind, "import_specifier") == 0 ||
-                        strcmp(kind, "object_pattern") == 0 || strcmp(kind, "array_pattern") == 0 ||
-                        strcmp(kind, "pair_pattern") == 0 || strcmp(kind, "rest_pattern") == 0 ||
-                        strcmp(kind, "assignment_pattern") == 0 ||
-                        strcmp(kind, "object_assignment_pattern") == 0);
+        bool descend =
+            selected &&
+            (strcmp(kind, "program") == 0 || strcmp(kind, "export_statement") == 0 ||
+             strcmp(kind, "lexical_declaration") == 0 ||
+             strcmp(kind, "variable_declaration") == 0 ||
+             strcmp(kind, "variable_declarator") == 0 ||
+             strcmp(kind, "function_declaration") == 0 ||
+             strcmp(kind, "generator_function_declaration") == 0 ||
+             strcmp(kind, "class_declaration") == 0 || strcmp(kind, "import_statement") == 0 ||
+             strcmp(kind, "import_clause") == 0 || strcmp(kind, "namespace_import") == 0 ||
+             strcmp(kind, "named_imports") == 0 || strcmp(kind, "import_specifier") == 0 ||
+             strcmp(kind, "object_pattern") == 0 || strcmp(kind, "array_pattern") == 0 ||
+             strcmp(kind, "pair_pattern") == 0 || strcmp(kind, "rest_pattern") == 0 ||
+             strcmp(kind, "assignment_pattern") == 0 ||
+             strcmp(kind, "object_assignment_pattern") == 0);
         if (descend && ts_tree_cursor_goto_first_child(&cursor))
             continue;
         while (!ts_tree_cursor_goto_next_sibling(&cursor)) {
@@ -1760,8 +1757,7 @@ static bool js_program_binds_window(TSNode program, const char *source) {
     for (;;) {
         TSNode node = ts_tree_cursor_current_node(&cursor);
         const char *kind = ts_node_type(node);
-        if (strcmp(kind, "variable_declaration") == 0 &&
-            js_binding_binds_window(node, source)) {
+        if (strcmp(kind, "variable_declaration") == 0 && js_binding_binds_window(node, source)) {
             found = true;
             break;
         }
@@ -1776,16 +1772,16 @@ static bool js_program_binds_window(TSNode program, const char *source) {
                 break;
             }
         }
-        bool descend =
-            strcmp(kind, "program") == 0 || strcmp(kind, "export_statement") == 0 ||
-            strcmp(kind, "statement_block") == 0 || strcmp(kind, "if_statement") == 0 ||
-            strcmp(kind, "else_clause") == 0 || strcmp(kind, "while_statement") == 0 ||
-            strcmp(kind, "do_statement") == 0 || strcmp(kind, "for_statement") == 0 ||
-            strcmp(kind, "for_in_statement") == 0 || strcmp(kind, "labeled_statement") == 0 ||
-            strcmp(kind, "switch_statement") == 0 || strcmp(kind, "switch_body") == 0 ||
-            strcmp(kind, "switch_case") == 0 || strcmp(kind, "switch_default") == 0 ||
-            strcmp(kind, "try_statement") == 0 || strcmp(kind, "catch_clause") == 0 ||
-            strcmp(kind, "finally_clause") == 0 || strcmp(kind, "with_statement") == 0;
+        bool descend = strcmp(kind, "program") == 0 || strcmp(kind, "export_statement") == 0 ||
+                       strcmp(kind, "statement_block") == 0 || strcmp(kind, "if_statement") == 0 ||
+                       strcmp(kind, "else_clause") == 0 || strcmp(kind, "while_statement") == 0 ||
+                       strcmp(kind, "do_statement") == 0 || strcmp(kind, "for_statement") == 0 ||
+                       strcmp(kind, "for_in_statement") == 0 ||
+                       strcmp(kind, "labeled_statement") == 0 ||
+                       strcmp(kind, "switch_statement") == 0 || strcmp(kind, "switch_body") == 0 ||
+                       strcmp(kind, "switch_case") == 0 || strcmp(kind, "switch_default") == 0 ||
+                       strcmp(kind, "try_statement") == 0 || strcmp(kind, "catch_clause") == 0 ||
+                       strcmp(kind, "finally_clause") == 0 || strcmp(kind, "with_statement") == 0;
         if (descend && ts_tree_cursor_goto_first_child(&cursor))
             continue;
         while (!ts_tree_cursor_goto_next_sibling(&cursor)) {
@@ -1919,11 +1915,10 @@ const char *cbm_js_object_owner(const CBMJsObjectOwners *owners, TSNode name) {
         return NULL;
     const CBMDefinition key = {.name_start_byte = ts_node_start_byte(name)};
     const CBMDefinition *key_ptr = &key;
-    const CBMDefinition *const *match =
-        bsearch(&key_ptr, owners->items, (size_t)owners->count, sizeof(*owners->items),
-                js_owner_order);
+    const CBMDefinition *const *match = bsearch(&key_ptr, owners->items, (size_t)owners->count,
+                                                sizeof(*owners->items), js_owner_order);
     return match && (*match)->name_end_byte == ts_node_end_byte(name) ? (*match)->qualified_name
-                                                                     : NULL;
+                                                                      : NULL;
 }
 
 /* ── Nix attrpath helpers ───────────────────────────────────
@@ -3252,7 +3247,8 @@ TSNode cbm_go_local_literal_anchor(TSNode node) {
     if (ts_node_is_null(node) || strcmp(ts_node_type(node), "func_literal") != 0)
         return (TSNode){0};
     TSNode parent = ts_node_parent(node);
-    while (!ts_node_is_null(parent) && strcmp(ts_node_type(parent), "parenthesized_expression") == 0)
+    while (!ts_node_is_null(parent) &&
+           strcmp(ts_node_type(parent), "parenthesized_expression") == 0)
         parent = ts_node_parent(parent);
     if (ts_node_is_null(parent) || strcmp(ts_node_type(parent), "expression_list") != 0 ||
         ts_node_is_null(go_only_named_child(parent)))
@@ -3265,8 +3261,8 @@ TSNode cbm_go_local_literal_anchor(TSNode node) {
     if (ts_node_is_null(lhs) || strcmp(ts_node_type(lhs), "identifier") != 0)
         return (TSNode){0};
     TSNode anchor = ts_node_child(node, 0);
-    return !ts_node_is_null(anchor) && strcmp(ts_node_type(anchor), "func") == 0
-               ? anchor : (TSNode){0};
+    return !ts_node_is_null(anchor) && strcmp(ts_node_type(anchor), "func") == 0 ? anchor
+                                                                                 : (TSNode){0};
 }
 
 const char *cbm_go_local_literal_qn(CBMArena *a, const char *module_qn, const char *rel_path,

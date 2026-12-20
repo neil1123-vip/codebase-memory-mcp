@@ -352,8 +352,8 @@ static bool host_watcher_register_repository(const char *enclosing_project,
     int file_count = -1;
     if (!cbm_mcp_auto_index_within_file_limit(canonical_root, file_limit, &file_count)) {
         if (file_count >= 0) {
-            cbm_log_info("watcher.repository.skipped", "project", enclosing_project,
-                         "path", canonical_root, "reason", "auto_index_limit");
+            cbm_log_info("watcher.repository.skipped", "project", enclosing_project, "path",
+                         canonical_root, "reason", "auto_index_limit");
         }
         return false;
     }
@@ -362,13 +362,13 @@ static bool host_watcher_register_repository(const char *enclosing_project,
     if (!project) {
         return false;
     }
-    bool registered = cbm_daemon_application_register_project_watch(
-        host->application, project, canonical_root, true);
+    bool registered = cbm_daemon_application_register_project_watch(host->application, project,
+                                                                    canonical_root, true);
     if (registered) {
         cbm_log_info("watcher.repository.registered", "parent", enclosing_project, "project",
                      project, "path", canonical_root);
     }
-    free(project);
+    cbm_project_name_free(project);
     return registered;
 }
 
@@ -386,7 +386,7 @@ static bool host_cache_db_candidate(const char *name) {
 
 #if defined(CBM_ENABLE_TEST_SEAMS)
 bool cbm_daemon_host_register_repository_for_test(cbm_daemon_application_t *application,
-                                                 cbm_config_t *config, const char *root) {
+                                                  cbm_config_t *config, const char *root) {
     host_state_t host = {.application = application, .runtime_config = config};
     return host_watcher_register_repository("parent", root, &host);
 }
@@ -520,7 +520,7 @@ static int host_ui_index(void *opaque, const char *root_path, const char *projec
                 (void)cbm_daemon_application_register_project_watch(
                     host->application, watch_project, canonical_root, false);
             }
-            free(derived_project);
+            cbm_project_name_free(derived_project);
         }
     }
     return result;
@@ -848,8 +848,8 @@ static bool host_state_prepare(host_state_t *host, const cbm_daemon_ipc_endpoint
         return false;
     }
     if (host->watcher) {
-        cbm_watcher_set_repository_discovered_fn(host->watcher,
-                                                 host_watcher_register_repository, host);
+        cbm_watcher_set_repository_discovered_fn(host->watcher, host_watcher_register_repository,
+                                                 host);
     }
     /* auto_watch=false 时不恢复旧 watcher；恢复前仍校验根目录边界。 */
     host_restore_cached_watches(host);
@@ -866,8 +866,8 @@ bool cbm_daemon_host_state_prepare_for_test(const cbm_daemon_ipc_endpoint_t *end
     return prepared;
 }
 
-bool cbm_daemon_host_state_prepare_watch_count_for_test(
-    const cbm_daemon_ipc_endpoint_t *endpoint, int *watch_count_out) {
+bool cbm_daemon_host_state_prepare_watch_count_for_test(const cbm_daemon_ipc_endpoint_t *endpoint,
+                                                        int *watch_count_out) {
     if (watch_count_out) {
         *watch_count_out = 0;
     }

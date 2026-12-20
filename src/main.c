@@ -108,6 +108,7 @@ static uint32_t main_startup_timeout_ms(void) {
 #include "foundation/compat_fs.h"
 #include "foundation/compat_thread.h"
 #include "foundation/mem.h"
+#include "foundation/mem_core.h"
 #include "foundation/mem_events.h"
 #include "foundation/profile.h"
 #include "foundation/sha256.h"
@@ -276,12 +277,8 @@ static void main_project_lock_release_fully(cbm_project_lock_lease_t **lease) {
  * internal/cbm/cbm.c are governed by the same boundary. The narrowly validated
  * Windows PATH smoke redirect remains in release artifacts so artifact tests
  * never mutate the runner's live user PATH. */
-#ifdef CBM_ENABLE_TEST_SEAMS
+#if defined(CBM_ENABLE_TEST_SEAMS) && !defined(_WIN32)
 static bool main_test_worker_project_lock_marker(const main_local_cli_mutation_t *mutation) {
-#ifdef _WIN32
-    (void)mutation;
-    return true;
-#else
     if (!mutation || !mutation->index_worker) {
         return true;
     }
@@ -307,7 +304,6 @@ static bool main_test_worker_project_lock_marker(const main_local_cli_mutation_t
     bool written = length > 0 && length < (int)sizeof(identity) &&
                    write(marker, identity, (size_t)length) == (ssize_t)length;
     return close(marker) == 0 && written;
-#endif
 }
 #endif
 
@@ -327,24 +323,24 @@ static bool main_local_cli_mutation_begin_internal(void *context, const char *pr
             status = cbm_project_lock_try_acquire(mutation->manager, project, &lease);
         }
         if (status == CBM_PRIVATE_FILE_LOCK_OK && lease) {
-            main_local_cli_lease_t *held = calloc(1, sizeof(*held));
+            main_local_cli_lease_t *held = cbm_calloc(CBM_MEM_CLASS_OTHER, sizeof(*held));
             if (held) {
-                held->project = cbm_strdup(project);
+                held->project = cbm_mem_strdup(CBM_MEM_CLASS_OTHER, project);
             }
             if (!held || !held->project) {
-                free(held);
+                cbm_free(CBM_MEM_CLASS_OTHER, held);
                 main_project_lock_release_fully(&lease);
                 return false;
             }
             held->lease = lease;
             held->next = mutation->leases;
             mutation->leases = held;
-#ifdef CBM_ENABLE_TEST_SEAMS
+#if defined(CBM_ENABLE_TEST_SEAMS) && !defined(_WIN32)
             if (!main_test_worker_project_lock_marker(mutation)) {
                 mutation->leases = held->next;
                 main_project_lock_release_fully(&held->lease);
-                free(held->project);
-                free(held);
+                cbm_free(CBM_MEM_CLASS_OTHER, held->project);
+                cbm_free(CBM_MEM_CLASS_OTHER, held);
                 return false;
             }
 #endif
@@ -389,8 +385,8 @@ static void main_local_cli_mutation_end(void *context, const char *project) {
     if (held) {
         *cursor = held->next;
         main_project_lock_release_fully(&held->lease);
-        free(held->project);
-        free(held);
+        cbm_free(CBM_MEM_CLASS_OTHER, held->project);
+        cbm_free(CBM_MEM_CLASS_OTHER, held);
     }
 }
 
@@ -399,8 +395,8 @@ static void main_local_cli_mutation_release_all(main_local_cli_mutation_t *mutat
         main_local_cli_lease_t *held = mutation->leases;
         mutation->leases = held->next;
         main_project_lock_release_fully(&held->lease);
-        free(held->project);
-        free(held);
+        cbm_free(CBM_MEM_CLASS_OTHER, held->project);
+        cbm_free(CBM_MEM_CLASS_OTHER, held);
     }
 }
 
@@ -871,7 +867,7 @@ static int run_cli(int argc, char **argv, cbm_project_lock_manager_t *project_lo
         (void)fputs(CLI_USAGE, stdout);
         return 0;
     }
-    if (argc < MAIN_MIN_ARGC) {
+    if (argc < MAIN_MIN_ARGC || !argv) {
         (void)fprintf(stderr, CLI_USAGE);
         return SKIP_ONE;
     }
@@ -3571,11 +3567,12 @@ int main(int argc, char **argv) {
         cbm_daemon_runtime_connect_result_t hook_connect = {0};
         cbm_daemon_runtime_client_t *hook_client = NULL;
         if (!absent) {
-            hook_client = hook_build_unproven
-                ? cbm_daemon_runtime_client_connect_unproven(
-                      endpoint, &identity, MAIN_HOOK_CONNECT_TIMEOUT_MS, &hook_connect)
-                : cbm_daemon_runtime_client_connect(endpoint, &identity,
-                                                    MAIN_HOOK_CONNECT_TIMEOUT_MS, &hook_connect);
+            hook_client =
+                hook_build_unproven
+                    ? cbm_daemon_runtime_client_connect_unproven(
+                          endpoint, &identity, MAIN_HOOK_CONNECT_TIMEOUT_MS, &hook_connect)
+                    : cbm_daemon_runtime_client_connect(
+                          endpoint, &identity, MAIN_HOOK_CONNECT_TIMEOUT_MS, &hook_connect);
         }
         if (!absent && !hook_client && hook_build_unproven &&
             hook_connect.status == CBM_DAEMON_RUNTIME_CONNECT_PROOF_REQUIRED &&

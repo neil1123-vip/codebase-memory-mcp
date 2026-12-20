@@ -2545,7 +2545,11 @@ void cbm_pipeline_tf_k8s_objects(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t 
         /* the file base: the File node's QN without ".__file__" (IDENTITY.md) */
         static const char FILE_SUFFIX[] = ".__file__";
         const cbm_gbuf_node_t *file = file_nodes ? cbm_ht_get(file_nodes, rel) : NULL;
-        size_t fl = file && file->qualified_name ? strlen(file->qualified_name) : 0;
+        if (!file || !file->qualified_name) {
+            cbm_free(CBM_MEM_CLASS_OTHER, src);
+            continue;
+        }
+        size_t fl = strlen(file->qualified_name);
         size_t sl = sizeof(FILE_SUFFIX) - SKIP_ONE;
         CBMArena arena;
         cbm_arena_init_lazy(&arena, CBM_SZ_4K);

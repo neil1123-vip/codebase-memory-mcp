@@ -21,6 +21,7 @@
 #include "pipeline/site_bind.h"
 #include "graph_buffer/graph_buffer.h"
 #include "foundation/log.h"
+#include "foundation/mem_core.h"
 #include "foundation/compat.h"
 #include "foundation/compat_fs.h"
 #include "foundation/limits.h"
@@ -56,7 +57,7 @@ static bool pu_module_is_dir(CBMLanguage lang) {
     return lang == CBM_LANG_JAVA || lang == CBM_LANG_GO;
 }
 
-/* Read file into heap buffer. Caller must free(). */
+/* Read the file into an extract-class buffer. */
 static char *read_file(const char *path, int *out_len) {
     *out_len = -1; /* unknown/read failure; zero is a proven empty file */
     FILE *f = cbm_fopen(path, "rb");
@@ -75,7 +76,7 @@ static char *read_file(const char *path, int *out_len) {
     }
     /* +pad: tree-sitter lexer lookahead reads past EOF; keep it in-bounds */
     enum { CBM_TS_LOOKAHEAD_PAD = 16 };
-    char *buf = malloc((size_t)size + CBM_TS_LOOKAHEAD_PAD);
+    char *buf = cbm_alloc(CBM_MEM_CLASS_EXTRACT, (size_t)size + CBM_TS_LOOKAHEAD_PAD);
     if (!buf) {
         (void)fclose(f);
         return NULL;
@@ -170,8 +171,8 @@ static int compare_sql_foreign_usages(const void *a, const void *b) {
 }
 
 static size_t append_trigger_sites(char *props, size_t used, size_t cap,
-                                   const sql_foreign_usage_t *rows, size_t count,
-                                   CBMUsageKind kind, const char *key) {
+                                   const sql_foreign_usage_t *rows, size_t count, CBMUsageKind kind,
+                                   const char *key) {
     size_t key_len = strlen(key);
     memcpy(props + used, key, key_len);
     used += key_len;
@@ -180,8 +181,8 @@ static size_t append_trigger_sites(char *props, size_t used, size_t cap,
         const CBMUsage *site = rows[i].site;
         if (site->kind != kind)
             continue;
-        int len = snprintf(props + used, cap - used, "%s[%u,%u]", separator,
-                           site->site_start_byte, site->site_end_byte);
+        int len = snprintf(props + used, cap - used, "%s[%u,%u]", separator, site->site_start_byte,
+                           site->site_end_byte);
         if (len < 0 || (size_t)len >= cap - used - 2)
             return 0;
         used += (size_t)len;
@@ -205,11 +206,21 @@ static bool emit_sql_table_column_usage(cbm_gbuf_t *output, const sql_foreign_us
         const CBMUsage *site = rows[i].site;
         const char *key;
         switch (site->kind) {
-        case CBM_USAGE_SQL_PRIMARY_KEY_COLUMN: key = "sql_primary_key_sites"; break;
-        case CBM_USAGE_SQL_CHECK_COLUMN: key = "sql_check_sites"; break;
-        case CBM_USAGE_SQL_INDEX_KEY_COLUMN: key = "sql_index_key_sites"; break;
-        case CBM_USAGE_SQL_INDEX_WHERE_COLUMN: key = "sql_index_where_sites"; break;
-        default: ok = false; continue;
+        case CBM_USAGE_SQL_PRIMARY_KEY_COLUMN:
+            key = "sql_primary_key_sites";
+            break;
+        case CBM_USAGE_SQL_CHECK_COLUMN:
+            key = "sql_check_sites";
+            break;
+        case CBM_USAGE_SQL_INDEX_KEY_COLUMN:
+            key = "sql_index_key_sites";
+            break;
+        case CBM_USAGE_SQL_INDEX_WHERE_COLUMN:
+            key = "sql_index_where_sites";
+            break;
+        default:
+            ok = false;
+            continue;
         }
         yyjson_mut_val *array = yyjson_mut_obj_get(props, key);
         if (!array)
@@ -233,8 +244,9 @@ static bool emit_grouped_sql_usage(cbm_gbuf_t *output, const sql_foreign_usage_t
     bool table = rows[0].site->kind == CBM_USAGE_SQL_TABLE_TARGET;
     bool trigger = !table && strcmp(rows[0].source->label, "Function") == 0;
     /* Keep table spans when a duplicate legacy USAGE carries only callee. */
-    const char *key = table ? "{\"sql_table_sites\":[" :
-                      trigger ? ",\"sql_trigger_of_sites\":[" : ",\"sql_foreign_sites\":[";
+    const char *key = table     ? "{\"sql_table_sites\":["
+                      : trigger ? ",\"sql_trigger_of_sites\":["
+                                : ",\"sql_foreign_sites\":[";
     size_t key_len = strlen(key);
     const size_t site_cap = sizeof("[4294967295,4294967295,false],");
     char legacy[CBM_SZ_512] = {0};
@@ -270,8 +282,9 @@ static bool emit_grouped_sql_usage(cbm_gbuf_t *output, const sql_foreign_usage_t
                        "\"site_end_byte\":%u%s}",
                        escaped, trigger ? "sql_trigger_column" : "sql_foreign_column",
                        site->site_start_byte, site->site_end_byte,
-                       site->kind == CBM_USAGE_SQL_FOREIGN_IMPLICIT_COLUMN ?
-                           ",\"sql_foreign_implicit\":true" : "");
+                       site->kind == CBM_USAGE_SQL_FOREIGN_IMPLICIT_COLUMN
+                           ? ",\"sql_foreign_implicit\":true"
+                           : "");
         /* Prefer the existing body representative when the header also names the column. */
         if ((trigger && !of && !has_body) || strcmp(props, legacy) > 0)
             memcpy(legacy, props, strlen(props) + 1);
@@ -281,8 +294,8 @@ static bool emit_grouped_sql_usage(cbm_gbuf_t *output, const sql_foreign_usage_t
     if (fallback && !legacy[0]) {
         (void)snprintf(legacy, sizeof(legacy),
                        "{\"callee\":\"%s\",\"sql_trigger_column\":true,\"site_start_byte\":%u,"
-                       "\"site_end_byte\":%u}", escaped, fallback->site_start_byte,
-                       fallback->site_end_byte);
+                       "\"site_end_byte\":%u}",
+                       escaped, fallback->site_start_byte, fallback->site_end_byte);
     }
     const int64_t source = rows[0].source->id, target = rows[0].target->id;
     bool keep_rows = row_count > 1;
@@ -290,8 +303,8 @@ static bool emit_grouped_sql_usage(cbm_gbuf_t *output, const sql_foreign_usage_t
         return cbm_gbuf_insert_edge(output, source, target, "USAGE", legacy) > 0;
 
     const size_t base = strlen(legacy) - 1;
-    size_t published_count = trigger ? of_count + set_count + where_count + (keep_rows ? row_count : 0)
-                                     : count;
+    size_t published_count =
+        trigger ? of_count + set_count + where_count + (keep_rows ? row_count : 0) : count;
     static const char set_key[] = ",\"sql_trigger_set_sites\":[";
     static const char where_key[] = ",\"sql_trigger_where_sites\":[";
     static const char row_key[] = ",\"sql_trigger_row_sites\":[";
@@ -316,7 +329,7 @@ static bool emit_grouped_sql_usage(cbm_gbuf_t *output, const sql_foreign_usage_t
     if (published_count > (SIZE_MAX - overhead) / site_cap)
         return false;
     const size_t cap = overhead + published_count * site_cap;
-    char *props = malloc(cap);
+    char *props = cbm_alloc(CBM_MEM_CLASS_RESOLVE, cap);
     if (!props)
         return false;
     size_t used = table ? 0 : base;
@@ -331,14 +344,15 @@ static bool emit_grouped_sql_usage(cbm_gbuf_t *output, const sql_foreign_usage_t
         if ((trigger && site->kind != CBM_USAGE_SQL_TRIGGER_OF_COLUMN) ||
             site->kind == CBM_USAGE_SQL_INDEX_DECLARATION)
             continue;
-        int len = table || trigger
-                      ? snprintf(props + used, cap - used, "%s[%u,%u]", separator,
-                                 site->site_start_byte, site->site_end_byte)
-                      : snprintf(props + used, cap - used, "%s[%u,%u,%s]", separator,
-                                 site->site_start_byte, site->site_end_byte,
-                                 site->kind == CBM_USAGE_SQL_FOREIGN_IMPLICIT_COLUMN ? "true" : "false");
+        int len =
+            table || trigger
+                ? snprintf(props + used, cap - used, "%s[%u,%u]", separator, site->site_start_byte,
+                           site->site_end_byte)
+                : snprintf(props + used, cap - used, "%s[%u,%u,%s]", separator,
+                           site->site_start_byte, site->site_end_byte,
+                           site->kind == CBM_USAGE_SQL_FOREIGN_IMPLICIT_COLUMN ? "true" : "false");
         if (len < 0 || (size_t)len >= cap - used - 2) {
-            free(props);
+            cbm_free(CBM_MEM_CLASS_RESOLVE, props);
             return false;
         }
         used += (size_t)len;
@@ -371,7 +385,7 @@ static bool emit_grouped_sql_usage(cbm_gbuf_t *output, const sql_foreign_usage_t
             used = append_trigger_sites(props, used, cap, rows, count,
                                         CBM_USAGE_SQL_TRIGGER_SET_COLUMN, set_key);
             if (!used) {
-                free(props);
+                cbm_free(CBM_MEM_CLASS_RESOLVE, props);
                 return false;
             }
         }
@@ -379,27 +393,27 @@ static bool emit_grouped_sql_usage(cbm_gbuf_t *output, const sql_foreign_usage_t
             used = append_trigger_sites(props, used, cap, rows, count,
                                         CBM_USAGE_SQL_TRIGGER_WHERE_COLUMN, where_key);
             if (!used) {
-                free(props);
+                cbm_free(CBM_MEM_CLASS_RESOLVE, props);
                 return false;
             }
         }
         if (keep_rows) {
-            used = append_trigger_sites(props, used, cap, rows, count,
-                                        CBM_USAGE_SQL_TRIGGER_COLUMN, row_key);
+            used = append_trigger_sites(props, used, cap, rows, count, CBM_USAGE_SQL_TRIGGER_COLUMN,
+                                        row_key);
             if (!used) {
-                free(props);
+                cbm_free(CBM_MEM_CLASS_RESOLVE, props);
                 return false;
             }
         }
         memcpy(props + used, "}", sizeof("}"));
     }
     bool ok = cbm_gbuf_insert_edge(output, source, target, "USAGE", props) > 0;
-    free(props);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, props);
     return ok;
 }
 
 int cbm_pipeline_emit_grouped_sql_usages(const cbm_gbuf_t *graph, cbm_gbuf_t *output,
-                                        const CBMFileResult *result, const char *rel) {
+                                         const CBMFileResult *result, const char *rel) {
     size_t count = 0;
     for (int i = 0; i < result->usages.count; i++)
         count += cbm_pipeline_is_grouped_sql_usage(&result->usages.items[i]);
@@ -407,7 +421,7 @@ int cbm_pipeline_emit_grouped_sql_usages(const cbm_gbuf_t *graph, cbm_gbuf_t *ou
         return 0;
     if (count > SIZE_MAX / sizeof(sql_foreign_usage_t))
         return CBM_NOT_FOUND;
-    sql_foreign_usage_t *rows = malloc(count * sizeof(*rows));
+    sql_foreign_usage_t *rows = cbm_alloc(CBM_MEM_CLASS_RESOLVE, count * sizeof(*rows));
     if (!rows)
         return CBM_NOT_FOUND;
     size_t used = 0;
@@ -440,7 +454,8 @@ int cbm_pipeline_emit_grouped_sql_usages(const cbm_gbuf_t *graph, cbm_gbuf_t *ou
     for (size_t start = 0, next = 0; start < used; start = next) {
         size_t unique = start + 1;
         for (next = unique; next < used && rows[next].source == rows[start].source &&
-                           rows[next].target == rows[start].target; next++) {
+                            rows[next].target == rows[start].target;
+             next++) {
             if (compare_sql_foreign_usages(&rows[unique - 1], &rows[next]) != 0)
                 rows[unique++] = rows[next];
         }
@@ -450,24 +465,23 @@ int cbm_pipeline_emit_grouped_sql_usages(const cbm_gbuf_t *graph, cbm_gbuf_t *ou
         }
         resolved++;
     }
-    free(rows);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, rows);
     return resolved;
 }
 
 /* Resolve USAGE edges for one file's extracted usages. */
 bool cbm_pipeline_suppress_esm_usage(const CBMUsage *usage, const cbm_gbuf_node_t *target,
-                                    const char *rel, CBMLanguage lang, const char *strategy,
-                                    const CBMImportArray *imports, const char **imp_keys,
-                                    const char **imp_vals, int imp_count) {
-    if (lang != CBM_LANG_JAVASCRIPT || usage->kind != CBM_USAGE_VALUE ||
-        !target->file_path || strcmp(rel, target->file_path) == 0 ||
-        !cbm_str_ends_with(rel, ".mjs")) {
+                                     const char *rel, CBMLanguage lang, const char *strategy,
+                                     const CBMImportArray *imports, const char **imp_keys,
+                                     const char **imp_vals, int imp_count) {
+    if (lang != CBM_LANG_JAVASCRIPT || usage->kind != CBM_USAGE_VALUE || !target->file_path ||
+        strcmp(rel, target->file_path) == 0 || !cbm_str_ends_with(rel, ".mjs")) {
         return false;
     }
     if (usage->is_member_access) {
         /* A namespace import can reach a member even after extraction drops its receiver. */
-        bool object_key_hits_variable = usage->is_object_pair_key && target->label &&
-                                        strcmp(target->label, "Variable") == 0;
+        bool object_key_hits_variable =
+            usage->is_object_pair_key && target->label && strcmp(target->label, "Variable") == 0;
         return (cbm_pipeline_node_is_callable_target(target) || object_key_hits_variable) &&
                cbm_suppress_weak_member_match(true, true, strategy) &&
                !cbm_registry_is_import_reachable(target->qualified_name, imp_vals, imp_count);
@@ -553,9 +567,9 @@ static int resolve_usage_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *res
         bool sql_table = usage->kind == CBM_USAGE_SQL_FOREIGN_TABLE;
         if (sql_table) {
             tgt = cbm_gbuf_find_by_qn(ctx->gbuf, usage->ref_name);
-            if (!tgt || !tgt->file_path || strcmp(tgt->file_path, rel) != 0 ||
-                !src->file_path || strcmp(src->file_path, rel) != 0 ||
-                strcmp(tgt->label, "Table") != 0 || strcmp(src->label, "Table") != 0)
+            if (!tgt || !tgt->file_path || strcmp(tgt->file_path, rel) != 0 || !src->file_path ||
+                strcmp(src->file_path, rel) != 0 || strcmp(tgt->label, "Table") != 0 ||
+                strcmp(src->label, "Table") != 0)
                 continue;
         }
         if (cbm_pipeline_usage_semantic_reference_candidate(usage)) {
@@ -628,9 +642,9 @@ static int resolve_usage_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *res
             }
             /* An external Go package qualifier is not a project value. */
             if (lang == CBM_LANG_GO && !usage->is_member_access &&
-                cbm_suppress_external_import_shadow(
-                    usage->ref_name, res.strategy, &result->imports, imp_keys, imp_count,
-                    cbm_pipeline_get_pkgmap(), cbm_pipeline_get_nsmap())) {
+                cbm_suppress_external_import_shadow(usage->ref_name, res.strategy, &result->imports,
+                                                    imp_keys, imp_count, cbm_pipeline_get_pkgmap(),
+                                                    cbm_pipeline_get_nsmap())) {
                 continue;
             }
             /* a plain value reference names the field twin of a same-named
@@ -645,9 +659,9 @@ static int resolve_usage_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *res
             if (tgt && cbm_suppress_cross_language_ref(lang, tgt->file_path)) {
                 continue;
             }
-            if (tgt && cbm_pipeline_suppress_esm_usage(usage, tgt, rel, lang, res.strategy,
-                                                       &result->imports, imp_keys, imp_vals,
-                                                       imp_count)) {
+            if (tgt &&
+                cbm_pipeline_suppress_esm_usage(usage, tgt, rel, lang, res.strategy,
+                                                &result->imports, imp_keys, imp_vals, imp_count)) {
                 continue;
             }
             /* #1942/#1962/#2666: a bare Go or C reference can never denote
@@ -734,7 +748,7 @@ static int resolve_throw_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *res
 }
 
 bool cbm_pipeline_suppress_esm_write(const CBMReadWrite *write, const cbm_gbuf_node_t *target,
-                                    const char *rel, CBMLanguage lang, const char *strategy) {
+                                     const char *rel, CBMLanguage lang, const char *strategy) {
     /* A bare write in an ES module cannot reassign another file's function by name. */
     return lang == CBM_LANG_JAVASCRIPT && write->is_write && !write->is_member_access &&
            cbm_str_ends_with(rel, ".mjs") && target->file_path &&
@@ -889,7 +903,7 @@ static int pass_usages_files(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *fil
                                source, source_len, files[i].language, ctx->project_name, rel,
                                CBM_EXTRACT_BUDGET, NULL, NULL, NULL, NULL, ctx->test_declarations,
                                &include_scope);
-            free(source);
+            cbm_free(CBM_MEM_CLASS_EXTRACT, source);
             if (!cbm_pipeline_test_extraction_ok(ctx, files[i].language, result)) {
                 cbm_free_result(result);
                 return CBM_PIPELINE_ABORT_PRESERVE_DB;

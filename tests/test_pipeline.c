@@ -8368,6 +8368,28 @@ TEST(helm_values_follow_helm_semantics) {
     ASSERT_STR_EQ(yyjson_mut_get_str(yyjson_mut_obj_get(m, "keep")), "x");
     ASSERT_NOT_NULL(yyjson_mut_obj_get(m, "new"));
     ASSERT_STR_EQ(yyjson_mut_get_str(yyjson_mut_obj_get(v, "keep")), "k"); /* base untouched */
+
+    static const char merge[] =
+        "defaults: &defaults {first: one, shared: original, local: inherited, last: three}\n"
+        "extras: &extras {shared: later, extra: fourth}\n"
+        "merged:\n"
+        "  <<: [*defaults, *extras]\n"
+        "  local: explicit\n"
+        "inline:\n"
+        "  <<: &template {image: nginx}\n"
+        "later: *template\n";
+    yyjson_mut_val *values = cbm_helm_values_parse(doc, merge, strlen(merge));
+    yyjson_mut_val *merged = yyjson_mut_obj_get(values, "merged");
+    ASSERT_EQ(yyjson_mut_obj_size(merged), 5U);
+    ASSERT_STR_EQ(yyjson_mut_get_str(yyjson_mut_obj_get(merged, "first")), "one");
+    ASSERT_STR_EQ(yyjson_mut_get_str(yyjson_mut_obj_get(merged, "last")), "three");
+    ASSERT_STR_EQ(yyjson_mut_get_str(yyjson_mut_obj_get(merged, "shared")), "original");
+    ASSERT_STR_EQ(yyjson_mut_get_str(yyjson_mut_obj_get(merged, "local")), "explicit");
+    ASSERT_STR_EQ(yyjson_mut_get_str(yyjson_mut_obj_get(merged, "extra")), "fourth");
+    ASSERT_EQ(yyjson_mut_obj_size(yyjson_mut_obj_get(values, "defaults")), 4U);
+    yyjson_mut_val *later = yyjson_mut_obj_get(values, "later");
+    ASSERT_STR_EQ(yyjson_mut_get_str(yyjson_mut_obj_get(later, "image")), "nginx");
+
     /* a template: a missing last key renders "", a field of it is an error */
     static const char tpl[] = "image: \"{{ .Values.keep }}:{{ .Values.none }}\"\n"
                               "image: \"{{ .Values.none.repo }}\"\n";

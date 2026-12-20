@@ -24,8 +24,10 @@ bool tpt_native_id_equal(tpt_identity a, tpt_identity b) {
 
 static bool tpt_win_id(tpt_context *c, HANDLE handle, tpt_identity *out) {
     FILE_ID_INFO id;
-    if (!GetFileInformationByHandleEx(handle, FileIdInfo, &id, sizeof(id)))
-        return tpt_fail(c, CBM_PINNED_TREE_UNSUPPORTED, "stable native file identity unavailable");
+    if (!GetFileInformationByHandleEx(handle, FileIdInfo, &id, sizeof(id))) {
+        tpt_fail(c, CBM_PINNED_TREE_UNSUPPORTED, "stable native file identity unavailable");
+        return false;
+    }
     out->volume = id.VolumeSerialNumber;
     memcpy(out->file, id.FileId.Identifier, sizeof(out->file));
     return true;

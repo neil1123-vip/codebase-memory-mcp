@@ -1787,7 +1787,7 @@ static void sh_find(sh_t *s, TSNode cmd, const sh_argv_t *a, int prog) {
                      a->span[PAIR_LEN * i + SKIP_ONE]);
     }
     int p = sh_program(s, &e);
-    if (p >= 0 && e.v[p] && strcmp(sh_basename(e.v[p]), "kubectl") == 0) {
+    if (e.v && p >= 0 && e.v[p] && strcmp(sh_basename(e.v[p]), "kubectl") == 0) {
         sh_kubectl_t k = {0};
         sh_kubectl_parse(&e, p + SKIP_ONE, &k);
         const char *verb = k.verb >= 0 ? e.v[k.verb] : NULL;
@@ -2671,7 +2671,7 @@ static void sh_command(sh_t *s, TSNode cmd) {
     sh_walk_substs(s, cmd);
     sh_argv_t a = {0};
     sh_argv_build(s, cmd, &a);
-    if (!sh_chdir(s, &a)) {
+    if (a.v && !sh_chdir(s, &a)) {
         sh_src_t out;
         sh_deploy_command(s, cmd, &a, NULL, &out);
         sh_spawn(s, cmd, &a);
@@ -2718,14 +2718,16 @@ static void sh_pipe_run(sh_t *s, TSNode n, sh_src_t *src) {
         sh_walk_substs(s, cmd);
         sh_argv_t a = {0};
         sh_argv_build(s, cmd, &a);
-        sh_src_t out;
-        sh_deploy_command(s, cmd, &a, src, &out);
-        if (out.kind != SH_SRC_NONE) {
-            *src = out;
+        if (a.v) {
+            sh_src_t out;
+            sh_deploy_command(s, cmd, &a, src, &out);
+            if (out.kind != SH_SRC_NONE) {
+                *src = out;
+            }
+            sh_spawn(s, cmd, &a);
+            sh_build(s, cmd, &a);
+            sh_http(s, cmd, &a);
         }
-        sh_spawn(s, cmd, &a);
-        sh_build(s, cmd, &a);
-        sh_http(s, cmd, &a);
         sh_argv_free(&a);
         sh_redirects(s, el);
     }

@@ -50,8 +50,11 @@ bool te_work_dir(te_ctx_t *c) {
     snprintf(sub, sizeof(sub), "%s/graph", c->work_dir);
     ok = ok && cbm_mkdir_p(sub, 0700);
     snprintf(c->candidate_db, sizeof(c->candidate_db), "%s/graph/candidate.db", c->work_dir);
-    return ok || te_snapshot_fail(c, CBM_TEST_RESULT_FALLBACK_GRAPH_UNAVAILABLE,
-                                  "work directory setup failed", c->work_dir);
+    if (!ok) {
+        return te_snapshot_fail(c, CBM_TEST_RESULT_FALLBACK_GRAPH_UNAVAILABLE,
+                                "work directory setup failed", c->work_dir);
+    }
+    return true;
 }
 
 static bool te_pin(te_ctx_t *c) {
@@ -69,9 +72,8 @@ static bool te_pin(te_ctx_t *c) {
                    .blob_batch = {.max_entries = TE_MAX_FILES,
                                   .max_input_bytes = (size_t)256 << 20,
                                   .max_arena_bytes = (size_t)8 << 30}},
-        .control = {.deadline_ms = c->rq->deadline_ms,
-                    .cancelled = te_cancelled,
-                    .cancel_context = c}};
+        .control = {
+            .deadline_ms = c->rq->deadline_ms, .cancelled = te_cancelled, .cancel_context = c}};
     cbm_pinned_tree_error_t error;
     cbm_pinned_tree_status_t status = cbm_pinned_tree_create(&options, &c->tree, &error);
     if (status != CBM_PINNED_TREE_OK) {

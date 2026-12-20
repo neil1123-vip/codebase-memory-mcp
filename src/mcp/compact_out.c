@@ -2,6 +2,7 @@
 #include "mcp/compact_out.h"
 
 #include <ctype.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,11 +21,20 @@ static bool sb_reserve(cbm_sb_t *sb, size_t extra) {
     if (sb->oom) {
         return false;
     }
-    if (sb->len + extra + 1 <= sb->cap) {
+    if (extra >= SIZE_MAX - sb->len) {
+        sb->oom = true;
+        return false;
+    }
+    size_t required = sb->len + extra + 1;
+    if (sb->buf && required <= sb->cap) {
         return true;
     }
     size_t ncap = sb->cap ? sb->cap : SB_INITIAL_CAP;
-    while (ncap < sb->len + extra + 1) {
+    while (ncap < required) {
+        if (ncap > SIZE_MAX / 2) {
+            ncap = required;
+            break;
+        }
         ncap *= 2;
     }
     char *nbuf = (char *)realloc(sb->buf, ncap);
@@ -140,27 +150,29 @@ static size_t utf8_sequence_length(const unsigned char *p, size_t remaining) {
     return 0;
 }
 
-static bool output_text_requires_encoding(const char *data, size_t len) {
+static bool output_has_reserved_prefix(const char *data, size_t len) {
     static const char bytes_prefix[] = "@bytes:";
     static const char utf8_prefix[] = "@utf8:";
-    if (!data) {
-        return len != 0;
-    }
-    if ((len >= sizeof(bytes_prefix) - 1 &&
-         memcmp(data, bytes_prefix, sizeof(bytes_prefix) - 1) == 0) ||
-        (len >= sizeof(utf8_prefix) - 1 &&
-         memcmp(data, utf8_prefix, sizeof(utf8_prefix) - 1) == 0)) {
-        return true;
-    }
+    return (len >= sizeof(bytes_prefix) - 1 &&
+            memcmp(data, bytes_prefix, sizeof(bytes_prefix) - 1) == 0) ||
+           (len >= sizeof(utf8_prefix) - 1 &&
+            memcmp(data, utf8_prefix, sizeof(utf8_prefix) - 1) == 0);
+}
+
+static bool output_valid_utf8(const char *data, size_t len) {
     size_t offset = 0;
     while (offset < len) {
         size_t sequence = utf8_sequence_length((const unsigned char *)data + offset, len - offset);
         if (!sequence) {
-            return true;
+            return false;
         }
         offset += sequence;
     }
-    return false;
+    return true;
+}
+
+static bool output_text_requires_encoding(const char *data, size_t len) {
+    return data ? output_has_reserved_prefix(data, len) || !output_valid_utf8(data, len) : len != 0;
 }
 
 bool cbm_output_encode_text(const char *data, size_t len, char **encoded, size_t *encoded_len) {
@@ -172,31 +184,17 @@ bool cbm_output_encode_text(const char *data, size_t len, char **encoded, size_t
     }
     *encoded = NULL;
     *encoded_len = len;
-    if (!output_text_requires_encoding(data, len)) {
+    bool valid_utf8 = output_valid_utf8(data, len);
+    if (valid_utf8 && !output_has_reserved_prefix(data, len)) {
         return true;
     }
 
-    bool valid_utf8 = true;
-    size_t offset = 0;
-    while (valid_utf8 && offset < len) {
-        size_t sequence = utf8_sequence_length((const unsigned char *)data + offset, len - offset);
-        if (!sequence) {
-            valid_utf8 = false;
-            break;
-        }
-        offset += sequence;
-    }
-
     size_t prefix_len = valid_utf8 ? sizeof(utf8_prefix) - 1 : sizeof(bytes_prefix) - 1;
-    size_t payload_len = len;
-    if (!valid_utf8) {
-        if (len > ((size_t)-1 - prefix_len - 1) / 2) {
-            return false;
-        }
-        payload_len = len * 2;
-    } else if (len > (size_t)-1 - prefix_len - 1) {
+    size_t width = valid_utf8 ? 1 : 2;
+    if (len > ((size_t)-1 - prefix_len - 1) / width) {
         return false;
     }
+    size_t payload_len = len * width;
     char *out = (char *)malloc(prefix_len + payload_len + 1);
     if (!out) {
         return false;
@@ -1100,8 +1098,8 @@ static void json_tree_object_table(cbm_sb_t *sb, const char *key_name, size_t ke
         /* Child fields stay under their owning row instead of becoming JSON strings. */
         yyjson_obj_foreach(first, key_index, key_maximum, column, first_value) {
             if (yyjson_is_ctn(first_value)) {
-                yyjson_val *cell = yyjson_obj_getn(row, yyjson_get_str(column),
-                                                  yyjson_get_len(column));
+                yyjson_val *cell =
+                    yyjson_obj_getn(row, yyjson_get_str(column), yyjson_get_len(column));
                 json_tree_value(sb, yyjson_get_str(column), yyjson_get_len(column), cell,
                                 depth + 2);
             }

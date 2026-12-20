@@ -4606,6 +4606,10 @@ TEST(cli_uninstall_non_tty_affirmative_input_keeps_indexes) {
 }
 
 TEST(cli_uninstall_delete_indexes_help_and_invalid_options_preserve_files) {
+    char *missing_option[] = {NULL};
+    ASSERT_EQ(cbm_cmd_uninstall(1, NULL), -1);
+    ASSERT_EQ(cbm_cmd_uninstall(1, missing_option), -1);
+
     char *argvs[][3] = {{"--yes", "--delete-indexes", "--help"},
                         {"--delete-indexes", "--unknown", NULL},
                         {"--delete-indexes", "--dir=", NULL},

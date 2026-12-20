@@ -117,7 +117,7 @@ cbm_type_scope_file_t *cbm_pxc_file_scope(const cbm_pipeline_ctx_t *ctx, CBMLang
 bool cbm_pxc_apply_compiler_facts(const CBMCompilerFacts *facts, CBMFileResult *result,
                                   const char *rel_path);
 bool cbm_pxc_apply_compiler_run(const cbm_pipeline_ctx_t *ctx, CBMFileResult *result,
-                                 const cbm_file_info_t *file);
+                                const cbm_file_info_t *file);
 
 /* Collect a project-wide CBMLSPDef[] from every cached file result.
  * def_modules[i] receives the module QN for files[i] (malloc'd; the

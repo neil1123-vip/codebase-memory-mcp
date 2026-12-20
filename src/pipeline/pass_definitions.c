@@ -27,7 +27,6 @@ enum { PD_SWIFT_PROPS_MARGIN = 80 };
 #include "pipeline/site_bind.h"
 #include "graph_buffer/graph_buffer.h"
 #include "foundation/log.h"
-#include "foundation/mem_core.h" /* cbm_alloc/cbm_free: the grown properties buffer */
 #include "foundation/compat.h"
 #include "foundation/compat_fs.h"
 #include "foundation/limits.h"
@@ -49,8 +48,8 @@ enum { PD_SWIFT_PROPS_MARGIN = 80 };
 #include <stdlib.h>
 #include <string.h>
 
-/* Read entire file into heap-allocated buffer. Returns NULL on error.
- * Caller must free(). Sets *out_len to byte count. *out_size receives the
+/* Read the file into an extract-class buffer. Returns NULL on error.
+ * Sets *out_len to byte count. *out_size receives the
  * on-disk size and *out_status the failure reason, so the caller can attribute
  * a skip to the right phase/reason (read vs oversized) instead of a silent
  * drop. Both out params may be NULL. */
@@ -98,7 +97,7 @@ static char *read_file(const char *path, int *out_len, long *out_size,
      * Over-allocate and zero the tail so that read stays in-bounds (ASan
      * flags it as a heap-buffer-overflow otherwise; harmless but real UB). */
     enum { CBM_TS_LOOKAHEAD_PAD = 16 };
-    char *buf = malloc((size_t)size + CBM_TS_LOOKAHEAD_PAD);
+    char *buf = cbm_alloc(CBM_MEM_CLASS_EXTRACT, (size_t)size + CBM_TS_LOOKAHEAD_PAD);
     if (!buf) {
         (void)fclose(f);
         if (out_status) {
@@ -111,7 +110,7 @@ static char *read_file(const char *path, int *out_len, long *out_size,
     bool complete = nread == (size_t)size && !ferror(f);
     (void)fclose(f);
     if (!complete) {
-        free(buf);
+        cbm_free(CBM_MEM_CLASS_EXTRACT, buf);
         if (out_status) {
             *out_status = CBM_READ_OPEN_FAIL;
         }
@@ -332,8 +331,7 @@ static void build_def_props(char *buf, size_t bufsize, const CBMDefinition *def,
                                 (unsigned)def->selector_param_count);
     }
     append_json_string(buf, bufsize, &pos, "call_selector", def->call_selector);
-    if (source_sha256 && strlen(source_sha256) == 64 &&
-        def->name_end_byte > def->name_start_byte) {
+    if (source_sha256 && strlen(source_sha256) == 64 && def->name_end_byte > def->name_start_byte) {
         int w = snprintf(buf + pos, bufsize - pos,
                          ",\"name_start_byte\":%u,\"name_end_byte\":%u,"
                          "\"name_source_origin\":%u,\"source_sha256\":\"%s\"",
@@ -531,8 +529,7 @@ static void process_def(cbm_pipeline_ctx_t *ctx, const CBMDefinition *def, const
     size_t props_size = sizeof(stack);
     char *props = pd_props_buf(def, stack, &props_size);
     const char *def_rel = def->file_path ? def->file_path : rel;
-    build_def_props(props, props_size, def,
-                    strcmp(def_rel, rel) == 0 ? source_sha256 : NULL);
+    build_def_props(props, props_size, def, strcmp(def_rel, rel) == 0 ? source_sha256 : NULL);
     char marked[CBM_SZ_4K];
     const char *qn = def->label && strcmp(def->label, "Module") == 0
                          ? cbm_stem_marks_module_qn(ctx->stem_marks, def->qualified_name, def_rel,
@@ -624,14 +621,12 @@ static void link_cached_def_parents(cbm_pipeline_ctx_t *ctx, CBMFileResult **cac
 }
 
 static bool pd_callable(const CBMDefinition *def) {
-    return def->label && (strcmp(def->label, "Function") == 0 ||
-                          strcmp(def->label, "Method") == 0);
+    return def->label && (strcmp(def->label, "Function") == 0 || strcmp(def->label, "Method") == 0);
 }
 
 static bool pd_decl_ambiguous(const cbm_gbuf_node_t *node, bool *ambiguous) {
     *ambiguous = false;
-    if (!node || !node->properties_json ||
-        !strstr(node->properties_json, "\"decl_ambiguous\"")) {
+    if (!node || !node->properties_json || !strstr(node->properties_json, "\"decl_ambiguous\"")) {
         return true;
     }
     yyjson_doc *doc = yyjson_read(node->properties_json, strlen(node->properties_json), 0);
@@ -685,15 +680,14 @@ bool cbm_pipeline_go_reference_target_allowed(const cbm_gbuf_node_t *node) {
 }
 
 bool cbm_pipeline_call_is_self(const cbm_gbuf_node_t *source, const cbm_gbuf_node_t *target,
-                                const CBMCall *call, CBMLanguage lang) {
+                               const CBMCall *call, CBMLanguage lang) {
     if (source->id == target->id)
         return true;
     if (lang != CBM_LANG_GO || !call->enclosing_func_qn)
         return false;
     if (strcmp(call->enclosing_func_qn, target->qualified_name) == 0)
         return true;
-    if (!source->qualified_name ||
-        strcmp(source->qualified_name, call->enclosing_func_qn) != 0 ||
+    if (!source->qualified_name || strcmp(source->qualified_name, call->enclosing_func_qn) != 0 ||
         !source->properties_json || !strstr(source->properties_json, "\"go_physical_decl\""))
         return false;
     /* Uncovered compiler sites retain native logical targets after caller binding. */
@@ -732,8 +726,8 @@ static void pd_decl_inventory_node(const cbm_gbuf_node_t *node, void *userdata) 
     }
 }
 
-static bool pd_alias_matches(const cbm_gbuf_node_t *node, const CBMDefinition *def,
-                             const char *rel, const char *sha, bool js) {
+static bool pd_alias_matches(const cbm_gbuf_node_t *node, const CBMDefinition *def, const char *rel,
+                             const char *sha, bool js) {
     if (!node || !node->label || !node->name || !node->file_path || !node->properties_json ||
         strcmp(node->label, def->label) != 0 || strcmp(node->name, def->name) != 0 ||
         strcmp(node->file_path, rel) != 0) {
@@ -745,9 +739,8 @@ static bool pd_alias_matches(const cbm_gbuf_node_t *node, const CBMDefinition *d
     yyjson_val *end = yyjson_obj_get(root, "name_end_byte");
     yyjson_val *origin = yyjson_obj_get(root, "name_source_origin");
     yyjson_val *marker = yyjson_obj_get(root, js ? "js_physical_decl" : "go_physical_decl");
-    bool matches = doc && yyjson_is_uint(start) && yyjson_is_uint(end) &&
-                   yyjson_is_uint(origin) && yyjson_is_uint(marker) &&
-                   yyjson_get_uint(start) == def->name_start_byte &&
+    bool matches = doc && yyjson_is_uint(start) && yyjson_is_uint(end) && yyjson_is_uint(origin) &&
+                   yyjson_is_uint(marker) && yyjson_get_uint(start) == def->name_start_byte &&
                    yyjson_get_uint(end) == def->name_end_byte &&
                    yyjson_get_uint(origin) == CBM_SOURCE_ORIGIN_RAW &&
                    yyjson_get_uint(marker) == 1 &&
@@ -759,9 +752,8 @@ static bool pd_alias_matches(const cbm_gbuf_node_t *node, const CBMDefinition *d
     return matches;
 }
 
-static bool pd_materialize_one(cbm_pipeline_ctx_t *ctx, const CBMDefinition *def,
-                               const char *rel, const CBMFileResult *result, const char *alias,
-                               bool js) {
+static bool pd_materialize_one(cbm_pipeline_ctx_t *ctx, const CBMDefinition *def, const char *rel,
+                               const CBMFileResult *result, const char *alias, bool js) {
     const char *sha = result->raw_source_sha256;
     const cbm_gbuf_node_t *existing = cbm_gbuf_find_by_qn(ctx->gbuf, alias);
     int64_t id = existing ? existing->id : 0;
@@ -778,8 +770,7 @@ static bool pd_materialize_one(cbm_pipeline_ctx_t *ctx, const CBMDefinition *def
         build_def_props(props, size, def, sha);
         size_t length = strlen(props);
         const char *build_header = result->go_build_header_sha256;
-        bool have_header = !js && strcmp(def->label, "Function") == 0 &&
-                           build_header[0];
+        bool have_header = !js && strcmp(def->label, "Function") == 0 && build_header[0];
         size_t capacity = length + pd_str_field_len("go_logical_qn", def->qualified_name) + 32;
         if (have_header)
             capacity += pd_str_field_len("go_build_header_sha256", build_header);
@@ -788,8 +779,8 @@ static bool pd_materialize_one(cbm_pipeline_ctx_t *ctx, const CBMDefinition *def
         if (valid) {
             size_t pos = length - 1;
             memcpy(physical_props, props, pos);
-            append_json_string(physical_props, capacity, &pos, js ? "js_logical_qn" : "go_logical_qn",
-                               def->qualified_name);
+            append_json_string(physical_props, capacity, &pos,
+                               js ? "js_logical_qn" : "go_logical_qn", def->qualified_name);
             if (have_header)
                 append_json_string(physical_props, capacity, &pos, "go_build_header_sha256",
                                    build_header);
@@ -818,7 +809,8 @@ static bool pd_materialize_one(cbm_pipeline_ctx_t *ctx, const CBMDefinition *def
     }
     if (def->parent_class && strcmp(def->label, "Method") == 0) {
         const cbm_gbuf_node_t *parent = cbm_gbuf_find_by_qn(ctx->gbuf, def->parent_class);
-        if (parent && cbm_gbuf_insert_edge(ctx->gbuf, parent->id, id, "DEFINES_METHOD", "{}") <= 0) {
+        if (parent &&
+            cbm_gbuf_insert_edge(ctx->gbuf, parent->id, id, "DEFINES_METHOD", "{}") <= 0) {
             return false;
         }
     }
@@ -826,15 +818,16 @@ static bool pd_materialize_one(cbm_pipeline_ctx_t *ctx, const CBMDefinition *def
 }
 
 static bool pd_js_proof_callable(const TSTree *tree, const CBMDefinition *def, const char *source,
-                                bool classic_script, bool local_const_js, unsigned *remaining) {
+                                 bool classic_script, bool local_const_js, unsigned *remaining) {
     TSNode root = ts_tree_root_node(tree);
-    TSNode name = ts_node_named_descendant_for_byte_range(root, def->name_start_byte,
-                                                         def->name_end_byte);
+    TSNode name =
+        ts_node_named_descendant_for_byte_range(root, def->name_start_byte, def->name_end_byte);
     if (ts_node_is_null(name) || ts_node_start_byte(name) != def->name_start_byte ||
         ts_node_end_byte(name) != def->name_end_byte)
         return false;
     TSNode decl = ts_node_parent(name);
-    if (ts_node_is_null(decl) || !ts_node_eq(name, ts_node_child_by_field_name(decl, TS_FIELD("name"))))
+    if (ts_node_is_null(decl) ||
+        !ts_node_eq(name, ts_node_child_by_field_name(decl, TS_FIELD("name"))))
         return false;
     TSNode statement = ts_node_parent(decl);
     if (classic_script && strcmp(ts_node_type(decl), "function_declaration") == 0 &&
@@ -855,12 +848,14 @@ static bool pd_js_proof_callable(const TSTree *tree, const CBMDefinition *def, c
         if (cbm_ts_js_const_if_block(body))
             return true;
         if (strcmp(ts_node_type(name), "identifier") == 0 && cbm_ts_js_const_program_block(body))
-            return cbm_ts_js_program_arrow_has_direct_call(root, body, name, source, def->name, remaining);
+            return cbm_ts_js_program_arrow_has_direct_call(root, body, name, source, def->name,
+                                                           remaining);
     }
     return (arrow || strcmp(ts_node_type(value), "function_expression") == 0) &&
            strcmp(ts_node_type(body), "statement_block") == 0 &&
            ts_node_eq(ts_node_child_by_field_name(owner, TS_FIELD("body")), body) &&
-           (strstr(ts_node_type(owner), "function") || strcmp(ts_node_type(owner), "method_definition") == 0);
+           (strstr(ts_node_type(owner), "function") ||
+            strcmp(ts_node_type(owner), "method_definition") == 0);
 }
 
 static int pd_prepare_declarations(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files,
@@ -883,8 +878,8 @@ static int pd_prepare_declarations(cbm_pipeline_ctx_t *ctx, const cbm_file_info_
     for (int i = 0; i < file_count; i++) {
         bool js = pd_js_language(files[i].language);
         const char *extension = files[i].rel_path ? strrchr(files[i].rel_path, '.') : NULL;
-        bool classic_js = files[i].language == CBM_LANG_JAVASCRIPT &&
-                          extension && strcmp(extension, ".js") == 0;
+        bool classic_js =
+            files[i].language == CBM_LANG_JAVASCRIPT && extension && strcmp(extension, ".js") == 0;
         bool local_const_js = pd_local_const_js(files[i].language, extension);
         if (files[i].language != CBM_LANG_GO && !(js && (state.mixed || state.js))) {
             continue;
@@ -892,8 +887,7 @@ static int pd_prepare_declarations(cbm_pipeline_ctx_t *ctx, const cbm_file_info_
         if (!files[i].path || !files[i].rel_path || cbm_pipeline_check_cancel(ctx)) {
             return CBM_PIPELINE_ABORT_PRESERVE_DB;
         }
-        if ((!cache || !cache[i]) &&
-            (!ctx->spill || !cbm_result_spill_has(ctx->spill, i))) {
+        if ((!cache || !cache[i]) && (!ctx->spill || !cbm_result_spill_has(ctx->spill, i))) {
             if (!cache)
                 return CBM_PIPELINE_ABORT_PRESERVE_DB;
             continue; /* Empty or skipped inputs contributed no declarations. */
@@ -935,7 +929,7 @@ static int pd_prepare_declarations(cbm_pipeline_ctx_t *ctx, const cbm_file_info_
             }
             if (!source) {
                 source = read_file(files[i].path, &source_len, NULL, NULL);
-                char current_sha[65];
+                char current_sha[65] = {0};
                 if (source) {
                     cbm_sha256_hex(source, (size_t)source_len, current_sha);
                 }
@@ -945,18 +939,19 @@ static int pd_prepare_declarations(cbm_pipeline_ctx_t *ctx, const cbm_file_info_
                 break;
             }
             bool raw_name = def->name && def->name_source_origin == CBM_SOURCE_ORIGIN_RAW &&
-                    (!def->file_path || strcmp(def->file_path, files[i].rel_path) == 0) &&
-                    def->name_end_byte > def->name_start_byte &&
-                    def->name_end_byte <= (uint32_t)source_len &&
-                    strlen(def->name) == def->name_end_byte - def->name_start_byte &&
-                    memcmp(source + def->name_start_byte, def->name,
-                           def->name_end_byte - def->name_start_byte) == 0;
+                            (!def->file_path || strcmp(def->file_path, files[i].rel_path) == 0) &&
+                            def->name_end_byte > def->name_start_byte &&
+                            def->name_end_byte <= (uint32_t)source_len &&
+                            strlen(def->name) == def->name_end_byte - def->name_start_byte &&
+                            memcmp(source + def->name_start_byte, def->name,
+                                   def->name_end_byte - def->name_start_byte) == 0;
             if (proof_target) {
                 if (!raw_name)
                     continue;
                 if (!result->cached_tree && !parser) {
                     parser = ts_parser_new();
-                    if (parser && ts_parser_set_language(parser, cbm_ts_language(files[i].language)))
+                    if (parser &&
+                        ts_parser_set_language(parser, cbm_ts_language(files[i].language)))
                         parsed = cbm_parse_source(parser, source, (uint32_t)source_len,
                                                   (TSParseOptions){0});
                 }
@@ -966,19 +961,19 @@ static int pd_prepare_declarations(cbm_pipeline_ctx_t *ctx, const cbm_file_info_
                     continue;
             }
             valid = raw_name;
-            char *alias = valid ? (js ? cbm_compiler_js_declaration_qn
-                                      : cbm_compiler_go_declaration_qn)(
-                                      &aliases, def->qualified_name, files[i].rel_path, def->label,
-                                      result->raw_source_sha256, def->name_start_byte,
-                                      def->name_end_byte, CBM_SOURCE_ORIGIN_RAW)
-                                : NULL;
+            char *alias =
+                valid ? (js ? cbm_compiler_js_declaration_qn : cbm_compiler_go_declaration_qn)(
+                            &aliases, def->qualified_name, files[i].rel_path, def->label,
+                            result->raw_source_sha256, def->name_start_byte, def->name_end_byte,
+                            CBM_SOURCE_ORIGIN_RAW)
+                      : NULL;
             valid = alias && pd_materialize_one(ctx, def, files[i].rel_path, result, alias, js);
         }
         if (parsed)
             ts_tree_delete(parsed);
         if (parser)
             ts_parser_delete(parser);
-        free(source);
+        cbm_free(CBM_MEM_CLASS_EXTRACT, source);
         cbm_arena_destroy(&aliases);
         cbm_pipeline_result_release(result, loaded);
         if (!valid) {
@@ -996,8 +991,7 @@ int cbm_pipeline_prepare_declarations(cbm_pipeline_ctx_t *ctx, const cbm_file_in
     return rc;
 }
 
-static bool pd_go_bind_caller(const cbm_gbuf_t *gbuf, CBMHashTable **mapping,
-                               const char **caller) {
+static bool pd_go_bind_caller(const cbm_gbuf_t *gbuf, CBMHashTable **mapping, const char **caller) {
     if (!*caller)
         return true;
     const char *bound = *mapping ? cbm_ht_get(*mapping, *caller) : NULL;
@@ -1032,10 +1026,10 @@ static bool pd_go_owner_mapping(const cbm_gbuf_t *gbuf, CBMFileResult *result, c
         }
         char *alias = def->name && def->name_source_origin == CBM_SOURCE_ORIGIN_RAW &&
                               (!def->file_path || strcmp(def->file_path, rel) == 0)
-                          ? cbm_compiler_go_declaration_qn(
-                                &result->arena, def->qualified_name, rel, def->label,
-                                result->raw_source_sha256, def->name_start_byte,
-                                def->name_end_byte, CBM_SOURCE_ORIGIN_RAW)
+                          ? cbm_compiler_go_declaration_qn(&result->arena, def->qualified_name, rel,
+                                                           def->label, result->raw_source_sha256,
+                                                           def->name_start_byte, def->name_end_byte,
+                                                           CBM_SOURCE_ORIGIN_RAW)
                           : NULL;
         if (!alias) {
             valid = false;
@@ -1075,8 +1069,8 @@ static bool pd_go_unconstrained_name(const char *rel) {
 }
 
 static const char *pd_go_build_target(const cbm_gbuf_t *gbuf, const char *rel, size_t stem,
-                                     const char *header, const char *name, const char *logical,
-                                     const char **strategy) {
+                                      const char *header, const char *name, const char *logical,
+                                      const char **strategy) {
     bool ambiguous = false;
     if (!pd_decl_ambiguous(cbm_gbuf_find_by_qn(gbuf, logical), &ambiguous) || !ambiguous)
         return NULL;
@@ -1122,9 +1116,9 @@ static void pd_go_bind_direct_target(const cbm_gbuf_t *gbuf, const CBMHashTable 
                                      const char *module_qn, const char *rel, size_t test_stem,
                                      const char *build_header, CBMResolvedCall *call) {
     if ((!mapping && !build_header) || !module_qn || !call->callee_qn || call->reason ||
-        call->confidence <= 0.0f ||
-        call->kind != CBM_RESOLVED_INVOCATION || call->site_end_byte <= call->site_start_byte ||
-        !call->strategy || strcmp(call->strategy, "lsp_direct") != 0)
+        call->confidence <= 0.0f || call->kind != CBM_RESOLVED_INVOCATION ||
+        call->site_end_byte <= call->site_start_byte || !call->strategy ||
+        strcmp(call->strategy, "lsp_direct") != 0)
         return;
 
     const char *name = strrchr(call->callee_qn, '.');
@@ -1141,7 +1135,7 @@ static void pd_go_bind_direct_target(const cbm_gbuf_t *gbuf, const CBMHashTable 
         if (!build_header)
             return;
         bound = pd_go_build_target(gbuf, rel, test_stem, build_header, name + 1, call->callee_qn,
-                                    &strategy);
+                                   &strategy);
         if (!bound)
             return;
     }
@@ -1164,12 +1158,11 @@ bool cbm_pipeline_bind_go_callers(const cbm_gbuf_t *gbuf, CBMFileResult *result,
     static const char suffix[] = "_test.go";
     size_t rel_len = strlen(rel);
     size_t stem = rel_len >= sizeof(suffix) ? rel_len - (sizeof(suffix) - 1) : 0;
-    bool production_pair = stem < sizeof("_test") - 1 ||
-                           memcmp(rel + stem - (sizeof("_test") - 1), "_test",
-                                  sizeof("_test") - 1) != 0;
+    bool production_pair = stem < sizeof("_test") - 1 || memcmp(rel + stem - (sizeof("_test") - 1),
+                                                                "_test", sizeof("_test") - 1) != 0;
     size_t test_stem = stem && strcmp(rel + stem, suffix) == 0 && production_pair ? stem : 0;
-    const char *build_header = result->go_build_header_sha256[0]
-                                   ? result->go_build_header_sha256 : NULL;
+    const char *build_header =
+        result->go_build_header_sha256[0] ? result->go_build_header_sha256 : NULL;
     if (valid && mapping) {
         /* Keep semantic edges on the same physical owner as calls. */
         for (int i = 0; i < result->usages.count; i++) {
@@ -1182,9 +1175,8 @@ bool cbm_pipeline_bind_go_callers(const cbm_gbuf_t *gbuf, CBMFileResult *result,
         }
         for (int i = 0; i < result->rw.count; i++) {
             CBMReadWrite *rw = &result->rw.items[i];
-            const char *owner = rw->enclosing_func_qn
-                                    ? cbm_ht_get(mapping, rw->enclosing_func_qn)
-                                    : NULL;
+            const char *owner =
+                rw->enclosing_func_qn ? cbm_ht_get(mapping, rw->enclosing_func_qn) : NULL;
             if (owner)
                 rw->enclosing_func_qn = owner;
         }
@@ -1200,7 +1192,7 @@ bool cbm_pipeline_bind_go_callers(const cbm_gbuf_t *gbuf, CBMFileResult *result,
             if (call->source_origin == CBM_SOURCE_ORIGIN_RAW) {
                 if (!result->has_error && !result->parse_incomplete)
                     pd_go_bind_direct_target(gbuf, mapping, result->module_qn, rel, test_stem,
-                                              build_header, call);
+                                             build_header, call);
                 valid = pd_go_bind_caller(gbuf, &mapping, &call->caller_qn);
             }
         }
@@ -1218,8 +1210,8 @@ typedef struct {
 } pd_js_owner_t;
 
 static TSNode pd_js_callable(TSNode root, const CBMDefinition *def) {
-    TSNode name = ts_node_named_descendant_for_byte_range(root, def->name_start_byte,
-                                                         def->name_end_byte);
+    TSNode name =
+        ts_node_named_descendant_for_byte_range(root, def->name_start_byte, def->name_end_byte);
     if (ts_node_is_null(name) || ts_node_start_byte(name) != def->name_start_byte ||
         ts_node_end_byte(name) != def->name_end_byte)
         return (TSNode){0};
@@ -1227,8 +1219,8 @@ static TSNode pd_js_callable(TSNode root, const CBMDefinition *def) {
     if (ts_node_is_null(parent))
         return (TSNode){0};
     const char *kind = ts_node_type(parent);
-    if (strcmp(kind, "variable_declarator") == 0 ||
-        strcmp(kind, "public_field_definition") == 0 || strcmp(kind, "pair") == 0)
+    if (strcmp(kind, "variable_declarator") == 0 || strcmp(kind, "public_field_definition") == 0 ||
+        strcmp(kind, "pair") == 0)
         return ts_node_child_by_field_name(parent, TS_FIELD("value"));
     return parent;
 }
@@ -1266,7 +1258,8 @@ static const CBMDefinition *pd_js_raw_function_at(const CBMDefArray *defs, TSNod
         const CBMDefinition *def = &defs->items[i];
         if (def->name_source_origin != CBM_SOURCE_ORIGIN_RAW || def->name_start_byte != start ||
             def->name_end_byte != end || !def->name || !def->qualified_name || !def->label ||
-            strcmp(def->label, "Function") != 0 || (def->file_path && strcmp(def->file_path, path) != 0) ||
+            strcmp(def->label, "Function") != 0 ||
+            (def->file_path && strcmp(def->file_path, path) != 0) ||
             strlen(def->name) != end - start || memcmp(def->name, source + start, end - start) != 0)
             continue;
         if (match)
@@ -1316,19 +1309,22 @@ static pd_js_raw_call_t *pd_js_raw_calls(const CBMFileResult *result, size_t *co
     // shortcut: skip very large carrier indexes until the pipeline's call inventory can be shared.
     if (capacity == 0 || capacity > 262144)
         return NULL;
-    pd_js_raw_call_t *rows = malloc(capacity * sizeof(*rows));
+    pd_js_raw_call_t *rows = cbm_alloc(CBM_MEM_CLASS_RESOLVE, capacity * sizeof(*rows));
     if (!rows)
         return NULL;
     for (int i = 0; i < result->resolved_calls.count; i++) {
         const CBMResolvedCall *row = &result->resolved_calls.items[i];
         if (row->kind == CBM_RESOLVED_INVOCATION && row->source_origin == CBM_SOURCE_ORIGIN_RAW &&
             row->site_start_byte < row->site_end_byte)
-            rows[(*count)++] = (pd_js_raw_call_t){pd_js_call_span(row->site_start_byte, row->site_end_byte), -1};
+            rows[(*count)++] =
+                (pd_js_raw_call_t){pd_js_call_span(row->site_start_byte, row->site_end_byte), -1};
     }
     for (int i = 0; i < result->calls.count; i++) {
         const CBMCall *call = &result->calls.items[i];
-        if (call->source_origin == CBM_SOURCE_ORIGIN_RAW && call->site_start_byte < call->site_end_byte)
-            rows[(*count)++] = (pd_js_raw_call_t){pd_js_call_span(call->site_start_byte, call->site_end_byte), i};
+        if (call->source_origin == CBM_SOURCE_ORIGIN_RAW &&
+            call->site_start_byte < call->site_end_byte)
+            rows[(*count)++] =
+                (pd_js_raw_call_t){pd_js_call_span(call->site_start_byte, call->site_end_byte), i};
     }
     qsort(rows, *count, sizeof(*rows), pd_js_call_span_cmp);
     return rows;
@@ -1360,7 +1356,8 @@ static CBMCall *pd_js_unique_raw_carrier(CBMFileResult *result, const CBMResolve
     return matches ? call : NULL;
 }
 
-static bool pd_js_object_owner(const cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *node, const char *path) {
+static bool pd_js_object_owner(const cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *node,
+                               const char *path) {
     bool ambiguous;
     if (!node || !node->label || !node->file_path || strcmp(node->file_path, path) != 0 ||
         !pd_decl_ambiguous(node, &ambiguous) || ambiguous)
@@ -1371,15 +1368,16 @@ static bool pd_js_object_owner(const cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *no
     // Modules lack declaration byte anchors and can share a QN across files.
     const cbm_gbuf_edge_t **owners;
     int count;
-    if (cbm_gbuf_find_edges_by_target_type(gbuf, node->id, "DEFINES", &owners, &count) != 0 || count != 1)
+    if (cbm_gbuf_find_edges_by_target_type(gbuf, node->id, "DEFINES", &owners, &count) != 0 ||
+        count != 1)
         return false;
     const cbm_gbuf_node_t *file = cbm_gbuf_find_by_id(gbuf, owners[0]->source_id);
-    return file && file->label && strcmp(file->label, "File") == 0 &&
-           file->file_path && strcmp(file->file_path, path) == 0;
+    return file && file->label && strcmp(file->label, "File") == 0 && file->file_path &&
+           strcmp(file->file_path, path) == 0;
 }
 
 static void pd_js_bind_local_object_calls(const cbm_gbuf_t *gbuf, CBMFileResult *result,
-                                           const char *path) {
+                                          const char *path) {
     size_t count = 0;
     pd_js_raw_call_t *carriers = NULL;
     bool indexed = false;
@@ -1391,12 +1389,14 @@ static void pd_js_bind_local_object_calls(const cbm_gbuf_t *gbuf, CBMFileResult 
             carriers = pd_js_raw_calls(result, &count);
             indexed = true;
         }
-        CBMCall *carrier = carriers ? pd_js_unique_raw_carrier(result, row, carriers, count, true) : NULL;
+        CBMCall *carrier =
+            carriers ? pd_js_unique_raw_carrier(result, row, carriers, count, true) : NULL;
         if (carrier)
             carrier->requires_lsp_resolution = true;
         const cbm_gbuf_node_t *caller = cbm_gbuf_find_by_qn(gbuf, row->caller_qn);
         const cbm_gbuf_node_t *target = cbm_gbuf_find_by_qn(gbuf, row->callee_qn);
-        bool exact = pd_js_object_owner(gbuf, caller, path) && pd_js_object_owner(gbuf, target, path) &&
+        bool exact = pd_js_object_owner(gbuf, caller, path) &&
+                     pd_js_object_owner(gbuf, target, path) &&
                      strcmp(target->label, "Function") == 0;
         if (carrier && exact) {
             row->strategy = "lsp_ts_local_const";
@@ -1409,7 +1409,7 @@ static void pd_js_bind_local_object_calls(const cbm_gbuf_t *gbuf, CBMFileResult 
             row->reason = exact ? "method_not_in_registry" : "ambiguous_declaration";
         }
     }
-    free(carriers);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, carriers);
 }
 
 typedef struct {
@@ -1419,13 +1419,15 @@ typedef struct {
 } pd_js_arrow_binding_t;
 
 static void pd_js_bind_const_arrow_calls(const cbm_gbuf_t *gbuf, CBMFileResult *result,
-                                        const cbm_file_info_t *file, const CBMCompilerFacts *facts) {
+                                         const cbm_file_info_t *file,
+                                         const CBMCompilerFacts *facts) {
     const char *extension = file->rel_path ? strrchr(file->rel_path, '.') : NULL;
-    if (!pd_local_const_js(file->language, extension) ||
-        result->has_error || result->parse_incomplete || !result->raw_source_sha256[0] || result->defs.count <= 0)
+    if (!pd_local_const_js(file->language, extension) || result->has_error ||
+        result->parse_incomplete || !result->raw_source_sha256[0] || result->defs.count <= 0)
         return;
     int first = 0;
-    while (first < result->resolved_calls.count && !pd_js_native_dynamic(&result->resolved_calls.items[first]))
+    while (first < result->resolved_calls.count &&
+           !pd_js_native_dynamic(&result->resolved_calls.items[first]))
         first++;
     if (first == result->resolved_calls.count)
         return;
@@ -1452,9 +1454,11 @@ static void pd_js_bind_const_arrow_calls(const cbm_gbuf_t *gbuf, CBMFileResult *
     if (!tree)
         goto done;
     TSNode root = ts_tree_root_node(tree);
-    if (ts_node_end_byte(root) != (uint32_t)length || !cbm_ts_js_const_arrow_source_safe(root, source))
+    if (ts_node_end_byte(root) != (uint32_t)length ||
+        !cbm_ts_js_const_arrow_source_safe(root, source))
         goto done;
-    bindings = calloc((size_t)result->defs.count, sizeof(*bindings));
+    bindings =
+        cbm_calloc_array(CBM_MEM_CLASS_RESOLVE, (size_t)result->defs.count, sizeof(*bindings));
     size_t carrier_count = 0;
     carriers = bindings ? pd_js_raw_calls(result, &carrier_count) : NULL;
     if (!carriers)
@@ -1470,16 +1474,18 @@ static void pd_js_bind_const_arrow_calls(const cbm_gbuf_t *gbuf, CBMFileResult *
                 continue;
             TSNode owner_name, target_name;
             bool callback = false;
-            bool found = pass == DIRECT
-                ? cbm_ts_js_function_body_const_arrow(root, source, row, &owner_name, &target_name, &remaining)
-                : cbm_ts_js_nested_const_arrow(root, source, row, &owner_name, &target_name,
-                                               &remaining, &callback, self);
+            bool found =
+                pass == DIRECT
+                    ? cbm_ts_js_function_body_const_arrow(root, source, row, &owner_name,
+                                                          &target_name, &remaining)
+                    : cbm_ts_js_nested_const_arrow(root, source, row, &owner_name, &target_name,
+                                                   &remaining, &callback, self);
             if (!found)
                 continue;
             // Compiler-backed sites retain their original carrier and projection.
             if (self && (!callback || !ts_node_eq(owner_name, target_name) ||
-                         cbm_compiler_facts_find_occurrence(facts, file->rel_path, sha,
-                                                           row->site_start_byte, row->site_end_byte)))
+                         cbm_compiler_facts_find_occurrence(
+                             facts, file->rel_path, sha, row->site_start_byte, row->site_end_byte)))
                 continue;
             bool module_call = ts_node_eq(owner_name, root);
             const cbm_gbuf_node_t *caller = cbm_gbuf_find_by_qn(gbuf, row->caller_qn);
@@ -1491,12 +1497,14 @@ static void pd_js_bind_const_arrow_calls(const cbm_gbuf_t *gbuf, CBMFileResult *
                     !pd_decl_ambiguous(caller, &ambiguous) || ambiguous)
                     continue;
             } else {
-                const CBMDefinition *owner = pd_js_raw_function_at(&result->defs, owner_name, source, file->rel_path);
+                const CBMDefinition *owner =
+                    pd_js_raw_function_at(&result->defs, owner_name, source, file->rel_path);
                 if (!owner || strcmp(owner->qualified_name, row->caller_qn) != 0 ||
                     (!self && !pd_js_exact_caller(caller, owner, file->rel_path, sha)))
                     continue;
             }
-            const CBMDefinition *target = pd_js_raw_function_at(&result->defs, target_name, source, file->rel_path);
+            const CBMDefinition *target =
+                pd_js_raw_function_at(&result->defs, target_name, source, file->rel_path);
             if (!target)
                 continue;
             pd_js_arrow_binding_t *binding = &bindings[target - result->defs.items];
@@ -1507,10 +1515,12 @@ static void pd_js_bind_const_arrow_calls(const cbm_gbuf_t *gbuf, CBMFileResult *
                     binding->closure = closure;
             }
             if (binding->closure != CBM_TS_JS_ARROW_CLOSED &&
-                (pass != DIRECT || binding->closure != (module_call ? CBM_TS_JS_ARROW_OBSERVER_ARGUMENT
-                                                             : CBM_TS_JS_ARROW_DIRECT_ONLY)))
+                (pass != DIRECT ||
+                 binding->closure != (module_call ? CBM_TS_JS_ARROW_OBSERVER_ARGUMENT
+                                                  : CBM_TS_JS_ARROW_DIRECT_ONLY)))
                 continue;
-            CBMCall *carrier = pd_js_unique_raw_carrier(result, row, carriers, carrier_count, false);
+            CBMCall *carrier =
+                pd_js_unique_raw_carrier(result, row, carriers, carrier_count, false);
             if (!carrier)
                 continue;
             // Keep the earlier direct call as the source of the physical edge's properties.
@@ -1522,7 +1532,8 @@ static void pd_js_bind_const_arrow_calls(const cbm_gbuf_t *gbuf, CBMFileResult *
             const char *physical = cbm_compiler_js_declaration_qn(
                 &result->arena, target->qualified_name, file->rel_path, target->label, sha,
                 target->name_start_byte, target->name_end_byte, target->name_source_origin);
-            if (!physical || !pd_alias_matches(cbm_gbuf_find_by_qn(gbuf, physical), target, file->rel_path, sha, true))
+            if (!physical || !pd_alias_matches(cbm_gbuf_find_by_qn(gbuf, physical), target,
+                                               file->rel_path, sha, true))
                 continue;
             if (pass == DIRECT && !module_call && line > 0 &&
                 (!binding->direct_line || line < binding->direct_line)) {
@@ -1541,13 +1552,13 @@ static void pd_js_bind_const_arrow_calls(const cbm_gbuf_t *gbuf, CBMFileResult *
         }
     }
 done:
-    free(carriers);
-    free(bindings);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, carriers);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, bindings);
     if (parsed)
         ts_tree_delete(parsed);
     if (parser)
         ts_parser_delete(parser);
-    free(source);
+    cbm_free(CBM_MEM_CLASS_EXTRACT, source);
 }
 
 bool cbm_pipeline_bind_js_calls(const cbm_pipeline_ctx_t *ctx, CBMFileResult *result,
@@ -1565,8 +1576,10 @@ bool cbm_pipeline_bind_js_calls(const cbm_pipeline_ctx_t *ctx, CBMFileResult *re
         char *qn = cbm_pipeline_fqn_compute(ctx->project_name, file->rel_path, "__file__");
         const cbm_gbuf_node_t *owner = qn ? cbm_gbuf_find_by_qn(ctx->gbuf, qn) : NULL;
         const char *file_qn = owner && owner->label && strcmp(owner->label, "File") == 0 &&
-                                      owner->file_path && strcmp(owner->file_path, file->rel_path) == 0
-                                  ? cbm_arena_strdup(&result->arena, qn) : NULL;
+                                      owner->file_path &&
+                                      strcmp(owner->file_path, file->rel_path) == 0
+                                  ? cbm_arena_strdup(&result->arena, qn)
+                                  : NULL;
         free(qn);
         if (!file_qn)
             return false;
@@ -1592,11 +1605,10 @@ bool cbm_pipeline_bind_js_calls(const cbm_pipeline_ctx_t *ctx, CBMFileResult *re
     if (!count)
         return true;
 
-    pd_js_owner_t *owners =
-        cbm_arena_alloc(&result->arena, (size_t)count * sizeof(*owners));
+    pd_js_owner_t *owners = cbm_arena_alloc(&result->arena, (size_t)count * sizeof(*owners));
     int length = 0;
     char *source = owners ? read_file(file->path, &length, NULL, NULL) : NULL;
-    char hash[65];
+    char hash[65] = {0};
     if (source)
         cbm_sha256_hex(source, (size_t)length, hash);
     bool valid = source && strcmp(hash, result->raw_source_sha256) == 0;
@@ -1624,8 +1636,10 @@ bool cbm_pipeline_bind_js_calls(const cbm_pipeline_ctx_t *ctx, CBMFileResult *re
             break;
         }
         owners[used++] = (pd_js_owner_t){
-            .logical = def->qualified_name, .physical = physical,
-            .start = ts_node_start_byte(callable), .end = ts_node_end_byte(callable),
+            .logical = def->qualified_name,
+            .physical = physical,
+            .start = ts_node_start_byte(callable),
+            .end = ts_node_end_byte(callable),
             .module_function = strcmp(ts_node_type(callable), "function_declaration") == 0 &&
                                ts_node_eq(ts_node_parent(callable), ts_tree_root_node(tree)),
         };
@@ -1634,22 +1648,23 @@ bool cbm_pipeline_bind_js_calls(const cbm_pipeline_ctx_t *ctx, CBMFileResult *re
         ts_parser_delete(parser);
     if (parsed)
         ts_tree_delete(parsed);
-    free(source);
+    cbm_free(CBM_MEM_CLASS_EXTRACT, source);
     if (!valid)
         return false;
 
     for (int i = 0; i < result->calls.count; i++) {
         CBMCall *call = &result->calls.items[i];
         if (call->source_origin == CBM_SOURCE_ORIGIN_RAW)
-            call->enclosing_func_qn = pd_js_site_owner(ctx->gbuf, owners, used,
-                call->enclosing_func_qn, module_qn, call->site_start_byte, call->site_end_byte);
+            call->enclosing_func_qn =
+                pd_js_site_owner(ctx->gbuf, owners, used, call->enclosing_func_qn, module_qn,
+                                 call->site_start_byte, call->site_end_byte);
     }
     for (int i = 0; i < result->resolved_calls.count; i++) {
         CBMResolvedCall *call = &result->resolved_calls.items[i];
         if (call->source_origin != CBM_SOURCE_ORIGIN_RAW)
             continue;
         call->caller_qn = pd_js_site_owner(ctx->gbuf, owners, used, call->caller_qn, module_qn,
-                                          call->site_start_byte, call->site_end_byte);
+                                           call->site_start_byte, call->site_end_byte);
         if (call->kind != CBM_RESOLVED_INVOCATION || call->site_end_byte <= call->site_start_byte ||
             !call->callee_qn || !call->strategy || strcmp(call->strategy, "lsp_ts_local") != 0)
             continue;
@@ -1676,8 +1691,8 @@ bool cbm_pipeline_bind_go_declaration_owners(const cbm_gbuf_t *gbuf, CBMFileResu
                                              const char *rel) {
     if (!gbuf || !result || !rel || result->defs.count < 0 ||
         (result->defs.count && !result->defs.items) || result->env_accesses.count < 0 ||
-        (result->env_accesses.count && !result->env_accesses.items) ||
-        result->channels.count < 0 || (result->channels.count && !result->channels.items)) {
+        (result->env_accesses.count && !result->env_accesses.items) || result->channels.count < 0 ||
+        (result->channels.count && !result->channels.items)) {
         return false;
     }
     if (!result->env_accesses.count && !result->channels.count)
@@ -2007,7 +2022,7 @@ CBMFileResult *cbm_pipeline_extract_objectscript_export_with_timeout(
         return NULL;
     }
 
-    CBMFileResult *aggregate = (CBMFileResult *)calloc(1, sizeof(CBMFileResult));
+    CBMFileResult *aggregate = cbm_result_alloc();
     if (!aggregate) {
         cbm_arena_destroy(&export_arena);
         return NULL;
@@ -2018,8 +2033,8 @@ CBMFileResult *cbm_pipeline_extract_objectscript_export_with_timeout(
         cbm_arena_destroy(&export_arena);
         return NULL;
     }
-    aggregate->owned_results =
-        (CBMFileResult **)calloc((size_t)class_count, sizeof(CBMFileResult *));
+    aggregate->owned_results = cbm_calloc_array(CBM_MEM_CLASS_EXTRACT, (size_t)class_count,
+                                                sizeof(*aggregate->owned_results));
     if (!aggregate->owned_results) {
         cbm_free_result(aggregate);
         cbm_arena_destroy(&export_arena);
@@ -2237,7 +2252,7 @@ int cbm_pipeline_pass_definitions(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
                       source, source_len, lang, ctx->project_name, rel, CBM_EXTRACT_BUDGET, NULL,
                       NULL /* no extra defines or include paths */, ctx->macro_table, NULL,
                       ctx->test_declarations, &include_scope);
-        free(source);
+        cbm_free(CBM_MEM_CLASS_EXTRACT, source);
 
         if (!cbm_pipeline_test_extraction_ok(ctx, lang, result)) {
             cbm_free_result(result);

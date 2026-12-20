@@ -34,7 +34,6 @@ enum { INCR_RING_BUF = 4, INCR_RING_MASK = 3, INCR_TS_BUF = 24 };
 #include "discover/discover.h"
 #include "foundation/log.h"
 #include "foundation/hash_table.h"
-#include "foundation/mem_core.h"
 #include "foundation/compat.h"
 #include "foundation/compat_fs.h"
 #include "foundation/compat_thread.h"
@@ -338,7 +337,7 @@ static int semantic_manifest_add_digest(semantic_manifest_builder_t *builder, co
 }
 
 static int semantic_manifest_add_cgo_preamble(semantic_manifest_builder_t *builder,
-                                               const char *project) {
+                                              const char *project) {
     if (!cbm_go_cgo_enabled())
         return 0;
 #ifdef __APPLE__
@@ -460,8 +459,8 @@ static int semantic_manifest_control_entry(semantic_manifest_builder_t *builder,
                                       : snprintf(rel_path, sizeof(rel_path), "%s", name);
     if (abs_n < 0 || (size_t)abs_n >= sizeof(abs_path) || rel_n < 0 ||
         (size_t)rel_n >= sizeof(rel_path)) {
-        cbm_log_error("semantic_manifest.err", "phase", "control_path", "path", abs_dir,
-                      "entry", name);
+        cbm_log_error("semantic_manifest.err", "phase", "control_path", "path", abs_dir, "entry",
+                      name);
         return CBM_NOT_FOUND;
     }
     /* Only directories and control files contribute, so an entry the listing
@@ -555,6 +554,8 @@ static void *manifest_hash_worker(void *arg) {
 
 enum { MANIFEST_PARALLEL_MIN_FILES = 64 };
 
+/* The cancellable sort and include inventory callbacks take void *. */
+// cppcheck-suppress constParameterCallback
 static bool frozen_manifest_cancelled(void *context) {
     return cbm_pipeline_frozen_checkpoint(context) != 0;
 }
@@ -590,8 +591,8 @@ static int semantic_manifest_add_include_inputs(semantic_manifest_builder_t *bui
         int rc = cbm_include_path_inventory_digest_checked(files, count, digest, cancelled,
                                                            builder->frozen);
         return rc ? rc
-                  : semantic_manifest_add_digest(builder, project, CBM_SEMANTIC_INPUT_INCLUDE_LISTING,
-                                                 digest, 0, 0);
+                  : semantic_manifest_add_digest(builder, project,
+                                                 CBM_SEMANTIC_INPUT_INCLUDE_LISTING, digest, 0, 0);
     }
     return 0;
 }
@@ -852,8 +853,8 @@ int cbm_pipeline_build_frozen_manifest(cbm_pipeline_t *p, const cbm_file_info_t 
     if (rc == 0 && file_count > 0)
         cbm_pipeline_frozen_manifest_dispatch(p);
     if (rc == 0)
-        rc = semantic_manifest_add_include_inputs(&builder, cbm_pipeline_project_name(p),
-                                                  files, file_count);
+        rc = semantic_manifest_add_include_inputs(&builder, cbm_pipeline_project_name(p), files,
+                                                  file_count);
     for (int i = 0; rc == 0 && i < file_count; i++) {
         rc = cbm_pipeline_frozen_checkpoint(p);
         if (rc == 0)
@@ -2118,7 +2119,8 @@ static int run_extract_resolve(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed
                 cbm_log_warn("incremental.compiler_rebind", "reason", error);
                 free_incremental_result_cache(cache, ci);
                 return cbm_compiler_runner_has_chunk_index(closure->compiler_preflight)
-                    ? CBM_PIPELINE_ABORT_PRESERVE_DB : CBM_NOT_FOUND;
+                           ? CBM_PIPELINE_ABORT_PRESERVE_DB
+                           : CBM_NOT_FOUND;
             }
             ctx->compiler_run = closure->compiler_run;
         }
@@ -2248,7 +2250,8 @@ static int run_extract_resolve(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed
                                                    &cross_registries);
                 } else if (ctx->compiler_run) {
                     const CBMLanguage compiler_langs[] = {CBM_LANG_GO, CBM_LANG_TYPESCRIPT};
-                    for (size_t i = 0; i < sizeof(compiler_langs) / sizeof(compiler_langs[0]); i++) {
+                    for (size_t i = 0; i < sizeof(compiler_langs) / sizeof(compiler_langs[0]);
+                         i++) {
                         CBMLanguage lang = compiler_langs[i];
                         if (cbm_compiler_runner_facts(ctx->compiler_run, lang)) {
                             (void)cbm_pxc_build_engine_registry(cbm_pxc_engine_of_lang(lang),
@@ -2490,9 +2493,10 @@ typedef struct {
     bool failed;
 } legacy_doc_rows_t;
 
-static int dump_and_persist(cbm_pipeline_t *p, cbm_gbuf_t *gbuf, const char *db_path, const char *project,
-                            atomic_int *cancelled, const cbm_file_hash_t *manifest,
-                            int manifest_count, const cbm_coverage_row_t *cov, int cov_count,
+static int dump_and_persist(cbm_pipeline_t *p, cbm_gbuf_t *gbuf, const char *db_path,
+                            const char *project, atomic_int *cancelled,
+                            const cbm_file_hash_t *manifest, int manifest_count,
+                            const cbm_coverage_row_t *cov, int cov_count,
                             const cbm_coverage_meta_t *meta_template,
                             const cbm_lsp_surface_row_t *surface_rows, int surface_row_count,
                             legacy_doc_rows_t doc, const cbm_doc_candidate_t *doc_candidates,
@@ -2539,7 +2543,7 @@ typedef struct {
     int row_count;
     int worker_id;
     int worker_count;
-    CBMArena *arena;      /* this worker's arena (owned by cr) */
+    CBMArena *arena; /* this worker's arena (owned by cr) */
     CBMArena *arrays;
     rehydrated_row_t *decoded;
 } rehydrate_worker_t;
@@ -2548,8 +2552,8 @@ static void *rehydrate_worker(void *arg) {
     rehydrate_worker_t *w = (rehydrate_worker_t *)arg;
     for (int i = w->worker_id; i < w->row_count; i += w->worker_count) {
         rehydrated_row_t *row = &w->decoded[i];
-        row->count = cbm_lsp_surface_decode_row(w->arena, w->arrays, w->rows[i]->defs_json,
-                                                &row->defs);
+        row->count =
+            cbm_lsp_surface_decode_row(w->arena, w->arrays, w->rows[i]->defs_json, &row->defs);
     }
     return NULL;
 }
@@ -4751,7 +4755,7 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
                   run_unresolved_count + run_summary_count + (compiler_status ? 1 : 0);
     bool coverage_rows_available = cov_cap == 0;
     if (cov_cap > 0) {
-        cov = (cbm_coverage_row_t *)malloc((size_t)cov_cap * sizeof(*cov));
+        cov = cbm_calloc_array(CBM_MEM_CLASS_RESOLVE, (size_t)cov_cap, sizeof(*cov));
         coverage_rows_available = cov != NULL;
     }
     if (cov) {
@@ -4926,7 +4930,7 @@ out:
     }
     cbm_compiler_runner_free(cr.compiler_run);
     cbm_pipeline_free_semantic_manifest(manifest, manifest_count);
-    free(cov);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, cov);
     free(purge_paths);
     if (registry) {
         cbm_registry_free(registry);
@@ -4938,7 +4942,7 @@ out:
         cbm_gbuf_free(gbuf);
     }
     closure_plan_free(plan);
-    free(changed_files);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, changed_files);
     for (int i = 0; i < deleted_count; i++) {
         free(deleted[i]);
     }
@@ -4953,17 +4957,17 @@ out:
 static bool incr_declarations_unambiguous(cbm_store_t *store, const char *project) {
     sqlite3 *db = cbm_store_get_db(store);
     sqlite3_stmt *stmt = NULL;
-    if (!db || sqlite3_prepare_v2(
-                   db,
-                   "SELECT 1 FROM nodes WHERE project = ?1"
-                   " AND instr(properties, '\"decl_ambiguous\"') > 0"
-                   " AND json_type(properties, '$.decl_ambiguous') = 'true' LIMIT 1",
-                   CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK) {
+    if (!db || sqlite3_prepare_v2(db,
+                                  "SELECT 1 FROM nodes WHERE project = ?1"
+                                  " AND instr(properties, '\"decl_ambiguous\"') > 0"
+                                  " AND json_type(properties, '$.decl_ambiguous') = 'true' LIMIT 1",
+                                  CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK) {
         sqlite3_finalize(stmt);
         return false;
     }
-    bool reusable = sqlite3_bind_text(stmt, 1, project, CBM_NOT_FOUND, SQLITE_STATIC) == SQLITE_OK &&
-                    sqlite3_step(stmt) == SQLITE_DONE;
+    bool reusable =
+        sqlite3_bind_text(stmt, 1, project, CBM_NOT_FOUND, SQLITE_STATIC) == SQLITE_OK &&
+        sqlite3_step(stmt) == SQLITE_DONE;
     int close_rc = sqlite3_finalize(stmt);
     return reusable && close_rc == SQLITE_OK;
 }
@@ -5059,9 +5063,9 @@ static bool incr_go_base_context_current(yyjson_val *old, yyjson_val *now) {
 /* Keys include recursively resolved imports, so their difference includes
  * consumers absent from yesterday's CALLS graph, including test variants. */
 static const char *incr_compiler_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *project,
-                                     const cbm_file_info_t *files, int file_count,
-                                     const cbm_file_hash_t *stored, int stored_count,
-                                     closure_plan_t *plan, CBMHashTable **seeds, bool *current) {
+                                      const cbm_file_info_t *files, int file_count,
+                                      const cbm_file_hash_t *stored, int stored_count,
+                                      closure_plan_t *plan, CBMHashTable **seeds, bool *current) {
     cbm_coverage_row_t *rows = NULL;
     int count = 0;
     const char *reason = "compiler_context_recheck";
@@ -5069,15 +5073,15 @@ static const char *incr_compiler_plan(cbm_pipeline_t *p, cbm_store_t *store, con
     CBMCompilerInput *inputs = NULL;
     cbm_gbuf_t *empty = NULL;
     bool enabled = cbm_compiler_runner_enabled();
-    if (cbm_store_coverage_get_path(store, project, CBM_COMPILER_FACTS_COVERAGE_PATH,
-                                     &rows, &count) != CBM_STORE_OK)
+    if (cbm_store_coverage_get_path(store, project, CBM_COMPILER_FACTS_COVERAGE_PATH, &rows,
+                                    &count) != CBM_STORE_OK)
         goto done;
     if (!enabled && !count) {
         reason = NULL;
         goto done;
     }
-    if (!enabled || count != 1 || !rows[0].kind ||
-        strcmp(rows[0].kind, "compiler_facts") != 0 || !rows[0].detail)
+    if (!enabled || count != 1 || !rows[0].kind || strcmp(rows[0].kind, "compiler_facts") != 0 ||
+        !rows[0].detail)
         goto done;
     previous = yyjson_read(rows[0].detail, strlen(rows[0].detail), 0);
     yyjson_val *old_root = yyjson_doc_get_root(previous);
@@ -5127,7 +5131,7 @@ static const char *incr_compiler_plan(cbm_pipeline_t *p, cbm_store_t *store, con
         goto done;
     }
     if (!incr_go_base_context_current(yyjson_obj_get(old_go, "context"),
-                                       yyjson_obj_get(new_go, "context"))) {
+                                      yyjson_obj_get(new_go, "context"))) {
         reason = "go_build_context_changed";
         goto done;
     }
@@ -5135,7 +5139,8 @@ static const char *incr_compiler_plan(cbm_pipeline_t *p, cbm_store_t *store, con
         reason = "go_selection_evidence_changed";
         goto done;
     }
-    inputs = calloc((size_t)(stored_count ? stored_count : 1), sizeof(*inputs));
+    inputs = cbm_calloc_array(CBM_MEM_CLASS_RESOLVE, (size_t)(stored_count ? stored_count : 1),
+                              sizeof(*inputs));
     if (!inputs)
         goto done;
     size_t n = 0;
@@ -5182,7 +5187,7 @@ static const char *incr_compiler_plan(cbm_pipeline_t *p, cbm_store_t *store, con
     reason = NULL;
 done:
     cbm_gbuf_free(empty);
-    free(inputs);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, inputs);
     yyjson_doc_free(previous);
     yyjson_doc_free(fresh);
     cbm_store_free_coverage(rows, count);
@@ -5196,15 +5201,15 @@ static bool incr_compiler_context_current(cbm_pipeline_t *p, cbm_store_t *store,
                                           int file_count, yyjson_doc **ts_noop_evidence) {
     cbm_coverage_row_t *rows = NULL;
     int count = 0;
-    bool ok = cbm_store_coverage_get_path(store, project, CBM_COMPILER_FACTS_COVERAGE_PATH,
-                                         &rows, &count) == CBM_STORE_OK;
+    bool ok = cbm_store_coverage_get_path(store, project, CBM_COMPILER_FACTS_COVERAGE_PATH, &rows,
+                                          &count) == CBM_STORE_OK;
     bool enabled = cbm_compiler_runner_enabled();
     if (!ok || !enabled || count != 1) {
         cbm_store_free_coverage(rows, count);
         return ok && !enabled && count == 0;
     }
-    yyjson_doc *previous = rows[0].detail
-        ? yyjson_read(rows[0].detail, strlen(rows[0].detail), 0) : NULL;
+    yyjson_doc *previous =
+        rows[0].detail ? yyjson_read(rows[0].detail, strlen(rows[0].detail), 0) : NULL;
     yyjson_val *old_root = yyjson_doc_get_root(previous);
     ok = rows[0].kind && strcmp(rows[0].kind, "compiler_facts") == 0 &&
          yyjson_get_uint(yyjson_obj_get(old_root, "schema")) == 1;
@@ -5220,13 +5225,15 @@ static bool incr_compiler_context_current(cbm_pipeline_t *p, cbm_store_t *store,
         cbm_gbuf_t *empty = cbm_gbuf_new(project, repo_path);
         char error[256] = {0};
         CBMCompilerRun *go = empty ? cbm_compiler_runner_prepare_with_workers(
-                                       repo_path, files, file_count, empty, cancel, error,
-                                       sizeof(error), true, workers)
+                                         repo_path, files, file_count, empty, cancel, error,
+                                         sizeof(error), true, workers)
                                    : NULL;
         const char *status = cbm_compiler_runner_status(go);
         yyjson_doc *fresh = status ? yyjson_read(status, strlen(status), 0) : NULL;
-        bool current = fresh && !error[0] && incr_compiler_language_current(
-            yyjson_obj_get(old_root, "go"), yyjson_obj_get(yyjson_doc_get_root(fresh), "go"));
+        bool current =
+            fresh && !error[0] &&
+            incr_compiler_language_current(yyjson_obj_get(old_root, "go"),
+                                           yyjson_obj_get(yyjson_doc_get_root(fresh), "go"));
         yyjson_doc_free(fresh);
         cbm_gbuf_free(empty);
         cbm_store_free_coverage(rows, count);
@@ -5246,7 +5253,8 @@ static bool incr_compiler_context_current(cbm_pipeline_t *p, cbm_store_t *store,
         const char *reason = helper_changed ? "stored_helper_not_current" : NULL;
         if (!reason && cbm_safe_getenv("CBM_TYPESCRIPT_PATH", path, sizeof(path), NULL)) {
             cbm_normalize_path_sep(path);
-            if (!cbm_compiler_facts_ts_dependencies_current(yyjson_obj_get(old_ts, "context"), path))
+            if (!cbm_compiler_facts_ts_dependencies_current(yyjson_obj_get(old_ts, "context"),
+                                                            path))
                 reason = "stored_dependencies_not_current";
         }
         if (reason) {
@@ -5263,10 +5271,11 @@ static bool incr_compiler_context_current(cbm_pipeline_t *p, cbm_store_t *store,
     }
     cbm_gbuf_t *empty = ok ? cbm_gbuf_new(project, repo_path) : NULL;
     char error[256] = {0};
-    CBMCompilerRun *run = empty
-        ? cbm_compiler_runner_prepare_with_workers(repo_path, files, file_count, empty, cancel,
-                                                    error, sizeof(error), false, workers)
-        : NULL;
+    CBMCompilerRun *run =
+        empty
+            ? cbm_compiler_runner_prepare_with_workers(repo_path, files, file_count, empty, cancel,
+                                                       error, sizeof(error), false, workers)
+            : NULL;
     const char *status = cbm_compiler_runner_status(run);
     yyjson_doc *fresh = status ? yyjson_read(status, strlen(status), 0) : NULL;
     yyjson_val *new_root = yyjson_doc_get_root(fresh);
@@ -5319,17 +5328,19 @@ static bool incr_compiler_context_current(cbm_pipeline_t *p, cbm_store_t *store,
                      yyjson_equals(yyjson_obj_get(old, "diagnostics"), diagnostics);
             } else {
                 ok = yyjson_get_uint(yyjson_obj_get(now, "facts_schema")) == 2 &&
-                     yyjson_equals_str(yyjson_obj_get(now, "kind"), "typescript_local_target_index") &&
+                     yyjson_equals_str(yyjson_obj_get(now, "kind"),
+                                       "typescript_local_target_index") &&
                      yyjson_equals_str(yyjson_obj_get(now, "profile"), "lexical_target_v1") &&
-                     yyjson_equals_str(yyjson_obj_get(now, "reason"), "project_errors_local_targets_only");
+                     yyjson_equals_str(yyjson_obj_get(now, "reason"),
+                                       "project_errors_local_targets_only");
             }
             ok = ok && key && strlen(key) == CBM_SHA256_HEX_LEN &&
                  strspn(key, "0123456789abcdef") == CBM_SHA256_HEX_LEN &&
                  yyjson_equals(old_key, new_key) && yyjson_is_obj(old_context) &&
                  yyjson_equals(old_context, new_context) &&
                  yyjson_is_obj(yyjson_obj_get(now, "coverage")) &&
-                 yyjson_get_uint(yyjson_obj_get(new_evidence, "version")) == 1 &&
-                 digest && strlen(digest) == CBM_SHA256_HEX_LEN &&
+                 yyjson_get_uint(yyjson_obj_get(new_evidence, "version")) == 1 && digest &&
+                 strlen(digest) == CBM_SHA256_HEX_LEN &&
                  strspn(digest, "0123456789abcdef") == CBM_SHA256_HEX_LEN;
             const char *fields[] = {"kind", "profile", "reason"};
             for (size_t f = 0; ok && f < sizeof(fields) / sizeof(*fields); f++)
@@ -5394,8 +5405,8 @@ bool cbm_pipeline_incremental_generation_exact(cbm_pipeline_t *p, cbm_store_t *s
     bool exact = incr_generation_exact(p, store, project, stored, stored_count, baseline_manifest,
                                        baseline_count, &metadata_current, &doc_links_current);
     if (exact)
-        exact = incr_compiler_context_current(p, store, project, files, file_count,
-                                              ts_noop_evidence);
+        exact =
+            incr_compiler_context_current(p, store, project, files, file_count, ts_noop_evidence);
     cbm_store_free_file_hashes(stored, stored_count);
 #if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
     if (exact) {
@@ -5405,22 +5416,20 @@ bool cbm_pipeline_incremental_generation_exact(cbm_pipeline_t *p, cbm_store_t *s
     return exact;
 }
 
-int cbm_pipeline_run_incremental(cbm_pipeline_t *p, cbm_file_info_t *files,
-                                 int file_count, const cbm_file_hash_t *baseline_manifest,
-                                 int baseline_count, bool force_full_on_mismatch) {
+int cbm_pipeline_run_incremental(cbm_pipeline_t *p, cbm_file_info_t *files, int file_count,
+                                 const cbm_file_hash_t *baseline_manifest, int baseline_count,
+                                 bool force_full_on_mismatch) {
     const char *db_path = cbm_pipeline_incremental_stage(p);
     if (!db_path)
         return CBM_PIPELINE_ABORT_PRESERVE_DB;
     struct timespec t0;
     cbm_clock_gettime(CLOCK_MONOTONIC, &t0);
     closure_plan_t closure_plan = {0};
-    bool closure_active = false;
 
     const char *project = cbm_pipeline_project_name(p);
 
-    bool force_legacy_partial = false;
 #if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
-    force_legacy_partial = incr_test_take_force_legacy_partial();
+    bool force_legacy_partial = incr_test_take_force_legacy_partial();
     incr_test_set_last_route(CBM_INCREMENTAL_ROUTE_NONE);
 #endif
 
@@ -5449,10 +5458,14 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, cbm_file_info_t *files,
     }
     CBMHashTable *compiler_seeds = NULL;
     bool compiler_current = true;
-    const char *compiler_decline = incr_compiler_plan(
-        p, store, project, files, file_count, stored, stored_count, &closure_plan, &compiler_seeds,
-        &compiler_current);
-    if (compiler_decline || (force_legacy_partial && closure_plan.compiler_preflight)) {
+    const char *compiler_decline =
+        incr_compiler_plan(p, store, project, files, file_count, stored, stored_count,
+                           &closure_plan, &compiler_seeds, &compiler_current);
+#if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
+    if (!compiler_decline && force_legacy_partial && closure_plan.compiler_preflight)
+        compiler_decline = "compiler_legacy_partial_unsupported";
+#endif
+    if (compiler_decline) {
         cbm_store_free_file_hashes(stored, stored_count);
         cbm_store_close(store);
         surface_name_set_free(compiler_seeds);
@@ -5460,14 +5473,16 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, cbm_file_info_t *files,
 #if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
         incr_test_set_last_route(CBM_INCREMENTAL_ROUTE_FORCED_FULL);
 #endif
-        cbm_log_info("incremental.force_full", "reason",
-                     compiler_decline ? compiler_decline : "compiler_legacy_partial_unsupported");
+        cbm_log_info("incremental.force_full", "reason", compiler_decline);
         return CBM_PIPELINE_FORCE_FULL_REINDEX;
     }
 
     /* A current semantic and compiler snapshot can no-op. Otherwise the
      * planner proves a bounded repair or declines to a complete rebuild. */
-    if (!force_legacy_partial) {
+#if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
+    if (!force_legacy_partial)
+#endif
+    {
         bool metadata_current = false;
         bool doc_links_current = false;
         bool exact =
@@ -5509,14 +5524,13 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, cbm_file_info_t *files,
          * closure repair, independently of database row order. */
         metadata_current = closure_metadata_current(metadata_current, stored, stored_count,
                                                     baseline_manifest, baseline_count);
-        bool planned = metadata_current &&
-                       closure_try_plan(p, store, project, files, file_count, stored, stored_count,
-                                        baseline_manifest, baseline_count, &closure_plan,
-                                        compiler_seeds);
+        bool planned =
+            metadata_current &&
+            closure_try_plan(p, store, project, files, file_count, stored, stored_count,
+                             baseline_manifest, baseline_count, &closure_plan, compiler_seeds);
         surface_name_set_free(compiler_seeds);
         compiler_seeds = NULL;
         if (planned) {
-            closure_active = true;
 #if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
             incr_test_set_last_route(CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
 #endif
@@ -5542,6 +5556,7 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, cbm_file_info_t *files,
 
     /* Classify files. The closure route already knows its re-parse set (the
      * plan); the legacy test route keeps its historical mtime+size classify. */
+    bool closure_active = closure_plan.files != NULL;
     int n_changed = 0;
     int n_unchanged = 0;
     bool *is_changed = NULL;
@@ -5557,11 +5572,10 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, cbm_file_info_t *files,
     char **deleted = NULL;
     cbm_file_hash_t *mode_skipped = NULL;
     int mode_skipped_count = 0;
-    int deleted_count =
-        find_deleted_files(cbm_pipeline_repo_path(p), files, file_count, stored, stored_count,
-                           &deleted, &mode_skipped, &mode_skipped_count,
-                           closure_active ? baseline_manifest : NULL,
-                           closure_active ? baseline_count : 0);
+    int deleted_count = find_deleted_files(
+        cbm_pipeline_repo_path(p), files, file_count, stored, stored_count, &deleted, &mode_skipped,
+        &mode_skipped_count, closure_active ? baseline_manifest : NULL,
+        closure_active ? baseline_count : 0);
     if (deleted_count < 0) {
         free(is_changed);
         cbm_store_free_file_hashes(stored, stored_count);
@@ -5593,9 +5607,8 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, cbm_file_info_t *files,
     /* Source changes can leave a non-winning declaration behind. A compiler
      * dependency repair also purges physical Go declarations, whose catalogue
      * requires the full raw inventory rather than this closure's subset. */
-    if ((!compiler_current ||
-         !cbm_pipeline_semantic_manifests_equal(stored, stored_count, baseline_manifest,
-                                                 baseline_count)) &&
+    if ((!compiler_current || !cbm_pipeline_semantic_manifests_equal(
+                                  stored, stored_count, baseline_manifest, baseline_count)) &&
         !incr_declarations_unambiguous(store, project)) {
         free(is_changed);
         for (int i = 0; i < deleted_count; i++) {
@@ -5647,7 +5660,20 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, cbm_file_info_t *files,
 
     /* Build list of changed files */
     cbm_file_info_t *changed_files =
-        (n_changed > 0) ? malloc((size_t)n_changed * sizeof(cbm_file_info_t)) : NULL;
+        n_changed > 0
+            ? cbm_calloc_array(CBM_MEM_CLASS_RESOLVE, (size_t)n_changed, sizeof(*changed_files))
+            : NULL;
+    if (n_changed > 0 && !changed_files) {
+        free(is_changed);
+        for (int i = 0; i < deleted_count; i++)
+            free(deleted[i]);
+        free(deleted);
+        free_mode_skipped(mode_skipped, mode_skipped_count);
+        cbm_store_free_coverage(old_cov, old_cov_count);
+        cbm_store_close(store);
+        closure_plan_free(&closure_plan);
+        return CBM_PIPELINE_ABORT_PRESERVE_DB;
+    }
     int ci = 0;
     if (closure_active) {
         for (int i = 0; i < closure_plan.count; i++) {
@@ -5708,7 +5734,7 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, cbm_file_info_t *files,
         cbm_log_error("incremental.err", "msg",
                       load_rc != 0 ? "load_db_failed" : "stored_namespaces_failed");
         cbm_gbuf_free(existing);
-        free(changed_files);
+        cbm_free(CBM_MEM_CLASS_RESOLVE, changed_files);
         for (int i = 0; i < deleted_count; i++) {
             free(deleted[i]);
         }
@@ -5906,7 +5932,7 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, cbm_file_info_t *files,
 
     if (phase_rc != 0) {
         cbm_log_error("incremental.err", "phase", "extract_resolve", "rc", itoa_buf(phase_rc));
-        free(changed_files);
+        cbm_free(CBM_MEM_CLASS_RESOLVE, changed_files);
         cbm_registry_free(registry);
         cbm_path_alias_collection_free(path_aliases);
         cbm_include_universe_free(include_universe);
@@ -5977,7 +6003,7 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, cbm_file_info_t *files,
     int cov_cap = old_cov_count + run_err_count + run_excluded_count + run_ignored_count +
                   run_unresolved_count + run_summary_count;
     if (cov_cap > 0) {
-        cov = (cbm_coverage_row_t *)malloc((size_t)cov_cap * sizeof(*cov));
+        cov = cbm_calloc_array(CBM_MEM_CLASS_RESOLVE, (size_t)cov_cap, sizeof(*cov));
     }
     bool coverage_rows_available = incremental_coverage_rows_available(cov_cap, cov);
     if (cov) {
@@ -6019,7 +6045,7 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, cbm_file_info_t *files,
         }
     }
 
-    free(changed_files);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, changed_files);
     cbm_registry_free(registry);
     cbm_path_alias_collection_free(path_aliases);
     cbm_include_universe_free(include_universe);
@@ -6046,7 +6072,7 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, cbm_file_info_t *files,
                                 baseline_manifest, baseline_count, manifest, manifest_count)) {
         cbm_log_warn("incremental.abort", "reason", "semantic_inputs_changed");
         cbm_pipeline_free_semantic_manifest(manifest, manifest_count);
-        free(cov);
+        cbm_free(CBM_MEM_CLASS_RESOLVE, cov);
         cbm_store_free_coverage(old_cov, old_cov_count);
         free_mode_skipped(mode_skipped, mode_skipped_count);
         cbm_gbuf_free(existing);
@@ -6088,13 +6114,13 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, cbm_file_info_t *files,
     int doc_cand_n = 0;
     const cbm_doc_candidate_t *doc_cands = cbm_pipeline_doc_candidates(p, &doc_cand_n);
     /* ADRs are not captured/re-applied here (sidecar store), so no adr argument. */
-    int persist_rc = dump_and_persist(p, existing, db_path, project, cbm_pipeline_cancelled_ptr(p),
-                                      manifest, manifest_count, cov, cov_n, &coverage_meta, NULL, 0,
-                                      doc_out, doc_cands, doc_cand_n,
-                                      cbm_pipeline_get_call_site_spool(p));
+    int persist_rc =
+        dump_and_persist(p, existing, db_path, project, cbm_pipeline_cancelled_ptr(p), manifest,
+                         manifest_count, cov, cov_n, &coverage_meta, NULL, 0, doc_out, doc_cands,
+                         doc_cand_n, cbm_pipeline_get_call_site_spool(p));
     cbm_doclinks_free_rows(doc_rows, doc_row_count);
     cbm_pipeline_free_semantic_manifest(manifest, manifest_count);
-    free(cov);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, cov);
     cbm_store_free_coverage(old_cov, old_cov_count);
     free_mode_skipped(mode_skipped, mode_skipped_count);
     cbm_gbuf_free(existing);

@@ -1256,8 +1256,7 @@ static bool gb_props_have_variants(const char *props) {
 }
 
 static bool gb_props_have_decl_identity(const char *props) {
-    return props &&
-           (strstr(props, "\"name_start_byte\"") || strstr(props, "\"decl_ambiguous\""));
+    return props && (strstr(props, "\"name_start_byte\"") || strstr(props, "\"decl_ambiguous\""));
 }
 
 /* Line-span variants cannot distinguish two declarations on the same line. */
@@ -1266,37 +1265,35 @@ static bool gb_decl_collision_ambiguous(const cbm_gbuf_node_t *node, const gb_de
         !gb_props_have_decl_identity(arrival->props)) {
         return false;
     }
-    yyjson_doc *left =
-        node->properties_json
-            ? yyjson_read_opts(node->properties_json, strlen(node->properties_json), 0,
-                               &gb_yy_alc, NULL)
-            : NULL;
-    yyjson_doc *right = arrival->props
-                           ? yyjson_read_opts((char *)arrival->props, strlen(arrival->props), 0,
-                                              &gb_yy_alc, NULL)
+    yyjson_doc *left = node->properties_json
+                           ? yyjson_read_opts(node->properties_json, strlen(node->properties_json),
+                                              0, &gb_yy_alc, NULL)
                            : NULL;
+    yyjson_doc *right =
+        arrival->props
+            ? yyjson_read_opts((char *)arrival->props, strlen(arrival->props), 0, &gb_yy_alc, NULL)
+            : NULL;
     yyjson_val *a = left ? yyjson_doc_get_root(left) : NULL;
     yyjson_val *b = right ? yyjson_doc_get_root(right) : NULL;
     yyjson_val *aa = yyjson_obj_get(a, "decl_ambiguous");
     yyjson_val *ba = yyjson_obj_get(b, "decl_ambiguous");
-    bool same = yyjson_is_obj(a) && yyjson_is_obj(b) &&
-                (!aa || yyjson_is_false(aa)) && (!ba || yyjson_is_false(ba)) &&
-                node->file_path && arrival->file &&
+    bool same = yyjson_is_obj(a) && yyjson_is_obj(b) && (!aa || yyjson_is_false(aa)) &&
+                (!ba || yyjson_is_false(ba)) && node->file_path && arrival->file &&
                 strcmp(node->file_path, arrival->file) == 0 && node->label && arrival->label &&
                 strcmp(node->label, arrival->label) == 0;
     static const char *const keys[] = {"name_start_byte", "name_end_byte", "name_source_origin"};
     for (size_t i = 0; same && i < sizeof(keys) / sizeof(keys[0]); i++) {
         yyjson_val *av = yyjson_obj_get(a, keys[i]), *bv = yyjson_obj_get(b, keys[i]);
-        same = yyjson_is_uint(av) && yyjson_is_uint(bv) &&
-               yyjson_get_uint(av) <= UINT32_MAX && yyjson_get_uint(av) == yyjson_get_uint(bv);
+        same = yyjson_is_uint(av) && yyjson_is_uint(bv) && yyjson_get_uint(av) <= UINT32_MAX &&
+               yyjson_get_uint(av) == yyjson_get_uint(bv);
     }
     if (same) {
         const char *ah = yyjson_get_str(yyjson_obj_get(a, "source_sha256"));
         const char *bh = yyjson_get_str(yyjson_obj_get(b, "source_sha256"));
         same = yyjson_get_uint(yyjson_obj_get(a, "name_end_byte")) >
                    yyjson_get_uint(yyjson_obj_get(a, "name_start_byte")) &&
-               yyjson_get_uint(yyjson_obj_get(a, "name_source_origin")) == 0 &&
-               ah && bh && strlen(ah) == 64 && strcmp(ah, bh) == 0;
+               yyjson_get_uint(yyjson_obj_get(a, "name_source_origin")) == 0 && ah && bh &&
+               strlen(ah) == 64 && strcmp(ah, bh) == 0;
     }
     yyjson_doc_free(left);
     yyjson_doc_free(right);

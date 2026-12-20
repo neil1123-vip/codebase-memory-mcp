@@ -496,8 +496,13 @@ static bool tp_string_array(cbm_test_policy_t *policy, yyjson_val *value, bool n
     size_t size = yyjson_arr_size(value);
     if ((nonempty && !size) || size > INT_MAX || size > SIZE_MAX / sizeof(char *))
         return false;
-    const char **items = size ? cbm_arena_alloc(&policy->arena, size * sizeof(*items)) : NULL;
-    if (size && !items)
+    if (!size) {
+        *result = NULL;
+        *count = 0;
+        return true;
+    }
+    const char **items = cbm_arena_alloc(&policy->arena, size * sizeof(*items));
+    if (!items)
         return false;
     size_t index, maximum;
     yyjson_val *item;

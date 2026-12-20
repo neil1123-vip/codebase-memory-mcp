@@ -912,6 +912,7 @@ static bool rr_member_of(const char *s, const char *const *list) {
 /* H3 parse_target: title <target>, then !, ~, a leading . and a trailing (). */
 typedef struct {
     char t[RR_PATH_CAP];
+    size_t len;
     bool bang;
     bool refspecific;
 } rr_target_t;
@@ -980,6 +981,7 @@ static bool rr_parse_target(const char *content, rr_target_t *out) {
     }
     memcpy(out->t, t, tl);
     out->t[tl] = '\0';
+    out->len = tl;
     return true;
 }
 
@@ -1111,23 +1113,26 @@ static bool rr_c_known(const cbm_gbuf_t *graph, const char *name) {
 /* H3 c_clean then c_role: struct/union/enum/typedef dropped, -> read as .,
  * a trailing * or () dropped; a member through its struct. */
 static void rr_c_role(const cbm_gbuf_t *graph, const char *doc, const char *rname,
-                      const char *target, cbm_doclink_outcome_t *out) {
+                      const rr_target_t *target, cbm_doclink_outcome_t *out) {
     char t[RR_PATH_CAP];
-    const char *s = target;
+    const char *s = target->t;
+    size_t len = target->len;
     static const char *const kws[] = {"struct ", "union ", "enum ", "typedef ", NULL};
     for (int i = 0; kws[i]; i++) {
-        if (strncmp(s, kws[i], strlen(kws[i])) == 0) {
-            s += strlen(kws[i]);
+        size_t prefix = strlen(kws[i]);
+        if (len >= prefix && memcmp(s, kws[i], prefix) == 0) {
+            s += prefix;
+            len -= prefix;
             break;
         }
     }
     size_t w = 0;
-    for (const char *p = s; *p && w + SKIP_ONE < sizeof(t); p++) {
-        if (p[0] == '-' && p[1] == '>') {
+    for (size_t i = 0; i < len && w + SKIP_ONE < sizeof(t); i++) {
+        if (s[i] == '-' && i + SKIP_ONE < len && s[i + SKIP_ONE] == '>') {
             t[w++] = '.';
-            p++;
+            i++;
         } else {
-            t[w++] = *p;
+            t[w++] = s[i];
         }
     }
     while (w > 0 && (t[w - SKIP_ONE] == ' ' || t[w - SKIP_ONE] == '*')) {
@@ -1724,7 +1729,7 @@ static void rr_resolve(const void *index, void *state, int run_file, const CBMDo
             if (!rr_parse_target(r->f[2], &tg)) {
                 rr_unresolved(out, CBM_DOCLINK_REASON_UNPARSEABLE);
             } else if (!tg.bang) {
-                rr_c_role(graph, doc, rest, tg.t, out);
+                rr_c_role(graph, doc, rest, &tg, out);
             }
         } else if (strcmp(dom, "std") == 0 && conf &&
                    rr_listed(conf->ext, conf->next_count, rest)) {

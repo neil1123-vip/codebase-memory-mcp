@@ -2,6 +2,7 @@
 
 #include "foundation/compat.h"
 #include "foundation/compat_fs.h"
+#include "foundation/json_writer.h"
 #include "foundation/compat_thread.h"
 #include "foundation/mem.h"
 #include "foundation/platform.h"
@@ -222,6 +223,8 @@ struct CBMCompilerFacts {
 };
 
 static const char *cf_string(yyjson_val *value) {
+    if (!value)
+        return NULL;
     const char *text = yyjson_get_str(value);
     return text && strlen(text) == yyjson_get_len(value) ? text : NULL;
 }
@@ -282,8 +285,8 @@ static char *cf_physical_declaration_qn(CBMArena *arena, const char *logical, co
                                         const char *label, const char *sha256, uint32_t start,
                                         uint32_t end, uint32_t origin, const char *domain,
                                         const char *suffix) {
-    if (!arena || !logical || !*logical || !path || !*path ||
-        !cf_hash(sha256) || start >= end || origin != 0)
+    if (!arena || !logical || !*logical || !path || !*path || !cf_hash(sha256) || start >= end ||
+        origin != 0)
         return NULL;
     cbm_sha256_ctx hash;
     cbm_sha256_init(&hash);
@@ -316,8 +319,8 @@ static char *cf_physical_declaration_qn(CBMArena *arena, const char *logical, co
 }
 
 char *cbm_compiler_go_declaration_qn(CBMArena *arena, const char *logical, const char *path,
-                                    const char *label, const char *sha256, uint32_t start,
-                                    uint32_t end, uint32_t origin) {
+                                     const char *label, const char *sha256, uint32_t start,
+                                     uint32_t end, uint32_t origin) {
     if (!cf_callable_kind(label) && !cf_equal(label, "Field"))
         return NULL;
     return cf_physical_declaration_qn(arena, logical, path, label, sha256, start, end, origin,
@@ -325,8 +328,8 @@ char *cbm_compiler_go_declaration_qn(CBMArena *arena, const char *logical, const
 }
 
 char *cbm_compiler_js_declaration_qn(CBMArena *arena, const char *logical, const char *path,
-                                    const char *label, const char *sha256, uint32_t start,
-                                    uint32_t end, uint32_t origin) {
+                                     const char *label, const char *sha256, uint32_t start,
+                                     uint32_t end, uint32_t origin) {
     const char *ext = path ? strrchr(path, '.') : NULL;
     char extension[5] = {0};
     if (!cf_callable_kind(label) || !ext || strlen(ext) >= sizeof(extension))
@@ -353,16 +356,16 @@ static bool cf_uint(yyjson_val *object, const char *key, uint64_t *out) {
 static const char *const cf_compact_names[][19] = {
     {"Package", "Types", "Symbols", "Sites"},
     {"id", "path", "dir", "name", "for_test", "ill_typed", "errors"},
-    {"id", "kind", "name", "package", "origin_symbol", "underlying", "elem", "key",
-     "length", "direction", "receiver", "variadic", "params", "returns", "type_params",
-     "args", "fields", "methods", "embeds"},
+    {"id", "kind", "name", "package", "origin_symbol", "underlying", "elem", "key", "length",
+     "direction", "receiver", "variadic", "params", "returns", "type_params", "args", "fields",
+     "methods", "embeds"},
     {"name", "type", "package", "embedded"},
-    {"id", "package_id", "package", "kind", "name", "internal", "type", "receiver",
-     "declaration", "location_status"},
+    {"id", "package_id", "package", "kind", "name", "internal", "type", "receiver", "declaration",
+     "location_status"},
     {"path", "sha256", "start", "end", "name_start", "name_end"},
-    {"path", "sha256", "package_id", "start", "end", "callee_start", "callee_end",
-     "dispatch", "reason", "target_symbol", "target_package", "receiver", "type",
-     "args", "arguments", "handler_symbol"},
+    {"path", "sha256", "package_id", "start", "end", "callee_start", "callee_end", "dispatch",
+     "reason", "target_symbol", "target_package", "receiver", "type", "args", "arguments",
+     "handler_symbol"},
 };
 
 static CFValue cf_value(yyjson_val *raw) {
@@ -377,9 +380,8 @@ static bool cfv_is_arr(CFValue value) {
 }
 
 static bool cfv_is_obj(CFValue value) {
-    return value.codec ? yyjson_is_arr(value.raw) &&
-                            yyjson_is_uint(yyjson_arr_get_first(value.raw))
-                      : yyjson_is_obj(value.raw);
+    return value.codec ? yyjson_is_arr(value.raw) && yyjson_is_uint(yyjson_arr_get_first(value.raw))
+                       : yyjson_is_obj(value.raw);
 }
 
 static CFValue cfv_get(CFValue value, const char *key) {
@@ -395,8 +397,7 @@ static CFValue cfv_get(CFValue value, const char *key) {
     for (size_t slot = 0; slot < 19 && cf_compact_names[schema->family][slot]; slot++) {
         if (strcmp(cf_compact_names[schema->family][slot], key) == 0) {
             uint8_t position = schema->positions[slot];
-            return (CFValue){position ? yyjson_arr_get(value.raw, position) : NULL,
-                             value.codec};
+            return (CFValue){position ? yyjson_arr_get(value.raw, position) : NULL, value.codec};
         }
     }
     return absent;
@@ -408,10 +409,9 @@ static size_t cfv_size(CFValue value) {
 }
 
 static CFValue cfv_at(CFValue value, size_t index) {
-    return (CFValue){index < cfv_size(value)
-                         ? yyjson_arr_get(value.raw, index + (value.codec != NULL))
-                         : NULL,
-                     value.codec};
+    return (CFValue){
+        index < cfv_size(value) ? yyjson_arr_get(value.raw, index + (value.codec != NULL)) : NULL,
+        value.codec};
 }
 
 typedef struct {
@@ -420,10 +420,12 @@ typedef struct {
 } CFValueIterator;
 
 static CFValueIterator cfv_iterator(CFValue value) {
-    CFValueIterator iter = {.raw = yyjson_arr_iter_with(cfv_is_arr(value) ? value.raw : NULL),
-                            .codec = value.codec};
-    if (value.codec && cfv_is_arr(value))
-        yyjson_arr_iter_next(&iter.raw);
+    CFValueIterator iter = {.codec = value.codec};
+    if (value.raw && cfv_is_arr(value)) {
+        iter.raw = yyjson_arr_iter_with(value.raw);
+        if (value.codec)
+            yyjson_arr_iter_next(&iter.raw);
+    }
     return iter;
 }
 
@@ -432,16 +434,16 @@ static CFValue cfv_next(CFValueIterator *iter) {
 }
 
 /* Some loops only consume the value. Mark both optional outputs used for GCC. */
-#define cfv_foreach(array, index, count, value)                                             \
-    for (CFValueIterator cf_iter = cfv_iterator(array);                                    \
-         ((value) = cfv_next(&cf_iter)).raw &&                                             \
-         (((index) = cf_iter.raw.idx - 1 - (cf_iter.codec != NULL)),                        \
-          ((count) = cfv_size(array)), (void)(index), (void)(count), true);)
+#define cfv_foreach(array, index, count, value)                                                   \
+    for (CFValueIterator cf_iter = cfv_iterator(array);                                           \
+         ((value) = cfv_next(&cf_iter)).raw &&                                                    \
+         (((index) = cf_iter.raw.idx - 1 - (cf_iter.codec != NULL)), ((count) = cfv_size(array)), \
+          (void)(index), (void)(count), true);)
 
 static const char *cfv_string(CFValue value) {
     if (!value.codec)
         return cf_string(value.raw);
-    if (!yyjson_is_sint(value.raw))
+    if (!value.raw || !yyjson_is_sint(value.raw))
         return NULL;
     int64_t number = yyjson_get_sint(value.raw);
     uint64_t index = number < 0 ? (uint64_t)(-(number + 1)) : UINT64_MAX;
@@ -457,15 +459,15 @@ static bool cfv_is_uint(CFValue value) {
 }
 
 static uint64_t cfv_get_uint(CFValue value) {
-    return yyjson_get_uint(value.raw);
+    return value.raw ? yyjson_get_uint(value.raw) : 0;
 }
 
 static int64_t cfv_get_sint(CFValue value) {
     yyjson_val *raw = value.raw;
     yyjson_val *tag = value.codec ? yyjson_arr_get_first(raw) : NULL;
-    if (yyjson_arr_size(raw) == 2 && yyjson_is_sint(tag) && yyjson_get_sint(tag) == -2)
+    if (tag && yyjson_arr_size(raw) == 2 && yyjson_is_sint(tag) && yyjson_get_sint(tag) == -2)
         raw = yyjson_arr_get(raw, 1);
-    return yyjson_get_sint(raw);
+    return raw ? yyjson_get_sint(raw) : 0;
 }
 
 static bool cfv_uint(CFValue value, const char *key, uint64_t *out) {
@@ -504,8 +506,7 @@ static const char *cfv_optional_string(CFValue object, const char *key) {
 
 static CFValue cf_fact_root(const CBMCompilerFacts *facts) {
     yyjson_val *raw = yyjson_doc_get_root(facts->doc);
-    return facts->compact ? (CFValue){yyjson_obj_get(raw, "Root"), facts->compact}
-                          : cf_value(raw);
+    return facts->compact ? (CFValue){yyjson_obj_get(raw, "Root"), facts->compact} : cf_value(raw);
 }
 
 static int cf_string_compare(const void *a, const void *b) {
@@ -527,15 +528,17 @@ static bool cf_json_shape(yyjson_val *value, unsigned depth) {
         }
     } else if (yyjson_is_obj(value)) {
         size_t count = yyjson_obj_size(value), i = 0;
-        const char **keys = count ? malloc(count * sizeof(*keys)) : NULL;
-        if (count && !keys)
+        if (!count)
+            return true;
+        const char **keys = cbm_alloc(CBM_MEM_CLASS_RESOLVE, count * sizeof(*keys));
+        if (!keys)
             return false;
         yyjson_obj_iter iter = yyjson_obj_iter_with(value);
         yyjson_val *key;
         while ((key = yyjson_obj_iter_next(&iter))) {
             const char *text = cf_string(key);
             if (!text || !cf_json_shape(yyjson_obj_iter_get_val(key), depth + 1)) {
-                free(keys);
+                cbm_free(CBM_MEM_CLASS_RESOLVE, keys);
                 return false;
             }
             keys[i++] = text;
@@ -544,11 +547,11 @@ static bool cf_json_shape(yyjson_val *value, unsigned depth) {
             qsort(keys, count, sizeof(*keys), cf_string_compare);
         for (i = 1; i < count; i++) {
             if (strcmp(keys[i - 1], keys[i]) == 0) {
-                free(keys);
+                cbm_free(CBM_MEM_CLASS_RESOLVE, keys);
                 return false;
             }
         }
-        free(keys);
+        cbm_free(CBM_MEM_CLASS_RESOLVE, keys);
     }
     return true;
 }
@@ -706,10 +709,10 @@ static const char *cf_files(CBMCompilerFacts *facts, yyjson_val *root, const cha
     yyjson_val *files = yyjson_obj_get(root, "files");
     if (!yyjson_is_arr(files) || yyjson_arr_size(files) != count)
         return "discovery whitelist differs";
-    facts->files = calloc(count, sizeof(*facts->files));
-    CFFile *expected = calloc(count, sizeof(*expected));
+    facts->files = cbm_calloc_array(CBM_MEM_CLASS_RESOLVE, count, sizeof(*facts->files));
+    CFFile *expected = cbm_calloc_array(CBM_MEM_CLASS_RESOLVE, count, sizeof(*expected));
     if (!facts->files || !expected) {
-        free(expected);
+        cbm_free(CBM_MEM_CLASS_RESOLVE, expected);
         return "out of memory";
     }
     facts->file_count = count;
@@ -725,7 +728,8 @@ static const char *cf_files(CBMCompilerFacts *facts, yyjson_val *root, const cha
         }
         expected[file_index] = (CFFile){input->path, input->sha256, input->byte_length};
         facts->files[file_index] = (CFFile){cf_str(file, "path"), cf_str(file, "sha256"), 0};
-        if (!cf_relative(facts->files[file_index].path) || !cf_hash(facts->files[file_index].sha256)) {
+        if (!cf_relative(facts->files[file_index].path) ||
+            !cf_hash(facts->files[file_index].sha256)) {
             error = "invalid fact file";
             break;
         }
@@ -756,7 +760,7 @@ static const char *cf_files(CBMCompilerFacts *facts, yyjson_val *root, const cha
             facts->files[i].length = expected[i].length;
         }
     }
-    free(expected);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, expected);
     return error;
 }
 
@@ -765,8 +769,8 @@ static bool cf_empty_array(yyjson_val *object, const char *key) {
     return !value || (yyjson_is_arr(value) && yyjson_arr_size(value) == 0);
 }
 
-bool cbm_compiler_facts_go_package_manifest_valid(yyjson_val *cache,
-                                                  const CBMCompilerInput *inputs, size_t count) {
+bool cbm_compiler_facts_go_package_manifest_valid(yyjson_val *cache, const CBMCompilerInput *inputs,
+                                                  size_t count) {
     yyjson_val *keys = yyjson_obj_get(cache, "package_keys");
     yyjson_val *members = yyjson_obj_get(cache, "package_files");
     size_t packages = yyjson_obj_size(keys);
@@ -774,7 +778,7 @@ bool cbm_compiler_facts_go_package_manifest_valid(yyjson_val *cache,
         !yyjson_is_obj(keys) || !yyjson_is_obj(members) || !packages || packages > 50000 ||
         packages != yyjson_obj_size(members))
         return false;
-    const char **paths = malloc(count * sizeof(*paths));
+    const char **paths = cbm_alloc(CBM_MEM_CLASS_RESOLVE, count * sizeof(*paths));
     if (!paths)
         return false;
     bool valid = true;
@@ -813,7 +817,7 @@ bool cbm_compiler_facts_go_package_manifest_valid(yyjson_val *cache,
             previous = path;
         }
     }
-    free(paths);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, paths);
     return valid;
 }
 
@@ -870,8 +874,10 @@ static const char *cf_ts_dependencies(yyjson_val *context, const CBMCompilerInpu
             return "invalid TypeScript dependencies";
         total += yyjson_arr_size(dependencies);
     }
-    CFFile *files = total ? malloc(total * sizeof(*files)) : NULL;
-    if (total && !files)
+    if (!total)
+        return NULL;
+    CFFile *files = cbm_alloc(CBM_MEM_CLASS_RESOLVE, total * sizeof(*files));
+    if (!files)
         return "out of memory";
     const char *error = NULL;
     size_t used = 0, prefix_length = trusted_prefix ? strlen(trusted_prefix) : 0;
@@ -905,8 +911,8 @@ static const char *cf_ts_dependencies(yyjson_val *context, const CBMCompilerInpu
         cbm_path_info_t info;
         if (!cbm_canonical_path(files[i].path, actual, sizeof(actual)) ||
             !cf_path_equal(files[i].path, actual) ||
-            cbm_path_info_utf8(actual, &info) != CBM_PATH_INFO_OK ||
-            !info.is_regular || info.is_symlink || info.size < 0) {
+            cbm_path_info_utf8(actual, &info) != CBM_PATH_INFO_OK || !info.is_regular ||
+            info.is_symlink || info.size < 0) {
             error = "TypeScript dependency path changed";
             break;
         }
@@ -922,7 +928,7 @@ static const char *cf_ts_dependencies(yyjson_val *context, const CBMCompilerInpu
         }
     }
 done:
-    free(files);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, files);
     return error;
 }
 
@@ -976,19 +982,19 @@ static bool cf_ts_basename(const char *name) {
 }
 
 static int cf_ts_entry_compare(const void *a, const void *b) {
-    return strcmp(((const CFTSDirectoryEntry *)a)->name,
-                  ((const CFTSDirectoryEntry *)b)->name);
+    return strcmp(((const CFTSDirectoryEntry *)a)->name, ((const CFTSDirectoryEntry *)b)->name);
 }
 
-static const char *cf_ts_entries(const char *path, yyjson_val *result,
-                                 size_t *expected_total, size_t *actual_total) {
+static const char *cf_ts_entries(const char *path, yyjson_val *result, size_t *expected_total,
+                                 size_t *actual_total) {
     cbm_path_info_t info;
     int status = cf_ts_path_info(path, &info);
     if (status == CBM_PATH_INFO_UNAVAILABLE)
         return "TypeScript resolution directory unavailable";
     if (yyjson_is_null(result))
         return status == CBM_PATH_INFO_ABSENT || !info.is_directory
-                   ? NULL : "TypeScript resolution directory changed";
+                   ? NULL
+                   : "TypeScript resolution directory changed";
     yyjson_val *files = yyjson_obj_get(result, "files");
     yyjson_val *directories = yyjson_obj_get(result, "directories");
     size_t count = yyjson_arr_size(files) + yyjson_arr_size(directories);
@@ -1000,7 +1006,8 @@ static const char *cf_ts_entries(const char *path, yyjson_val *result,
     *expected_total += count;
     if (status != CBM_PATH_INFO_OK || !info.is_directory)
         return "TypeScript resolution directory changed";
-    CFTSDirectoryEntry *entries = count ? calloc(count, sizeof(*entries)) : NULL;
+    CFTSDirectoryEntry *entries =
+        count ? cbm_calloc_array(CBM_MEM_CLASS_RESOLVE, count, sizeof(*entries)) : NULL;
     if (count && !entries)
         return "out of memory";
     const char *error = NULL;
@@ -1011,7 +1018,7 @@ static const char *cf_ts_entries(const char *path, yyjson_val *result,
         yyjson_val *name;
         yyjson_arr_foreach(names, i, n, name) {
             const char *text = cf_string(name);
-            if (!cf_ts_basename(text)) {
+            if (used >= count || !cf_ts_basename(text)) {
                 error = "invalid TypeScript resolution directory entry";
                 goto done;
             }
@@ -1063,7 +1070,7 @@ static const char *cf_ts_entries(const char *path, yyjson_val *result,
         error = "TypeScript resolution directory changed";
     cbm_closedir(directory);
 done:
-    free(entries);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, entries);
     return error;
 }
 
@@ -1104,11 +1111,11 @@ static const char *cf_ts_probes(yyjson_val *context, uint64_t *remaining) {
                 if (!*path || strlen(path) >= CF_PATH_SIZE || strchr(path, '=') || !expected)
                     return "invalid TypeScript resolution environment observation";
                 size_t size = strlen(expected) + 1;
-                char *value = malloc(size);
+                char *value = cbm_alloc(CBM_MEM_CLASS_RESOLVE, size);
                 if (!value)
                     return "out of memory";
                 bool current = cf_equal(cbm_native_getenv(path, value, size, ""), expected);
-                free(value);
+                cbm_free(CBM_MEM_CLASS_RESOLVE, value);
                 if (!current)
                     return "TypeScript resolution environment changed";
                 continue;
@@ -1129,9 +1136,10 @@ static const char *cf_ts_probes(yyjson_val *context, uint64_t *remaining) {
                 cf_equal(method, "directoryExists")) {
                 if (!yyjson_is_bool(result))
                     return "invalid TypeScript resolution existence observation";
-                bool exists = status == CBM_PATH_INFO_OK &&
-                              (cf_equal(method, "exists") ||
-                               (cf_equal(method, "fileExists") ? info.is_regular : info.is_directory));
+                bool exists =
+                    status == CBM_PATH_INFO_OK &&
+                    (cf_equal(method, "exists") ||
+                     (cf_equal(method, "fileExists") ? info.is_regular : info.is_directory));
                 if (exists != yyjson_is_true(result))
                     return "TypeScript resolution existence changed";
             } else if (cf_equal(method, "canonical") || cf_equal(method, "realpath")) {
@@ -1199,14 +1207,13 @@ static const char *cf_context(yyjson_val *root, bool go, bool go_index,
 #endif
                           cf_equal(cgo_policy, "explicit-native") &&
                           cf_equal(cf_str(env, "CGO_ENABLED"), "1") &&
-                          cf_equal(goos, cf_str(env, "GOHOSTOS")) &&
-                          goarch && *goarch && cf_equal(goarch, cf_str(env, "GOHOSTARCH"));
+                          cf_equal(goos, cf_str(env, "GOHOSTOS")) && goarch && *goarch &&
+                          cf_equal(goarch, cf_str(env, "GOHOSTARCH"));
         if (!tool || strncmp(tool, "go1.", 4) != 0 || !isdigit((unsigned char)tool[4]) ||
             !cf_hash(cf_str(context, "helper_sha256")) ||
             !cf_hash(cf_str(context, "tool_sha256")) ||
             !cf_hash(cf_str(context, "exports_sha256")) ||
-            (!cf_equal(cgo_policy, "disabled-for-pilot") && !native_cgo) ||
-            !yyjson_is_obj(env) ||
+            (!cf_equal(cgo_policy, "disabled-for-pilot") && !native_cgo) || !yyjson_is_obj(env) ||
             !yyjson_is_arr(yyjson_obj_get(context, "patterns")) ||
             !yyjson_is_arr(yyjson_obj_get(context, "build_flags")))
             return "unsupported Go context";
@@ -1229,7 +1236,8 @@ static const char *cf_packages(CBMCompilerFacts *facts, yyjson_val *root, bool g
         yyjson_arr_size(packages) > CF_MAX_FILES)
         return "invalid packages";
     facts->package_count = yyjson_arr_size(packages);
-    facts->packages = calloc(facts->package_count, sizeof(*facts->packages));
+    facts->packages =
+        cbm_calloc_array(CBM_MEM_CLASS_RESOLVE, facts->package_count, sizeof(*facts->packages));
     if (!facts->packages)
         return "out of memory";
     for (size_t i = 0; i < facts->package_count; i++) {
@@ -1278,7 +1286,9 @@ static bool cf_contextual_params(CFValue site, size_t type_count) {
     if (!cfv_is_arr(array))
         return false;
     size_t argument_count = cfv_size(cfv_get(site, "arguments"));
-    bool *seen = argument_count ? calloc(argument_count, sizeof(*seen)) : NULL;
+    bool *seen = argument_count
+                     ? cbm_calloc_array(CBM_MEM_CLASS_RESOLVE, argument_count, sizeof(*seen))
+                     : NULL;
     if (argument_count && !seen)
         return false;
     bool valid = true;
@@ -1304,7 +1314,7 @@ static bool cf_contextual_params(CFValue site, size_t type_count) {
         if (!valid)
             break;
     }
-    free(seen);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, seen);
     return valid;
 }
 
@@ -1330,7 +1340,8 @@ static const char *cf_types(CBMCompilerFacts *facts, CFValue array, size_t symbo
     facts->type_count = count;
     if (!cf_charge_auxiliary(facts, count, sizeof(*facts->types)))
         return "aggregate package projection budget exceeded";
-    facts->types = count ? calloc(count, sizeof(*facts->types)) : NULL;
+    facts->types =
+        count ? cbm_calloc_array(CBM_MEM_CLASS_RESOLVE, count, sizeof(*facts->types)) : NULL;
     if (count && !facts->types)
         return "type projection allocation failed";
     static const char *const refs[] = {"underlying", "elem", "key", "receiver"};
@@ -1338,14 +1349,12 @@ static const char *cf_types(CBMCompilerFacts *facts, CFValue array, size_t symbo
                                          "embeds", "signatures", "type_params"};
     size_t i;
     CFValue type;
-    cfv_foreach(array, i, count, type)
-        facts->types[i].json = type;
+    cfv_foreach(array, i, count, type) facts->types[i].json = type;
     cfv_foreach(array, i, count, type) {
         uint64_t id;
         if (!cfv_uint(type, "id", &id) || id != i + 1 || !cfv_str(type, "kind"))
             return "invalid type identity";
-        if (!cf_ref(type, "origin_symbol", symbols) ||
-            (!go && cfv_get(type, "origin_symbol").raw))
+        if (!cf_ref(type, "origin_symbol", symbols) || (!go && cfv_get(type, "origin_symbol").raw))
             return "invalid type origin";
         for (size_t j = 0; j < sizeof(refs) / sizeof(refs[0]); j++) {
             if (!cf_ref(type, refs[j], count))
@@ -1383,15 +1392,14 @@ static const char *cf_types(CBMCompilerFacts *facts, CFValue array, size_t symbo
         }
         CFValue decl = cfv_get(type, "declaration");
         if (decl.raw && (go || !cfv_is_bool(cfv_get(decl, "external")) ||
-                     !cf_location(facts, decl, cfv_is_true(cfv_get(decl, "external")))))
+                         !cf_location(facts, decl, cfv_is_true(cfv_get(decl, "external")))))
             return "invalid type declaration";
         CFValue omitted = cfv_get(type, "fields_omitted");
         if (omitted.raw && !cfv_is_uint(omitted))
             return "invalid omitted field count";
         CFValue names = cfv_get(type, "param_names");
         if (names.raw) {
-            if (!cfv_is_arr(names) ||
-                cfv_size(names) != cfv_size(cfv_get(type, "params")))
+            if (!cfv_is_arr(names) || cfv_size(names) != cfv_size(cfv_get(type, "params")))
                 return "invalid parameter names";
             for (size_t j = 0; j < cfv_size(names); j++) {
                 if (!cfv_string(cfv_at(names, j)))
@@ -1443,8 +1451,8 @@ static void cf_graph_node(const cbm_gbuf_node_t *node, void *userdata) {
                 yyjson_get_uint(physical) == 1 && callable_kind && end <= UINT32_MAX) {
                 if (js_physical) {
                     expected = cbm_compiler_js_declaration_qn(
-                        &scratch, logical, file->path, node->label, file->sha256,
-                        (uint32_t)start, (uint32_t)end, (uint32_t)origin);
+                        &scratch, logical, file->path, node->label, file->sha256, (uint32_t)start,
+                        (uint32_t)end, (uint32_t)origin);
                 } else {
                     size_t path_length = strlen(file->path);
                     if (path_length > 3 && strcmp(file->path + path_length - 3, ".go") == 0)
@@ -1465,7 +1473,8 @@ static void cf_graph_node(const cbm_gbuf_node_t *node, void *userdata) {
             if (capacity > CF_MAX_SITES) {
                 graph->failed = true;
             } else {
-                CFDeclaration *items = realloc(graph->items, capacity * sizeof(*items));
+                CFDeclaration *items =
+                    cbm_realloc(CBM_MEM_CLASS_RESOLVE, graph->items, capacity * sizeof(*items));
                 if (!items)
                     graph->failed = true;
                 else {
@@ -1475,17 +1484,20 @@ static void cf_graph_node(const cbm_gbuf_node_t *node, void *userdata) {
             }
         }
         if (!graph->failed) {
-            graph->items[graph->count++] =
-                (CFDeclaration){.file = file, .start = (uint32_t)start, .end = (uint32_t)end,
-                                .qn = node->qualified_name, .name = node->name,
-                                .logical_length = logical_length,
-                                .callable_kind = callable_kind,
-                                .go_physical = go_physical,
-                                .cgo_preamble = cbm_cgo_preamble_qn(node->qualified_name) &&
-                                     cf_equal(cf_str(props, CBM_CGO_PREAMBLE_PROPERTY), "true"),
-                                .nominal_type = cf_equal(node->label, "Class") ||
-                                                cf_equal(node->label, "Interface"),
-                                .ambiguous = is_ambiguous};
+            graph->items[graph->count++] = (CFDeclaration){
+                .file = file,
+                .start = (uint32_t)start,
+                .end = (uint32_t)end,
+                .qn = node->qualified_name,
+                .name = node->name,
+                .logical_length = logical_length,
+                .callable_kind = callable_kind,
+                .go_physical = go_physical,
+                .cgo_preamble = cbm_cgo_preamble_qn(node->qualified_name) &&
+                                cf_equal(cf_str(props, CBM_CGO_PREAMBLE_PROPERTY), "true"),
+                .nominal_type =
+                    cf_equal(node->label, "Class") || cf_equal(node->label, "Interface"),
+                .ambiguous = is_ambiguous};
         }
     }
     yyjson_doc_free(doc);
@@ -1502,7 +1514,7 @@ static int cf_declaration_compare(const void *a, const void *b) {
 }
 
 static const CFDeclaration *cf_graph_declaration_at(const CFGraph *graph, const CFFile *file,
-                                                   uint32_t start, uint32_t end) {
+                                                    uint32_t start, uint32_t end) {
     if (!file || !graph->count)
         return NULL;
     CFDeclaration key = {.file = file, .start = start, .end = end};
@@ -1528,16 +1540,15 @@ static const CFDeclaration *cf_graph_declaration_at(const CFGraph *graph, const 
     if (!physical)
         return NULL;
     for (const CFDeclaration *item = first; item < last; item++) {
-        if (item != physical &&
-            (!item->ambiguous || strlen(item->qn) != physical->logical_length ||
-             memcmp(item->qn, physical->qn, physical->logical_length) != 0))
+        if (item != physical && (!item->ambiguous || strlen(item->qn) != physical->logical_length ||
+                                 memcmp(item->qn, physical->qn, physical->logical_length) != 0))
             return NULL;
     }
     return physical;
 }
 
-static const CFDeclaration *cf_graph_declaration(const CBMCompilerFacts *facts, const CFGraph *graph,
-                                                CFValue decl) {
+static const CFDeclaration *cf_graph_declaration(const CBMCompilerFacts *facts,
+                                                 const CFGraph *graph, CFValue decl) {
     return cf_graph_declaration_at(graph, cf_file(facts, cfv_str(decl, "path")),
                                    (uint32_t)cfv_get_uint(cfv_get(decl, "name_start")),
                                    (uint32_t)cfv_get_uint(cfv_get(decl, "name_end")));
@@ -1568,8 +1579,8 @@ static char *cf_external_method_name(const CBMCompilerFacts *facts, CFValue symb
         CFValue type = facts->types[(size_t)receiver - 1].json;
         const char *kind = cfv_str(type, "kind");
         if (cf_equal(kind, "pointer") || cf_equal(kind, "alias")) {
-            receiver = cfv_get_uint(
-                cfv_get(type, cf_equal(kind, "pointer") ? "elem" : "underlying"));
+            receiver =
+                cfv_get_uint(cfv_get(type, cf_equal(kind, "pointer") ? "elem" : "underlying"));
             continue;
         }
         const char *name = cfv_str(type, "name"), *method = cfv_str(symbol, "name");
@@ -1579,7 +1590,7 @@ static char *cf_external_method_name(const CBMCompilerFacts *facts, CFValue symb
         size_t length = strlen(name) + strlen(method) + 2;
         if (length > CF_PATH_SIZE)
             return NULL;
-        char *result = malloc(length);
+        char *result = cbm_alloc(CBM_MEM_CLASS_RESOLVE, length);
         if (result)
             snprintf(result, length, "%s.%s", name, method);
         return result;
@@ -1593,10 +1604,8 @@ static bool cf_cgo_native_context(const CFGraph *graph) {
     yyjson_val *context = yyjson_obj_get(cbm_compiler_facts_json(graph->facts), "context");
     yyjson_val *env = yyjson_obj_get(context, "env");
     const char *goos = cf_str(env, "GOOS");
-    return cbm_go_cgo_enabled() &&
-           cf_equal(cf_str(context, "cgo_policy"), "explicit-native") &&
-           cf_equal(cf_str(env, "CGO_ENABLED"), "1") &&
-           cf_equal(goos, cf_str(env, "GOHOSTOS")) &&
+    return cbm_go_cgo_enabled() && cf_equal(cf_str(context, "cgo_policy"), "explicit-native") &&
+           cf_equal(cf_str(env, "CGO_ENABLED"), "1") && cf_equal(goos, cf_str(env, "GOHOSTOS")) &&
            cf_equal(cf_str(env, "GOARCH"), cf_str(env, "GOHOSTARCH")) &&
 #ifdef __APPLE__
            cf_equal(goos, "darwin");
@@ -1605,13 +1614,15 @@ static bool cf_cgo_native_context(const CFGraph *graph) {
 #endif
 }
 
-static const char *cf_symbols(CBMCompilerFacts *facts, CFValue array, size_t type_count,
-                              bool go, const CFGraph *graph) {
+static const char *cf_symbols(CBMCompilerFacts *facts, CFValue array, size_t type_count, bool go,
+                              const CFGraph *graph) {
     facts->symbol_count = cfv_size(array);
     if (!cf_charge_auxiliary(facts, facts->symbol_count, sizeof(*facts->symbols)))
         return "aggregate package projection budget exceeded";
     facts->symbols =
-        facts->symbol_count ? calloc(facts->symbol_count, sizeof(*facts->symbols)) : NULL;
+        facts->symbol_count
+            ? cbm_calloc_array(CBM_MEM_CLASS_RESOLVE, facts->symbol_count, sizeof(*facts->symbols))
+            : NULL;
     if (facts->symbol_count && !facts->symbols)
         return "out of memory";
     size_t i, count;
@@ -1623,8 +1634,7 @@ static const char *cf_symbols(CBMCompilerFacts *facts, CFValue array, size_t typ
             !cfv_str(symbol, "kind") || !cf_ref(symbol, "type", type_count) ||
             !cf_ref(symbol, "receiver", type_count) ||
             !cf_ref(symbol, "declared_type", type_count) ||
-            (cfv_get(symbol, "ambiguous").raw &&
-             !cfv_is_bool(cfv_get(symbol, "ambiguous"))))
+            (cfv_get(symbol, "ambiguous").raw && !cfv_is_bool(cfv_get(symbol, "ambiguous"))))
             return "invalid symbol identity";
         if (cfv_get(symbol, "declared_type").raw &&
             (go || !(cf_equal(cfv_str(symbol, "kind"), "ClassDeclaration") ||
@@ -1652,11 +1662,11 @@ static const char *cf_symbols(CBMCompilerFacts *facts, CFValue array, size_t typ
                 (!cf_equal(kind, "function") || !cf_cgo_native_context(graph) ||
                  cfv_get_uint(cfv_get(symbol, "type")) ||
                  cfv_get_uint(cfv_get(symbol, "receiver")) ||
-                 (cgo_external ? !out->external || !cf_equal(out->package, "C") || decl.raw ||
-                                     cfv_get(symbol, "package_id").raw
-                               : out->external || !declaration_path ||
-                                     !(cgo_preamble
-                                           ? cf_equal(strrchr(declaration_path, '.'), ".go")
+                 (cgo_external
+                      ? !out->external || !cf_equal(out->package, "C") || decl.raw ||
+                            cfv_get(symbol, "package_id").raw
+                      : out->external || !declaration_path ||
+                            !(cgo_preamble ? cf_equal(strrchr(declaration_path, '.'), ".go")
                                            : cf_cgo_native_source(declaration_path)))))
                 return "invalid cgo native symbol";
             if ((!out->external &&
@@ -1698,28 +1708,26 @@ static const char *cf_symbols(CBMCompilerFacts *facts, CFValue array, size_t typ
         if (!out->external && !out->excluded) {
             const CFDeclaration *match = cf_graph_declaration(facts, graph, decl);
             if (match && (match->cgo_preamble != preamble ||
-                          (out->cgo_native &&
-                           (match->logical_length || match->callable_kind != 1 ||
-                            !cf_equal(match->name, cfv_str(symbol, "name"))))))
+                          (out->cgo_native && (match->logical_length || match->callable_kind != 1 ||
+                                               !cf_equal(match->name, cfv_str(symbol, "name"))))))
                 match = NULL;
             if ((facts->package_fragment || facts->local_target_index ||
-                 (match && match->logical_length)) && match &&
-                !cf_equal(match->name, cfv_str(symbol, "name")))
+                 (match && match->logical_length)) &&
+                match && !cf_equal(match->name, cfv_str(symbol, "name")))
                 return "package fragment declaration name differs";
             if (match && match->logical_length && match->go_physical != go)
                 return "physical declaration language differs";
             if (match && match->logical_length && go &&
-                (!out->callable || match->callable_kind !=
-                                       (cf_equal(cfv_str(symbol, "kind"), "method") ? 2 : 1)))
+                (!out->callable ||
+                 match->callable_kind != (cf_equal(cfv_str(symbol, "kind"), "method") ? 2 : 1)))
                 return "physical Go declaration kind differs";
             const char *qn = match ? match->qn : NULL;
             if (qn) {
                 if (!cf_charge_auxiliary(facts, strlen(qn) + 1, 1))
                     return "aggregate package projection budget exceeded";
-                out->qn = malloc(strlen(qn) + 1);
+                out->qn = cbm_mem_strdup(CBM_MEM_CLASS_RESOLVE, qn);
                 if (!out->qn)
                     return "out of memory";
-                strcpy(out->qn, qn);
             }
         }
     }
@@ -1759,8 +1767,7 @@ static const CBMType **cf_project_refs(CBMCompilerFacts *facts, CFValue refs, un
     const CBMType **types = cf_type_alloc(facts, (count + 1) * sizeof(*types));
     if (types) {
         for (size_t i = 0; i < count; i++)
-            types[i] =
-                cf_project_type(facts, (size_t)cfv_get_uint(cfv_at(refs, i)), depth + 1);
+            types[i] = cf_project_type(facts, (size_t)cfv_get_uint(cfv_at(refs, i)), depth + 1);
     }
     return types;
 }
@@ -1789,19 +1796,20 @@ static bool cf_project_members(CBMCompilerFacts *facts, CFValue members, unsigne
 
 /* Named recursion terminates at its verified declaration QN; anonymous cycles
  * and depth cuts retain UNKNOWN rather than inventing a nominal identity. */
-static const CBMType *cf_project_shape_body(CBMCompilerFacts *facts, CFType *entry, unsigned depth) {
+static const CBMType *cf_project_shape_body(CBMCompilerFacts *facts, CFType *entry,
+                                            unsigned depth) {
     if (facts->projection_failed)
         return cbm_type_unknown();
     CFValue json = entry->json;
     const char *kind = cfv_str(json, "kind"), *name = cfv_str(json, "name");
-    if (facts->proof_index && cf_equal(kind, "object") &&
-        cfv_size(cfv_get(json, "unavailable"))) {
+    if (facts->proof_index && cf_equal(kind, "object") && cfv_size(cfv_get(json, "unavailable"))) {
         if (cfv_get_uint(cfv_get(json, "fields_omitted")))
             return cbm_type_unknown();
         CFValue signatures = cfv_get(json, "signatures");
-        const CBMType *signature = cfv_size(signatures) == 1
-            ? cf_project_type(facts, (size_t)cfv_get_uint(cfv_at(signatures, 0)), depth + 1)
-            : NULL;
+        const CBMType *signature =
+            cfv_size(signatures) == 1
+                ? cf_project_type(facts, (size_t)cfv_get_uint(cfv_at(signatures, 0)), depth + 1)
+                : NULL;
         return signature && signature->kind == CBM_TYPE_FUNC ? signature : cbm_type_unknown();
     }
     if (cf_equal(kind, "builtin") || cf_equal(kind, "primitive") || cf_equal(kind, "type_param") ||
@@ -1916,8 +1924,8 @@ static const CBMType *cf_project_shape_body(CBMCompilerFacts *facts, CFType *ent
         const char **names = NULL;
         const CBMType **types = NULL;
         bool interface = cf_equal(kind, "interface");
-        if (!cf_project_members(facts, cfv_get(json, interface ? "methods" : "fields"),
-                                depth, &names, &types))
+        if (!cf_project_members(facts, cfv_get(json, interface ? "methods" : "fields"), depth,
+                                &names, &types))
             return cbm_type_unknown();
         CBMType *type = cf_type_alloc(facts, sizeof(*type));
         if (!type)
@@ -1926,8 +1934,7 @@ static const CBMType *cf_project_shape_body(CBMCompilerFacts *facts, CFType *ent
             CFValue signatures = cfv_get(json, "signatures");
             const CBMType *signature =
                 cfv_size(signatures) == 1
-                    ? cf_project_type(facts, (size_t)cfv_get_uint(cfv_at(signatures, 0)),
-                                      depth + 1)
+                    ? cf_project_type(facts, (size_t)cfv_get_uint(cfv_at(signatures, 0)), depth + 1)
                     : NULL;
             type->kind = CBM_TYPE_OBJECT_LIT;
             type->data.object_lit.prop_names = names;
@@ -1958,8 +1965,7 @@ static const CBMType *cf_project_shape(CBMCompilerFacts *facts, CFType *entry, u
     return facts->projection_failed ? cbm_type_unknown() : value;
 }
 
-static void cf_projection_child_height(CFProjectionState *state, unsigned depth,
-                                       unsigned height) {
+static void cf_projection_child_height(CFProjectionState *state, unsigned depth, unsigned height) {
     if (depth && (state->active_frames & (UINT64_C(1) << (depth - 1))) &&
         state->frame_heights[depth - 1] < height + 1)
         state->frame_heights[depth - 1] = height + 1;
@@ -1967,12 +1973,10 @@ static void cf_projection_child_height(CFProjectionState *state, unsigned depth,
 
 static bool cf_context_matches(const CFProjectionState *state, const CFContextMemo *memo,
                                unsigned depth) {
-    if (!memo || !memo->value || memo->depth != depth ||
-        memo->active_mask != state->active_frames)
+    if (!memo || !memo->value || memo->depth != depth || memo->active_mask != state->active_frames)
         return false;
     for (unsigned i = 0; i < CF_TYPE_DEPTH; i++)
-        if ((memo->active_mask & (UINT64_C(1) << i)) &&
-            memo->active_ids[i] != state->frame_ids[i])
+        if ((memo->active_mask & (UINT64_C(1) << i)) && memo->active_ids[i] != state->frame_ids[i])
             return false;
     return true;
 }
@@ -2062,8 +2066,7 @@ static const CBMType *cf_project_type(CBMCompilerFacts *facts, size_t id, unsign
         value = type;
     } else {
         value = cf_project_shape(facts, entry, depth);
-        if (entry->external && entry->qn &&
-            !(facts->proof_index && cbm_type_is_unknown(value))) {
+        if (entry->external && entry->qn && !(facts->proof_index && cbm_type_is_unknown(value))) {
             CBMType *type = cf_type_alloc(facts, sizeof(*type));
             if (type) {
                 type->kind = CBM_TYPE_ALIAS;
@@ -2252,13 +2255,15 @@ static const char *cf_project_types(CBMCompilerFacts *facts, CFValue array, bool
     if (!cf_charge_auxiliary(facts, facts->symbol_count, sizeof(*facts->bindings)))
         return "aggregate package projection budget exceeded";
     facts->bindings =
-        facts->symbol_count ? calloc(facts->symbol_count, sizeof(*facts->bindings)) : NULL;
+        facts->symbol_count
+            ? cbm_calloc_array(CBM_MEM_CLASS_RESOLVE, facts->symbol_count, sizeof(*facts->bindings))
+            : NULL;
     if ((facts->type_count && !facts->types) || (facts->symbol_count && !facts->bindings))
         return "type projection allocation failed";
-    size_t i, count;
+    size_t type_index, type_count;
     CFValue json;
-    cfv_foreach(array, i, count, json) {
-        CFType *type = &facts->types[i];
+    cfv_foreach(array, type_index, type_count, json) {
+        CFType *type = &facts->types[type_index];
         type->json = json;
         if (go) {
             size_t origin = cf_id(type->json, "origin_symbol");
@@ -2296,7 +2301,8 @@ static const char *cf_project_types(CBMCompilerFacts *facts, CFValue array, bool
                 const char *qn = match && !match->logical_length &&
                                          (!facts->proof_index ||
                                           (cf_equal(role, "instance") && match->nominal_type))
-                                     ? match->qn : NULL;
+                                     ? match->qn
+                                     : NULL;
                 type->qn = qn ? cbm_arena_strdup(&facts->arena, qn) : NULL;
                 if (qn && !type->qn)
                     return "type identity allocation failed";
@@ -2322,14 +2328,18 @@ static const char *cf_project_types(CBMCompilerFacts *facts, CFValue array, bool
                         .is_type = cf_symbol_is_type(symbol)};
     }
     if (!go) {
-        const char **nominal =
-            facts->binding_count ? malloc(facts->binding_count * sizeof(*nominal)) : NULL;
-        if (facts->binding_count && !nominal)
-            return "type identity allocation failed";
+        const char **nominal = NULL;
         size_t count = 0;
-        for (size_t i = 0; i < facts->binding_count; i++) {
-            if (facts->bindings[i].is_type)
-                nominal[count++] = facts->bindings[i].symbol->qn;
+        if (facts->binding_count) {
+            nominal = cbm_alloc(CBM_MEM_CLASS_RESOLVE, facts->binding_count * sizeof(*nominal));
+            if (!nominal || !facts->bindings) {
+                cbm_free(CBM_MEM_CLASS_RESOLVE, nominal);
+                return "type identity allocation failed";
+            }
+            for (size_t i = 0; i < facts->binding_count; i++) {
+                if (facts->bindings[i].is_type)
+                    nominal[count++] = facts->bindings[i].symbol->qn;
+            }
         }
         if (count > 1)
             qsort(nominal, count, sizeof(*nominal), cf_string_compare);
@@ -2342,12 +2352,14 @@ static const char *cf_project_types(CBMCompilerFacts *facts, CFValue array, bool
                  !bsearch(&type->qn, nominal, count, sizeof(*nominal), cf_string_compare)))
                 type->qn = NULL;
         }
-        free(nominal);
+        cbm_free(CBM_MEM_CLASS_RESOLVE, nominal);
     }
     for (size_t i = 0; i < facts->type_count; i++)
         (void)cf_project_type(facts, i + 1, 0);
     if (facts->projection_failed)
         return "type projection budget or allocation failed";
+    if (!facts->bindings)
+        return facts->binding_count ? "type projection allocation failed" : NULL;
     if (facts->binding_count > 1)
         qsort(facts->bindings, facts->binding_count, sizeof(*facts->bindings), cf_binding_compare);
     /* Multiple variants may describe the same declaration. Conflicting type
@@ -2431,10 +2443,8 @@ static bool cf_same_target(const CFRow *a, const CFRow *b) {
         return x.raw == y.raw;
     return cf_equal(cfv_str(x, "path"), cfv_str(y, "path")) &&
            cf_equal(cfv_str(x, "sha256"), cfv_str(y, "sha256")) &&
-           cfv_get_uint(cfv_get(x, "name_start")) ==
-               cfv_get_uint(cfv_get(y, "name_start")) &&
-           cfv_get_uint(cfv_get(x, "name_end")) ==
-               cfv_get_uint(cfv_get(y, "name_end"));
+           cfv_get_uint(cfv_get(x, "name_start")) == cfv_get_uint(cfv_get(y, "name_start")) &&
+           cfv_get_uint(cfv_get(x, "name_end")) == cfv_get_uint(cfv_get(y, "name_end"));
 }
 
 /* These byte anchors identify the same declaration used by gen-ts-lib.mjs.
@@ -2446,14 +2456,13 @@ static bool cf_ts_playwright_declaration(CFValue decl) {
     size_t length = path ? strlen(path) : 0;
     return length >= sizeof(suffix) - 1 &&
            strcmp(path + length - (sizeof(suffix) - 1), suffix) == 0 &&
-           cfv_is_true(cfv_get(decl, "external")) &&
-           !cfv_is_true(cfv_get(decl, "excluded")) &&
+           cfv_is_true(cfv_get(decl, "external")) && !cfv_is_true(cfv_get(decl, "excluded")) &&
            cf_equal(cfv_str(decl, "sha256"),
                     "6c688250f2b7061cec3a17ab8797671137b653f8c4e81a6df3190cb112a7579a");
 }
 
 static bool cf_ts_playwright_route_callback(const CBMCompilerFacts *facts,
-                                             const CBMCompilerSite *site, CFValue json) {
+                                            const CBMCompilerSite *site, CFValue json) {
     size_t target = cf_id(json, "target_symbol");
     if (!facts->proof_index || !site->target_authoritative || !site->types_authoritative ||
         !cf_equal(site->dispatch, "external") || !target || target > facts->symbol_count)
@@ -2499,7 +2508,8 @@ static bool cf_project_contexts(CBMCompilerFacts *facts, CBMCompilerSite *site, 
             for (size_t j = 0; j < out[i].parameter_count && j < 2; j++) {
                 size_t id = cf_id(cfv_at(params, j), "type");
                 const char *qn = id && id <= facts->type_count
-                    ? cf_ts_playwright_callback_qn(facts->types[id - 1].json, j) : NULL;
+                                     ? cf_ts_playwright_callback_qn(facts->types[id - 1].json, j)
+                                     : NULL;
                 if (qn) {
                     CBMType *type = cf_type_alloc(facts, sizeof(*type));
                     if (!type)
@@ -2545,31 +2555,32 @@ static bool cf_cgo_call(const char *root, const CFFile *file, const CFSymbol *sy
     FILE *source = cbm_fopen(actual, "rb");
     if (!source)
         return false;
-    bool valid = fseek(source, (long)start, SEEK_SET) == 0 &&
-                 fgetc(source) == 'C' && fgetc(source) == '.';
+    bool valid =
+        fseek(source, (long)start, SEEK_SET) == 0 && fgetc(source) == 'C' && fgetc(source) == '.';
     for (const unsigned char *p = (const unsigned char *)name; valid && *p; p++)
         valid = fgetc(source) == *p;
     fclose(source);
     return valid;
 }
 
-static const char *cf_sites(CBMCompilerFacts *facts, CFValue sites, size_t type_count,
-                             bool go, bool project_contexts, const char *cgo_root) {
+static const char *cf_sites(CBMCompilerFacts *facts, CFValue sites, size_t type_count, bool go,
+                            bool project_contexts, const char *cgo_root) {
     size_t count = cfv_size(sites);
-    if (facts->chunk_fragment &&
-        !cf_charge_auxiliary(facts, count, sizeof(*facts->rows)))
+    if (facts->chunk_fragment && !cf_charge_auxiliary(facts, count, sizeof(*facts->rows)))
         return "chunk site projection budget exceeded";
-    facts->rows = count ? calloc(count, sizeof(*facts->rows)) : NULL;
+    facts->rows =
+        count ? cbm_calloc_array(CBM_MEM_CLASS_RESOLVE, count, sizeof(*facts->rows)) : NULL;
     /* Chunk consensus builds the complete alias index from all fragment rows. */
-    facts->matches =
-        count && !facts->chunk_fragment ? malloc(count * 2 * sizeof(*facts->matches)) : NULL;
+    facts->matches = count && !facts->chunk_fragment
+                         ? cbm_alloc(CBM_MEM_CLASS_RESOLVE, count * 2 * sizeof(*facts->matches))
+                         : NULL;
     if (count && (!facts->rows || (!facts->chunk_fragment && !facts->matches)))
         return "out of memory";
     facts->match_count = facts->chunk_fragment ? 0 : count * 2;
-    size_t i, site_count;
+    size_t site_index, site_count;
     CFValue site;
-    cfv_foreach(sites, i, site_count, site) {
-        CFRow *row = &facts->rows[i];
+    cfv_foreach(sites, site_index, site_count, site) {
+        CFRow *row = &facts->rows[site_index];
         const CFFile *file = cf_file(facts, cfv_str(site, "path"));
         const CFPackage *package = cf_package(facts, cfv_str(site, "package_id"));
         uint64_t start, end, cs, ce;
@@ -2587,48 +2598,52 @@ static const char *cf_sites(CBMCompilerFacts *facts, CFValue sites, size_t type_
         yyjson_val *target_proof = yyjson_obj_get(proof, "target");
         bool commonjs = cf_equal(cf_str(target_proof, "reason"), "commonjs_const_target");
         if (commonjs != (yyjson_obj_get(proof, "commonjs") != NULL) ||
-            (commonjs && (go || !facts->proof_index || !cf_equal(cfv_str(site, "dispatch"), "static") ||
-                          !cf_equal(cf_str(target_proof, "status"), "available") ||
-                          !cf_equal(cf_str(yyjson_obj_get(proof, "types"), "status"), "unavailable") ||
-                          yyjson_obj_get(proof, "lexical") || yyjson_obj_get(proof, "browser") ||
-                          yyjson_obj_get(proof, "page_realm"))))
+            (commonjs &&
+             (go || !facts->proof_index || !cf_equal(cfv_str(site, "dispatch"), "static") ||
+              !cf_equal(cf_str(target_proof, "status"), "available") ||
+              !cf_equal(cf_str(yyjson_obj_get(proof, "types"), "status"), "unavailable") ||
+              yyjson_obj_get(proof, "lexical") || yyjson_obj_get(proof, "browser") ||
+              yyjson_obj_get(proof, "page_realm"))))
             return "invalid TypeScript CommonJS proof authority";
         bool page_realm = yyjson_obj_get(proof, "page_realm") != NULL;
         if ((page_realm || cf_equal(cf_str(target_proof, "reason"), "browser_page_realm")) &&
             !facts->proof_index)
             return "TypeScript page realm requires a proof index";
-        row->site =
-            (CBMCompilerSite){.path = file->path,
-                              .sha256 = file->sha256,
-                              .start_byte = (uint32_t)start,
-                              .end_byte = (uint32_t)end,
-                              .callee_start_byte = (uint32_t)cs,
-                              .callee_end_byte = (uint32_t)ce,
-                              .dispatch = cfv_str(site, "dispatch"),
-                              .target_package = cfv_str(site, "target_package"),
-                              .reason = cfv_str(site, "reason"),
-                               .proof_partial = facts->proof_index,
-                               .target_authoritative = facts->proof_index &&
-                                   cf_equal(cf_str(target_proof, "status"), "available"),
-                               .types_authoritative = facts->proof_index &&
-                                   cf_equal(cf_str(yyjson_obj_get(proof, "types"), "status"), "available"),
-                              .page_realm = page_realm,
-                              .type = cbm_compiler_facts_type(facts, cf_id(site, "type")),
-                              .signature = cbm_compiler_facts_type(facts, cf_id(site, "signature")),
-                              .receiver = cbm_compiler_facts_type(facts, cf_id(site, "receiver"))};
+        row->site = (CBMCompilerSite){
+            .path = file->path,
+            .sha256 = file->sha256,
+            .start_byte = (uint32_t)start,
+            .end_byte = (uint32_t)end,
+            .callee_start_byte = (uint32_t)cs,
+            .callee_end_byte = (uint32_t)ce,
+            .dispatch = cfv_str(site, "dispatch"),
+            .target_package = cfv_str(site, "target_package"),
+            .reason = cfv_str(site, "reason"),
+            .proof_partial = facts->proof_index,
+            .target_authoritative =
+                facts->proof_index && cf_equal(cf_str(target_proof, "status"), "available"),
+            .types_authoritative =
+                facts->proof_index &&
+                cf_equal(cf_str(yyjson_obj_get(proof, "types"), "status"), "available"),
+            .page_realm = page_realm,
+            .type = cbm_compiler_facts_type(facts, cf_id(site, "type")),
+            .signature = cbm_compiler_facts_type(facts, cf_id(site, "signature")),
+            .receiver = cbm_compiler_facts_type(facts, cf_id(site, "receiver"))};
         if (project_contexts && !cf_project_contexts(facts, &row->site, site))
             return "contextual type projection failed";
         uint64_t target = cfv_get_uint(cfv_get(site, "target_symbol"));
-        if (commonjs && (!target || facts->symbols[target - 1].external ||
-                         facts->symbols[target - 1].excluded ||
-                         !cf_equal(cfv_str(facts->symbols[target - 1].json, "kind"), "ConstFunction")))
+        if (commonjs &&
+            (!target || facts->symbols[target - 1].external ||
+             facts->symbols[target - 1].excluded ||
+             !cf_equal(cfv_str(facts->symbols[target - 1].json, "kind"), "ConstFunction")))
             return "invalid TypeScript CommonJS const target";
         if (target) {
             row->symbol = &facts->symbols[target - 1];
             const CFSymbol *symbol = row->symbol;
             if (symbol->cgo_native &&
                 (!cf_equal(row->site.dispatch, "static") ||
-                 (!symbol->external && !cf_equal(package->id, cfv_str(symbol->json, "package_id"))) ||
+                 (!symbol->external &&
+                  !cf_equal(package->id, cfv_str(symbol->json, "package_id"))) ||
                  !cf_cgo_call(cgo_root, file, symbol, (uint32_t)cs, (uint32_t)ce)))
                 return "invalid cgo native call";
             const char *authority = cfv_str(cfv_get(cfv_get(site, "proof"), "target"), "reason");
@@ -2664,7 +2679,8 @@ static const char *cf_sites(CBMCompilerFacts *facts, CFValue sites, size_t type_
                        symbol->qn && cf_equal(cfv_str(symbol->json, "kind"), "interface_method") &&
                        cbm_str_ends_with(cfv_str(cfv_get(symbol->json, "declaration"), "path"),
                                          "_grpc.pb.go")) {
-                /* A generated client method identifies the RPC contract while dispatch stays dynamic. */
+                /* A generated client method identifies the RPC contract while dispatch stays
+                 * dynamic. */
                 row->site.target_qn = symbol->qn;
             }
         } else if (cf_equal(row->site.dispatch, "static") ||
@@ -2724,11 +2740,12 @@ static const char *cf_sites(CBMCompilerFacts *facts, CFValue sites, size_t type_
             row->site.page_realm = false;
         }
         for (size_t j = i; !facts->chunk_fragment && j < next; j++) {
-            const CBMCompilerSite *site = &facts->rows[j].site;
-            facts->matches[j * 2] = (CFMatch){site->path, site->sha256, site->start_byte,
-                                              site->end_byte, facts->row_count};
-            facts->matches[j * 2 + 1] = (CFMatch){site->path, site->sha256, site->callee_start_byte,
-                                                  site->callee_end_byte, facts->row_count};
+            const CBMCompilerSite *alias = &facts->rows[j].site;
+            facts->matches[j * 2] = (CFMatch){alias->path, alias->sha256, alias->start_byte,
+                                              alias->end_byte, facts->row_count};
+            facts->matches[j * 2 + 1] =
+                (CFMatch){alias->path, alias->sha256, alias->callee_start_byte,
+                          alias->callee_end_byte, facts->row_count};
         }
         facts->rows[facts->row_count++] = *row;
         i = next;
@@ -2750,6 +2767,10 @@ static int cf_match_compare(const void *a, const void *b) {
 
 static const char *cf_matches(CBMCompilerFacts *facts, size_t conflict_budget_bytes) {
     size_t count = facts->match_count, conflict_count = 0;
+    if (!count)
+        return NULL;
+    if (!facts->matches)
+        return "missing chunk matches";
     facts->match_count = 0;
     if (count > 1)
         qsort(facts->matches, count, sizeof(*facts->matches), cf_match_compare);
@@ -2768,7 +2789,9 @@ static const char *cf_matches(CBMCompilerFacts *facts, size_t conflict_budget_by
     }
     if (conflict_count > conflict_budget_bytes / sizeof(*facts->conflicts))
         return "chunk conflict projection budget exceeded";
-    facts->conflicts = conflict_count ? calloc(conflict_count, sizeof(*facts->conflicts)) : NULL;
+    facts->conflicts = conflict_count ? cbm_calloc_array(CBM_MEM_CLASS_RESOLVE, conflict_count,
+                                                         sizeof(*facts->conflicts))
+                                      : NULL;
     if (conflict_count && !facts->conflicts)
         return "out of memory";
     conflict_count = 0;
@@ -2783,8 +2806,8 @@ static const char *cf_matches(CBMCompilerFacts *facts, size_t conflict_budget_by
                                                              .callee_start_byte = match->start,
                                                              .callee_end_byte = match->end,
                                                              .dispatch = "unknown",
-                                                              .reason = "site_span_conflict",
-                                                              .proof_partial = facts->proof_index};
+                                                             .reason = "site_span_conflict",
+                                                             .proof_partial = facts->proof_index};
         match->site = facts->row_count + conflict_count++;
     }
     return NULL;
@@ -2800,8 +2823,7 @@ static bool cf_local_member(yyjson_val *array, const char *text) {
         else
             high = middle;
     }
-    return low < yyjson_arr_size(array) &&
-           cf_equal(cf_string(yyjson_arr_get(array, low)), text);
+    return low < yyjson_arr_size(array) && cf_equal(cf_string(yyjson_arr_get(array, low)), text);
 }
 
 static bool cf_local_contexts(yyjson_val *projects, yyjson_val *contexts, const char *path) {
@@ -2822,14 +2844,13 @@ static bool cf_local_contexts(yyjson_val *projects, yyjson_val *contexts, const 
     return applicable && applicable == yyjson_arr_size(contexts);
 }
 
-static bool cf_local_diagnostic(const CBMCompilerFacts *facts, yyjson_val *item,
-                                const char *root, const char *context) {
+static bool cf_local_diagnostic(const CBMCompilerFacts *facts, yyjson_val *item, const char *root,
+                                const char *context) {
     uint64_t code, start, end;
     const char *path = cf_str(item, "path"), *message = cf_str(item, "message");
     size_t root_length = strlen(root);
     const CFFile *file = path && strlen(path) > root_length &&
-                                 strncmp(path, root, root_length) == 0 &&
-                                 path[root_length] == '/'
+                                 strncmp(path, root, root_length) == 0 && path[root_length] == '/'
                              ? cf_file(facts, path + root_length + 1)
                              : NULL;
     return file && cf_uint(item, "code", &code) && code && code <= UINT32_MAX &&
@@ -2839,7 +2860,7 @@ static bool cf_local_diagnostic(const CBMCompilerFacts *facts, yyjson_val *item,
 }
 
 static const char *cf_local_envelope(CBMCompilerFacts *facts, yyjson_val *root,
-                                    const char *canonical) {
+                                     const char *canonical) {
     yyjson_val *summary = yyjson_obj_get(root, "summary");
     yyjson_val *diagnostics = yyjson_obj_get(root, "diagnostics");
     yyjson_val *projects = yyjson_obj_get(yyjson_obj_get(root, "context"), "projects");
@@ -2857,7 +2878,7 @@ static const char *cf_local_envelope(CBMCompilerFacts *facts, yyjson_val *root,
         !yyjson_is_arr(yyjson_obj_get(root, "types")) ||
         yyjson_arr_size(yyjson_obj_get(root, "types")))
         return "invalid TypeScript local target summary or profile";
-    const char **ids = malloc(yyjson_arr_size(projects) * sizeof(*ids));
+    const char **ids = cbm_alloc(CBM_MEM_CLASS_RESOLVE, yyjson_arr_size(projects) * sizeof(*ids));
     if (!ids)
         return "out of memory";
     const char *reason = NULL;
@@ -2884,8 +2905,7 @@ static const char *cf_local_envelope(CBMCompilerFacts *facts, yyjson_val *root,
             break;
         for (size_t d = 0; d < yyjson_arr_size(errors); d++) {
             yyjson_val *item = yyjson_arr_get(errors, d);
-            if (seen >= diagnostic_count ||
-                !cf_local_diagnostic(facts, item, canonical, ids[p]) ||
+            if (seen >= diagnostic_count || !cf_local_diagnostic(facts, item, canonical, ids[p]) ||
                 !cf_local_member(paths, cf_str(item, "path") + strlen(canonical) + 1) ||
                 !yyjson_equals(item, yyjson_arr_get(diagnostics, seen++))) {
                 reason = "TypeScript local target diagnostics differ";
@@ -2903,7 +2923,7 @@ static const char *cf_local_envelope(CBMCompilerFacts *facts, yyjson_val *root,
         if (seen != diagnostic_count)
             reason = "TypeScript local target diagnostics differ";
     }
-    free(ids);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, ids);
     return reason;
 }
 
@@ -2942,9 +2962,8 @@ static bool cf_local_blocked(TSNode node) {
     const char *kind = ts_node_type(node);
     if (cf_equal(kind, "internal_module") || cf_equal(kind, "module") ||
         cf_equal(kind, "ambient_declaration") || cf_equal(kind, "formal_parameters") ||
-        cf_equal(kind, "required_parameter") ||
-        cf_equal(kind, "optional_parameter") || cf_equal(kind, "rest_pattern") ||
-        cf_equal(kind, "interface_declaration") ||
+        cf_equal(kind, "required_parameter") || cf_equal(kind, "optional_parameter") ||
+        cf_equal(kind, "rest_pattern") || cf_equal(kind, "interface_declaration") ||
         cf_equal(kind, "enum_declaration") || strstr(kind, "abstract") ||
         (strstr(kind, "type") && !cf_equal(kind, "type_assertion")))
         return true;
@@ -2971,7 +2990,7 @@ static int cf_local_name_compare(const void *left, const void *right) {
 }
 
 static CFLocalName *cf_local_name(CFLocalName *names, size_t count, const char *text,
-                                size_t length) {
+                                  size_t length) {
     size_t low = 0, high = count;
     while (low < high) {
         size_t middle = low + (high - low) / 2, size = strlen(names[middle].name);
@@ -3013,11 +3032,11 @@ static bool cf_local_binding(TSNode parent, const char *field, TSNode node) {
                cf_equal(kind, "function_expression") || cf_equal(kind, "generator_function") ||
                cf_equal(kind, "function_signature") || cf_equal(kind, "class_declaration") ||
                cf_equal(kind, "abstract_class_declaration") || cf_equal(kind, "class") ||
-               cf_equal(kind, "interface_declaration") || cf_equal(kind, "type_alias_declaration") ||
-               cf_equal(kind, "type_parameter") || cf_equal(kind, "enum_declaration") ||
-               cf_equal(kind, "internal_module") || cf_equal(kind, "module") ||
-               cf_equal(kind, "import_alias") || cf_equal(kind, "required_parameter") ||
-               cf_equal(kind, "optional_parameter") ||
+               cf_equal(kind, "interface_declaration") ||
+               cf_equal(kind, "type_alias_declaration") || cf_equal(kind, "type_parameter") ||
+               cf_equal(kind, "enum_declaration") || cf_equal(kind, "internal_module") ||
+               cf_equal(kind, "module") || cf_equal(kind, "import_alias") ||
+               cf_equal(kind, "required_parameter") || cf_equal(kind, "optional_parameter") ||
                (cf_equal(kind, "import_specifier") &&
                 ts_node_is_null(ts_node_child_by_field_name(parent, "alias", 5)));
     if (cf_equal(field, "alias") && cf_equal(kind, "import_specifier"))
@@ -3088,9 +3107,11 @@ static bool cf_local_unrelated_parameter(TSNode name, const CFLocalName *proof) 
     if (ts_node_is_null(owner))
         return false;
     const char *owner_kind = ts_node_type(owner);
-    return (cf_equal(owner_kind, "arrow_function") || cf_equal(owner_kind, "function_declaration") ||
+    return (cf_equal(owner_kind, "arrow_function") ||
+            cf_equal(owner_kind, "function_declaration") ||
             cf_equal(owner_kind, "function_expression") ||
-            cf_equal(owner_kind, "generator_function_declaration") || cf_equal(owner_kind, "generator_function")) &&
+            cf_equal(owner_kind, "generator_function_declaration") ||
+            cf_equal(owner_kind, "generator_function")) &&
            (ts_node_end_byte(owner) <= proof->first_scope ||
             ts_node_start_byte(owner) >= proof->last_scope);
 }
@@ -3129,22 +3150,23 @@ static bool cf_local_indirect_eval(TSNode identifier, const char *source) {
 
 /* A source is scanned once for all candidate names; modes follow binding/write
  * subtrees, including destructuring, without walking ancestors per identifier. */
-static bool cf_local_inventory(TSNode root, const char *source, CFLocalProof *entries,
-                               size_t count, uint64_t *nodes, bool *module, unsigned bindings) {
+static bool cf_local_inventory(TSNode root, const char *source, CFLocalProof *entries, size_t count,
+                               uint64_t *nodes, bool *module, unsigned bindings) {
     typedef struct {
         TSNode node;
         bool binding, writing;
     } Frame;
-    CFLocalName *names = calloc(count, sizeof(*names));
-    Frame *frames = malloc(CF_MAX_LOCAL_AST_DEPTH * sizeof(*frames));
+    CFLocalName *names = cbm_calloc_array(CBM_MEM_CLASS_RESOLVE, count, sizeof(*names));
+    Frame *frames = cbm_alloc(CBM_MEM_CLASS_RESOLVE, CF_MAX_LOCAL_AST_DEPTH * sizeof(*frames));
     if (!names || !frames) {
-        free(names);
-        free(frames);
+        cbm_free(CBM_MEM_CLASS_RESOLVE, names);
+        cbm_free(CBM_MEM_CLASS_RESOLVE, frames);
         return false;
     }
     for (size_t i = 0; i < count; i++) {
         names[i].name = entries[i].name;
-        names[i].scoped_const = module && cf_equal(cf_str(entries[i].symbol, "kind"), "ConstFunction");
+        names[i].scoped_const =
+            module && cf_equal(cf_str(entries[i].symbol, "kind"), "ConstFunction");
         names[i].first_scope = (uint32_t)cf_raw_id(entries[i].proof, "scope_start");
         names[i].last_scope = (uint32_t)cf_raw_id(entries[i].proof, "scope_end");
     }
@@ -3187,7 +3209,8 @@ static bool cf_local_inventory(TSNode root, const char *source, CFLocalProof *en
                  cf_equal(field, "right")))
                 frame.binding = false;
             frame.binding |= cf_local_binding(parent->node, field, node);
-            frame.writing = parent->writing ||
+            frame.writing =
+                parent->writing ||
                 (cf_equal(field, "left") &&
                  (cf_equal(parent_kind, "assignment_expression") ||
                   cf_equal(parent_kind, "augmented_assignment_expression") ||
@@ -3201,8 +3224,9 @@ static bool cf_local_inventory(TSNode root, const char *source, CFLocalProof *en
             size_t length = ts_node_end_byte(node) - ts_node_start_byte(node);
             /* Escaped spellings can alias a candidate or eval after binding.
              * Reject them until identifier decoding is independently verified. */
-            if (memchr(text, '\\', length) || (length == 4 && memcmp(text, "eval", 4) == 0 &&
-                (!module || !cf_local_indirect_eval(node, source)))) {
+            if (memchr(text, '\\', length) ||
+                (length == 4 && memcmp(text, "eval", 4) == 0 &&
+                 (!module || !cf_local_indirect_eval(node, source)))) {
                 valid = false;
                 break;
             }
@@ -3215,7 +3239,8 @@ static bool cf_local_inventory(TSNode root, const char *source, CFLocalProof *en
                     if (name->scoped_const) {
                         TSNode decl = ts_node_parent(node);
                         TSNode body = cf_local_const_body(decl);
-                        name->scoped_const = !ts_node_is_null(body) && cf_equal(kind, "identifier") &&
+                        name->scoped_const =
+                            !ts_node_is_null(body) && cf_equal(kind, "identifier") &&
                             ts_node_eq(ts_node_child_by_field_name(decl, "name", 4), node) &&
                             name->previous_end <= ts_node_start_byte(body);
                         if (name->scoped_const)
@@ -3240,11 +3265,12 @@ static bool cf_local_inventory(TSNode root, const char *source, CFLocalProof *en
         }
     }
     for (size_t i = 0; valid && i < unique; i++)
-        valid = (names[i].bindings == bindings || (names[i].bindings > bindings && names[i].scoped_const)) &&
+        valid = (names[i].bindings == bindings ||
+                 (names[i].bindings > bindings && names[i].scoped_const)) &&
                 !names[i].written;
     ts_tree_cursor_delete(&cursor);
-    free(frames);
-    free(names);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, frames);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, names);
     return valid;
 }
 
@@ -3277,8 +3303,7 @@ static bool cf_local_immediately_invoked_arrow(TSNode node) {
            ts_node_is_null(ts_node_child_by_field_name(parent, "optional_chain", 14));
 }
 
-static bool cf_local_closure_refs(TSNode block, TSNode name, TSNode statement,
-                                  const char *source) {
+static bool cf_local_closure_refs(TSNode block, TSNode name, TSNode statement, const char *source) {
     uint32_t name_start = ts_node_start_byte(name);
     uint32_t name_length = ts_node_end_byte(name) - name_start;
     uint32_t after_declaration = ts_node_end_byte(statement);
@@ -3306,9 +3331,9 @@ static bool cf_local_closure_refs(TSNode block, TSNode name, TSNode statement,
                     TSNode next = ts_node_next_sibling(node);
                     while (!ts_node_is_null(next) && ts_node_is_extra(next))
                         next = ts_node_next_sibling(next);
-                    valid = !ts_node_is_null(next) &&
-                            (cf_equal(ts_node_type(next), "arguments") ||
-                             cf_equal(ts_node_type(next), "type_arguments"));
+                    valid =
+                        !ts_node_is_null(next) && (cf_equal(ts_node_type(next), "arguments") ||
+                                                   cf_equal(ts_node_type(next), "type_arguments"));
                 }
                 used = true;
             }
@@ -3333,7 +3358,7 @@ static bool cf_local_closure_refs(TSNode block, TSNode name, TSNode statement,
 }
 
 static bool cf_local_closure(TSNode function, TSNode call, TSNode scope, TSNode target_statement,
-                              const char *source, CFLocalClosures *closures) {
+                             const char *source, CFLocalClosures *closures) {
     const char *kind = ts_node_type(function);
     if (!cf_equal(kind, "arrow_function") &&
         !(cf_equal(kind, "function_expression") &&
@@ -3372,7 +3397,9 @@ static bool cf_local_closure(TSNode function, TSNode call, TSNode scope, TSNode 
 }
 
 static TSNode cf_local_field(TSNode node, const char *field) {
-    return ts_node_is_null(node) ? (TSNode){0} : ts_node_child_by_field_name(node, field, (uint32_t)strlen(field));
+    return ts_node_is_null(node)
+               ? (TSNode){0}
+               : ts_node_child_by_field_name(node, field, (uint32_t)strlen(field));
 }
 
 static TSNode cf_local_child(TSNode node, uint32_t index, uint32_t *count) {
@@ -3381,16 +3408,20 @@ static TSNode cf_local_child(TSNode node, uint32_t index, uint32_t *count) {
     if (!ts_node_is_null(node)) {
         for (uint32_t i = 0; i < ts_node_named_child_count(node); i++) {
             TSNode child = ts_node_named_child(node, i);
-            if (ts_node_is_extra(child)) continue;
-            if (position++ == index) selected = child;
+            if (ts_node_is_extra(child))
+                continue;
+            if (position++ == index)
+                selected = child;
         }
     }
-    if (count) *count = position;
+    if (count)
+        *count = position;
     return selected;
 }
 
 static bool cf_local_same_text(const char *source, TSNode left, TSNode right) {
-    if (ts_node_is_null(left) || ts_node_is_null(right)) return false;
+    if (ts_node_is_null(left) || ts_node_is_null(right))
+        return false;
     uint32_t size = ts_node_end_byte(left) - ts_node_start_byte(left);
     return size == ts_node_end_byte(right) - ts_node_start_byte(right) &&
            memcmp(source + ts_node_start_byte(left), source + ts_node_start_byte(right), size) == 0;
@@ -3403,10 +3434,12 @@ static bool cf_local_text(const char *source, TSNode node, const char *text) {
 }
 
 static bool cf_local_children_are(TSNode node, const char *kind, bool equal) {
-    if (ts_node_is_null(node)) return false;
+    if (ts_node_is_null(node))
+        return false;
     for (uint32_t i = 0; i < ts_node_named_child_count(node); i++) {
         TSNode child = ts_node_named_child(node, i);
-        if (!ts_node_is_extra(child) && cf_equal(ts_node_type(child), kind) != equal) return false;
+        if (!ts_node_is_extra(child) && cf_equal(ts_node_type(child), kind) != equal)
+            return false;
     }
     return true;
 }
@@ -3418,14 +3451,16 @@ static bool cf_local_plain_call(TSNode node) {
 }
 
 static bool cf_local_direct_callee(TSNode node) {
-    if (!cf_equal(ts_node_type(node), "identifier")) return false;
+    if (!cf_equal(ts_node_type(node), "identifier"))
+        return false;
     TSNode call = ts_node_parent(node);
     return cf_local_plain_call(call) && ts_node_eq(cf_local_field(call, "function"), node);
 }
 
 static TSNode cf_local_function_owner(TSNode node) {
     for (; !ts_node_is_null(node); node = ts_node_parent(node)) {
-        if (cf_local_boundary(node)) return node;
+        if (cf_local_boundary(node))
+            return node;
     }
     return node;
 }
@@ -3438,18 +3473,22 @@ static bool cf_local_closed_uses(TSNode scope, const char *source, TSNode bindin
     for (;;) {
         TSNode node = ts_tree_cursor_current_node(&cursor);
         const char *kind = ts_node_type(node);
-        bool reference = cf_equal(kind, "identifier") || cf_equal(kind, "shorthand_property_identifier") ||
+        bool reference = cf_equal(kind, "identifier") ||
+                         cf_equal(kind, "shorthand_property_identifier") ||
                          cf_equal(kind, "shorthand_property_identifier_pattern");
-        if (++*nodes > CF_MAX_LOCAL_AST_NODES || (reference &&
-            (cf_local_text(source, node, "eval") || cf_local_text(source, node, "arguments") ||
-             (cf_local_same_text(source, node, binding) && !ts_node_eq(node, binding) && !ts_node_eq(node, use) &&
-              !(allow_direct_calls && cf_local_direct_callee(node)))))) {
+        if (++*nodes > CF_MAX_LOCAL_AST_NODES ||
+            (reference &&
+             (cf_local_text(source, node, "eval") || cf_local_text(source, node, "arguments") ||
+              (cf_local_same_text(source, node, binding) && !ts_node_eq(node, binding) &&
+               !ts_node_eq(node, use) && !(allow_direct_calls && cf_local_direct_callee(node)))))) {
             valid = false;
             break;
         }
-        if (ts_tree_cursor_goto_first_child(&cursor)) continue;
+        if (ts_tree_cursor_goto_first_child(&cursor))
+            continue;
         while (!ts_tree_cursor_goto_next_sibling(&cursor)) {
-            if (!ts_tree_cursor_goto_parent(&cursor)) goto done;
+            if (!ts_tree_cursor_goto_parent(&cursor))
+                goto done;
         }
     }
 done:
@@ -3465,14 +3504,16 @@ static bool cf_local_node_test(TSNode root, const char *source, TSNode factory_c
     TSNode handler = cf_local_child(cf_local_field(registration, "arguments"), 1, &route_count);
     if (!cf_local_plain_call(registration) || !cf_equal(ts_node_type(route), "member_expression") ||
         !ts_node_is_null(cf_local_field(route, "optional_chain")) ||
-        !cf_local_text(source, cf_local_field(route, "property"), "route") ||
-        route_count != 2 || !ts_node_eq(handler, factory_call))
+        !cf_local_text(source, cf_local_field(route, "property"), "route") || route_count != 2 ||
+        !ts_node_eq(handler, factory_call))
         return false;
-    TSNode awaited = ts_node_parent(registration), statement = ts_node_parent(awaited);
-    TSNode body = ts_node_parent(statement), test = ts_node_parent(body);
-    if (!cf_equal(ts_node_type(awaited), "await_expression") || !cf_equal(ts_node_type(statement), "expression_statement") ||
+    TSNode awaited = ts_node_parent(registration), registration_statement = ts_node_parent(awaited);
+    TSNode body = ts_node_parent(registration_statement), test = ts_node_parent(body);
+    if (!cf_equal(ts_node_type(awaited), "await_expression") ||
+        !cf_equal(ts_node_type(registration_statement), "expression_statement") ||
         ts_node_is_null(test) || !cf_equal(ts_node_type(test), "arrow_function") ||
-        !ts_node_eq(cf_local_field(test, "body"), body)) return false;
+        !ts_node_eq(cf_local_field(test, "body"), body))
+        return false;
     TSNode test_call = ts_node_parent(ts_node_parent(test));
     TSNode callee = cf_local_field(test_call, "function");
     TSNode callback = cf_local_child(cf_local_field(test_call, "arguments"), 1, &test_count);
@@ -3483,15 +3524,18 @@ static bool cf_local_node_test(TSNode root, const char *source, TSNode factory_c
     for (uint32_t i = 0; i < ts_node_named_child_count(root); i++) {
         TSNode statement = ts_node_named_child(root, i);
         if (!cf_equal(ts_node_type(statement), "lexical_declaration") ||
-            !cf_equal(ts_node_type(cf_local_field(statement, "kind")), "const")) continue;
+            !cf_equal(ts_node_type(cf_local_field(statement, "kind")), "const"))
+            continue;
         TSNode declaration = cf_local_child(statement, 0, NULL);
         TSNode name = cf_local_field(declaration, "name");
         uint32_t bindings, inputs;
         TSNode import = cf_local_child(name, 0, &bindings);
         if (!cf_equal(ts_node_type(name), "object_pattern") || bindings != 1 ||
             !cf_equal(ts_node_type(import), "shorthand_property_identifier_pattern") ||
-            !cf_local_text(source, import, "test") || !cf_local_same_text(source, import, callee)) continue;
-        TSNode call = cf_local_field(declaration, "value"), loader = cf_local_field(call, "function");
+            !cf_local_text(source, import, "test") || !cf_local_same_text(source, import, callee))
+            continue;
+        TSNode call = cf_local_field(declaration, "value"),
+               loader = cf_local_field(call, "function");
         TSNode input = cf_local_child(cf_local_field(call, "arguments"), 0, &inputs);
         return cf_local_direct_callee(loader) && cf_local_text(source, loader, "require") &&
                inputs == 1 && cf_equal(ts_node_type(input), "string") &&
@@ -3503,54 +3547,69 @@ static bool cf_local_node_test(TSNode root, const char *source, TSNode factory_c
 }
 
 static bool cf_local_forwarding(TSNode root, const char *source, const CFLocalProof *entry,
-                               TSNode scope, TSNode target, TSNode call, uint64_t *nodes) {
+                                TSNode scope, TSNode target, TSNode call, uint64_t *nodes) {
     yyjson_val *proof = yyjson_obj_get(entry->proof, "forwarding");
     uint64_t factory_start, factory_end, transfer_start, transfer_end, factory_slot, target_slot;
     const char *extension = strrchr(entry->file->path, '.');
-    if (!cf_equal(extension, ".cjs") || entry->file->length > 16384 || yyjson_obj_size(proof) != 6 ||
-        !cf_uint(proof, "factory_start", &factory_start) || !cf_uint(proof, "factory_end", &factory_end) ||
-        !cf_uint(proof, "transfer_start", &transfer_start) || !cf_uint(proof, "transfer_end", &transfer_end) ||
-        !cf_uint(proof, "factory_slot", &factory_slot) || !cf_uint(proof, "target_slot", &target_slot) ||
-        factory_start >= factory_end || factory_end > entry->file->length ||
-        transfer_start >= transfer_end || transfer_end > entry->file->length ||
-        factory_slot > UINT32_MAX || target_slot > UINT32_MAX ||
-        !ts_node_eq(cf_local_const_body(target), scope) ||
-        !cf_equal(ts_node_type(cf_local_field(target, "value")), "arrow_function")) return false;
+    if (!cf_equal(extension, ".cjs") || entry->file->length > 16384 ||
+        yyjson_obj_size(proof) != 6 || !cf_uint(proof, "factory_start", &factory_start) ||
+        !cf_uint(proof, "factory_end", &factory_end) ||
+        !cf_uint(proof, "transfer_start", &transfer_start) ||
+        !cf_uint(proof, "transfer_end", &transfer_end) ||
+        !cf_uint(proof, "factory_slot", &factory_slot) ||
+        !cf_uint(proof, "target_slot", &target_slot) || factory_start >= factory_end ||
+        factory_end > entry->file->length || transfer_start >= transfer_end ||
+        transfer_end > entry->file->length || factory_slot > UINT32_MAX ||
+        target_slot > UINT32_MAX || !ts_node_eq(cf_local_const_body(target), scope) ||
+        !cf_equal(ts_node_type(cf_local_field(target, "value")), "arrow_function"))
+        return false;
     TSNode factory = cf_local_node(root, factory_start, factory_end, "function_declaration");
-    TSNode factory_name = cf_local_field(factory, "name"), factory_body = cf_local_field(factory, "body");
+    TSNode factory_name = cf_local_field(factory, "name"),
+           factory_body = cf_local_field(factory, "body");
     TSNode handler = ts_node_parent(scope), returned = ts_node_parent(handler);
     if (ts_node_is_null(factory) || !ts_node_eq(ts_node_parent(factory), root) ||
-        !cf_equal(ts_node_type(handler), "arrow_function") || !cf_equal(ts_node_type(returned), "return_statement") ||
-        !ts_node_eq(ts_node_parent(returned), factory_body)) return false;
+        !cf_equal(ts_node_type(handler), "arrow_function") ||
+        !cf_equal(ts_node_type(returned), "return_statement") ||
+        !ts_node_eq(ts_node_parent(returned), factory_body))
+        return false;
     for (uint32_t i = 0; i < ts_node_named_child_count(factory_body); i++) {
         TSNode node = ts_node_named_child(factory_body, i);
-        if (cf_equal(ts_node_type(node), "return_statement") && !ts_node_eq(node, returned)) return false;
+        if (cf_equal(ts_node_type(node), "return_statement") && !ts_node_eq(node, returned))
+            return false;
     }
     TSNode consumer = cf_local_function_owner(call);
     if (!cf_equal(ts_node_type(consumer), "arrow_function") ||
-        !cf_equal(ts_node_type(cf_local_field(consumer, "body")), "statement_block")) return false;
+        !cf_equal(ts_node_type(cf_local_field(consumer, "body")), "statement_block"))
+        return false;
     TSNode factory_call = ts_node_parent(ts_node_parent(consumer));
-    TSNode factory_callee = cf_local_field(factory_call, "function"), factory_args = cf_local_field(factory_call, "arguments");
+    TSNode factory_callee = cf_local_field(factory_call, "function"),
+           factory_args = cf_local_field(factory_call, "arguments");
     TSNode factory_params = cf_local_field(factory, "parameters");
     uint32_t factory_arg_count, factory_param_count;
     TSNode callback = cf_local_child(factory_args, (uint32_t)factory_slot, &factory_arg_count);
     TSNode forwarded = cf_local_child(factory_params, (uint32_t)factory_slot, &factory_param_count);
-    if (!cf_local_direct_callee(factory_callee) || !cf_local_same_text(source, factory_callee, factory_name) ||
+    if (!cf_local_direct_callee(factory_callee) ||
+        !cf_local_same_text(source, factory_callee, factory_name) ||
         !ts_node_eq(consumer, callback) ||
         !cf_local_children_are(factory_params, "identifier", true) ||
-        factory_arg_count != factory_param_count) return false;
+        factory_arg_count != factory_param_count)
+        return false;
 
     TSNode transfer = cf_local_node(scope, transfer_start, transfer_end, "call_expression");
-    TSNode transfer_callee = cf_local_field(transfer, "function"), transfer_args = cf_local_field(transfer, "arguments");
+    TSNode transfer_callee = cf_local_field(transfer, "function"),
+           transfer_args = cf_local_field(transfer, "arguments");
     TSNode consumer_params = cf_local_field(consumer, "parameters");
     uint32_t transfer_count, consumer_count;
     TSNode argument = cf_local_child(transfer_args, (uint32_t)target_slot, &transfer_count);
     TSNode parameter = cf_local_child(consumer_params, (uint32_t)target_slot, &consumer_count);
     TSNode name = cf_local_field(target, "name"), callee = cf_local_field(call, "function");
     return cf_local_direct_callee(callee) && cf_local_direct_callee(transfer_callee) &&
-           ts_node_eq(cf_local_function_owner(transfer), handler) && cf_local_same_text(source, transfer_callee, forwarded) &&
-           ts_node_end_byte(target) < transfer_start && cf_equal(ts_node_type(argument), "identifier") &&
-           cf_local_same_text(source, argument, name) && cf_local_same_text(source, parameter, callee) &&
+           ts_node_eq(cf_local_function_owner(transfer), handler) &&
+           cf_local_same_text(source, transfer_callee, forwarded) &&
+           ts_node_end_byte(target) < transfer_start &&
+           cf_equal(ts_node_type(argument), "identifier") &&
+           cf_local_same_text(source, argument, name) &&
+           cf_local_same_text(source, parameter, callee) &&
            cf_local_children_are(consumer_params, "identifier", true) &&
            transfer_count == consumer_count &&
            cf_local_node_test(root, source, factory_call, false, nodes) &&
@@ -3564,30 +3623,37 @@ static bool cf_local_promise_resolve(TSNode call, const char *source) {
     TSNode callee = cf_local_field(call, "function");
     uint32_t arguments;
     cf_local_child(cf_local_field(call, "arguments"), 0, &arguments);
-    return cf_local_plain_call(call) && !arguments && cf_equal(ts_node_type(callee), "member_expression") &&
+    return cf_local_plain_call(call) && !arguments &&
+           cf_equal(ts_node_type(callee), "member_expression") &&
            ts_node_is_null(cf_local_field(callee, "optional_chain")) &&
            cf_equal(ts_node_type(cf_local_field(callee, "object")), "identifier") &&
            cf_local_text(source, cf_local_field(callee, "object"), "Promise") &&
            cf_local_text(source, cf_local_field(callee, "property"), "resolve");
 }
 
-static bool cf_local_promise_parameter(TSNode root, const char *source, TSNode scope, TSNode receiver,
-                                       uint64_t factory_slot, uint64_t *nodes) {
+static bool cf_local_promise_parameter(TSNode root, const char *source, TSNode scope,
+                                       TSNode receiver, uint64_t factory_slot, uint64_t *nodes) {
     TSNode handler = ts_node_parent(scope), returned = ts_node_parent(handler);
     TSNode body = ts_node_parent(returned), factory = ts_node_parent(body);
     TSNode name = cf_local_field(factory, "name"), params = cf_local_field(factory, "parameters");
     uint32_t parameter_count;
     TSNode parameter = cf_local_child(params, (uint32_t)factory_slot, &parameter_count);
     if (factory_slot > UINT32_MAX || !cf_equal(ts_node_type(receiver), "identifier") ||
-        !cf_equal(ts_node_type(handler), "arrow_function") || !cf_equal(ts_node_type(returned), "return_statement") ||
-        !cf_equal(ts_node_type(factory), "function_declaration") || !ts_node_eq(ts_node_parent(factory), root) ||
+        !cf_equal(ts_node_type(handler), "arrow_function") ||
+        !cf_equal(ts_node_type(returned), "return_statement") ||
+        !cf_equal(ts_node_type(factory), "function_declaration") ||
+        !ts_node_eq(ts_node_parent(factory), root) ||
         cf_equal(ts_node_type(ts_node_child(factory, 0)), "async") ||
-        !cf_equal(ts_node_type(name), "identifier") || !cf_local_children_are(params, "identifier", true) ||
+        !cf_equal(ts_node_type(name), "identifier") ||
+        !cf_local_children_are(params, "identifier", true) ||
         !cf_local_same_text(source, receiver, parameter) ||
-        !cf_local_closed_uses(factory, source, parameter, receiver, false, nodes)) return false;
+        !cf_local_closed_uses(factory, source, parameter, receiver, false, nodes))
+        return false;
     for (uint32_t i = 0; i < ts_node_named_child_count(body); i++) {
         TSNode statement = ts_node_named_child(body, i);
-        if (cf_equal(ts_node_type(statement), "return_statement") && !ts_node_eq(statement, returned)) return false;
+        if (cf_equal(ts_node_type(statement), "return_statement") &&
+            !ts_node_eq(statement, returned))
+            return false;
     }
     TSTreeCursor cursor = ts_tree_cursor_new(root);
     unsigned calls = 0;
@@ -3600,35 +3666,45 @@ static bool cf_local_promise_parameter(TSNode root, const char *source, TSNode s
         }
         const char *kind = ts_node_type(node);
         if ((cf_equal(kind, "identifier") || cf_equal(kind, "shorthand_property_identifier") ||
-             cf_equal(kind, "shorthand_property_identifier_pattern")) && !ts_node_eq(node, name) &&
-            cf_local_same_text(source, node, name)) {
+             cf_equal(kind, "shorthand_property_identifier_pattern")) &&
+            !ts_node_eq(node, name) && cf_local_same_text(source, node, name)) {
             TSNode call = ts_node_parent(node);
             uint32_t arguments, executor_args;
-            TSNode input = cf_local_child(cf_local_field(call, "arguments"), (uint32_t)factory_slot, &arguments);
+            TSNode input = cf_local_child(cf_local_field(call, "arguments"), (uint32_t)factory_slot,
+                                          &arguments);
             TSNode executor = cf_local_child(cf_local_field(input, "arguments"), 0, &executor_args);
             TSNode constructor = cf_local_field(input, "constructor");
-            bool fresh = !ts_node_is_null(input) && cf_equal(ts_node_type(input), "new_expression") && executor_args == 1 &&
+            bool fresh = !ts_node_is_null(input) &&
+                         cf_equal(ts_node_type(input), "new_expression") && executor_args == 1 &&
                          cf_equal(ts_node_type(executor), "arrow_function") &&
-                         !ts_node_is_null(constructor) && cf_equal(ts_node_type(constructor), "identifier") &&
+                         !ts_node_is_null(constructor) &&
+                         cf_equal(ts_node_type(constructor), "identifier") &&
                          cf_local_text(source, constructor, "Promise");
             if (++calls > 8 || !cf_local_direct_callee(node) || arguments != parameter_count ||
-                (!fresh && !cf_local_promise_resolve(input, source)) || !cf_local_node_test(root, source, call, true, nodes)) {
+                (!fresh && !cf_local_promise_resolve(input, source)) ||
+                !cf_local_node_test(root, source, call, true, nodes)) {
                 valid = false;
                 break;
             }
         }
-        if (ts_tree_cursor_goto_first_child(&cursor)) continue;
+        if (ts_tree_cursor_goto_first_child(&cursor))
+            continue;
         while (!ts_tree_cursor_goto_next_sibling(&cursor))
-            if (!ts_tree_cursor_goto_parent(&cursor)) goto done;
+            if (!ts_tree_cursor_goto_parent(&cursor))
+                goto done;
     }
 done:
     ts_tree_cursor_delete(&cursor);
     return valid && calls > 0;
 }
 
-static bool cf_local_deferred_host_uses(TSNode root, const char *source, bool parameter, uint64_t *nodes) {
-    static const char *const blocked[] = {"arguments", "eval", "Function", "globalThis", "global", "self",
-        "constructor", "__proto__", "getPrototypeOf", "setPrototypeOf", "defineProperty", "defineProperties", "Reflect"};
+static bool cf_local_deferred_host_uses(TSNode root, const char *source, bool parameter,
+                                        uint64_t *nodes) {
+    static const char *const blocked[] = {"arguments",      "eval",           "Function",
+                                          "globalThis",     "global",         "self",
+                                          "constructor",    "__proto__",      "getPrototypeOf",
+                                          "setPrototypeOf", "defineProperty", "defineProperties",
+                                          "Reflect"};
     TSTreeCursor cursor = ts_tree_cursor_new(root);
     bool valid = true;
     for (;;) {
@@ -3640,8 +3716,10 @@ static bool cf_local_deferred_host_uses(TSNode root, const char *source, bool pa
         if (parameter && cf_equal(ts_node_type(node), "subscript_expression")) {
             TSNode key = cf_local_field(node, "index");
             TSNode fragment = cf_local_child(key, 0, NULL);
-            if (cf_equal(ts_node_type(key), "string") && (cf_local_text(source, fragment, "prototype") ||
-                cf_local_text(source, fragment, "__proto__") || cf_local_text(source, fragment, "constructor"))) {
+            if (cf_equal(ts_node_type(key), "string") &&
+                (cf_local_text(source, fragment, "prototype") ||
+                 cf_local_text(source, fragment, "__proto__") ||
+                 cf_local_text(source, fragment, "constructor"))) {
                 valid = false;
                 break;
             }
@@ -3650,7 +3728,9 @@ static bool cf_local_deferred_host_uses(TSNode root, const char *source, bool pa
             for (size_t i = 0; i < sizeof(blocked) / sizeof(*blocked); i++)
                 valid &= !cf_local_text(source, node, blocked[i]);
             TSNode parent = ts_node_parent(node);
-            if (parameter) valid &= !cf_local_text(source, node, "Object") && !cf_local_text(source, node, "Proxy");
+            if (parameter)
+                valid &=
+                    !cf_local_text(source, node, "Object") && !cf_local_text(source, node, "Proxy");
             if (cf_local_text(source, node, "setTimeout"))
                 valid &= cf_local_direct_callee(node);
             if (cf_local_text(source, node, "Promise"))
@@ -3664,50 +3744,65 @@ static bool cf_local_deferred_host_uses(TSNode root, const char *source, bool pa
                          cf_equal(ts_node_type(call), "call_expression") &&
                          ts_node_eq(cf_local_field(call, "function"), parent);
             }
-            if (!valid) break;
+            if (!valid)
+                break;
         }
-        if (ts_tree_cursor_goto_first_child(&cursor)) continue;
+        if (ts_tree_cursor_goto_first_child(&cursor))
+            continue;
         while (!ts_tree_cursor_goto_next_sibling(&cursor))
-            if (!ts_tree_cursor_goto_parent(&cursor)) goto done;
+            if (!ts_tree_cursor_goto_parent(&cursor))
+                goto done;
     }
 done:
     ts_tree_cursor_delete(&cursor);
     return valid;
 }
 
-static bool cf_local_deferred(TSNode root, const char *source, TSNode scope, TSNode target_statement,
-                              TSNode closure, yyjson_val *deferred, uint64_t *nodes) {
+static bool cf_local_deferred(TSNode root, const char *source, TSNode scope,
+                              TSNode target_statement, TSNode closure, yyjson_val *deferred,
+                              uint64_t *nodes) {
     const char *kind = cf_str(deferred, "kind");
     bool parameter = cf_equal(kind, "promise_parameter");
     if (!cf_equal(ts_node_type(closure), "arrow_function") ||
-        ts_node_start_byte(closure) < ts_node_end_byte(target_statement)) return false;
+        ts_node_start_byte(closure) < ts_node_end_byte(target_statement))
+        return false;
     TSNode arguments = ts_node_parent(closure), wrapper = ts_node_parent(arguments);
     TSNode callee = cf_local_field(wrapper, "function");
-    if (!cf_local_plain_call(wrapper) || !ts_node_eq(cf_local_field(wrapper, "arguments"), arguments) ||
+    if (!cf_local_plain_call(wrapper) ||
+        !ts_node_eq(cf_local_field(wrapper, "arguments"), arguments) ||
         !ts_node_eq(cf_local_child(arguments, 0, NULL), closure) ||
-        !ts_node_eq(cf_local_function_owner(wrapper), ts_node_parent(scope))) return false;
+        !ts_node_eq(cf_local_function_owner(wrapper), ts_node_parent(scope)))
+        return false;
     if (cf_equal(kind, "timer")) {
-        if (!cf_local_direct_callee(callee) || !cf_local_text(source, callee, "setTimeout")) return false;
+        if (!cf_local_direct_callee(callee) || !cf_local_text(source, callee, "setTimeout"))
+            return false;
     } else if (cf_equal(kind, "promise") || parameter) {
         TSNode created = cf_local_field(callee, "object");
         TSNode constructor = cf_local_field(created, "constructor");
-        if (!cf_equal(ts_node_type(callee), "member_expression") || !ts_node_is_null(cf_local_field(callee, "optional_chain")) ||
-            !cf_local_text(source, cf_local_field(callee, "property"), "then")) return false;
+        if (!cf_equal(ts_node_type(callee), "member_expression") ||
+            !ts_node_is_null(cf_local_field(callee, "optional_chain")) ||
+            !cf_local_text(source, cf_local_field(callee, "property"), "then"))
+            return false;
         if (parameter) {
             uint32_t count;
             uint64_t slot;
             cf_local_child(arguments, 0, &count);
             if (count != 1 || !cf_uint(deferred, "factory_slot", &slot) ||
-                !cf_local_promise_parameter(root, source, scope, created, slot, nodes)) return false;
-        } else if (!cf_equal(ts_node_type(created), "new_expression") || !cf_equal(ts_node_type(constructor), "identifier") ||
+                !cf_local_promise_parameter(root, source, scope, created, slot, nodes))
+                return false;
+        } else if (!cf_equal(ts_node_type(created), "new_expression") ||
+                   !cf_equal(ts_node_type(constructor), "identifier") ||
                    !cf_local_text(source, constructor, "Promise") ||
-                   !cf_local_children_are(cf_local_field(created, "arguments"), "spread_element", false)) return false;
-    } else return false;
+                   !cf_local_children_are(cf_local_field(created, "arguments"), "spread_element",
+                                          false))
+            return false;
+    } else
+        return false;
     return cf_local_deferred_host_uses(root, source, parameter, nodes);
 }
 
 static bool cf_local_ast(TSNode root, const char *source, const CFLocalProof *entry, bool module,
-                          CFLocalClosures *closures, uint64_t *nodes) {
+                         CFLocalClosures *closures, uint64_t *nodes) {
     yyjson_val *site = entry->site, *decl = yyjson_obj_get(entry->symbol, "declaration");
     yyjson_val *proof = entry->proof;
     size_t start = cf_raw_id(proof, "scope_start"), end = cf_raw_id(proof, "scope_end");
@@ -3716,17 +3811,23 @@ static bool cf_local_ast(TSNode root, const char *source, const CFLocalProof *en
     TSNode scope = module_scope ? root : cf_local_node(root, start, end, "statement_block");
     TSNode target = cf_local_node(root, cf_raw_id(decl, "start"), cf_raw_id(decl, "end"),
                                   const_function ? "variable_declarator" : "function_declaration");
-    TSNode call = cf_local_node(root, cf_raw_id(site, "start"), cf_raw_id(site, "end"), "call_expression");
+    TSNode call =
+        cf_local_node(root, cf_raw_id(site, "start"), cf_raw_id(site, "end"), "call_expression");
     if (ts_node_is_null(scope) || ts_node_is_null(target) || ts_node_is_null(call))
         return false;
     TSNode name = cf_local_field(target, "name"), callee = cf_local_field(call, "function");
     const char *spelling = cf_str(proof, "name");
-    if (!cf_equal(ts_node_type(name), "identifier") || !cf_equal(ts_node_type(callee), "identifier") ||
-        ts_node_start_byte(name) != cf_raw_id(decl, "name_start") || ts_node_end_byte(name) != cf_raw_id(decl, "name_end") ||
-        ts_node_start_byte(callee) != cf_raw_id(site, "callee_start") || ts_node_end_byte(callee) != cf_raw_id(site, "callee_end") ||
-        !cf_local_text(source, name, spelling) || !cf_local_text(source, callee, spelling)) return false;
+    if (!cf_equal(ts_node_type(name), "identifier") ||
+        !cf_equal(ts_node_type(callee), "identifier") ||
+        ts_node_start_byte(name) != cf_raw_id(decl, "name_start") ||
+        ts_node_end_byte(name) != cf_raw_id(decl, "name_end") ||
+        ts_node_start_byte(callee) != cf_raw_id(site, "callee_start") ||
+        ts_node_end_byte(callee) != cf_raw_id(site, "callee_end") ||
+        !cf_local_text(source, name, spelling) || !cf_local_text(source, callee, spelling))
+        return false;
     if (yyjson_obj_get(proof, "forwarding"))
-        return const_function && cf_local_forwarding(root, source, entry, scope, target, call, nodes);
+        return const_function &&
+               cf_local_forwarding(root, source, entry, scope, target, call, nodes);
     TSNode target_statement = ts_node_parent(target);
     TSNode parent = target_statement;
     if (const_function) {
@@ -3764,59 +3865,72 @@ static bool cf_local_ast(TSNode root, const char *source, const CFLocalProof *en
             return false;
     yyjson_val *deferred = yyjson_obj_get(proof, "deferred");
     if (deferred)
-        return contained && !invoked && cf_local_deferred(root, source, scope, target_statement, closure,
-                                                         deferred, nodes);
-    return contained && (ts_node_is_null(closure) || cf_local_closure(closure, call, scope, target_statement,
-                                                                     source, closures));
+        return contained && !invoked &&
+               cf_local_deferred(root, source, scope, target_statement, closure, deferred, nodes);
+    return contained &&
+           (ts_node_is_null(closure) ||
+            cf_local_closure(closure, call, scope, target_statement, source, closures));
 }
 
-static bool cf_ts_context_dependency(yyjson_val *root, yyjson_val *contexts, const char *path, const char *sha256);
+static bool cf_ts_context_dependency(yyjson_val *root, yyjson_val *contexts, const char *path,
+                                     const char *sha256);
 
 static bool cf_local_path_suffix(const char *path, const char *suffix) {
-    if (!path) return false;
+    if (!path)
+        return false;
     size_t length = strlen(path), tail = strlen(suffix);
     return length >= tail && cf_equal(path + length - tail, suffix);
 }
 
-static bool cf_local_deferred_dependencies(yyjson_val *root, yyjson_val *site, yyjson_val *deferred) {
+static bool cf_local_deferred_dependencies(yyjson_val *root, yyjson_val *site,
+                                           yyjson_val *deferred) {
     const char *kind = cf_str(deferred, "kind");
     bool timer = cf_equal(kind, "timer");
     bool parameter = cf_equal(kind, "promise_parameter");
     yyjson_val *deps = yyjson_obj_get(deferred, "declarations");
-    if (yyjson_obj_size(deferred) != (parameter ? 3 : 2) || (!timer && !parameter && !cf_equal(kind, "promise")) ||
-        yyjson_arr_size(deps) != (timer ? 1 : parameter ? 4 : 2)) return false;
+    if (yyjson_obj_size(deferred) != (parameter ? 3 : 2) ||
+        (!timer && !parameter && !cf_equal(kind, "promise")) ||
+        yyjson_arr_size(deps) != (timer       ? 1
+                                  : parameter ? 4
+                                              : 2))
+        return false;
     const char *const suffixes[] = {"/lib.es5.d.ts", "/lib.es2015.promise.d.ts",
                                     "/playwright-core/types/types.d.ts", "/@types/node/test.d.ts"};
     for (size_t i = 0; i < yyjson_arr_size(deps); i++) {
         yyjson_val *decl = yyjson_arr_get(deps, i);
         const char *path = cf_str(decl, "path"), *sha256 = cf_str(decl, "sha256");
-        bool expected_path = timer ? cf_local_path_suffix(path, "/@types/node/timers.d.ts") ||
-                                      cf_local_path_suffix(path, "/@types/node/web-globals/timers.d.ts")
-                                   : cf_local_path_suffix(path, suffixes[i]);
+        bool expected_path =
+            timer ? cf_local_path_suffix(path, "/@types/node/timers.d.ts") ||
+                        cf_local_path_suffix(path, "/@types/node/web-globals/timers.d.ts")
+                  : cf_local_path_suffix(path, suffixes[i]);
         if (!expected_path || yyjson_obj_size(decl) != 2 || !sha256 ||
-            !cf_ts_context_dependency(root, yyjson_obj_get(site, "contexts"), path, sha256)) return false;
+            !cf_ts_context_dependency(root, yyjson_obj_get(site, "contexts"), path, sha256))
+            return false;
     }
     return true;
 }
 
 static const char *cf_local_proofs(CBMCompilerFacts *facts, yyjson_val *root,
-                                  const char *canonical) {
+                                   const char *canonical) {
     yyjson_val *sites = yyjson_obj_get(root, "sites");
     yyjson_val *metadata = facts->proof_index ? facts->proof_root : root;
     yyjson_val *projects = yyjson_obj_get(yyjson_obj_get(metadata, "context"), "projects");
     size_t site_count = yyjson_arr_size(sites), count = 0;
-    CFLocalProof *entries = site_count ? calloc(site_count, sizeof(*entries)) : NULL;
-    bool *used = facts->symbol_count ? calloc(facts->symbol_count, sizeof(*used)) : NULL;
+    CFLocalProof *entries =
+        site_count ? cbm_calloc_array(CBM_MEM_CLASS_RESOLVE, site_count, sizeof(*entries)) : NULL;
+    bool *used = facts->symbol_count
+                     ? cbm_calloc_array(CBM_MEM_CLASS_RESOLVE, facts->symbol_count, sizeof(*used))
+                     : NULL;
     if ((site_count && !entries) || (facts->symbol_count && !used)) {
-        free(entries);
-        free(used);
+        cbm_free(CBM_MEM_CLASS_RESOLVE, entries);
+        cbm_free(CBM_MEM_CLASS_RESOLVE, used);
         return "out of memory";
     }
     const char *reason = "invalid TypeScript local target proof";
     uint64_t ast_bytes = 0, ast_nodes = 0;
-    size_t i, n;
+    size_t site_index, visited_sites;
     yyjson_val *site;
-    yyjson_arr_foreach(sites, i, n, site) {
+    yyjson_arr_foreach(sites, site_index, visited_sites, site) {
         yyjson_val *proof = yyjson_obj_get(site, "proof");
         if (facts->proof_index) {
             yyjson_val *target = yyjson_obj_get(proof, "target");
@@ -3829,13 +3943,11 @@ static const char *cf_local_proofs(CBMCompilerFacts *facts, yyjson_val *root,
         uint64_t target, start, end, type, signature, receiver;
         if (!cf_uint(site, "target_symbol", &target) || !target || target > facts->symbol_count ||
             !cf_uint(proof, "scope_start", &start) || !cf_uint(proof, "scope_end", &end) ||
-            (!facts->proof_index &&
-             !cf_equal(cf_str(proof, "profile"), "lexical_target_v1")) ||
+            (!facts->proof_index && !cf_equal(cf_str(proof, "profile"), "lexical_target_v1")) ||
             !cf_str(proof, "name") || !*cf_str(proof, "name") ||
             cf_equal(cf_str(proof, "name"), "arguments") ||
-            !cf_equal(cf_str(site, "dispatch"), "static") ||
-            !cf_uint(site, "type", &type) || type ||
-            !cf_uint(site, "signature", &signature) || signature ||
+            !cf_equal(cf_str(site, "dispatch"), "static") || !cf_uint(site, "type", &type) ||
+            type || !cf_uint(site, "signature", &signature) || signature ||
             !cf_uint(site, "receiver", &receiver) || receiver ||
             !yyjson_is_false(yyjson_obj_get(flags, "any")) ||
             !yyjson_is_true(yyjson_obj_get(flags, "unknown")))
@@ -3849,14 +3961,16 @@ static const char *cf_local_proofs(CBMCompilerFacts *facts, yyjson_val *root,
         yyjson_val *decl = yyjson_obj_get(symbol, "declaration");
         const CFFile *file = cf_file(facts, cf_str(site, "path"));
         yyjson_val *deferred = yyjson_obj_get(proof, "deferred");
-        if (deferred && (!file || !facts->proof_index || !cf_equal(cf_str(symbol, "kind"), "ConstFunction") ||
-                         yyjson_obj_get(proof, "forwarding") || file->length > 16384 ||
-                         !cf_local_path_suffix(file->path, ".cjs") ||
-                         !cf_local_deferred_dependencies(metadata, site, deferred))) goto done;
-        if (!file || end > file->length || start >= end ||
-            start > cf_raw_id(decl, "start") || cf_raw_id(decl, "end") > end ||
-             ((start > cf_raw_id(site, "start") || cf_raw_id(site, "end") > end) &&
-              (!facts->proof_index || !yyjson_is_obj(yyjson_obj_get(proof, "forwarding")))) ||
+        if (deferred &&
+            (!file || !facts->proof_index || !cf_equal(cf_str(symbol, "kind"), "ConstFunction") ||
+             yyjson_obj_get(proof, "forwarding") || file->length > 16384 ||
+             !cf_local_path_suffix(file->path, ".cjs") ||
+             !cf_local_deferred_dependencies(metadata, site, deferred)))
+            goto done;
+        if (!file || end > file->length || start >= end || start > cf_raw_id(decl, "start") ||
+            cf_raw_id(decl, "end") > end ||
+            ((start > cf_raw_id(site, "start") || cf_raw_id(site, "end") > end) &&
+             (!facts->proof_index || !yyjson_is_obj(yyjson_obj_get(proof, "forwarding")))) ||
             (!cf_equal(cf_str(symbol, "kind"), "FunctionDeclaration") &&
              !(facts->proof_index && cf_equal(cf_str(symbol, "kind"), "ConstFunction"))) ||
             !cf_uint(symbol, "type", &type) || type ||
@@ -3880,8 +3994,7 @@ static const char *cf_local_proofs(CBMCompilerFacts *facts, yyjson_val *root,
         qsort(entries, count, sizeof(*entries), cf_local_proof_compare);
     for (size_t i = 0; i < count;) {
         const CFFile *file = entries[i].file;
-        if (file->length > 8U * 1024U * 1024U ||
-            file->length > CF_MAX_LOCAL_AST_BYTES - ast_bytes)
+        if (file->length > 8U * 1024U * 1024U || file->length > CF_MAX_LOCAL_AST_BYTES - ast_bytes)
             goto done;
         size_t path_length = strlen(file->path);
         char tail[7] = {0};
@@ -3897,7 +4010,7 @@ static const char *cf_local_proofs(CBMCompilerFacts *facts, yyjson_val *root,
         if (written < 0 || (size_t)written >= sizeof(path))
             goto done;
         FILE *input = cbm_fopen(path, "rb");
-        char *source = input ? malloc((size_t)file->length + 1) : NULL;
+        char *source = input ? cbm_alloc(CBM_MEM_CLASS_RESOLVE, (size_t)file->length + 1) : NULL;
         bool valid = source && fread(source, 1, (size_t)file->length, input) == file->length &&
                      fgetc(input) == EOF && !ferror(input);
         if (input)
@@ -3933,21 +4046,22 @@ static const char *cf_local_proofs(CBMCompilerFacts *facts, yyjson_val *root,
         do {
             if (i && cf_local_proof_compare(&entries[i - 1], &entries[i]) == 0)
                 valid = false;
-            valid = valid && cf_local_ast(syntax, source, &entries[i], module, &closures, &ast_nodes);
+            valid =
+                valid && cf_local_ast(syntax, source, &entries[i], module, &closures, &ast_nodes);
             i++;
         } while (i < count && entries[i].file == file);
         if (tree)
             ts_tree_delete(tree);
         if (parser)
             ts_parser_delete(parser);
-        free(source);
+        cbm_free(CBM_MEM_CLASS_RESOLVE, source);
         if (!valid)
             goto done;
     }
     reason = NULL;
 done:
-    free(entries);
-    free(used);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, entries);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, used);
     return reason;
 }
 
@@ -3972,7 +4086,7 @@ CBMCompilerFacts *cbm_compiler_facts_parse(const char *json, size_t length, cons
         goto reject;
     }
     cf_slashes(canonical);
-    facts = calloc(1, sizeof(*facts));
+    facts = cbm_calloc(CBM_MEM_CLASS_RESOLVE, sizeof(*facts));
     if (!facts) {
         reason = "out of memory";
         goto reject;
@@ -3982,9 +4096,8 @@ CBMCompilerFacts *cbm_compiler_facts_parse(const char *json, size_t length, cons
     yyjson_val *value = facts->doc ? yyjson_doc_get_root(facts->doc) : NULL;
     uint64_t schema = 0;
     if (!yyjson_is_obj(value) || !cf_json_shape(value, 0) || !cf_uint(value, "schema", &schema) ||
-        (schema != 1 &&
-         (go || schema != 2 ||
-          !cf_equal(cf_str(value, "kind"), "typescript_local_target_index"))) ||
+        (schema != 1 && (go || schema != 2 ||
+                         !cf_equal(cf_str(value, "kind"), "typescript_local_target_index"))) ||
         !cf_equal(cf_str(value, "language"), language) ||
         !cf_equal(cf_str(value, "helper_version"), go ? "go-package-facts-2" : "1.1.0")) {
         reason = "unsupported or incomplete compiler snapshot";
@@ -4063,11 +4176,11 @@ CBMCompilerFacts *cbm_compiler_facts_parse(const char *json, size_t length, cons
         goto reject;
     if ((reason = cf_matches(facts, SIZE_MAX)))
         goto reject;
-    free(graph.items);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, graph.items);
     return facts;
 
 reject:
-    free(graph.items);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, graph.items);
     cbm_compiler_facts_free(facts);
     if (error && error_size)
         cf_diagnostic_text(error, error_size, reason ? reason : "invalid compiler facts");
@@ -4106,8 +4219,8 @@ static bool cf_sorted_strings(yyjson_val *array, bool paths) {
     const char *previous = NULL;
     for (size_t i = 0; i < yyjson_arr_size(array); i++) {
         const char *value = cf_string(yyjson_arr_get(array, i));
-        if (!value || !*value || strlen(value) >= CF_PATH_SIZE ||
-            (paths && !cf_relative(value)) || (previous && strcmp(previous, value) >= 0))
+        if (!value || !*value || strlen(value) >= CF_PATH_SIZE || (paths && !cf_relative(value)) ||
+            (previous && strcmp(previous, value) >= 0))
             return false;
         previous = value;
     }
@@ -4124,8 +4237,7 @@ static bool cf_string_member(yyjson_val *array, const char *value) {
         else
             high = middle;
     }
-    return low < yyjson_arr_size(array) &&
-           cf_equal(cf_string(yyjson_arr_get(array, low)), value);
+    return low < yyjson_arr_size(array) && cf_equal(cf_string(yyjson_arr_get(array, low)), value);
 }
 
 static bool cf_same_strings(yyjson_val *a, yyjson_val *b) {
@@ -4163,8 +4275,8 @@ static bool cf_fragment_payload(const char *data, size_t length, yyjson_val *val
         return false;
     char prefix[288];
     int n = snprintf(prefix, sizeof(prefix),
-                     "{\"Key\":\"%s\",\"HelperSHA256\":\"%s\",\"PayloadSHA256\":\"%s\"",
-                     key, helper, payload);
+                     "{\"Key\":\"%s\",\"HelperSHA256\":\"%s\",\"PayloadSHA256\":\"%s\"", key,
+                     helper, payload);
     if (n < 0 || (size_t)n >= sizeof(prefix) || (size_t)n >= length ||
         memcmp(data, prefix, (size_t)n) != 0 || data[n] != ',')
         return false;
@@ -4189,7 +4301,7 @@ static char *cf_fragment_read(const char *directory, const char *name, size_t le
         before.is_symlink || before.size < 0 || (uint64_t)before.size != length)
         return NULL;
     FILE *file = cbm_fopen(actual, "rb");
-    char *data = file ? malloc(length + 1) : NULL;
+    char *data = file ? cbm_alloc(CBM_MEM_CLASS_RESOLVE, length + 1) : NULL;
     if (!data) {
         if (file)
             fclose(file);
@@ -4200,11 +4312,11 @@ static char *cf_fragment_read(const char *directory, const char *name, size_t le
     data[length] = '\0';
     char hash[CBM_SHA256_HEX_LEN + 1];
     cbm_sha256_hex(data, length, hash);
-    if (!valid || !cf_equal(hash, sha256) ||
-        !cbm_canonical_path(joined, actual, sizeof(actual)) || !cf_path_equal(joined, actual) ||
-        cbm_path_info_utf8(joined, &after) != CBM_PATH_INFO_OK || !after.is_regular ||
-        after.is_symlink || after.size != before.size || after.mtime_ns != before.mtime_ns) {
-        free(data);
+    if (!valid || !cf_equal(hash, sha256) || !cbm_canonical_path(joined, actual, sizeof(actual)) ||
+        !cf_path_equal(joined, actual) || cbm_path_info_utf8(joined, &after) != CBM_PATH_INFO_OK ||
+        !after.is_regular || after.is_symlink || after.size != before.size ||
+        after.mtime_ns != before.mtime_ns) {
+        cbm_free(CBM_MEM_CLASS_RESOLVE, data);
         return NULL;
     }
     return data;
@@ -4216,27 +4328,26 @@ static bool cf_fragment_collections(yyjson_val *value, const char *key) {
 }
 
 static const char *cf_index_fragment(CBMCompilerFacts *parent, CFIndexPackage *package,
-                                     const CFGraph *graph, size_t *json_bytes,
-                                     size_t *sites, size_t *projection_bytes) {
+                                     const CFGraph *graph, size_t *json_bytes, size_t *sites,
+                                     size_t *projection_bytes) {
     yyjson_val *descriptor = yyjson_obj_get(package->json, "fragment");
     uint64_t bytes, type_count, symbol_count, site_count;
     char basename[96];
     snprintf(basename, sizeof(basename), "package-%s.json", package->key);
     if (!yyjson_is_obj(descriptor) || !cf_equal(cf_str(descriptor, "file"), basename) ||
         !cf_hash(cf_str(descriptor, "sha256")) || !cf_uint(descriptor, "byte_length", &bytes) ||
-        !bytes || bytes > CF_MAX_JSON - *json_bytes ||
-        !cf_uint(descriptor, "types", &type_count) ||
-        !cf_uint(descriptor, "symbols", &symbol_count) ||
-        type_count > CF_MAX_IDENTITIES || symbol_count > CF_MAX_IDENTITIES - type_count ||
+        !bytes || bytes > CF_MAX_JSON - *json_bytes || !cf_uint(descriptor, "types", &type_count) ||
+        !cf_uint(descriptor, "symbols", &symbol_count) || type_count > CF_MAX_IDENTITIES ||
+        symbol_count > CF_MAX_IDENTITIES - type_count ||
         !cf_uint(descriptor, "sites", &site_count) || site_count > CF_MAX_SITES - *sites)
         return "invalid package fragment descriptor or aggregate budget";
     char *data = cf_fragment_read(parent->fragment_directory, basename, (size_t)bytes,
                                   cf_str(descriptor, "sha256"));
     if (!data)
         return "package fragment path, length or digest differs";
-    CBMCompilerFacts *child = calloc(1, sizeof(*child));
+    CBMCompilerFacts *child = cbm_calloc(CBM_MEM_CLASS_RESOLVE, sizeof(*child));
     if (!child) {
-        free(data);
+        cbm_free(CBM_MEM_CLASS_RESOLVE, data);
         return "out of memory";
     }
     parent->children[parent->child_count++] = child;
@@ -4251,21 +4362,21 @@ static const char *cf_index_fragment(CBMCompilerFacts *parent, CFIndexPackage *p
     yyjson_val *value = child->doc ? yyjson_doc_get_root(child->doc) : NULL;
     yyjson_val *meta = yyjson_obj_get(value, "Package");
     yyjson_val *context = yyjson_obj_get(cbm_compiler_facts_json(parent), "context");
-    bool valid =
-        yyjson_is_obj(value) && yyjson_obj_size(value) == 7 && cf_json_shape(value, 0) &&
-        cf_fragment_payload(data, (size_t)bytes, value) &&
-        cf_equal(cf_str(value, "Key"), package->key) &&
-        cf_equal(cf_str(value, "HelperSHA256"), cf_str(context, "helper_sha256")) &&
-        cf_equal(cf_str(meta, "id"), package->id) &&
-        cf_equal(cf_str(meta, "path"), package->path) &&
-        cf_equal(cf_str(meta, "dir"), cf_str(package->json, "dir")) &&
-        cf_equal(cf_str(meta, "name"), cf_str(package->json, "name")) &&
-        cf_equal(cf_optional_string(meta, "for_test"),
-                 cf_optional_string(package->json, "for_test")) &&
-        yyjson_is_false(yyjson_obj_get(meta, "ill_typed")) && cf_empty_array(meta, "errors") &&
-        cf_fragment_collections(value, "Types") && cf_fragment_collections(value, "Symbols") &&
-        cf_fragment_collections(value, "Sites");
-    free(data);
+    bool valid = yyjson_is_obj(value) && yyjson_obj_size(value) == 7 && cf_json_shape(value, 0) &&
+                 cf_fragment_payload(data, (size_t)bytes, value) &&
+                 cf_equal(cf_str(value, "Key"), package->key) &&
+                 cf_equal(cf_str(value, "HelperSHA256"), cf_str(context, "helper_sha256")) &&
+                 cf_equal(cf_str(meta, "id"), package->id) &&
+                 cf_equal(cf_str(meta, "path"), package->path) &&
+                 cf_equal(cf_str(meta, "dir"), cf_str(package->json, "dir")) &&
+                 cf_equal(cf_str(meta, "name"), cf_str(package->json, "name")) &&
+                 cf_equal(cf_optional_string(meta, "for_test"),
+                          cf_optional_string(package->json, "for_test")) &&
+                 yyjson_is_false(yyjson_obj_get(meta, "ill_typed")) &&
+                 cf_empty_array(meta, "errors") && cf_fragment_collections(value, "Types") &&
+                 cf_fragment_collections(value, "Symbols") &&
+                 cf_fragment_collections(value, "Sites");
+    cbm_free(CBM_MEM_CLASS_RESOLVE, data);
     if (!valid)
         return "invalid package fragment identity or payload";
     yyjson_val *types = yyjson_obj_get(value, "Types");
@@ -4322,16 +4433,16 @@ static void cf_unknown_row(CFRow *row, const char *reason) {
 }
 
 static const char *cf_index_rows(CBMCompilerFacts *facts, CFIndexPackage *packages,
-                                 size_t package_count, const bool *eligible,
-                                 const size_t *members, size_t count,
-                                 size_t projection_budget_bytes) {
+                                 size_t package_count, const bool *eligible, const size_t *members,
+                                 size_t count, size_t projection_budget_bytes) {
     /* Sorting scratch is released before the final alias index is allocated. */
     size_t index_width = sizeof(CFIndexRow) > sizeof(*facts->matches) * 2
-                             ? sizeof(CFIndexRow) : sizeof(*facts->matches) * 2;
+                             ? sizeof(CFIndexRow)
+                             : sizeof(*facts->matches) * 2;
     if (count > projection_budget_bytes / index_width)
         return "chunk consensus projection budget exceeded";
     projection_budget_bytes -= count * index_width;
-    CFIndexRow *rows = count ? malloc(count * sizeof(*rows)) : NULL;
+    CFIndexRow *rows = count ? cbm_alloc(CBM_MEM_CLASS_RESOLVE, count * sizeof(*rows)) : NULL;
     if (count && !rows)
         return "out of memory";
     size_t size = 0;
@@ -4340,8 +4451,13 @@ static const char *cf_index_rows(CBMCompilerFacts *facts, CFIndexPackage *packag
         for (size_t j = 0; child && j < child->row_count; j++) {
             const CFRow *row = &child->rows[j];
             const CFFile *file = cf_file(facts, row->site.path);
-            if (eligible[file - facts->files])
+            if (eligible[file - facts->files]) {
+                if (size >= count) {
+                    cbm_free(CBM_MEM_CLASS_RESOLVE, rows);
+                    return "chunk consensus occurrence count differs";
+                }
                 rows[size++] = (CFIndexRow){row, i};
+            }
         }
     }
     if (size > 1)
@@ -4351,13 +4467,14 @@ static const char *cf_index_rows(CBMCompilerFacts *facts, CFIndexPackage *packag
         unique += !i || cf_row_compare(rows[i - 1].row, rows[i].row) != 0;
     /* Variants share consensus rows; every original alias still needs a match. */
     if (unique > projection_budget_bytes / sizeof(*facts->rows)) {
-        free(rows);
+        cbm_free(CBM_MEM_CLASS_RESOLVE, rows);
         return "chunk consensus projection budget exceeded";
     }
     projection_budget_bytes -= unique * sizeof(*facts->rows);
-    facts->rows = unique ? calloc(unique, sizeof(*facts->rows)) : NULL;
+    facts->rows =
+        unique ? cbm_calloc_array(CBM_MEM_CLASS_RESOLVE, unique, sizeof(*facts->rows)) : NULL;
     if (unique && !facts->rows) {
-        free(rows);
+        cbm_free(CBM_MEM_CLASS_RESOLVE, rows);
         return "out of memory";
     }
     for (size_t i = 0; i < size;) {
@@ -4380,8 +4497,9 @@ static const char *cf_index_rows(CBMCompilerFacts *facts, CFIndexPackage *packag
         facts->rows[facts->row_count++] = result;
         i = next;
     }
-    free(rows);
-    facts->matches = count ? malloc(count * 2 * sizeof(*facts->matches)) : NULL;
+    cbm_free(CBM_MEM_CLASS_RESOLVE, rows);
+    facts->matches =
+        count ? cbm_alloc(CBM_MEM_CLASS_RESOLVE, count * 2 * sizeof(*facts->matches)) : NULL;
     if (count && !facts->matches)
         return "out of memory";
     /* Revisit the retained children to preserve every original variant alias. */
@@ -4400,9 +4518,8 @@ static const char *cf_index_rows(CBMCompilerFacts *facts, CFIndexPackage *packag
             const CBMCompilerSite *site = &original->site;
             facts->matches[facts->match_count++] =
                 (CFMatch){site->path, site->sha256, site->start_byte, site->end_byte, index};
-            facts->matches[facts->match_count++] =
-                (CFMatch){site->path, site->sha256, site->callee_start_byte,
-                           site->callee_end_byte, index};
+            facts->matches[facts->match_count++] = (CFMatch){
+                site->path, site->sha256, site->callee_start_byte, site->callee_end_byte, index};
         }
     }
     return cf_matches(facts, projection_budget_bytes);
@@ -4411,11 +4528,12 @@ static const char *cf_index_rows(CBMCompilerFacts *facts, CFIndexPackage *packag
 static bool cf_index_summary(yyjson_val *value, size_t files, size_t selected, size_t packages,
                              size_t failed, size_t unprocessed, size_t authoritative) {
     static const char *const names[] = {
-        "manifest_files", "selected_files", "not_selected_files", "selected_packages",
-        "complete_packages", "failed_packages", "unprocessed_packages", "authoritative_files",
-        "variant_blocked_files"};
-    size_t counts[] = {files, selected, files - selected, packages, packages - failed,
-                       failed - unprocessed, unprocessed, authoritative, selected - authoritative};
+        "manifest_files",       "selected_files",      "not_selected_files",
+        "selected_packages",    "complete_packages",   "failed_packages",
+        "unprocessed_packages", "authoritative_files", "variant_blocked_files"};
+    size_t counts[] = {files,       selected,          files - selected,
+                       packages,    packages - failed, failed - unprocessed,
+                       unprocessed, authoritative,     selected - authoritative};
     yyjson_val *summary = yyjson_obj_get(value, "summary");
     if (!yyjson_is_obj(summary))
         return false;
@@ -4448,23 +4566,29 @@ static bool cf_object_fields(yyjson_val *value, const char *const *names, size_t
 }
 
 enum {
-    CFV_TEXT = -1, CFV_UINT = -2, CFV_INT = -3, CFV_BOOL = -4,
-    CFV_TEXTS = -5, CFV_REFS = -6, CFV_MEMBERS = -7,
-    CFV_TYPES = -8, CFV_SYMBOLS = -9, CFV_SITES = -10
+    CFV_TEXT = -1,
+    CFV_UINT = -2,
+    CFV_INT = -3,
+    CFV_BOOL = -4,
+    CFV_TEXTS = -5,
+    CFV_REFS = -6,
+    CFV_MEMBERS = -7,
+    CFV_TYPES = -8,
+    CFV_SYMBOLS = -9,
+    CFV_SITES = -10
 };
 
 static const int8_t cf_compact_kinds[][19] = {
     {1, CFV_TYPES, CFV_SYMBOLS, CFV_SITES},
     {CFV_TEXT, CFV_TEXT, CFV_TEXT, CFV_TEXT, CFV_TEXT, CFV_BOOL, CFV_TEXTS},
-    {CFV_UINT, CFV_TEXT, CFV_TEXT, CFV_TEXT, CFV_UINT, CFV_UINT, CFV_UINT, CFV_UINT,
-     CFV_INT, CFV_INT, CFV_UINT, CFV_BOOL, CFV_REFS, CFV_REFS, CFV_REFS, CFV_REFS,
-     CFV_MEMBERS, CFV_MEMBERS, CFV_REFS},
+    {CFV_UINT, CFV_TEXT, CFV_TEXT, CFV_TEXT, CFV_UINT, CFV_UINT, CFV_UINT, CFV_UINT, CFV_INT,
+     CFV_INT, CFV_UINT, CFV_BOOL, CFV_REFS, CFV_REFS, CFV_REFS, CFV_REFS, CFV_MEMBERS, CFV_MEMBERS,
+     CFV_REFS},
     {CFV_TEXT, CFV_UINT, CFV_TEXT, CFV_BOOL},
-    {CFV_UINT, CFV_TEXT, CFV_TEXT, CFV_TEXT, CFV_TEXT, CFV_BOOL, CFV_UINT, CFV_UINT,
-     5, CFV_TEXT},
+    {CFV_UINT, CFV_TEXT, CFV_TEXT, CFV_TEXT, CFV_TEXT, CFV_BOOL, CFV_UINT, CFV_UINT, 5, CFV_TEXT},
     {CFV_TEXT, CFV_TEXT, CFV_UINT, CFV_UINT, CFV_UINT, CFV_UINT},
-    {CFV_TEXT, CFV_TEXT, CFV_TEXT, CFV_UINT, CFV_UINT, CFV_UINT, CFV_UINT, CFV_TEXT,
-     CFV_TEXT, CFV_UINT, CFV_TEXT, CFV_UINT, CFV_UINT, CFV_REFS, CFV_REFS, CFV_UINT},
+    {CFV_TEXT, CFV_TEXT, CFV_TEXT, CFV_UINT, CFV_UINT, CFV_UINT, CFV_UINT, CFV_TEXT, CFV_TEXT,
+     CFV_UINT, CFV_TEXT, CFV_UINT, CFV_UINT, CFV_REFS, CFV_REFS, CFV_UINT},
 };
 
 static bool cf_compact_walk(CFValue value, CFCompact *codec, int kind, unsigned depth) {
@@ -4490,17 +4614,19 @@ static bool cf_compact_walk(CFValue value, CFCompact *codec, int kind, unsigned 
         yyjson_val *tag = yyjson_arr_get_first(value.raw);
         yyjson_val *number = yyjson_arr_get(value.raw, 1);
         return yyjson_arr_size(value.raw) == 2 && yyjson_is_sint(tag) &&
-               yyjson_get_sint(tag) == -2 && yyjson_is_sint(number) &&
-               yyjson_get_sint(number) < 0;
+               yyjson_get_sint(tag) == -2 && yyjson_is_sint(number) && yyjson_get_sint(number) < 0;
     }
     if (kind < 0) {
         if (kind <= CFV_TYPES && cfv_is_null(value))
             return true;
         if (!cfv_is_arr(value))
             return false;
-        int element = kind == CFV_TEXTS ? CFV_TEXT : kind == CFV_REFS ? CFV_UINT
-                      : kind == CFV_MEMBERS ? 3 : kind == CFV_TYPES ? 2
-                      : kind == CFV_SYMBOLS ? 4 : 6;
+        int element = kind == CFV_TEXTS     ? CFV_TEXT
+                      : kind == CFV_REFS    ? CFV_UINT
+                      : kind == CFV_MEMBERS ? 3
+                      : kind == CFV_TYPES   ? 2
+                      : kind == CFV_SYMBOLS ? 4
+                                            : 6;
         size_t i, count;
         CFValue item;
         cfv_foreach(value, i, count, item) {
@@ -4552,8 +4678,8 @@ static bool cf_compact_numbers(const char *data, size_t length) {
 }
 
 static bool cf_compact_payload(const char *data, size_t length, yyjson_val *value) {
-    static const char *const names[] = {
-        "Key", "HelperSHA256", "PayloadSHA256", "Strings", "Schemas", "Root"};
+    static const char *const names[] = {"Key",     "HelperSHA256", "PayloadSHA256",
+                                        "Strings", "Schemas",      "Root"};
     if (!cf_object_fields(value, names, sizeof(names) / sizeof(*names)) ||
         !cf_fragment_payload(data, length, value) || !cf_compact_numbers(data, length))
         return false;
@@ -4584,24 +4710,26 @@ static bool cf_compact_open(CBMCompilerFacts *facts) {
         !cf_charge_auxiliary(facts, texts, sizeof(const char *)) ||
         !cf_charge_auxiliary(facts, shapes, sizeof(CFCompactSchema)))
         return false;
-    CFCompact *codec = calloc(1, sizeof(*codec));
+    CFCompact *codec = cbm_calloc(CBM_MEM_CLASS_RESOLVE, sizeof(*codec));
     facts->compact = codec;
     if (!codec)
         return false;
     codec->string_count = texts;
     codec->schema_count = shapes;
-    codec->strings = texts ? calloc(texts, sizeof(*codec->strings)) : NULL;
-    codec->schemas = calloc(shapes, sizeof(*codec->schemas));
+    codec->strings =
+        texts ? cbm_calloc_array(CBM_MEM_CLASS_RESOLVE, texts, sizeof(*codec->strings)) : NULL;
+    codec->schemas = cbm_calloc_array(CBM_MEM_CLASS_RESOLVE, shapes, sizeof(*codec->schemas));
     if ((texts && !codec->strings) || !codec->schemas ||
         !cf_charge_auxiliary(facts, texts, sizeof(const char *)) ||
         !cf_charge_auxiliary(facts, shapes, sizeof(uint64_t)))
         return false;
-    const char **ordered = texts ? malloc(texts * sizeof(*ordered)) : NULL;
-    uint64_t *signatures = malloc(shapes * sizeof(*signatures));
+    const char **ordered =
+        texts ? cbm_alloc(CBM_MEM_CLASS_RESOLVE, texts * sizeof(*ordered)) : NULL;
+    uint64_t *signatures = cbm_alloc(CBM_MEM_CLASS_RESOLVE, shapes * sizeof(*signatures));
     bool valid = (!texts || ordered) && signatures;
     size_t i, count;
     yyjson_val *item;
-    if (valid) {
+    if (valid && ordered && codec->strings) {
         yyjson_arr_foreach(strings, i, count, item) {
             const char *text = cf_string(item);
             if (!text) {
@@ -4635,8 +4763,7 @@ static bool cf_compact_open(CBMCompilerFacts *facts) {
             size_t position = 0, previous = 0;
             while ((slot = yyjson_arr_iter_next(&iter))) {
                 uint64_t n = yyjson_get_uint(slot);
-                if (!yyjson_is_uint(slot) || n >= widths[f] ||
-                    (position && n <= previous)) {
+                if (!yyjson_is_uint(slot) || n >= widths[f] || (position && n <= previous)) {
                     valid = false;
                     break;
                 }
@@ -4658,18 +4785,18 @@ static bool cf_compact_open(CBMCompilerFacts *facts) {
                 valid = false;
         }
     }
-    free(ordered);
-    free(signatures);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, ordered);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, signatures);
     facts->auxiliary_bytes -= texts * sizeof(const char *) + shapes * sizeof(uint64_t);
     return valid && cf_compact_walk(cf_fact_root(facts), codec, 0, 0) &&
            codec->next_string == texts && codec->next_schema == shapes;
 }
 
 static bool cf_chunk_descriptor(yyjson_val *chunk, yyjson_val *descriptor,
-                                 const CFIndexPackage *package) {
+                                const CFIndexPackage *package) {
     static const char *const names[] = {
-        "package_id", "key", "file", "sha256", "byte_length",
-        "raw_sha256", "raw_byte_length", "types", "symbols", "sites"};
+        "package_id",      "key",   "file",    "sha256", "byte_length", "raw_sha256",
+        "raw_byte_length", "types", "symbols", "sites"};
     uint64_t bytes, raw_bytes, types, symbols, sites;
     char basename[96], identity[130], hash[CBM_SHA256_HEX_LEN + 1];
     int n = snprintf(identity, sizeof(identity), "%s:%s", cf_str(chunk, "key"), package->key);
@@ -4683,19 +4810,18 @@ static bool cf_chunk_descriptor(yyjson_val *chunk, yyjson_val *descriptor,
            cf_equal(cf_str(descriptor, "package_id"), package->id) &&
            cf_equal(cf_str(descriptor, "key"), package->key) &&
            cf_equal(cf_str(descriptor, "file"), basename) &&
-           cf_hash(cf_str(descriptor, "sha256")) &&
-           cf_hash(cf_str(descriptor, "raw_sha256")) &&
+           cf_hash(cf_str(descriptor, "sha256")) && cf_hash(cf_str(descriptor, "raw_sha256")) &&
            cf_uint(descriptor, "byte_length", &bytes) && bytes && bytes <= CF_MAX_JSON &&
-           cf_uint(descriptor, "raw_byte_length", &raw_bytes) &&
-           raw_bytes && raw_bytes <= CF_MAX_JSON &&
-           cf_uint(descriptor, "types", &types) && types <= CF_CHUNK_MAX_IDENTITIES &&
-           cf_uint(descriptor, "symbols", &symbols) && symbols <= CF_CHUNK_MAX_IDENTITIES &&
-           cf_uint(descriptor, "sites", &sites) && sites <= CF_CHUNK_MAX_SITES;
+           cf_uint(descriptor, "raw_byte_length", &raw_bytes) && raw_bytes &&
+           raw_bytes <= CF_MAX_JSON && cf_uint(descriptor, "types", &types) &&
+           types <= CF_CHUNK_MAX_IDENTITIES && cf_uint(descriptor, "symbols", &symbols) &&
+           symbols <= CF_CHUNK_MAX_IDENTITIES && cf_uint(descriptor, "sites", &sites) &&
+           sites <= CF_CHUNK_MAX_SITES;
 }
 
 static char *cf_chunk_inflate(const char *compressed, size_t length, size_t raw_length,
-                               const char *sha256) {
-    char *raw = malloc(raw_length + 1);
+                              const char *sha256) {
+    char *raw = cbm_alloc(CBM_MEM_CLASS_RESOLVE, raw_length + 1);
     if (!raw)
         return NULL;
     z_stream stream = {0};
@@ -4712,35 +4838,36 @@ static char *cf_chunk_inflate(const char *compressed, size_t length, size_t raw_
                 stream.total_in == length && stream.avail_in == 0;
         inflateEnd(&stream);
     }
-    char actual[CBM_SHA256_HEX_LEN + 1];
     if (valid) {
+        char actual[CBM_SHA256_HEX_LEN + 1];
         raw[raw_length] = '\0';
         cbm_sha256_hex(raw, raw_length, actual);
         valid = cf_equal(actual, sha256);
     }
     if (!valid) {
-        free(raw);
+        cbm_free(CBM_MEM_CLASS_RESOLVE, raw);
         return NULL;
     }
     return raw;
 }
 
 static const char *cf_chunk_fragment(const CBMCompilerFacts *parent, CBMCompilerFacts *view,
-                                      CFIndexPackage *package, yyjson_val *chunk,
-                                      yyjson_val *descriptor, const CFGraph *graph,
-                                      size_t *sites, size_t *projection_bytes) {
+                                     CFIndexPackage *package, yyjson_val *chunk,
+                                     yyjson_val *descriptor, const CFGraph *graph, size_t *sites,
+                                     size_t *projection_bytes) {
     size_t bytes = (size_t)yyjson_get_uint(yyjson_obj_get(descriptor, "byte_length"));
     size_t raw_bytes = (size_t)yyjson_get_uint(yyjson_obj_get(descriptor, "raw_byte_length"));
     char *compressed = cf_fragment_read(parent->fragment_directory, cf_str(descriptor, "file"),
-                                         bytes, cf_str(descriptor, "sha256"));
+                                        bytes, cf_str(descriptor, "sha256"));
     char *data = compressed ? cf_chunk_inflate(compressed, bytes, raw_bytes,
-                                               cf_str(descriptor, "raw_sha256")) : NULL;
-    free(compressed);
+                                               cf_str(descriptor, "raw_sha256"))
+                            : NULL;
+    cbm_free(CBM_MEM_CLASS_RESOLVE, compressed);
     if (!data)
         return "chunk fragment path, gzip length or digest differs";
-    CBMCompilerFacts *child = calloc(1, sizeof(*child));
+    CBMCompilerFacts *child = cbm_calloc(CBM_MEM_CLASS_RESOLVE, sizeof(*child));
     if (!child) {
-        free(data);
+        cbm_free(CBM_MEM_CLASS_RESOLVE, data);
         return "out of memory";
     }
     view->children[view->child_count++] = child;
@@ -4761,7 +4888,7 @@ static const char *cf_chunk_fragment(const CBMCompilerFacts *parent, CBMCompiler
     else if (valid)
         valid = yyjson_obj_size(value) == 7 && cf_fragment_payload(data, raw_bytes, value);
     if (!valid) {
-        free(data);
+        cbm_free(CBM_MEM_CLASS_RESOLVE, data);
         return "invalid chunk fragment codec or payload";
     }
     CFValue logical = cf_fact_root(child);
@@ -4769,20 +4896,19 @@ static const char *cf_chunk_fragment(const CBMCompilerFacts *parent, CBMCompiler
     CFValue types = cfv_get(logical, "Types");
     CFValue symbols = cfv_get(logical, "Symbols");
     CFValue calls = cfv_get(logical, "Sites");
-    valid = valid &&
-        cf_equal(cf_str(value, "Key"), package->key) &&
-        cf_equal(cf_str(value, "HelperSHA256"), cf_str(context, "helper_sha256")) &&
-        cf_equal(cfv_str(meta, "id"), package->id) &&
-        cf_equal(cfv_str(meta, "path"), package->path) &&
-        cf_equal(cfv_str(meta, "dir"), cf_str(package->json, "dir")) &&
-        cf_equal(cfv_str(meta, "name"), cf_str(package->json, "name")) &&
-        cf_equal(cfv_optional_string(meta, "for_test"),
-                 cf_optional_string(package->json, "for_test")) &&
-        cfv_is_false(cfv_get(meta, "ill_typed")) && cfv_empty_array(meta, "errors") &&
-        types.raw && (cfv_is_arr(types) || cfv_is_null(types)) &&
-        symbols.raw && (cfv_is_arr(symbols) || cfv_is_null(symbols)) &&
-        calls.raw && (cfv_is_arr(calls) || cfv_is_null(calls));
-    free(data);
+    valid = cf_equal(cf_str(value, "Key"), package->key) &&
+            cf_equal(cf_str(value, "HelperSHA256"), cf_str(context, "helper_sha256")) &&
+            cf_equal(cfv_str(meta, "id"), package->id) &&
+            cf_equal(cfv_str(meta, "path"), package->path) &&
+            cf_equal(cfv_str(meta, "dir"), cf_str(package->json, "dir")) &&
+            cf_equal(cfv_str(meta, "name"), cf_str(package->json, "name")) &&
+            cf_equal(cfv_optional_string(meta, "for_test"),
+                     cf_optional_string(package->json, "for_test")) &&
+            cfv_is_false(cfv_get(meta, "ill_typed")) && cfv_empty_array(meta, "errors") &&
+            types.raw && (cfv_is_arr(types) || cfv_is_null(types)) && symbols.raw &&
+            (cfv_is_arr(symbols) || cfv_is_null(symbols)) && calls.raw &&
+            (cfv_is_arr(calls) || cfv_is_null(calls));
+    cbm_free(CBM_MEM_CLASS_RESOLVE, data);
     if (!valid)
         return "invalid chunk fragment identity or payload";
     size_t type_count = cfv_size(types), symbol_count = cfv_size(symbols);
@@ -4820,11 +4946,11 @@ static const char *cf_chunk_fragment(const CBMCompilerFacts *parent, CBMCompiler
 }
 
 static const char *cf_chunk_load(const CBMCompilerFacts *facts, CFIndexPackage *packages,
-                                  yyjson_val *chunk, CBMCompilerFacts **result) {
+                                 yyjson_val *chunk, CBMCompilerFacts **result) {
     *result = NULL;
     if (!cf_equal(cf_str(chunk, "status"), "complete"))
         return NULL;
-    CBMCompilerFacts *view = calloc(1, sizeof(*view));
+    CBMCompilerFacts *view = cbm_calloc(CBM_MEM_CLASS_RESOLVE, sizeof(*view));
     if (!view)
         return "out of memory";
     view->borrowed_tables = true;
@@ -4834,10 +4960,11 @@ static const char *cf_chunk_load(const CBMCompilerFacts *facts, CFIndexPackage *
     view->package_count = facts->package_count;
     yyjson_val *fragments = yyjson_obj_get(chunk, "fragments");
     size_t count = yyjson_arr_size(fragments);
-    view->children = count ? calloc(count, sizeof(*view->children)) : NULL;
+    view->children =
+        count ? cbm_calloc_array(CBM_MEM_CLASS_RESOLVE, count, sizeof(*view->children)) : NULL;
     const char *reason = count && !view->children ? "out of memory" : NULL;
-    CFGraph graph = {.facts = facts, .items = facts->declarations,
-                     .count = facts->declaration_count};
+    CFGraph graph = {
+        .facts = facts, .items = facts->declarations, .count = facts->declaration_count};
     size_t sites = 0, projection_bytes = facts->catalogue_bytes;
     size_t fixed_bytes = sizeof(*view) + count * (sizeof(*view->children) + sizeof(*view));
     if (fixed_bytes > CF_MAX_TYPE_BYTES - projection_bytes)
@@ -4846,15 +4973,14 @@ static const char *cf_chunk_load(const CBMCompilerFacts *facts, CFIndexPackage *
         projection_bytes += fixed_bytes;
     for (size_t i = 0; !reason && i < count; i++) {
         yyjson_val *descriptor = yyjson_arr_get(fragments, i);
-        CFIndexPackage *package = cf_index_package(packages, facts->package_count,
-                                                    cf_str(descriptor, "package_id"));
-        reason = cf_chunk_fragment(facts, view, package, chunk, descriptor, &graph,
-                                     &sites, &projection_bytes);
+        CFIndexPackage *package =
+            cf_index_package(packages, facts->package_count, cf_str(descriptor, "package_id"));
+        reason = cf_chunk_fragment(facts, view, package, chunk, descriptor, &graph, &sites,
+                                   &projection_bytes);
     }
     if (!reason)
-        reason = cf_index_rows(view, packages, facts->package_count,
-                                  facts->file_eligible, facts->file_members, sites,
-                                  CF_MAX_TYPE_BYTES - projection_bytes);
+        reason = cf_index_rows(view, packages, facts->package_count, facts->file_eligible,
+                               facts->file_members, sites, CF_MAX_TYPE_BYTES - projection_bytes);
     for (size_t i = 0; i < facts->package_count; i++)
         packages[i].facts = NULL;
     if (reason)
@@ -4867,12 +4993,13 @@ static const char *cf_chunk_load(const CBMCompilerFacts *facts, CFIndexPackage *
 static bool cf_chunk_source_current(const char *root, const CFFile *file) {
     char joined[CF_PATH_SIZE], actual[CF_PATH_SIZE];
     int n = file ? snprintf(joined, sizeof(joined), "%s%s%s", root,
-                             root[strlen(root) - 1] == '/' ? "" : "/", file->path) : -1;
-    CBMCompilerInput input = file
-        ? (CBMCompilerInput){file->path, file->sha256, file->length} : (CBMCompilerInput){0};
+                            root[strlen(root) - 1] == '/' ? "" : "/", file->path)
+                 : -1;
+    CBMCompilerInput input =
+        file ? (CBMCompilerInput){file->path, file->sha256, file->length} : (CBMCompilerInput){0};
     return n > 0 && (size_t)n < sizeof(joined) &&
-           cbm_canonical_path(joined, actual, sizeof(actual)) &&
-           cf_path_equal(joined, actual) && cf_source_current(actual, &input);
+           cbm_canonical_path(joined, actual, sizeof(actual)) && cf_path_equal(joined, actual) &&
+           cf_source_current(actual, &input);
 }
 
 static bool cf_ts_noop_absolute(const char *path, char actual[CF_PATH_SIZE],
@@ -4891,11 +5018,10 @@ static bool cf_ts_noop_hash(const char *path, char actual[CF_PATH_SIZE],
            cf_file_hash(actual, (uint64_t)info.size, hash);
 }
 
-bool cbm_compiler_facts_ts_helper_sha256(const char *helper,
-                                         char digest[CBM_SHA256_HEX_LEN + 1]) {
-    static const char *const names[] = {"main.mjs", "local-targets.mjs", "type-rows.mjs",
-                                        "file-index.mjs", "browser-pages.mjs",
-                                        "node-resolution.cjs", "session-records.mjs"};
+bool cbm_compiler_facts_ts_helper_sha256(const char *helper, char digest[CBM_SHA256_HEX_LEN + 1]) {
+    static const char *const names[] = {
+        "main.mjs",          "local-targets.mjs",   "type-rows.mjs",      "file-index.mjs",
+        "browser-pages.mjs", "node-resolution.cjs", "session-records.mjs"};
     char main[CF_PATH_SIZE], actual[CF_PATH_SIZE], path[CF_PATH_SIZE];
     char hash[CBM_SHA256_HEX_LEN + 1], identity[sizeof(names) / sizeof(*names) * 128];
     cbm_path_info_t info;
@@ -4973,8 +5099,7 @@ static bool cf_ts_noop_node_options(const char *options) {
     if (strncmp(options, prefix, sizeof(prefix) - 1) != 0)
         return false;
     const char *number = options + sizeof(prefix) - 1;
-    return number[0] >= '1' && number[0] <= '9' &&
-           number[strspn(number, "0123456789")] == '\0';
+    return number[0] >= '1' && number[0] <= '9' && number[strspn(number, "0123456789")] == '\0';
 }
 
 static bool cf_ts_noop_node(yyjson_val *context, const char *node, const char *node_options) {
@@ -4989,8 +5114,8 @@ static bool cf_ts_noop_node(yyjson_val *context, const char *node, const char *n
         !cf_empty_array(runtime, "exec_argv") ||
         !(node_options ? cf_equal(cf_string(options), node_options) : yyjson_is_null(options)))
         return false;
-    static const char *const fields[] = {"node", "platform", "arch", "cwd", "executable",
-                                         "exec_argv", "node_options"};
+    static const char *const fields[] = {"node",       "platform",  "arch",        "cwd",
+                                         "executable", "exec_argv", "node_options"};
     for (size_t i = 0; i < sizeof(fields) / sizeof(*fields); i++) {
         yyjson_val *value = yyjson_obj_get(runtime, fields[i]);
         if (!value || !yyjson_equals(value, yyjson_obj_get(resolver, fields[i])))
@@ -5057,10 +5182,12 @@ done:
     return error;
 }
 
-const char *cbm_compiler_facts_check_ts_noop_inputs(
-    yyjson_val *row, const char *root, const char *manifest, size_t manifest_length,
-    const CBMCompilerInput *inputs, size_t input_count, const char *helper, const char *node,
-    const char *node_options, const char *typescript, bool *helper_changed) {
+const char *cbm_compiler_facts_check_ts_noop_inputs(yyjson_val *row, const char *root,
+                                                    const char *manifest, size_t manifest_length,
+                                                    const CBMCompilerInput *inputs,
+                                                    size_t input_count, const char *helper,
+                                                    const char *node, const char *node_options,
+                                                    const char *typescript, bool *helper_changed) {
     yyjson_val *context = yyjson_obj_get(row, "context");
     yyjson_val *evidence = yyjson_obj_get(row, "evidence");
     yyjson_val *coverage = yyjson_obj_get(row, "coverage");
@@ -5079,7 +5206,8 @@ const char *cbm_compiler_facts_check_ts_noop_inputs(
         !cf_equal(cf_str(row, "status"), "partial") ||
         !cf_equal(cf_str(row, "reason"), "proof_index_partial") ||
         !yyjson_is_false(yyjson_obj_get(row, "complete")) ||
-        yyjson_obj_get(row, "deferred_time_limit") || yyjson_obj_get(context, "path_probe_incomplete") ||
+        yyjson_obj_get(row, "deferred_time_limit") ||
+        yyjson_obj_get(context, "path_probe_incomplete") ||
         !yyjson_is_arr(yyjson_obj_get(row, "diagnostics")) || !yyjson_is_uint(sites) ||
         !yyjson_equals(sites, yyjson_obj_get(coverage, "sites")) ||
         !yyjson_is_uint(yyjson_obj_get(coverage, "observed_calls")) ||
@@ -5110,7 +5238,8 @@ const char *cbm_compiler_facts_check_ts_noop_inputs(
             *helper_changed = cf_hash(expected);
         return "TypeScript no-op helper identity changed";
     }
-    const char *error = cf_ts_noop_manifest(manifest, manifest_length, canonical, inputs, input_count);
+    const char *error =
+        cf_ts_noop_manifest(manifest, manifest_length, canonical, inputs, input_count);
     if (!error)
         error = cf_context(row, false, false, inputs, input_count);
     if (!error && !cf_ts_noop_sdk(context, canonical, typescript))
@@ -5129,15 +5258,21 @@ static const char *cf_chunk_sources(const CBMCompilerFacts *facts, yyjson_val *p
 }
 
 static const char *cf_chunk_budgets(CBMCompilerFacts *facts, size_t selected_files,
-                                     size_t compressed_bytes, size_t expanded_bytes,
-                                     size_t completed_chunks) {
-    static const char *const names[] = {
-        "max_chunk_raw_bytes", "max_chunk_sites", "max_referenced_compressed_bytes",
-        "max_expanded_bytes", "max_encoded_bytes", "max_export_attempts",
-        "referenced_compressed_bytes", "expanded_bytes", "encoded_bytes", "export_attempts"};
-    uint64_t expected[] = {CF_MAX_JSON, CF_CHUNK_MAX_SITES, CF_MAX_JSON,
-                           CF_CHUNK_MAX_EXPANDED, CF_CHUNK_MAX_ENCODED,
-                           selected_files * 2, compressed_bytes, expanded_bytes};
+                                    size_t compressed_bytes, size_t expanded_bytes,
+                                    size_t completed_chunks) {
+    static const char *const names[] = {"max_chunk_raw_bytes",
+                                        "max_chunk_sites",
+                                        "max_referenced_compressed_bytes",
+                                        "max_expanded_bytes",
+                                        "max_encoded_bytes",
+                                        "max_export_attempts",
+                                        "referenced_compressed_bytes",
+                                        "expanded_bytes",
+                                        "encoded_bytes",
+                                        "export_attempts"};
+    uint64_t expected[] = {CF_MAX_JSON,           CF_CHUNK_MAX_SITES,   CF_MAX_JSON,
+                           CF_CHUNK_MAX_EXPANDED, CF_CHUNK_MAX_ENCODED, selected_files * 2,
+                           compressed_bytes,      expanded_bytes};
     yyjson_val *budgets = yyjson_obj_get(cbm_compiler_facts_json(facts), "budgets");
     if (!cf_object_fields(budgets, names, sizeof(names) / sizeof(*names)))
         return "invalid chunk budget ledger";
@@ -5148,9 +5283,8 @@ static const char *cf_chunk_budgets(CBMCompilerFacts *facts, size_t selected_fil
     }
     uint64_t encoded, attempts;
     if (!cf_uint(budgets, "encoded_bytes", &encoded) || encoded < expanded_bytes ||
-        encoded > CF_CHUNK_MAX_ENCODED ||
-        !cf_uint(budgets, "export_attempts", &attempts) || attempts < completed_chunks ||
-        attempts > selected_files * 2)
+        encoded > CF_CHUNK_MAX_ENCODED || !cf_uint(budgets, "export_attempts", &attempts) ||
+        attempts < completed_chunks || attempts > selected_files * 2)
         return "chunk encoding or export work budget exceeded";
     return NULL;
 }
@@ -5174,7 +5308,8 @@ static const char *cf_own_declarations(CBMCompilerFacts *facts, CFGraph *graph, 
         }
     }
     size_t capacity = string_bytes && string_bytes < CBM_ARENA_DEFAULT_BLOCK_SIZE
-                          ? CBM_ARENA_DEFAULT_BLOCK_SIZE : string_bytes;
+                          ? CBM_ARENA_DEFAULT_BLOCK_SIZE
+                          : string_bytes;
     if (capacity > CF_MAX_TYPE_BYTES - arrays)
         return "owned chunk catalogue budget exceeded";
     if (capacity) {
@@ -5249,9 +5384,9 @@ static void *cf_check_chunks_worker(void *arg) {
         size_t index = atomic_fetch_add_explicit(&admission->next, 1, memory_order_relaxed);
         if (index >= admission->count)
             break;
-        CFChunkCheck check = cf_check_chunk(admission->facts, worker->packages,
-                                            yyjson_arr_get(admission->chunks, index),
-                                            admission->cancel);
+        CFChunkCheck check =
+            cf_check_chunk(admission->facts, worker->packages,
+                           yyjson_arr_get(admission->chunks, index), admission->cancel);
         admission->checks[index] = check;
         if (check.error) {
             atomic_store_explicit(&admission->stopped, true, memory_order_relaxed);
@@ -5266,32 +5401,32 @@ static bool cf_check_chunks_parallel(CBMCompilerFacts *facts, yyjson_val *chunks
                                      const char **error) {
     size_t package_bytes = facts->package_count * sizeof(*facts->index_packages);
     size_t per_chunk = CF_MAX_TYPE_BYTES - facts->catalogue_bytes + max_transport;
-    size_t reserve = per_chunk * 2 + package_bytes + count * sizeof(CFChunkCheck) +
-                     CBM_WORKER_STACK_SIZE;
+    size_t reserve =
+        per_chunk * 2 + package_bytes + count * sizeof(CFChunkCheck) + CBM_WORKER_STACK_SIZE;
     size_t charged = cbm_mem_charged(), budget = cbm_mem_budget();
-    if (charged >= budget || reserve > budget - charged ||
-        reserve > cbm_system_available_ram() || cbm_mem_system_under_pressure())
+    if (charged >= budget || reserve > budget - charged || reserve > cbm_system_available_ram() ||
+        cbm_mem_system_under_pressure())
         return false;
 
-    CFIndexPackage *packages = malloc(package_bytes);
-    CFChunkCheck *checks = calloc(count, sizeof(*checks));
+    CFIndexPackage *packages = cbm_alloc(CBM_MEM_CLASS_RESOLVE, package_bytes);
+    CFChunkCheck *checks = cbm_calloc_array(CBM_MEM_CLASS_RESOLVE, count, sizeof(*checks));
     if (!packages || !checks) {
-        free(packages);
-        free(checks);
+        cbm_free(CBM_MEM_CLASS_RESOLVE, packages);
+        cbm_free(CBM_MEM_CLASS_RESOLVE, checks);
         return false;
     }
     /* Each load writes the package facts pointers; the rest of the catalogue is shared. */
     memcpy(packages, facts->index_packages, package_bytes);
-    CFChunkAdmission admission = {.facts = facts, .chunks = chunks, .count = count,
-                                  .cancel = cancel, .checks = checks};
+    CFChunkAdmission admission = {
+        .facts = facts, .chunks = chunks, .count = count, .cancel = cancel, .checks = checks};
     atomic_init(&admission.next, 0);
     atomic_init(&admission.stopped, false);
     CFChunkWorker extra = {.admission = &admission, .packages = packages};
     CFChunkWorker caller = {.admission = &admission, .packages = facts->index_packages};
     cbm_thread_t thread;
     CBM_PROF_START(t_parallel);
-    bool started = cbm_thread_create(&thread, CBM_WORKER_STACK_SIZE,
-                                      cf_check_chunks_worker, &extra) == 0;
+    bool started =
+        cbm_thread_create(&thread, CBM_WORKER_STACK_SIZE, cf_check_chunks_worker, &extra) == 0;
     if (started) {
         cf_check_chunks_worker(&caller);
         cbm_thread_join_required(&thread);
@@ -5300,33 +5435,36 @@ static bool cf_check_chunks_parallel(CBMCompilerFacts *facts, yyjson_val *chunks
             *error = cf_count_chunk(facts, checks[i]);
         CBM_PROF_END_N("compiler_facts", "go_chunk_admission_parallel", t_parallel, count);
     }
-    free(packages);
-    free(checks);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, packages);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, checks);
     return started;
 }
 
 static const char *cf_chunk_catalogue(CBMCompilerFacts *facts, CFGraph *graph,
-                                       size_t selected_files, int workers,
-                                       const atomic_int *cancel) {
+                                      size_t selected_files, int workers,
+                                      const atomic_int *cancel) {
     yyjson_val *value = cbm_compiler_facts_json(facts);
     yyjson_val *chunks = yyjson_obj_get(value, "chunks");
     size_t count = yyjson_arr_size(chunks), compressed_bytes = 0, expanded_bytes = 0;
     size_t completed_chunks = 0, max_transport = 0;
     if (!yyjson_is_arr(chunks) || count > selected_files || (selected_files && !count))
         return "invalid chunk inventory";
-    const char **keys = count ? malloc(count * sizeof(*keys)) : NULL;
-    bool *package_complete = facts->package_count ? calloc(facts->package_count, sizeof(bool)) : NULL;
+    const char **keys = count ? cbm_alloc(CBM_MEM_CLASS_RESOLVE, count * sizeof(*keys)) : NULL;
+    bool *package_complete =
+        facts->package_count
+            ? cbm_calloc_array(CBM_MEM_CLASS_RESOLVE, facts->package_count, sizeof(bool))
+            : NULL;
     if ((count && !keys) || (facts->package_count && !package_complete)) {
-        free(keys);
-        free(package_complete);
+        cbm_free(CBM_MEM_CLASS_RESOLVE, keys);
+        cbm_free(CBM_MEM_CLASS_RESOLVE, package_complete);
         return "out of memory";
     }
     const char *reason = NULL;
     for (size_t i = 0; i < facts->file_count; i++)
         facts->file_chunks[i] = SIZE_MAX;
     for (size_t i = 0; i < facts->package_count; i++)
-        package_complete[i] = !yyjson_is_true(
-            yyjson_obj_get(facts->index_packages[i].json, "ill_typed"));
+        package_complete[i] =
+            !yyjson_is_true(yyjson_obj_get(facts->index_packages[i].json, "ill_typed"));
     for (size_t i = 0; !reason && i < count; i++) {
         yyjson_val *chunk = yyjson_arr_get(chunks, i);
         yyjson_val *paths = yyjson_obj_get(chunk, "files");
@@ -5334,18 +5472,16 @@ static const char *cf_chunk_catalogue(CBMCompilerFacts *facts, CFGraph *graph,
         yyjson_val *fragments = yyjson_obj_get(chunk, "fragments");
         bool complete = cf_equal(cf_str(chunk, "status"), "complete");
         const char *status = cf_str(chunk, "status");
-        static const char *const names[] = {
-            "key", "files", "package_ids", "status", "fragments", "reason"};
-        if (!cf_object_fields(chunk, names, complete ? 5 : 6) ||
-            !cf_hash(cf_str(chunk, "key")) ||
+        static const char *const names[] = {"key",    "files",     "package_ids",
+                                            "status", "fragments", "reason"};
+        if (!cf_object_fields(chunk, names, complete ? 5 : 6) || !cf_hash(cf_str(chunk, "key")) ||
             !cf_sorted_strings(paths, true) || !yyjson_arr_size(paths) ||
-            !cf_sorted_strings(ids, false) || !yyjson_arr_size(ids) ||
-            !yyjson_is_arr(fragments) ||
+            !cf_sorted_strings(ids, false) || !yyjson_arr_size(ids) || !yyjson_is_arr(fragments) ||
             (complete && yyjson_arr_size(fragments) != yyjson_arr_size(ids)) ||
-            (!complete &&
-             (!(cf_equal(status, "ill_typed") || cf_equal(status, "budget") ||
-                cf_equal(status, "unprocessed")) || yyjson_arr_size(fragments) ||
-              !cf_str(chunk, "reason") || !*cf_str(chunk, "reason")))) {
+            (!complete && (!(cf_equal(status, "ill_typed") || cf_equal(status, "budget") ||
+                             cf_equal(status, "unprocessed")) ||
+                           yyjson_arr_size(fragments) || !cf_str(chunk, "reason") ||
+                           !*cf_str(chunk, "reason")))) {
             reason = "invalid chunk entry";
             break;
         }
@@ -5381,8 +5517,7 @@ static const char *cf_chunk_catalogue(CBMCompilerFacts *facts, CFGraph *graph,
             size_t bytes = (size_t)yyjson_get_uint(yyjson_obj_get(descriptor, "byte_length"));
             size_t raw = (size_t)yyjson_get_uint(yyjson_obj_get(descriptor, "raw_byte_length"));
             size_t calls = (size_t)yyjson_get_uint(yyjson_obj_get(descriptor, "sites"));
-            if (bytes > CF_MAX_JSON - compressed_bytes ||
-                raw > CF_MAX_JSON - raw_bytes ||
+            if (bytes > CF_MAX_JSON - compressed_bytes || raw > CF_MAX_JSON - raw_bytes ||
                 raw > CF_CHUNK_MAX_EXPANDED - expanded_bytes ||
                 calls > CF_CHUNK_MAX_SITES - sites) {
                 reason = "compressed or expanded chunk aggregate budget exceeded";
@@ -5414,17 +5549,17 @@ static const char *cf_chunk_catalogue(CBMCompilerFacts *facts, CFGraph *graph,
         if (package_complete[i] != facts->index_packages[i].complete)
             reason = "chunk and package completion differ";
     }
-    free(keys);
-    free(package_complete);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, keys);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, package_complete);
     if (!reason)
         reason = cf_chunk_budgets(facts, selected_files, compressed_bytes, expanded_bytes,
-                                     completed_chunks);
+                                  completed_chunks);
     if (reason)
         return reason;
     size_t arrays = graph->capacity * sizeof(*graph->items) +
-                    facts->file_count * (sizeof(CFFile) + sizeof(bool) +
-                                         (facts->go_unselected ? sizeof(bool) : 0) + sizeof(size_t) * 2 +
-                                         sizeof(yyjson_val *)) +
+                    facts->file_count *
+                        (sizeof(CFFile) + sizeof(bool) + (facts->go_unselected ? sizeof(bool) : 0) +
+                         sizeof(size_t) * 2 + sizeof(yyjson_val *)) +
                     facts->package_count * (sizeof(CFPackage) + sizeof(CFIndexPackage));
     if ((reason = cf_own_declarations(facts, graph, arrays)))
         return reason;
@@ -5433,18 +5568,19 @@ static const char *cf_chunk_catalogue(CBMCompilerFacts *facts, CFGraph *graph,
         return reason;
     CBM_PROF_START(t_serial);
     for (size_t i = 0; i < count && !reason; i++) {
-        CFChunkCheck check = cf_check_chunk(facts, facts->index_packages,
-                                            yyjson_arr_get(chunks, i), cancel);
+        CFChunkCheck check =
+            cf_check_chunk(facts, facts->index_packages, yyjson_arr_get(chunks, i), cancel);
         reason = cf_count_chunk(facts, check);
     }
     CBM_PROF_END_N("compiler_facts", "go_chunk_admission_serial", t_serial, count);
     return reason;
 }
 
-static CBMCompilerFacts *cf_parse_index(
-    const char *json, size_t length, const char *root, const CBMCompilerInput *inputs,
-    size_t input_count, const cbm_gbuf_t *gbuf, const char *fragment_directory, char *error,
-    size_t error_size, bool chunks, bool compact, int workers, const atomic_int *cancel) {
+static CBMCompilerFacts *cf_parse_index(const char *json, size_t length, const char *root,
+                                        const CBMCompilerInput *inputs, size_t input_count,
+                                        const cbm_gbuf_t *gbuf, const char *fragment_directory,
+                                        char *error, size_t error_size, bool chunks, bool compact,
+                                        int workers, const atomic_int *cancel) {
     if (error && error_size)
         error[0] = '\0';
     const char *reason = "invalid compiler package index arguments";
@@ -5467,7 +5603,7 @@ static CBMCompilerFacts *cf_parse_index(
     }
     cf_slashes(canonical);
     cf_slashes(directory);
-    facts = calloc(1, sizeof(*facts));
+    facts = cbm_calloc(CBM_MEM_CLASS_RESOLVE, sizeof(*facts));
     if (!facts) {
         reason = "out of memory";
         goto reject;
@@ -5476,7 +5612,7 @@ static CBMCompilerFacts *cf_parse_index(
     facts->chunk_index = chunks;
     facts->compact_index = compact;
     facts->active_chunk = SIZE_MAX;
-    facts->fragment_directory = malloc(strlen(directory) + 1);
+    facts->fragment_directory = cbm_alloc(CBM_MEM_CLASS_RESOLVE, strlen(directory) + 1);
     if (!facts->fragment_directory) {
         reason = "out of memory";
         goto reject;
@@ -5487,14 +5623,16 @@ static CBMCompilerFacts *cf_parse_index(
     uint64_t schema;
     bool complete = yyjson_is_true(yyjson_obj_get(value, "complete"));
     if (!yyjson_is_obj(value) || !cf_json_shape(value, 0) || !cf_uint(value, "schema", &schema) ||
-        schema != (compact ? 4U : chunks ? 3U : 2U) ||
+        schema != (compact  ? 4U
+                   : chunks ? 3U
+                            : 2U) ||
         !cf_equal(cf_str(value, "kind"), chunks ? "go_chunk_index" : "go_package_index") ||
         !cf_equal(cf_str(value, "language"), "go") ||
-        !cf_equal(cf_str(value, "helper_version"),
-                    compact ? "go-package-facts-5" : chunks ? "go-package-facts-4"
+        !cf_equal(cf_str(value, "helper_version"), compact  ? "go-package-facts-5"
+                                                   : chunks ? "go-package-facts-4"
                                                             : "go-package-facts-3") ||
-        (chunks && !cf_equal(cf_str(value, "profile"),
-                            compact ? "chunk_index_v2" : "chunk_index_v1")) ||
+        (chunks &&
+         !cf_equal(cf_str(value, "profile"), compact ? "chunk_index_v2" : "chunk_index_v1")) ||
         !yyjson_is_bool(yyjson_obj_get(value, "complete")) ||
         !cf_equal(cf_str(value, "status"), complete ? "ok" : "partial") ||
         !yyjson_is_true(yyjson_obj_get(value, "inventory_complete")) ||
@@ -5502,8 +5640,7 @@ static CBMCompilerFacts *cf_parse_index(
         reason = "unsupported or incomplete compiler package inventory";
         goto reject;
     }
-    if (!cf_path_equal(cf_str(value, "root"), canonical) ||
-        cf_temporary(cf_str(value, "root"))) {
+    if (!cf_path_equal(cf_str(value, "root"), canonical) || cf_temporary(cf_str(value, "root"))) {
         reason = "compiler package index root differs";
         goto reject;
     }
@@ -5525,20 +5662,28 @@ static CBMCompilerFacts *cf_parse_index(
         reason = "invalid Go package index membership";
         goto reject;
     }
-    packages = package_count ? calloc(package_count, sizeof(*packages)) : NULL;
-    facts->packages = package_count ? calloc(package_count, sizeof(*facts->packages)) : NULL;
-    facts->children = package_count && !chunks
-        ? calloc(package_count, sizeof(*facts->children)) : NULL;
-    keys = package_count ? malloc(package_count * sizeof(*keys)) : NULL;
-    eligible = calloc(input_count, sizeof(*eligible));
-    members = calloc(input_count, sizeof(*members));
+    packages = package_count
+                   ? cbm_calloc_array(CBM_MEM_CLASS_RESOLVE, package_count, sizeof(*packages))
+                   : NULL;
+    facts->packages = package_count ? cbm_calloc_array(CBM_MEM_CLASS_RESOLVE, package_count,
+                                                       sizeof(*facts->packages))
+                                    : NULL;
+    facts->children =
+        package_count && !chunks
+            ? cbm_calloc_array(CBM_MEM_CLASS_RESOLVE, package_count, sizeof(*facts->children))
+            : NULL;
+    keys = package_count ? cbm_alloc(CBM_MEM_CLASS_RESOLVE, package_count * sizeof(*keys)) : NULL;
+    eligible = cbm_calloc_array(CBM_MEM_CLASS_RESOLVE, input_count, sizeof(*eligible));
+    members = cbm_calloc_array(CBM_MEM_CLASS_RESOLVE, input_count, sizeof(*members));
     if (chunks) {
-        facts->file_chunks = malloc(input_count * sizeof(*facts->file_chunks));
-        facts->file_package_ids = malloc(input_count * sizeof(*facts->file_package_ids));
+        facts->file_chunks =
+            cbm_alloc(CBM_MEM_CLASS_RESOLVE, input_count * sizeof(*facts->file_chunks));
+        facts->file_package_ids =
+            cbm_alloc(CBM_MEM_CLASS_RESOLVE, input_count * sizeof(*facts->file_package_ids));
     }
-    if ((package_count && (!packages || !facts->packages || (!chunks && !facts->children) || !keys)) ||
-        (chunks && (!facts->file_chunks || !facts->file_package_ids)) ||
-        !eligible || !members) {
+    if ((package_count &&
+         (!packages || !facts->packages || (!chunks && !facts->children) || !keys)) ||
+        (chunks && (!facts->file_chunks || !facts->file_package_ids)) || !eligible || !members) {
         reason = "out of memory";
         goto reject;
     }
@@ -5565,15 +5710,13 @@ static CBMCompilerFacts *cf_parse_index(
             !cf_equal(package->key, cf_str(cache_keys, package->id)) ||
             !cf_same_strings(package->files, yyjson_obj_get(cache_files, package->id)) ||
             (chunks && descriptor) ||
-            (package->complete &&
-             ((!chunks && !yyjson_is_obj(descriptor)) ||
-              !yyjson_is_false(yyjson_obj_get(entry, "ill_typed")) ||
-              !cf_empty_array(entry, "errors"))) ||
-            (!package->complete &&
-             (!(cf_equal(status, "ill_typed") || cf_equal(status, "budget") ||
-                cf_equal(status, "unprocessed")) ||
-              (descriptor && !yyjson_is_null(descriptor)) || !cf_str(entry, "reason") ||
-              !*cf_str(entry, "reason")))) {
+            (package->complete && ((!chunks && !yyjson_is_obj(descriptor)) ||
+                                   !yyjson_is_false(yyjson_obj_get(entry, "ill_typed")) ||
+                                   !cf_empty_array(entry, "errors"))) ||
+            (!package->complete && (!(cf_equal(status, "ill_typed") || cf_equal(status, "budget") ||
+                                      cf_equal(status, "unprocessed")) ||
+                                    (descriptor && !yyjson_is_null(descriptor)) ||
+                                    !cf_str(entry, "reason") || !*cf_str(entry, "reason")))) {
             reason = "invalid Go package index entry";
             goto reject;
         }
@@ -5614,8 +5757,7 @@ static CBMCompilerFacts *cf_parse_index(
             yyjson_arr_size(ids) > CF_MAX_PACKAGE_FILES - file_members ||
             (selected && !yyjson_arr_size(ids)) ||
             (!selected &&
-             (!cf_equal(cf_str(entry, "selection"), "not_selected") ||
-              yyjson_arr_size(ids) != 0 ||
+             (!cf_equal(cf_str(entry, "selection"), "not_selected") || yyjson_arr_size(ids) != 0 ||
               !cf_equal(cf_str(entry, "reason"), "not_selected_by_go_list")))) {
             reason = "invalid Go file selection";
             goto reject;
@@ -5623,7 +5765,8 @@ static CBMCompilerFacts *cf_parse_index(
         size_t index = (size_t)(file - facts->files);
         if (complete && verification) {
             if (!facts->go_unselected)
-                facts->go_unselected = calloc(input_count, sizeof(*facts->go_unselected));
+                facts->go_unselected = cbm_calloc_array(CBM_MEM_CLASS_RESOLVE, input_count,
+                                                        sizeof(*facts->go_unselected));
             if (!facts->go_unselected) {
                 reason = "out of memory";
                 goto reject;
@@ -5652,7 +5795,7 @@ static CBMCompilerFacts *cf_parse_index(
         goto reject;
     }
     if (!cf_index_summary(value, input_count, selected_files, package_count, failed, unprocessed,
-                           authoritative_files)) {
+                          authoritative_files)) {
         reason = "package index coverage summary differs";
         goto reject;
     }
@@ -5681,52 +5824,56 @@ static CBMCompilerFacts *cf_parse_index(
         members = NULL;
         if ((reason = cf_chunk_catalogue(facts, &graph, selected_files, workers, cancel)))
             goto reject;
-        free(keys);
+        cbm_free(CBM_MEM_CLASS_RESOLVE, keys);
         return facts;
     }
     size_t json_bytes = 0, sites = 0, projection_bytes = 0;
     for (size_t i = 0; i < package_count; i++) {
         if (packages[i].complete &&
-            (reason = cf_index_fragment(facts, &packages[i], &graph, &json_bytes,
-                                         &sites, &projection_bytes)))
+            (reason = cf_index_fragment(facts, &packages[i], &graph, &json_bytes, &sites,
+                                        &projection_bytes)))
             goto reject;
     }
     if ((reason =
              cf_index_rows(facts, packages, package_count, eligible, members, sites, SIZE_MAX)))
         goto reject;
-    free(graph.items);
-    free(packages);
-    free(eligible);
-    free(members);
-    free(keys);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, graph.items);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, packages);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, eligible);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, members);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, keys);
     return facts;
 
 reject:
-    free(graph.items);
-    free(packages);
-    free(eligible);
-    free(members);
-    free(keys);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, graph.items);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, packages);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, eligible);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, members);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, keys);
     cbm_compiler_facts_free(facts);
     if (error && error_size)
         cf_diagnostic_text(error, error_size, reason ? reason : "invalid compiler package index");
     return NULL;
 }
 
-CBMCompilerFacts *cbm_compiler_facts_parse_index(
-    const char *json, size_t length, const char *root, const CBMCompilerInput *inputs,
-    size_t input_count, const cbm_gbuf_t *gbuf, const char *fragment_directory, char *error,
-    size_t error_size) {
-    return cf_parse_index(json, length, root, inputs, input_count, gbuf, fragment_directory,
-                             error, error_size, false, false, 1, NULL);
+CBMCompilerFacts *cbm_compiler_facts_parse_index(const char *json, size_t length, const char *root,
+                                                 const CBMCompilerInput *inputs, size_t input_count,
+                                                 const cbm_gbuf_t *gbuf,
+                                                 const char *fragment_directory, char *error,
+                                                 size_t error_size) {
+    return cf_parse_index(json, length, root, inputs, input_count, gbuf, fragment_directory, error,
+                          error_size, false, false, 1, NULL);
 }
 
-CBMCompilerFacts *cbm_compiler_facts_parse_chunk_index(
-    const char *json, size_t length, const char *root, const CBMCompilerInput *inputs,
-    size_t input_count, const cbm_gbuf_t *gbuf, const char *fragment_directory, char *error,
-    size_t error_size) {
+CBMCompilerFacts *cbm_compiler_facts_parse_chunk_index(const char *json, size_t length,
+                                                       const char *root,
+                                                       const CBMCompilerInput *inputs,
+                                                       size_t input_count, const cbm_gbuf_t *gbuf,
+                                                       const char *fragment_directory, char *error,
+                                                       size_t error_size) {
     return cbm_compiler_facts_parse_go_chunks(json, length, root, inputs, input_count, gbuf,
-                                             fragment_directory, error, error_size, false, 1, NULL);
+                                              fragment_directory, error, error_size, false, 1,
+                                              NULL);
 }
 
 CBMCompilerFacts *cbm_compiler_facts_parse_compact_chunk_index(
@@ -5734,15 +5881,15 @@ CBMCompilerFacts *cbm_compiler_facts_parse_compact_chunk_index(
     size_t input_count, const cbm_gbuf_t *gbuf, const char *fragment_directory, char *error,
     size_t error_size) {
     return cbm_compiler_facts_parse_go_chunks(json, length, root, inputs, input_count, gbuf,
-                                             fragment_directory, error, error_size, true, 1, NULL);
+                                              fragment_directory, error, error_size, true, 1, NULL);
 }
 
 CBMCompilerFacts *cbm_compiler_facts_parse_go_chunks(
     const char *json, size_t length, const char *root, const CBMCompilerInput *inputs,
     size_t input_count, const cbm_gbuf_t *gbuf, const char *fragment_directory, char *error,
     size_t error_size, bool compact, int workers, const atomic_int *cancel) {
-    return cf_parse_index(json, length, root, inputs, input_count, gbuf, fragment_directory,
-                          error, error_size, true, compact, workers, cancel);
+    return cf_parse_index(json, length, root, inputs, input_count, gbuf, fragment_directory, error,
+                          error_size, true, compact, workers, cancel);
 }
 
 static bool cf_ts_ids(yyjson_val *ids, size_t limit) {
@@ -5751,8 +5898,7 @@ static bool cf_ts_ids(yyjson_val *ids, size_t limit) {
     uint64_t previous = 0;
     for (size_t i = 0; i < yyjson_arr_size(ids); i++) {
         yyjson_val *id = yyjson_arr_get(ids, i);
-        if (!yyjson_is_uint(id) || yyjson_get_uint(id) <= previous ||
-            yyjson_get_uint(id) > limit)
+        if (!yyjson_is_uint(id) || yyjson_get_uint(id) <= previous || yyjson_get_uint(id) > limit)
             return false;
         previous = yyjson_get_uint(id);
     }
@@ -5799,8 +5945,8 @@ static bool cf_ts_digest_matches(const char *raw, size_t bytes, const char *expe
 }
 
 static bool cf_ts_descriptor(yyjson_val *descriptor, bool proof_index, bool implicit_offset,
-                             bool base64url,
-                             uint32_t *offset, uint32_t total, CFTSDescriptor *result) {
+                             bool base64url, uint32_t *offset, uint32_t total,
+                             CFTSDescriptor *result) {
     static const char *const names[] = {"offset", "byte_length", "sha256"};
     yyjson_val *position = NULL, *length = NULL, *hash = NULL;
     if (yyjson_is_arr(descriptor)) {
@@ -5829,7 +5975,7 @@ static bool cf_ts_descriptor(yyjson_val *descriptor, bool proof_index, bool impl
 }
 
 static bool cf_ts_ledger_path(const CBMCompilerFacts *facts, char path[CF_PATH_SIZE],
-                               cbm_path_info_t *info) {
+                              cbm_path_info_t *info) {
     yyjson_val *ledger = yyjson_obj_get(cbm_compiler_facts_json(facts), "ledger");
     char actual[CF_PATH_SIZE];
     uint64_t length;
@@ -5843,7 +5989,7 @@ static bool cf_ts_ledger_path(const CBMCompilerFacts *facts, char path[CF_PATH_S
 static bool cf_ts_unpack_packages(const CBMCompilerFacts *facts, yyjson_mut_val *site,
                                   size_t *expansion) {
     yyjson_mut_val *fields[] = {yyjson_mut_obj_get(site, "package_id"),
-                               yyjson_mut_obj_get(site, "target_package")};
+                                yyjson_mut_obj_get(site, "target_package")};
     for (size_t i = 0; i < 2; i++) {
         yyjson_mut_val *field = fields[i];
         if (i == 1 && (!field || (yyjson_mut_is_str(field) && yyjson_mut_get_len(field) == 0)))
@@ -5861,7 +6007,7 @@ static bool cf_ts_unpack_packages(const CBMCompilerFacts *facts, yyjson_mut_val 
 }
 
 static yyjson_mut_val *cf_ts_unpack_site(const CBMCompilerFacts *facts, yyjson_mut_doc *doc,
-                                        yyjson_val *packed, size_t *expansion) {
+                                         yyjson_val *packed, size_t *expansion) {
     yyjson_val *index = yyjson_arr_get(packed, 0), *row = yyjson_arr_get(packed, 1),
                *proof = yyjson_arr_get(packed, 2);
     uint64_t id = yyjson_get_uint(index), start, end;
@@ -5873,8 +6019,8 @@ static yyjson_mut_val *cf_ts_unpack_site(const CBMCompilerFacts *facts, yyjson_m
         return NULL;
     const CFFile *file = facts->ts_file_ordinals[id];
     yyjson_val *contexts = yyjson_obj_get(row, "contexts");
-    const char *context = yyjson_arr_size(contexts) == 1
-                              ? cf_string(yyjson_arr_get_first(contexts)) : NULL;
+    const char *context =
+        yyjson_arr_size(contexts) == 1 ? cf_string(yyjson_arr_get_first(contexts)) : NULL;
     /* Bound additional strings and fields introduced by the decoder across all rows. */
     size_t bytes = strlen(file->path) + strlen(file->sha256) + 128;
     if (context) {
@@ -5906,12 +6052,13 @@ static yyjson_mut_val *cf_ts_unpack_site(const CBMCompilerFacts *facts, yyjson_m
                    yyjson_mut_obj_add_str(doc, site, "sha256", file->sha256) &&
                    yyjson_mut_obj_add_str(doc, site_proof, "profile", "proof_index_v1") &&
                    yyjson_mut_obj_add_val(doc, site, "proof", site_proof)
-               ? site : NULL;
+               ? site
+               : NULL;
 }
 
 /* Admission reads every final row; file acquisition reads only its closed ID vectors. */
 static const char *cf_ts_read_rows(CBMCompilerFacts *facts, yyjson_val *chunk,
-                                    yyjson_doc **result) {
+                                   yyjson_doc **result) {
     *result = NULL;
     yyjson_val *ledger = yyjson_obj_get(cbm_compiler_facts_json(facts), "ledger");
     size_t length = (size_t)yyjson_get_uint(yyjson_obj_get(ledger, "byte_length"));
@@ -5925,7 +6072,7 @@ static const char *cf_ts_read_rows(CBMCompilerFacts *facts, yyjson_val *chunk,
         file = cbm_fopen(path, "rb");
     else
         all = cf_fragment_read(facts->fragment_directory, "facts.jsonl", length,
-                                cf_str(ledger, "sha256"));
+                               cf_str(ledger, "sha256"));
     if ((chunk && !file) || (!chunk && !all))
         return "TypeScript ledger digest or file differs";
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
@@ -5947,25 +6094,26 @@ static const char *cf_ts_read_rows(CBMCompilerFacts *facts, yyjson_val *chunk,
             size_t id = chunk ? (size_t)yyjson_get_uint(yyjson_arr_get(ids, i)) : i + 1;
             const CFTSDescriptor *fields = &facts->ts_descriptors[group][id - 1];
             size_t offset = fields->offset, bytes = fields->length;
-            char *owned = file ? malloc(bytes) : NULL;
+            char *owned = file ? cbm_alloc(CBM_MEM_CLASS_RESOLVE, bytes) : NULL;
             const char *raw = file ? owned : all + offset;
             if (file && (!owned || fseek(file, (long)offset, SEEK_SET) != 0 ||
                          fread(owned, 1, bytes, file) != bytes || ferror(file))) {
-                free(owned);
+                cbm_free(CBM_MEM_CLASS_RESOLVE, owned);
                 reason = "TypeScript ledger record read failed";
                 break;
             }
             yyjson_doc *record = bytes && raw[bytes - 1] == '\n' &&
-                                        cf_ts_digest_matches(raw, bytes, fields->sha256,
-                                                             facts->ts_base64url_digests)
-                                    ? yyjson_read(raw, bytes - 1, 0) : NULL;
+                                         cf_ts_digest_matches(raw, bytes, fields->sha256,
+                                                              facts->ts_base64url_digests)
+                                     ? yyjson_read(raw, bytes - 1, 0)
+                                     : NULL;
             yyjson_val *value = yyjson_doc_get_root(record);
             bool packed = group == 2 && indexed_sites;
             bool valid = cf_json_shape(value, 0) && (packed || yyjson_is_obj(value));
             if (valid && group == 0) {
-                static const char *const fields[] = {"domain", "depth", "row"};
+                static const char *const type_fields[] = {"domain", "depth", "row"};
                 uint64_t depth;
-                valid = cf_object_fields(value, fields, 3) &&
+                valid = cf_object_fields(value, type_fields, 3) &&
                         (cf_equal(cf_str(value, "domain"), "type") ||
                          cf_equal(cf_str(value, "domain"), "signature")) &&
                         cf_uint(value, "depth", &depth) && depth <= 10;
@@ -5975,21 +6123,20 @@ static const char *cf_ts_read_rows(CBMCompilerFacts *facts, yyjson_val *chunk,
             uint64_t row_id;
             if (valid && group < 2)
                 valid = cf_uint(value, "id", &row_id) && row_id == id;
-            yyjson_mut_val *copy = !valid ? NULL : packed
-                                      ? cf_ts_unpack_site(facts, doc, value, &expansion)
-                                      : yyjson_val_mut_copy(doc, value);
+            yyjson_mut_val *copy = !valid   ? NULL
+                                   : packed ? cf_ts_unpack_site(facts, doc, value, &expansion)
+                                            : yyjson_val_mut_copy(doc, value);
             if (!copy || !yyjson_mut_arr_add_val(rows, copy))
                 reason = "invalid TypeScript ledger record";
             yyjson_doc_free(record);
-            free(owned);
+            cbm_free(CBM_MEM_CLASS_RESOLVE, owned);
         }
     }
     if (file)
         fclose(file);
-    free(all);
-    if (!reason &&
-        (!cf_ts_ledger_path(facts, path, &after) || before.size != after.size ||
-         before.mtime_ns != after.mtime_ns))
+    cbm_free(CBM_MEM_CLASS_RESOLVE, all);
+    if (!reason && (!cf_ts_ledger_path(facts, path, &after) || before.size != after.size ||
+                    before.mtime_ns != after.mtime_ns))
         reason = "TypeScript ledger changed during read";
     if (!reason) {
         *result = yyjson_mut_doc_imut_copy(doc, NULL);
@@ -6021,8 +6168,8 @@ typedef struct {
 
 static void cf_ts_project_index_free(CFTSProjectIndex *index) {
     for (size_t i = 0; i < index->count; i++)
-        free(index->items[i].paths);
-    free(index->items);
+        cbm_free(CBM_MEM_CLASS_RESOLVE, index->items[i].paths);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, index->items);
 }
 
 static const char *cf_ts_project_index(const CBMCompilerFacts *facts, yyjson_val *projects,
@@ -6030,11 +6177,11 @@ static const char *cf_ts_project_index(const CBMCompilerFacts *facts, yyjson_val
     size_t count = yyjson_arr_size(projects);
     if (!count)
         return "missing TypeScript index contexts";
-    index->items = calloc(count, sizeof(*index->items));
+    index->items = cbm_calloc_array(CBM_MEM_CLASS_RESOLVE, count, sizeof(*index->items));
     if (!index->items)
         return "out of memory";
     index->count = count;
-    size_t *seen = calloc(facts->file_count, sizeof(*seen));
+    size_t *seen = cbm_calloc_array(CBM_MEM_CLASS_RESOLVE, facts->file_count, sizeof(*seen));
     if (!seen)
         return "out of memory";
     const char *reason = NULL;
@@ -6058,7 +6205,7 @@ static const char *cf_ts_project_index(const CBMCompilerFacts *facts, yyjson_val
         if (entry->count) {
             /* Further valid paths must repeat a discovery ordinal. */
             size_t capacity = entry->count < facts->file_count ? entry->count : facts->file_count;
-            entry->paths = malloc(capacity * sizeof(*entry->paths));
+            entry->paths = cbm_alloc(CBM_MEM_CLASS_RESOLVE, capacity * sizeof(*entry->paths));
             if (!entry->paths) {
                 reason = "out of memory";
                 break;
@@ -6086,7 +6233,7 @@ static const char *cf_ts_project_index(const CBMCompilerFacts *facts, yyjson_val
             qsort(entry->paths, entry->count, sizeof(*entry->paths), cf_string_compare);
     }
 done:
-    free(seen);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, seen);
     return reason;
 }
 
@@ -6132,8 +6279,8 @@ static int cf_ts_proof_coverage_compare(const void *left, const void *right) {
 }
 
 static const char *cf_ts_proof_coverage(CBMCompilerFacts *facts, yyjson_val *root,
-                                       yyjson_val *sites, const char *canonical,
-                                       const CFTSProjectIndex *index, bool indexed_coverage) {
+                                        yyjson_val *sites, const char *canonical,
+                                        const CFTSProjectIndex *index, bool indexed_coverage) {
     yyjson_val *projects = yyjson_obj_get(yyjson_obj_get(root, "context"), "projects");
     yyjson_val *diagnostics = yyjson_obj_get(root, "diagnostics");
     yyjson_val *cache = yyjson_obj_get(root, "cache");
@@ -6142,9 +6289,9 @@ static const char *cf_ts_proof_coverage(CBMCompilerFacts *facts, yyjson_val *roo
     yyjson_val *counts = yyjson_obj_get(root, "counts");
     uint64_t observed, raw_sites, reused, rebuilt;
     size_t expected = 0, seen_diagnostics = 0, n = yyjson_arr_size(coverage);
-    if (!yyjson_is_arr(diagnostics) || !yyjson_is_arr(coverage) ||
-        n > CF_MAX_DISCOVERY_PROBES || !cf_uint(counts, "observed_calls", &observed) ||
-        observed > UINT64_C(9007199254740991) || !cf_uint(counts, "raw_sites", &raw_sites) ||
+    if (!yyjson_is_arr(diagnostics) || !yyjson_is_arr(coverage) || n > CF_MAX_DISCOVERY_PROBES ||
+        !cf_uint(counts, "observed_calls", &observed) || observed > UINT64_C(9007199254740991) ||
+        !cf_uint(counts, "raw_sites", &raw_sites) ||
         !yyjson_is_false(yyjson_obj_get(cache, "hit")) || !yyjson_is_arr(cached) ||
         yyjson_arr_size(cached) != yyjson_arr_size(projects) ||
         !cf_uint(cache, "reused_projects", &reused) || reused ||
@@ -6178,7 +6325,7 @@ static const char *cf_ts_proof_coverage(CBMCompilerFacts *facts, yyjson_val *roo
     }
     if (expected != n || seen_diagnostics != yyjson_arr_size(diagnostics))
         return "incomplete TypeScript proof coverage or diagnostics";
-    CFTSProofCoverage *rows = n ? calloc(n, sizeof(*rows)) : NULL;
+    CFTSProofCoverage *rows = n ? cbm_calloc_array(CBM_MEM_CLASS_RESOLVE, n, sizeof(*rows)) : NULL;
     if (n && !rows)
         return "out of memory";
     const char *reason = "invalid TypeScript proof coverage row";
@@ -6202,8 +6349,8 @@ static const char *cf_ts_proof_coverage(CBMCompilerFacts *facts, yyjson_val *roo
             unavailable_reason = cf_string(yyjson_arr_get(row, 4));
             end = yyjson_arr_get(row, 5);
         } else {
-            static const char *const fields[] = {
-                "path", "sha256", "context", "observed_calls", "admitted_calls", "unavailable"};
+            static const char *const fields[] = {"path",           "sha256",         "context",
+                                                 "observed_calls", "admitted_calls", "unavailable"};
             static const char *const missing_fields[] = {"reason", "context", "start", "end"};
             yyjson_val *unavailable = yyjson_obj_get(row, "unavailable");
             file = cf_file(facts, cf_str(row, "path"));
@@ -6223,11 +6370,12 @@ static const char *cf_ts_proof_coverage(CBMCompilerFacts *facts, yyjson_val *roo
         uint64_t calls = yyjson_get_uint(calls_value), admitted = yyjson_get_uint(admitted_value);
         if (!file || !context || !cf_ts_known_context(index, context, file->path) ||
             !yyjson_is_uint(calls_value) || calls > UINT64_C(9007199254740991) - observed_sum ||
-            !yyjson_is_uint(admitted_value) || admitted > calls || admitted > raw_sites - admitted_sum ||
-            !yyjson_is_uint(end) || yyjson_get_uint(end) != file->length ||
-            !cf_equal(unavailable_reason,
-                      cf_ts_proof_diagnosed(root, context) ? "diagnostic_context"
-                                                            : "proof_not_demanded"))
+            !yyjson_is_uint(admitted_value) || admitted > calls ||
+            admitted > raw_sites - admitted_sum || !yyjson_is_uint(end) ||
+            yyjson_get_uint(end) != file->length ||
+            !cf_equal(unavailable_reason, cf_ts_proof_diagnosed(root, context)
+                                              ? "diagnostic_context"
+                                              : "proof_not_demanded"))
             goto done;
         observed_sum += calls;
         admitted_sum += admitted;
@@ -6238,9 +6386,9 @@ static const char *cf_ts_proof_coverage(CBMCompilerFacts *facts, yyjson_val *roo
     for (size_t i = 1; i < n; i++)
         if (cf_ts_proof_coverage_compare(rows + i - 1, rows + i) == 0)
             goto done;
-    size_t i, site_count;
+    size_t site_index, site_count;
     yyjson_val *site;
-    yyjson_arr_foreach(sites, i, site_count, site) {
+    yyjson_arr_foreach(sites, site_index, site_count, site) {
         const CFFile *file = cf_file(facts, cf_str(site, "path"));
         yyjson_val *contexts = yyjson_obj_get(site, "contexts");
         if (!file || !yyjson_is_arr(contexts))
@@ -6263,7 +6411,7 @@ static const char *cf_ts_proof_coverage(CBMCompilerFacts *facts, yyjson_val *roo
         goto done;
     reason = NULL;
 done:
-    free(rows);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, rows);
     return reason;
 }
 
@@ -6295,8 +6443,8 @@ static bool cf_ts_proof_type(yyjson_val *row) {
             !(cf_equal(field, "fields") || cf_equal(field, "signatures") ||
               cf_equal(field, "embeds")) ||
             !cf_equal(cf_str(item, "reason"), "proof_not_demanded") ||
-            !cf_equal(cf_str(item, "context"), context) ||
-            !cf_uint(item, "start", &start) || start || !cf_uint(item, "end", &end) || end ||
+            !cf_equal(cf_str(item, "context"), context) || !cf_uint(item, "start", &start) ||
+            start || !cf_uint(item, "end", &end) || end ||
             (value && (!yyjson_is_arr(value) || yyjson_arr_size(value))))
             return false;
         for (size_t j = 0; j < i; j++)
@@ -6372,10 +6520,10 @@ static int cf_ts_nominal_compare(const void *left, const void *right) {
 
 static const char *const cf_ts_scalar_refs[] = {
     "type", "declared_type", "signature", "receiver", "underlying", "elem", "key"};
-static const char *const cf_ts_array_refs[] = {
-    "params", "returns", "args", "embeds", "signatures", "type_params", "arguments"};
-static const char *const cf_ts_nested_refs[] = {
-    "fields", "methods", "contextual_params", "parameters"};
+static const char *const cf_ts_array_refs[] = {"params",     "returns",     "args",     "embeds",
+                                               "signatures", "type_params", "arguments"};
+static const char *const cf_ts_nested_refs[] = {"fields", "methods", "contextual_params",
+                                                "parameters"};
 
 static bool cf_ts_validate_refs(yyjson_val *row, size_t nt, size_t ns) {
     if (!yyjson_is_obj(row) || !cf_ref(cf_value(row), "target_symbol", ns))
@@ -6433,8 +6581,12 @@ static void cf_ts_row_refs(CFTSClosure *closure, yyjson_val *row) {
 
 /* Browser proof structure is checked here against the admitted source bytes.
  * Receiver, request routing and script reachability come from the producer. */
-enum { CF_BROWSER_MAX_PROOFS = 1024, CF_BROWSER_MAX_SOURCES = 64, CF_BROWSER_MAX_SCRIPTS = 128,
-       CF_COMMONJS_MAX_SOURCES = 102 };
+enum {
+    CF_BROWSER_MAX_PROOFS = 1024,
+    CF_BROWSER_MAX_SOURCES = 64,
+    CF_BROWSER_MAX_SCRIPTS = 128,
+    CF_COMMONJS_MAX_SOURCES = 102
+};
 
 typedef struct {
     const char *path, *sha256;
@@ -6489,9 +6641,9 @@ static CFBrowserSource *cf_browser_source(CFBrowserCheck *check, const char *pat
         size > CF_MAX_LOCAL_AST_BYTES - check->bytes || !language)
         return NULL;
     FILE *file = cbm_fopen(path, "rb");
-    char *bytes = file ? malloc((size_t)size + 1) : NULL;
-    bool valid = bytes && fread(bytes, 1, (size_t)size, file) == size &&
-                 fgetc(file) == EOF && !ferror(file);
+    char *bytes = file ? cbm_alloc(CBM_MEM_CLASS_RESOLVE, (size_t)size + 1) : NULL;
+    bool valid =
+        bytes && fread(bytes, 1, (size_t)size, file) == size && fgetc(file) == EOF && !ferror(file);
     if (file)
         valid = fclose(file) == 0 && valid;
     char hash[65];
@@ -6500,24 +6652,28 @@ static CFBrowserSource *cf_browser_source(CFBrowserCheck *check, const char *pat
     valid = valid && cf_equal(hash, sha256);
     TSParser *parser = valid ? ts_parser_new() : NULL;
     TSTree *tree = parser && ts_parser_set_language(parser, language)
-        ? ts_parser_parse_string(parser, NULL, bytes, (uint32_t)size) : NULL;
+                       ? ts_parser_parse_string(parser, NULL, bytes, (uint32_t)size)
+                       : NULL;
     if (parser)
         ts_parser_delete(parser);
     if (!tree || ts_node_has_error(ts_tree_root_node(tree))) {
         if (tree)
             ts_tree_delete(tree);
-        free(bytes);
+        cbm_free(CBM_MEM_CLASS_RESOLVE, bytes);
         return NULL;
     }
-    char *owned_path = strdup(path);
+    char *owned_path = cbm_mem_strdup(CBM_MEM_CLASS_RESOLVE, path);
     if (!owned_path) {
         ts_tree_delete(tree);
-        free(bytes);
+        cbm_free(CBM_MEM_CLASS_RESOLVE, bytes);
         return NULL;
     }
     CFBrowserSource *source = &check->sources[check->count++];
-    *source = (CFBrowserSource){.path = owned_path, .sha256 = sha256, .bytes = bytes,
-                                .length = (uint32_t)size, .tree = tree};
+    *source = (CFBrowserSource){.path = owned_path,
+                                .sha256 = sha256,
+                                .bytes = bytes,
+                                .length = (uint32_t)size,
+                                .tree = tree};
     check->bytes += (size_t)size;
     return source;
 }
@@ -6530,8 +6686,8 @@ static bool cf_browser_text(const CFBrowserSource *source, TSNode node, const ch
            memcmp(source->bytes + start, text, end - start) == 0;
 }
 
-static bool cf_ts_context_dependency(yyjson_val *root, yyjson_val *contexts,
-                                         const char *path, const char *sha256) {
+static bool cf_ts_context_dependency(yyjson_val *root, yyjson_val *contexts, const char *path,
+                                     const char *sha256) {
     for (size_t i = 0; i < yyjson_arr_size(contexts); i++) {
         const char *id = cf_string(yyjson_arr_get(contexts, i));
         yyjson_val *project = cf_ts_proof_project(root, id);
@@ -6539,11 +6695,11 @@ static bool cf_ts_context_dependency(yyjson_val *root, yyjson_val *contexts,
         bool found = false;
         size_t d, count;
         yyjson_val *dep;
-        yyjson_arr_foreach(deps, d, count, dep)
-            if (cf_path_equal(path, cf_str(dep, "path")) && cf_equal(sha256, cf_str(dep, "sha256"))) {
-                found = true;
-                break;
-            }
+        yyjson_arr_foreach(deps, d, count, dep) if (cf_path_equal(path, cf_str(dep, "path")) &&
+                                                    cf_equal(sha256, cf_str(dep, "sha256"))) {
+            found = true;
+            break;
+        }
         if (!found)
             return false;
     }
@@ -6575,8 +6731,8 @@ static bool cf_browser_target_tag(const CFBrowserSource *html, uint32_t start, u
         return false;
     TSNode quoted = ts_node_named_child(attr, 1);
     TSNode value = ts_node_named_child(quoted, 0);
-    if (!cf_equal(ts_node_type(quoted), "quoted_attribute_value") ||
-        ts_node_is_null(value) || !cf_equal(ts_node_type(value), "attribute_value"))
+    if (!cf_equal(ts_node_type(quoted), "quoted_attribute_value") || ts_node_is_null(value) ||
+        !cf_equal(ts_node_type(value), "attribute_value"))
         return false;
     size_t length = ts_node_end_byte(value) - ts_node_start_byte(value);
     const char *value_start = html->bytes + ts_node_start_byte(value);
@@ -6595,8 +6751,8 @@ static bool cf_browser_target_tag(const CFBrowserSource *html, uint32_t start, u
         if (!cf_equal(ts_node_type(ancestor), "element"))
             continue;
         TSNode name = ts_node_named_child(ts_node_named_child(ancestor, 0), 0);
-        if (!(cf_browser_html_name(html, name, "html") || cf_browser_html_name(html, name, "head") ||
-              cf_browser_html_name(html, name, "body")))
+        if (!(cf_browser_html_name(html, name, "html") ||
+              cf_browser_html_name(html, name, "head") || cf_browser_html_name(html, name, "body")))
             return false;
     }
     return true;
@@ -6653,7 +6809,15 @@ static bool cf_browser_caller(CFBrowserCheck *check, const CFBrowserSource *sour
     char *spelling = NULL;
     if (!name) {
         uint32_t start = ts_node_start_byte(callee), end = ts_node_end_byte(callee);
-        spelling = cbm_strndup(source->bytes + start, end - start);
+        size_t length = end - start;
+        const char *nul = memchr(source->bytes + start, '\0', length);
+        if (nul)
+            length = (size_t)(nul - (source->bytes + start));
+        spelling = cbm_alloc(CBM_MEM_CLASS_RESOLVE, length + 1);
+        if (spelling) {
+            memcpy(spelling, source->bytes + start, length);
+            spelling[length] = '\0';
+        }
         name = spelling;
     }
     CFLocalProof entry = {.name = name};
@@ -6661,14 +6825,14 @@ static bool cf_browser_caller(CFBrowserCheck *check, const CFBrowserSource *sour
                  cf_local_inventory(callback, source->bytes, &entry, 1, &check->nodes, NULL, 0);
     if (valid && projected) {
         size_t bytes = strlen(name) + 1;
-        char *owned = cf_type_alloc(view, bytes);
+        char *owned = view ? cf_type_alloc(view, bytes) : NULL;
         if (owned) {
             memcpy(owned, name, bytes);
             projected->page_callee = owned;
         }
         valid = owned != NULL;
     }
-    free(spelling);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, spelling);
     return valid;
 }
 
@@ -6676,8 +6840,9 @@ static bool cf_browser_target(const CFBrowserSource *source, yyjson_val *symbol)
     yyjson_val *decl = yyjson_obj_get(symbol, "declaration");
     TSNode root = ts_tree_root_node(source->tree);
     bool const_function = cf_equal(cf_str(symbol, "kind"), "ConstFunction");
-    TSNode function = cf_local_node(root, cf_raw_id(decl, "start"), cf_raw_id(decl, "end"),
-                                   const_function ? "variable_declarator" : "function_declaration");
+    TSNode function =
+        cf_local_node(root, cf_raw_id(decl, "start"), cf_raw_id(decl, "end"),
+                      const_function ? "variable_declarator" : "function_declaration");
     if (ts_node_is_null(function))
         return false;
     TSNode container = ts_node_parent(function);
@@ -6686,7 +6851,8 @@ static bool cf_browser_target(const CFBrowserSource *source, yyjson_val *symbol)
             return false;
         TSNode kind = ts_node_child_by_field_name(container, "kind", 4);
         TSNode value = ts_node_child_by_field_name(function, "value", 5);
-        if (ts_node_is_null(kind) || ts_node_is_null(value) || !cf_equal(ts_node_type(kind), "const") ||
+        if (ts_node_is_null(kind) || ts_node_is_null(value) ||
+            !cf_equal(ts_node_type(kind), "const") ||
             !cf_equal(ts_node_type(value), "arrow_function"))
             return false;
         container = ts_node_parent(container);
@@ -6699,8 +6865,8 @@ static bool cf_browser_target(const CFBrowserSource *source, yyjson_val *symbol)
            cf_browser_text(source, name, cf_str(symbol, "name"));
 }
 
-static bool cf_browser_proof(const CBMCompilerFacts *facts, const char *canonical,
-                             yyjson_val *site, CFBrowserCheck *check) {
+static bool cf_browser_proof(const CBMCompilerFacts *facts, const char *canonical, yyjson_val *site,
+                             CFBrowserCheck *check) {
     if (++check->proofs > CF_BROWSER_MAX_PROOFS)
         return false;
     yyjson_val *proof = yyjson_obj_get(site, "proof");
@@ -6708,12 +6874,13 @@ static bool cf_browser_proof(const CBMCompilerFacts *facts, const char *canonica
     static const char *const fields[] = {"callback_span", "evaluate_span", "html", "scripts"};
     static const char *const html_fields[] = {"path", "sha256", "script_tag_span"};
     static const char *const script_fields[] = {"path", "sha256"};
-    yyjson_val *html = yyjson_obj_get(browser, "html"), *scripts = yyjson_obj_get(browser, "scripts");
+    yyjson_val *html = yyjson_obj_get(browser, "html"),
+               *scripts = yyjson_obj_get(browser, "scripts");
     size_t symbol_id = cf_raw_id(site, "target_symbol");
     if (!cf_object_fields(browser, fields, 4) || !cf_object_fields(html, html_fields, 3) ||
         !yyjson_is_arr(scripts) || !yyjson_arr_size(scripts) ||
-        yyjson_arr_size(scripts) > CF_BROWSER_MAX_SCRIPTS || !symbol_id || symbol_id > facts->symbol_count ||
-        !cf_equal(cf_str(site, "dispatch"), "static") ||
+        yyjson_arr_size(scripts) > CF_BROWSER_MAX_SCRIPTS || !symbol_id ||
+        symbol_id > facts->symbol_count || !cf_equal(cf_str(site, "dispatch"), "static") ||
         !cf_equal(cf_str(yyjson_obj_get(proof, "types"), "status"), "unavailable"))
         return false;
     const CFSymbol *target = &facts->symbols[symbol_id - 1];
@@ -6734,29 +6901,35 @@ static bool cf_browser_proof(const CBMCompilerFacts *facts, const char *canonica
     cbm_path_info_t info;
     if (!cf_hash(html_hash) || !cf_browser_path(canonical, html_name, path) ||
         !cf_equal(strrchr(html_name, '.'), ".html") ||
-        !cf_ts_context_dependency(facts->proof_root, yyjson_obj_get(site, "contexts"), path, html_hash) ||
+        !cf_ts_context_dependency(facts->proof_root, yyjson_obj_get(site, "contexts"), path,
+                                  html_hash) ||
         !cbm_canonical_path(path, actual, sizeof(actual)) || !cf_path_equal(path, actual) ||
-        cbm_path_info_utf8(path, &info) != CBM_PATH_INFO_OK || !info.is_regular || info.is_symlink || info.size < 0)
+        cbm_path_info_utf8(path, &info) != CBM_PATH_INFO_OK || !info.is_regular ||
+        info.is_symlink || info.size < 0)
         return false;
-    CFBrowserSource *document = cf_browser_source(check, path, html_hash, (uint64_t)info.size,
-                                                  tree_sitter_html());
+    CFBrowserSource *document =
+        cf_browser_source(check, path, html_hash, (uint64_t)info.size, tree_sitter_html());
     uint32_t first, last;
-    if (!document || !cf_browser_span(yyjson_obj_get(html, "script_tag_span"), document->length, &first, &last) ||
+    if (!document ||
+        !cf_browser_span(yyjson_obj_get(html, "script_tag_span"), document->length, &first,
+                         &last) ||
         !cf_browser_target_tag(document, first, last, html_name, target_file->path))
         return false;
     bool found = false;
     for (size_t i = 0; i < yyjson_arr_size(scripts); i++) {
         yyjson_val *script = yyjson_arr_get(scripts, i);
         const char *name = cf_str(script, "path"), *sha = cf_str(script, "sha256");
-        if (!cf_object_fields(script, script_fields, 2) || !cf_browser_path(canonical, name, path) ||
-            !cf_equal(strrchr(name, '.'), ".js") || !cf_hash(sha))
+        if (!cf_object_fields(script, script_fields, 2) ||
+            !cf_browser_path(canonical, name, path) || !cf_equal(strrchr(name, '.'), ".js") ||
+            !cf_hash(sha))
             return false;
         for (size_t j = 0; j < i; j++)
             if (cf_path_equal(name, cf_str(yyjson_arr_get(scripts, j), "path")))
                 return false;
         const CFFile *admitted = cf_file(facts, name);
-        if (admitted ? !cf_equal(sha, admitted->sha256) :
-            !cf_ts_context_dependency(facts->proof_root, yyjson_obj_get(site, "contexts"), path, sha))
+        if (admitted ? !cf_equal(sha, admitted->sha256)
+                     : !cf_ts_context_dependency(facts->proof_root,
+                                                 yyjson_obj_get(site, "contexts"), path, sha))
             return false;
         found |= admitted == target_file;
     }
@@ -6765,11 +6938,12 @@ static bool cf_browser_proof(const CBMCompilerFacts *facts, const char *canonica
     CFBrowserSource *caller_source = cf_browser_source(check, path, caller->sha256, caller->length,
                                                        cf_browser_javascript(caller->path));
     if (!caller_source ||
-        !cf_browser_caller(check, caller_source, site, browser, cf_str(symbol, "name"), NULL, NULL) ||
+        !cf_browser_caller(check, caller_source, site, browser, cf_str(symbol, "name"), NULL,
+                           NULL) ||
         !cf_browser_path(canonical, target_file->path, path))
         return false;
-    CFBrowserSource *target_source = cf_browser_source(check, path, target_file->sha256,
-                                                       target_file->length, tree_sitter_javascript());
+    CFBrowserSource *target_source = cf_browser_source(
+        check, path, target_file->sha256, target_file->length, tree_sitter_javascript());
     return target_source && cf_browser_target(target_source, symbol);
 }
 
@@ -6782,7 +6956,7 @@ static bool cf_page_realm(CBMCompilerFacts *facts, const char *canonical, yyjson
         !cf_browser_path(canonical, caller->path, path))
         return false;
     CFBrowserSource *source = cf_browser_source(check, path, caller->sha256, caller->length,
-                                               cf_browser_javascript(caller->path));
+                                                cf_browser_javascript(caller->path));
     return source && cf_browser_caller(check, source, site, realm, NULL, facts, projected);
 }
 
@@ -6792,8 +6966,8 @@ static bool cf_commonjs_path(const char *root, const CFFile *file, char path[CF_
     char actual[CF_PATH_SIZE];
     cbm_path_info_t info;
     return cbm_canonical_path(path, actual, sizeof(actual)) && cf_path_equal(path, actual) &&
-           cbm_path_info_utf8(path, &info) == CBM_PATH_INFO_OK && info.is_regular && !info.is_symlink &&
-           info.size >= 0 && (uint64_t)info.size == file->length;
+           cbm_path_info_utf8(path, &info) == CBM_PATH_INFO_OK && info.is_regular &&
+           !info.is_symlink && info.size >= 0 && (uint64_t)info.size == file->length;
 }
 
 static bool cf_commonjs_config(yyjson_val *root, yyjson_val *site, const char *canonical) {
@@ -6804,16 +6978,19 @@ static bool cf_commonjs_config(yyjson_val *root, yyjson_val *site, const char *c
         !info.is_regular || info.is_symlink || info.size <= 0 || info.size > 65536)
         return false;
     size_t size = (size_t)info.size;
-    char *bytes = malloc(size);
+    char *bytes = cbm_alloc(CBM_MEM_CLASS_RESOLVE, size);
     FILE *input = bytes ? cbm_fopen(path, "rb") : NULL;
-    bool ok = input && fread(bytes, 1, size, input) == size && fgetc(input) == EOF && !ferror(input);
+    bool ok =
+        input && fread(bytes, 1, size, input) == size && fgetc(input) == EOF && !ferror(input);
     if (input)
         ok = fclose(input) == 0 && ok;
     if (ok)
         cbm_sha256_hex(bytes, size, hash);
-    yyjson_doc *doc = ok && cf_ts_context_dependency(root, yyjson_obj_get(site, "contexts"), path, hash)
-                         ? yyjson_read(bytes, size, 0) : NULL;
-    free(bytes);
+    yyjson_doc *doc =
+        ok && cf_ts_context_dependency(root, yyjson_obj_get(site, "contexts"), path, hash)
+            ? yyjson_read(bytes, size, 0)
+            : NULL;
+    cbm_free(CBM_MEM_CLASS_RESOLVE, bytes);
     yyjson_val *config = yyjson_doc_get_root(doc);
     yyjson_val *profile = yyjson_obj_get(config, "node_test");
     static const char *const fields[] = {"files", "isolation"};
@@ -6824,7 +7001,8 @@ static bool cf_commonjs_config(yyjson_val *root, yyjson_val *site, const char *c
     return ok;
 }
 
-static bool cf_commonjs_resolution(yyjson_val *root, const char *caller, const char *request, const char *target) {
+static bool cf_commonjs_resolution(yyjson_val *root, const char *caller, const char *request,
+                                   const char *target) {
     yyjson_val *context = yyjson_obj_get(root, "context");
     yyjson_val *node = yyjson_obj_get(context, "runtime");
     yyjson_val *resolution = yyjson_obj_get(context, "node_resolution");
@@ -6851,9 +7029,11 @@ static bool cf_commonjs_resolution(yyjson_val *root, const char *caller, const c
 }
 
 static TSNode cf_commonjs_const(TSNode statement) {
-    return !ts_node_is_null(statement) && cf_equal(ts_node_type(statement), "lexical_declaration") &&
-           cf_equal(ts_node_type(cf_local_field(statement, "kind")), "const")
-               ? cf_local_child(statement, 0, NULL) : (TSNode){0};
+    return !ts_node_is_null(statement) &&
+                   cf_equal(ts_node_type(statement), "lexical_declaration") &&
+                   cf_equal(ts_node_type(cf_local_field(statement, "kind")), "const")
+               ? cf_local_child(statement, 0, NULL)
+               : (TSNode){0};
 }
 
 static bool cf_commonjs_require(const char *source, TSNode call, const char *request) {
@@ -6861,10 +7041,10 @@ static bool cf_commonjs_require(const char *source, TSNode call, const char *req
     uint32_t count, fragments;
     TSNode literal = cf_local_child(cf_local_field(call, "arguments"), 0, &count);
     TSNode fragment = cf_local_child(literal, 0, &fragments);
-    return count == 1 && !ts_node_is_null(loader) && cf_local_direct_callee(loader) &&
-           cf_local_text(source, loader, "require") &&
-           cf_equal(ts_node_type(literal), "string") && fragments == 1 &&
-           cf_equal(ts_node_type(fragment), "string_fragment") && cf_local_text(source, fragment, request);
+    return request && count == 1 && !ts_node_is_null(loader) && cf_local_direct_callee(loader) &&
+           cf_local_text(source, loader, "require") && cf_equal(ts_node_type(literal), "string") &&
+           fragments == 1 && cf_equal(ts_node_type(fragment), "string_fragment") &&
+           cf_local_text(source, fragment, request);
 }
 
 static bool cf_commonjs_context_use(const char *source, TSNode outer, TSNode receiver) {
@@ -6881,10 +7061,11 @@ static bool cf_commonjs_context_use(const char *source, TSNode outer, TSNode rec
     if (!subtest && !cf_local_text(source, method, "after"))
         return false;
     uint32_t arguments, parameters;
-    TSNode callback = cf_local_child(cf_local_field(call, "arguments"), subtest ? 1 : 0, &arguments);
+    TSNode callback =
+        cf_local_child(cf_local_field(call, "arguments"), subtest ? 1 : 0, &arguments);
     cf_local_child(cf_local_field(callback, "parameters"), 0, &parameters);
-    if (arguments != (subtest ? 2u : 1u) || !cf_equal(ts_node_type(callback), "arrow_function") || parameters ||
-        !ts_node_is_null(cf_local_field(callback, "parameter")))
+    if (arguments != (subtest ? 2u : 1u) || !cf_equal(ts_node_type(callback), "arrow_function") ||
+        parameters || !ts_node_is_null(cf_local_field(callback, "parameter")))
         return false;
     TSNode parent = ts_node_parent(call);
     if (!subtest)
@@ -6898,7 +7079,8 @@ static bool cf_commonjs_context_use(const char *source, TSNode outer, TSNode rec
 }
 
 static TSNode cf_commonjs_wait_arrow_parameter(TSNode callback) {
-    if (!cf_equal(ts_node_type(callback), "arrow_function") || cf_equal(ts_node_type(ts_node_child(callback, 0)), "async"))
+    if (!cf_equal(ts_node_type(callback), "arrow_function") ||
+        cf_equal(ts_node_type(ts_node_child(callback, 0)), "async"))
         return (TSNode){0};
     uint32_t count;
     TSNode parameter = cf_local_child(cf_local_field(callback, "parameters"), 0, &count);
@@ -6913,10 +7095,12 @@ static bool cf_commonjs_wait_parameter(const char *source, TSNode outer, TSNode 
     TSNode callback = cf_local_function_owner(use);
     TSNode parameter = cf_commonjs_wait_arrow_parameter(callback);
     if (!cf_local_same_text(source, parameter, use)) {
-        TSNode args = ts_node_parent(callback), inner = ts_node_parent(args), method = cf_local_field(inner, "function");
+        TSNode args = ts_node_parent(callback), inner = ts_node_parent(args),
+               method = cf_local_field(inner, "function");
         uint32_t count;
         TSNode first = cf_local_child(args, 0, &count);
-        if (ts_node_is_null(parameter) || cf_equal(ts_node_type(cf_local_field(callback, "body")), "statement_block") ||
+        if (ts_node_is_null(parameter) ||
+            cf_equal(ts_node_type(cf_local_field(callback, "body")), "statement_block") ||
             !cf_local_plain_call(inner) || count != 1 || !ts_node_eq(first, callback) ||
             !cf_equal(ts_node_type(method), "member_expression") ||
             !ts_node_is_null(cf_local_field(method, "optional_chain")) ||
@@ -6929,31 +7113,35 @@ static bool cf_commonjs_wait_parameter(const char *source, TSNode outer, TSNode 
     }
     TSNode args = ts_node_parent(callback);
     TSNode call = ts_node_parent(args), method = cf_local_field(call, "function");
-    TSNode awaited = ts_node_parent(call), statement = ts_node_parent(awaited), body = ts_node_parent(statement);
+    TSNode awaited = ts_node_parent(call), statement = ts_node_parent(awaited),
+           body = ts_node_parent(statement);
     TSNode child = ts_node_parent(body), registration = ts_node_parent(ts_node_parent(child));
     TSNode receiver = cf_local_field(cf_local_field(registration, "function"), "object");
     uint32_t arguments;
     TSNode first = cf_local_child(args, 0, &arguments);
-    return arguments == 2 && ts_node_eq(first, callback) &&
-           cf_local_plain_call(call) && cf_equal(ts_node_type(method), "member_expression") &&
+    return arguments == 2 && ts_node_eq(first, callback) && cf_local_plain_call(call) &&
+           cf_equal(ts_node_type(method), "member_expression") &&
            ts_node_is_null(cf_local_field(method, "optional_chain")) &&
            cf_local_text(source, cf_local_field(method, "property"), "waitForFunction") &&
            cf_equal(ts_node_type(awaited), "await_expression") &&
            cf_equal(ts_node_type(statement), "expression_statement") &&
            ts_node_eq(body, cf_local_field(child, "body")) &&
            ts_node_eq(child, cf_local_child(cf_local_field(registration, "arguments"), 1, NULL)) &&
-           cf_local_text(source, cf_local_field(cf_local_field(registration, "function"), "property"), "test") &&
+           cf_local_text(source,
+                         cf_local_field(cf_local_field(registration, "function"), "property"),
+                         "test") &&
            cf_commonjs_context_use(source, outer, receiver);
 }
 
-static bool cf_commonjs_closed_context(TSNode outer, const char *source, TSNode binding, uint64_t *nodes,
-                                      bool allow_wait_parameter) {
+static bool cf_commonjs_closed_context(TSNode outer, const char *source, TSNode binding,
+                                       uint64_t *nodes, bool allow_wait_parameter) {
     TSTreeCursor cursor = ts_tree_cursor_new(cf_local_field(outer, "body"));
     bool valid = true;
     for (;;) {
         TSNode node = ts_tree_cursor_current_node(&cursor);
         const char *kind = ts_node_type(node);
-        bool reference = cf_equal(kind, "identifier") || cf_equal(kind, "shorthand_property_identifier") ||
+        bool reference = cf_equal(kind, "identifier") ||
+                         cf_equal(kind, "shorthand_property_identifier") ||
                          cf_equal(kind, "shorthand_property_identifier_pattern");
         if (++*nodes > CF_MAX_LOCAL_AST_NODES ||
             (reference && cf_local_same_text(source, node, binding) &&
@@ -6962,9 +7150,11 @@ static bool cf_commonjs_closed_context(TSNode outer, const char *source, TSNode 
             valid = false;
             break;
         }
-        if (ts_tree_cursor_goto_first_child(&cursor)) continue;
+        if (ts_tree_cursor_goto_first_child(&cursor))
+            continue;
         while (!ts_tree_cursor_goto_next_sibling(&cursor)) {
-            if (!ts_tree_cursor_goto_parent(&cursor)) goto done;
+            if (!ts_tree_cursor_goto_parent(&cursor))
+                goto done;
         }
     }
 done:
@@ -6981,8 +7171,8 @@ static bool cf_commonjs_closed_binding(TSNode scope, const char *source, TSNode 
     if (check->closed_count >= sizeof(check->closed_bindings) / sizeof(*check->closed_bindings))
         return false;
     uint64_t *nodes = &check->ast.nodes;
-    bool closed = context ? cf_commonjs_closed_context(scope, source, binding, nodes, false) :
-                           cf_local_closed_uses(scope, source, binding, (TSNode){0}, true, nodes);
+    bool closed = context ? cf_commonjs_closed_context(scope, source, binding, nodes, false)
+                          : cf_local_closed_uses(scope, source, binding, (TSNode){0}, true, nodes);
     if (closed)
         check->closed_bindings[check->closed_count++] = binding;
     return closed;
@@ -7017,7 +7207,7 @@ static TSNode cf_commonjs_test_context(const char *source, TSNode host) {
 }
 
 static TSNode cf_commonjs_nested_entry(const char *source, TSNode result, TSNode host,
-                                      TSNode declaration, TSNode context) {
+                                       TSNode declaration, TSNode context) {
     TSNode callback = cf_local_function_owner(result);
     if (ts_node_is_null(callback))
         return (TSNode){0};
@@ -7033,8 +7223,8 @@ static TSNode cf_commonjs_nested_entry(const char *source, TSNode result, TSNode
     return callback;
 }
 
-static TSNode cf_commonjs_awaited_const_result(const char *source, TSNode awaited, bool module_scope,
-                                               bool allow_single) {
+static TSNode cf_commonjs_awaited_const_result(const char *source, TSNode awaited,
+                                               bool module_scope, bool allow_single) {
     if (!cf_equal(ts_node_type(awaited), "await_expression"))
         return (TSNode){0};
     TSNode declaration = ts_node_parent(awaited), statement = ts_node_parent(declaration);
@@ -7085,8 +7275,8 @@ static bool cf_commonjs_panel_options(const char *source, TSNode parameter) {
            ts_node_is_null(cf_local_child(fallback, 0, NULL));
 }
 
-static bool cf_commonjs_panel_data(const char *source, TSNode node, bool permit_mac,
-                                  unsigned depth, uint64_t *nodes) {
+static bool cf_commonjs_panel_data(const char *source, TSNode node, bool permit_mac, unsigned depth,
+                                   uint64_t *nodes) {
     if (depth >= 6 || ++*nodes > CF_MAX_LOCAL_AST_NODES)
         return false;
     if (depth && cf_commonjs_module_scalar(source, node))
@@ -7111,24 +7301,28 @@ static bool cf_commonjs_panel_data(const char *source, TSNode node, bool permit_
             (!quoted && (!cf_equal(ts_node_type(key), "property_identifier") ||
                          !cf_commonjs_ascii_identifier(source, key) ||
                          cf_local_text(source, key, "__proto__"))) ||
-            !cf_commonjs_panel_data(source, cf_local_field(pair, "value"), permit_mac, depth + 1, nodes))
+            !cf_commonjs_panel_data(source, cf_local_field(pair, "value"), permit_mac, depth + 1,
+                                    nodes))
             return false;
     }
     return true;
 }
 
 static TSNode cf_commonjs_helper_const_result(const char *source, TSNode call, TSNode awaited,
-                                             bool single_argument, bool panel_options, uint64_t *nodes) {
+                                              bool single_argument, bool panel_options,
+                                              uint64_t *nodes) {
     TSNode arguments = cf_local_field(call, "arguments");
     uint32_t count;
     TSNode input = cf_local_child(arguments, 0, &count);
     if (single_argument || panel_options) {
         if (panel_options) {
             if (count < 1 || count > 2 || !cf_commonjs_panel_data(source, input, true, 0, nodes) ||
-                (count == 2 && !cf_commonjs_panel_data(source, cf_local_child(arguments, 1, NULL), true, 0, nodes)))
+                (count == 2 && !cf_commonjs_panel_data(source, cf_local_child(arguments, 1, NULL),
+                                                       true, 0, nodes)))
                 return (TSNode){0};
         } else if (count != 1 || (!cf_commonjs_identifier(source, input) &&
-            (!cf_equal(ts_node_type(input), "object") || !ts_node_is_null(cf_local_child(input, 0, NULL)))))
+                                  (!cf_equal(ts_node_type(input), "object") ||
+                                   !ts_node_is_null(cf_local_child(input, 0, NULL)))))
             return (TSNode){0};
         TSNode statement = cf_commonjs_awaited_const_result(source, awaited, true, false);
         if (ts_node_is_null(statement))
@@ -7154,7 +7348,6 @@ static TSNode cf_commonjs_helper_const_result(const char *source, TSNode call, T
 
 static bool cf_commonjs_module_argument(const char *source, TSNode node, bool local_options);
 
-
 static bool cf_commonjs_module_scalar(const char *source, TSNode node);
 
 static bool cf_commonjs_three_options(const char *source, TSNode object) {
@@ -7165,7 +7358,8 @@ static bool cf_commonjs_three_options(const char *source, TSNode object) {
     for (uint32_t i = 0; i < count; i++) {
         TSNode property = cf_local_child(object, i, NULL);
         TSNode key = cf_local_field(property, "key"), value = cf_local_field(property, "value");
-        if (!cf_equal(ts_node_type(property), "pair") || !cf_equal(ts_node_type(key), "property_identifier") ||
+        if (!cf_equal(ts_node_type(property), "pair") ||
+            !cf_equal(ts_node_type(key), "property_identifier") ||
             !cf_commonjs_ascii_identifier(source, key) || cf_local_text(source, key, "__proto__") ||
             (!cf_commonjs_module_scalar(source, value) && !cf_commonjs_identifier(source, value)))
             return false;
@@ -7180,30 +7374,35 @@ static bool cf_commonjs_options_array(const char *source, TSNode array) {
     bool expect_item = true;
     for (uint32_t i = 1; i + 1 < count; i++) {
         TSNode node = ts_node_child(array, i);
-        if (ts_node_is_extra(node)) continue;
-        if (expect_item ? !cf_commonjs_three_options(source, node) || ++options > 8 :
-                          !cf_equal(ts_node_type(node), ","))
+        if (ts_node_is_extra(node))
+            continue;
+        if (expect_item ? !cf_commonjs_three_options(source, node) || ++options > 8
+                        : !cf_equal(ts_node_type(node), ","))
             return false;
         expect_item = !expect_item;
     }
     return options > 0;
 }
 
-static bool cf_commonjs_options_loop(const char *source, TSNode option, TSNode callback, uint64_t *nodes) {
-    for (TSNode body = ts_node_parent(option); !ts_node_eq(body, callback) && !ts_node_is_null(body);
-         body = ts_node_parent(body)) {
+static bool cf_commonjs_options_loop(const char *source, TSNode option, TSNode callback,
+                                     uint64_t *nodes) {
+    for (TSNode body = ts_node_parent(option);
+         !ts_node_eq(body, callback) && !ts_node_is_null(body); body = ts_node_parent(body)) {
         TSNode loop = ts_node_parent(body);
         TSNode left = cf_local_field(loop, "left");
-        if (!cf_equal(ts_node_type(loop), "for_in_statement") || !cf_local_same_text(source, left, option))
+        if (!cf_equal(ts_node_type(loop), "for_in_statement") ||
+            !cf_local_same_text(source, left, option))
             continue;
-        if (!cf_commonjs_identifier(source, left) || !ts_node_eq(cf_local_field(loop, "body"), body) ||
+        if (!cf_commonjs_identifier(source, left) ||
+            !ts_node_eq(cf_local_field(loop, "body"), body) ||
             !cf_equal(ts_node_type(body), "statement_block") ||
             !cf_equal(ts_node_type(cf_local_field(loop, "kind")), "const") ||
             !cf_equal(ts_node_type(cf_local_field(loop, "operator")), "of") ||
             !cf_commonjs_options_array(source, cf_local_field(loop, "right")))
             return false;
         for (uint32_t i = 0; i < ts_node_child_count(loop); i++)
-            if (cf_equal(ts_node_type(ts_node_child(loop, i)), "await")) return false;
+            if (cf_equal(ts_node_type(ts_node_child(loop, i)), "await"))
+                return false;
         TSTreeCursor cursor = ts_tree_cursor_new(body);
         bool valid = true;
         for (;;) {
@@ -7227,11 +7426,13 @@ static bool cf_commonjs_options_loop(const char *source, TSNode option, TSNode c
                     break;
                 }
             }
-            if (ts_tree_cursor_goto_first_child(&cursor)) continue;
+            if (ts_tree_cursor_goto_first_child(&cursor))
+                continue;
             while (!ts_tree_cursor_goto_next_sibling(&cursor))
-                if (!ts_tree_cursor_goto_parent(&cursor)) goto done;
+                if (!ts_tree_cursor_goto_parent(&cursor))
+                    goto done;
         }
-done:
+    done:
         ts_tree_cursor_delete(&cursor);
         return valid;
     }
@@ -7254,28 +7455,33 @@ static bool cf_commonjs_lan_entry(const char *source, TSNode call, TSNode result
     TSNode object = cf_local_child(args, 1, NULL);
     TSNode pair = cf_local_child(object, 0, &count);
     TSNode key = cf_local_field(pair, "key"), array = cf_local_field(pair, "value");
-    if (!cf_equal(ts_node_type(object), "object") || count != 1 || !cf_equal(ts_node_type(pair), "pair") ||
-        !cf_equal(ts_node_type(key), "property_identifier") || !cf_local_text(source, key, "allowIPs") ||
-        !cf_equal(ts_node_type(array), "array") || !cf_commonjs_module_argument(source, array, false))
+    if (!cf_equal(ts_node_type(object), "object") || count != 1 ||
+        !cf_equal(ts_node_type(pair), "pair") ||
+        !cf_equal(ts_node_type(key), "property_identifier") ||
+        !cf_local_text(source, key, "allowIPs") || !cf_equal(ts_node_type(array), "array") ||
+        !cf_commonjs_module_argument(source, array, false))
         return false;
     cf_local_child(array, 0, &count);
     if (!count || count > 8)
         return false;
     for (uint32_t i = 0; i < count; i++)
-        if (!cf_equal(ts_node_type(cf_local_child(array, i, NULL)), "string")) return false;
+        if (!cf_equal(ts_node_type(cf_local_child(array, i, NULL)), "string"))
+            return false;
     return true;
 }
 
-static bool cf_commonjs_three_arguments(const char *source, TSNode call, TSNode callback, uint64_t *nodes) {
+static bool cf_commonjs_three_arguments(const char *source, TSNode call, TSNode callback,
+                                        uint64_t *nodes) {
     TSNode args = cf_local_field(call, "arguments");
     uint32_t count;
     TSNode lang = cf_local_child(args, 0, &count);
     TSNode width = cf_local_child(args, 1, NULL), options = cf_local_child(args, 2, NULL);
     return count == 3 && cf_commonjs_identifier(source, lang) &&
-           (cf_commonjs_identifier(source, width) ||
-            (cf_equal(ts_node_type(width), "number") && cf_commonjs_module_scalar(source, width))) &&
+           (cf_commonjs_identifier(source, width) || (cf_equal(ts_node_type(width), "number") &&
+                                                      cf_commonjs_module_scalar(source, width))) &&
            (cf_commonjs_three_options(source, options) ||
-            (cf_commonjs_identifier(source, options) && cf_commonjs_options_loop(source, options, callback, nodes)));
+            (cf_commonjs_identifier(source, options) &&
+             cf_commonjs_options_loop(source, options, callback, nodes)));
 }
 
 static bool cf_commonjs_nested_arguments(const char *source, TSNode call) {
@@ -7287,12 +7493,14 @@ static bool cf_commonjs_nested_arguments(const char *source, TSNode call) {
     return count == 4 && cf_commonjs_identifier(source, first) &&
            cf_equal(ts_node_type(cf_local_child(args, 1, NULL)), "string") &&
            (cf_equal(flag, "true") || cf_equal(flag, "false")) &&
-           cf_equal(ts_node_type(options), "object") && cf_commonjs_module_argument(source, options, true);
+           cf_equal(ts_node_type(options), "object") &&
+           cf_commonjs_module_argument(source, options, true);
 }
 
 static bool cf_commonjs_module_empty(TSNode node);
 
-static bool cf_commonjs_controller_data(const char *source, TSNode node, TSNode parameter, unsigned depth) {
+static bool cf_commonjs_controller_data(const char *source, TSNode node, TSNode parameter,
+                                        unsigned depth) {
     if (cf_commonjs_module_scalar(source, node))
         return true;
     if (!ts_node_is_null(parameter) && cf_equal(ts_node_type(node), "array"))
@@ -7308,23 +7516,28 @@ static bool cf_commonjs_controller_data(const char *source, TSNode node, TSNode 
         if (cf_equal(ts_node_type(property), "spread_element") &&
             cf_local_same_text(source, cf_local_child(property, 0, NULL), parameter))
             continue;
-        if (!cf_equal(ts_node_type(property), "pair") || !cf_equal(ts_node_type(key), "property_identifier") ||
+        if (!cf_equal(ts_node_type(property), "pair") ||
+            !cf_equal(ts_node_type(key), "property_identifier") ||
             !cf_commonjs_ascii_identifier(source, key) || cf_local_text(source, key, "__proto__") ||
-            !cf_commonjs_controller_data(source, cf_local_field(property, "value"), parameter, depth - 1))
+            !cf_commonjs_controller_data(source, cf_local_field(property, "value"), parameter,
+                                         depth - 1))
             return false;
     }
     return true;
 }
 
-static bool cf_commonjs_controller_factory(const char *source, TSNode call, TSNode entry, uint64_t *nodes) {
+static bool cf_commonjs_controller_factory(const char *source, TSNode call, TSNode entry,
+                                           uint64_t *nodes) {
     TSNode callee = cf_local_field(call, "function");
     uint32_t arguments;
     TSNode arg = cf_local_child(cf_local_field(call, "arguments"), 0, &arguments);
-    if (!cf_commonjs_identifier(source, callee) || !cf_local_direct_callee(callee) || arguments != 1 ||
-        !cf_equal(ts_node_type(arg), "object") || !cf_commonjs_controller_data(source, arg, (TSNode){0}, 2))
+    if (!cf_commonjs_identifier(source, callee) || !cf_local_direct_callee(callee) ||
+        arguments != 1 || !cf_equal(ts_node_type(arg), "object") ||
+        !cf_commonjs_controller_data(source, arg, (TSNode){0}, 2))
         return false;
     TSNode root = entry;
-    while (!ts_node_is_null(ts_node_parent(root))) root = ts_node_parent(root);
+    while (!ts_node_is_null(ts_node_parent(root)))
+        root = ts_node_parent(root);
     for (uint32_t i = 0; i < ts_node_named_child_count(root); i++) {
         if (++*nodes > CF_MAX_LOCAL_AST_NODES)
             return false;
@@ -7347,15 +7560,17 @@ static bool cf_commonjs_controller_factory(const char *source, TSNode call, TSNo
         return ts_node_is_null(cf_local_child(statement, 1, NULL)) &&
                cf_equal(ts_node_type(arrow), "arrow_function") &&
                !cf_equal(ts_node_type(ts_node_child(arrow, 0)), "async") && count == 1 &&
-               cf_commonjs_identifier(source, parameter) && cf_equal(ts_node_type(result), "object") &&
+               cf_commonjs_identifier(source, parameter) &&
+               cf_equal(ts_node_type(result), "object") &&
                cf_commonjs_controller_data(source, result, parameter, 3) &&
                cf_local_closed_uses(root, source, binding, (TSNode){0}, true, nodes);
     }
     return false;
 }
 
-static bool cf_commonjs_controller_entry(const char *source, TSNode call, TSNode result, TSNode entry,
-                                         uint32_t arity, uint64_t *nodes, bool *inline_factory) {
+static bool cf_commonjs_controller_entry(const char *source, TSNode call, TSNode result,
+                                         TSNode entry, uint32_t arity, uint64_t *nodes,
+                                         bool *inline_factory) {
     TSNode args = cf_local_field(call, "arguments");
     uint32_t count;
     TSNode lang = cf_local_child(args, 0, &count);
@@ -7363,9 +7578,11 @@ static bool cf_commonjs_controller_entry(const char *source, TSNode call, TSNode
     TSNode body = cf_local_field(entry, "body");
     TSNode fields = cf_local_field(cf_commonjs_const(result), "name");
     TSNode width = cf_local_child(args, 3, NULL);
-    if (count != arity || !cf_commonjs_identifier(source, lang) || !ts_node_eq(body, ts_node_parent(result)) ||
+    if (count != arity || !cf_commonjs_identifier(source, lang) ||
+        !ts_node_eq(body, ts_node_parent(result)) ||
         (arity >= 3 && !cf_equal(ts_node_type(cf_local_child(args, 2, NULL)), "string")) ||
-        (arity == 4 && (!cf_equal(ts_node_type(width), "number") || !cf_commonjs_module_scalar(source, width))))
+        (arity == 4 &&
+         (!cf_equal(ts_node_type(width), "number") || !cf_commonjs_module_scalar(source, width))))
         return false;
     if (arity == 4 && cf_commonjs_identifier(source, fields)) {
         if (*inline_factory || !cf_commonjs_controller_factory(source, controller, entry, nodes))
@@ -7375,8 +7592,7 @@ static bool cf_commonjs_controller_entry(const char *source, TSNode call, TSNode
     }
     uint32_t members;
     cf_local_child(fields, 0, &members);
-    if (!cf_commonjs_identifier(source, controller) ||
-        members != 2 ||
+    if (!cf_commonjs_identifier(source, controller) || members != 2 ||
         !cf_local_text(source, cf_local_child(fields, 0, NULL), "page") ||
         !cf_local_text(source, cf_local_child(fields, 1, NULL), "errors"))
         return false;
@@ -7393,8 +7609,8 @@ static bool cf_commonjs_controller_entry(const char *source, TSNode call, TSNode
     return false;
 }
 
-static bool cf_commonjs_gateway_entry(const char *source, TSNode call, TSNode result,
-                                     TSNode entry, uint64_t *nodes) {
+static bool cf_commonjs_gateway_entry(const char *source, TSNode call, TSNode result, TSNode entry,
+                                      uint64_t *nodes) {
     TSNode registration = ts_node_parent(ts_node_parent(entry));
     TSNode loop_body = ts_node_parent(ts_node_parent(ts_node_parent(registration)));
     TSNode loop = ts_node_parent(loop_body), binding = cf_local_field(loop, "left");
@@ -7413,7 +7629,8 @@ static bool cf_commonjs_gateway_entry(const char *source, TSNode call, TSNode re
         !cf_local_text(source, cf_local_field(loop, "operator"), "of") ||
         !ts_node_is_null(cf_local_field(loop, "value")) ||
         cf_local_text(source, ts_node_child(loop, 1), "await") ||
-        !cf_equal(ts_node_type(values), "array") || ts_node_is_null(cf_local_child(values, 0, NULL)))
+        !cf_equal(ts_node_type(values), "array") ||
+        ts_node_is_null(cf_local_child(values, 0, NULL)))
         return false;
     bool need_value = true;
     for (uint32_t i = 1, n = ts_node_child_count(values); i + 1 < n; i++) {
@@ -7435,7 +7652,8 @@ static bool cf_commonjs_gateway_entry(const char *source, TSNode call, TSNode re
 
     TSNode options = cf_local_child(arguments, 1, NULL);
     if (!ts_node_is_null(options)) {
-        if (!cf_equal(ts_node_type(options), "object") || ts_node_is_null(cf_local_child(options, 0, NULL)))
+        if (!cf_equal(ts_node_type(options), "object") ||
+            ts_node_is_null(cf_local_child(options, 0, NULL)))
             return false;
         for (uint32_t i = 0, n = ts_node_named_child_count(options); i < n; i++) {
             TSNode pair = ts_node_named_child(options, i);
@@ -7444,7 +7662,8 @@ static bool cf_commonjs_gateway_entry(const char *source, TSNode call, TSNode re
             TSNode key = cf_local_field(pair, "key");
             if (++*nodes > CF_MAX_LOCAL_AST_NODES || !cf_equal(ts_node_type(pair), "pair") ||
                 !cf_equal(ts_node_type(key), "property_identifier") ||
-                !cf_commonjs_ascii_identifier(source, key) || cf_local_text(source, key, "__proto__") ||
+                !cf_commonjs_ascii_identifier(source, key) ||
+                cf_local_text(source, key, "__proto__") ||
                 cf_local_text(source, key, "undefined") ||
                 !cf_equal(ts_node_type(cf_local_field(pair, "value")), "string"))
                 return false;
@@ -7460,10 +7679,10 @@ static bool cf_commonjs_gateway_entry(const char *source, TSNode call, TSNode re
     return cf_local_inventory(loop, source, &inventory, 1, nodes, NULL, 1);
 }
 
-static TSNode cf_commonjs_helper_host_mode(const char *source, TSNode helper, CFCommonJSCheck *check,
-                                         bool dictionary, bool caller_keys, uint32_t *arity,
-                                         bool *nested_helper, bool controller_wait, bool panel_options,
-                                         bool gateway) {
+static TSNode cf_commonjs_helper_host_mode(const char *source, TSNode helper,
+                                           CFCommonJSCheck *check, bool dictionary,
+                                           bool caller_keys, uint32_t *arity, bool *nested_helper,
+                                           bool controller_wait, bool panel_options, bool gateway) {
     TSNode declaration = ts_node_parent(helper), statement = ts_node_parent(declaration);
     TSNode body = ts_node_parent(statement), callback = ts_node_parent(body);
     TSNode name = cf_local_field(declaration, "name");
@@ -7485,8 +7704,8 @@ static TSNode cf_commonjs_helper_host_mode(const char *source, TSNode helper, CF
     bool controller = !gateway && !dictionary && !caller_keys &&
                       (parameter_count == 2 || parameter_count == 3 || controller_wait) &&
                       cf_commonjs_identifier(source, cf_local_child(parameters, 1, NULL));
-    bool single_argument = !dictionary && !caller_keys && !controller_wait && parameter_count == 1 &&
-                           cf_commonjs_identifier(source, parameter);
+    bool single_argument = !dictionary && !caller_keys && !controller_wait &&
+                           parameter_count == 1 && cf_commonjs_identifier(source, parameter);
     bool nested = gateway || lan || three || controller || parameter_count == 4;
     TSNode context = {0};
     if (nested) {
@@ -7505,14 +7724,16 @@ static TSNode cf_commonjs_helper_host_mode(const char *source, TSNode helper, CF
         }
     } else if (single_argument || panel_options) {
         context = cf_commonjs_test_context(source, callback);
-        if (ts_node_is_null(context) || !cf_equal(ts_node_type(ts_node_child(callback, 0)), "async"))
+        if (ts_node_is_null(context) ||
+            !cf_equal(ts_node_type(ts_node_child(callback, 0)), "async"))
             return (TSNode){0};
     } else if (parameter_count) {
         TSNode optional = cf_local_child(parameters, 1, NULL);
         TSNode binding = cf_local_field(optional, "left");
         if (parameter_count != 2 || !cf_equal(ts_node_type(parameter), "identifier") ||
             !cf_equal(ts_node_type(optional), "assignment_pattern") ||
-            !cf_equal(ts_node_type(binding), "identifier") || cf_local_same_text(source, parameter, binding) ||
+            !cf_equal(ts_node_type(binding), "identifier") ||
+            cf_local_same_text(source, parameter, binding) ||
             !cf_equal(ts_node_type(cf_local_field(optional, "right")), "string") ||
             !cf_equal(ts_node_type(ts_node_child(callback, 0)), "async"))
             return (TSNode){0};
@@ -7533,32 +7754,39 @@ static TSNode cf_commonjs_helper_host_mode(const char *source, TSNode helper, CF
              cf_equal(kind, "shorthand_property_identifier_pattern")) &&
             !ts_node_eq(node, name) && cf_local_same_text(source, node, name)) {
             TSNode call = ts_node_parent(node), awaited = ts_node_parent(call);
-            if (!cf_local_direct_callee(node) || !cf_equal(ts_node_type(awaited), "await_expression")) {
+            if (!cf_local_direct_callee(node) ||
+                !cf_equal(ts_node_type(awaited), "await_expression")) {
                 valid = false;
                 break;
             }
             if (nested) {
-                TSNode result = cf_commonjs_awaited_const_result(source, awaited, controller_wait || gateway, three);
-                TSNode entry = cf_commonjs_nested_entry(source, result, callback, statement, context);
+                TSNode result = cf_commonjs_awaited_const_result(source, awaited,
+                                                                 controller_wait || gateway, three);
+                TSNode entry =
+                    cf_commonjs_nested_entry(source, result, callback, statement, context);
                 if (ts_node_is_null(entry) ||
-                    (!three && !controller && !ts_node_is_null(subtest) && !ts_node_eq(subtest, entry)) ||
-                    !(gateway ? cf_commonjs_gateway_entry(source, call, result, entry, nodes) :
-                      lan ? cf_commonjs_lan_entry(source, call, result) :
-                      controller ? cf_commonjs_controller_entry(source, call, result, entry, parameter_count, nodes,
-                                                               &inline_factory) :
-                      three ? cf_commonjs_three_arguments(source, call, entry, nodes) :
-                              cf_commonjs_nested_arguments(source, call))) {
+                    (!three && !controller && !ts_node_is_null(subtest) &&
+                     !ts_node_eq(subtest, entry)) ||
+                    !(gateway ? cf_commonjs_gateway_entry(source, call, result, entry, nodes)
+                      : lan   ? cf_commonjs_lan_entry(source, call, result)
+                      : controller
+                          ? cf_commonjs_controller_entry(source, call, result, entry,
+                                                         parameter_count, nodes, &inline_factory)
+                      : three ? cf_commonjs_three_arguments(source, call, entry, nodes)
+                              : cf_commonjs_nested_arguments(source, call))) {
                     valid = false;
                     break;
                 }
                 subtest = entry;
             } else {
-                TSNode use = parameter_count ? cf_commonjs_helper_const_result(
-                                                   source, call, awaited, single_argument, panel_options, nodes) :
-                                               ts_node_parent(awaited);
+                TSNode use = parameter_count
+                                 ? cf_commonjs_helper_const_result(
+                                       source, call, awaited, single_argument, panel_options, nodes)
+                                 : ts_node_parent(awaited);
                 if (ts_node_is_null(use) ||
                     (!parameter_count && (!cf_equal(ts_node_type(use), "expression_statement") ||
-                                         !ts_node_is_null(cf_local_child(cf_local_field(call, "arguments"), 0, NULL)))) ||
+                                          !ts_node_is_null(cf_local_child(
+                                              cf_local_field(call, "arguments"), 0, NULL)))) ||
                     !ts_node_eq(cf_local_function_owner(use), callback)) {
                     valid = false;
                     break;
@@ -7572,30 +7800,38 @@ static TSNode cf_commonjs_helper_host_mode(const char *source, TSNode helper, CF
             }
             used = true;
         }
-        if (ts_tree_cursor_goto_first_child(&cursor)) continue;
+        if (ts_tree_cursor_goto_first_child(&cursor))
+            continue;
         while (!ts_tree_cursor_goto_next_sibling(&cursor)) {
-            if (!ts_tree_cursor_goto_parent(&cursor)) goto done;
+            if (!ts_tree_cursor_goto_parent(&cursor))
+                goto done;
         }
     }
 done:
     ts_tree_cursor_delete(&cursor);
     *arity = parameter_count;
     *nested_helper = nested;
-    return valid && used && (!nested || (controller_wait
-               ? inline_factory && cf_commonjs_closed_context(callback, source, context, nodes, true)
-               : cf_commonjs_closed_binding(callback, source, context, check, true)))
-               ? callback : (TSNode){0};
+    return valid && used &&
+                   (!nested ||
+                    (controller_wait
+                         ? inline_factory &&
+                               cf_commonjs_closed_context(callback, source, context, nodes, true)
+                         : cf_commonjs_closed_binding(callback, source, context, check, true)))
+               ? callback
+               : (TSNode){0};
 }
 
 static TSNode cf_commonjs_helper_host(const char *source, TSNode helper, CFCommonJSCheck *check,
-                                    bool dictionary, bool caller_keys, uint32_t *arity, bool *nested_helper,
-                                    bool panel_options) {
-    TSNode host = cf_commonjs_helper_host_mode(source, helper, check, dictionary, caller_keys, arity,
-                                              nested_helper, false, panel_options, false);
+                                      bool dictionary, bool caller_keys, uint32_t *arity,
+                                      bool *nested_helper, bool panel_options) {
+    TSNode host = cf_commonjs_helper_host_mode(source, helper, check, dictionary, caller_keys,
+                                               arity, nested_helper, false, panel_options, false);
     if (ts_node_is_null(host) && !dictionary && !caller_keys && *arity == 4)
-        host = cf_commonjs_helper_host_mode(source, helper, check, false, false, arity, nested_helper, true, false, false);
+        host = cf_commonjs_helper_host_mode(source, helper, check, false, false, arity,
+                                            nested_helper, true, false, false);
     if (ts_node_is_null(host) && !dictionary && !caller_keys && !panel_options && *arity == 2)
-        host = cf_commonjs_helper_host_mode(source, helper, check, false, false, arity, nested_helper, false, false, true);
+        host = cf_commonjs_helper_host_mode(source, helper, check, false, false, arity,
+                                            nested_helper, false, false, true);
     return host;
 }
 
@@ -7619,7 +7855,7 @@ static TSNode cf_commonjs_direct_test(const char *source, TSNode callback, TSNod
 static TSNode cf_commonjs_next_statement(TSNode root, uint32_t *index);
 
 static bool cf_commonjs_const_loop(const char *source, TSNode loop, const char *binding,
-                                  const char *input, const char *body_kind) {
+                                   const char *input, const char *body_kind) {
     TSNode name = cf_local_field(loop, "left");
     return cf_equal(ts_node_type(loop), "for_in_statement") &&
            cf_local_text(source, cf_local_field(loop, "kind"), "const") &&
@@ -7632,9 +7868,10 @@ static bool cf_commonjs_const_loop(const char *source, TSNode loop, const char *
 }
 
 static bool cf_commonjs_panel_names(TSNode root, const char *source, TSNode mac, TSNode native_keys,
-                                   TSNode native_for_each, uint64_t *nodes) {
-    static const char *const reserved[] = {"Array", "Object", "Function", "Reflect", "Proxy", "global",
-        "globalThis", "prototype", "__proto__", "constructor", "eval", "forEach", "keys"};
+                                    TSNode native_for_each, uint64_t *nodes) {
+    static const char *const reserved[] = {
+        "Array",     "Object",    "Function",    "Reflect", "Proxy",   "global", "globalThis",
+        "prototype", "__proto__", "constructor", "eval",    "forEach", "keys"};
     TSTreeCursor cursor = ts_tree_cursor_new(root);
     bool valid = true;
     for (;;) {
@@ -7647,23 +7884,27 @@ static bool cf_commonjs_panel_names(TSNode root, const char *source, TSNode mac,
         bool identifier = strstr(kind, "identifier") != NULL;
         if (identifier && (memchr(source + ts_node_start_byte(node), '\\',
                                   ts_node_end_byte(node) - ts_node_start_byte(node)) ||
-            (cf_local_text(source, node, "mac") && !ts_node_eq(node, mac) &&
-             (!cf_equal(ts_node_type(parent), "ternary_expression") ||
-              !ts_node_eq(cf_local_field(parent, "condition"), node))))) {
+                           (cf_local_text(source, node, "mac") && !ts_node_eq(node, mac) &&
+                            (!cf_equal(ts_node_type(parent), "ternary_expression") ||
+                             !ts_node_eq(cf_local_field(parent, "condition"), node))))) {
             valid = false;
             break;
         }
         if (identifier || cf_equal(kind, "string_fragment")) {
             for (size_t i = 0; i < sizeof(reserved) / sizeof(*reserved); i++) {
                 if (!cf_local_text(source, node, reserved[i]) || ts_node_eq(node, native_keys) ||
-                    ts_node_eq(parent, ts_node_parent(native_keys)) || ts_node_eq(node, native_for_each))
+                    ts_node_eq(parent, ts_node_parent(native_keys)) ||
+                    ts_node_eq(node, native_for_each))
                     continue;
                 TSNode call = ts_node_parent(parent), arrow = ts_node_parent(call);
                 TSNode init_script = ts_node_parent(ts_node_parent(arrow));
                 if (i == 1 && cf_equal(ts_node_type(arrow), "arrow_function") &&
-                    cf_local_text(source, call, "Object.defineProperty(navigator, \"platform\", { get: () => p })") &&
+                    cf_local_text(
+                        source, call,
+                        "Object.defineProperty(navigator, \"platform\", { get: () => p })") &&
                     cf_local_text(source, init_script,
-                        "page.addInitScript((p) => Object.defineProperty(navigator, \"platform\", { get: () => p }), platform)"))
+                                  "page.addInitScript((p) => Object.defineProperty(navigator, "
+                                  "\"platform\", { get: () => p }), platform)"))
                     continue;
                 valid = false;
                 goto done;
@@ -7682,16 +7923,18 @@ done:
 }
 
 static bool cf_commonjs_panel_registration(TSNode root, const char *source, TSNode callback,
-                                          TSNode register_call, TSNode test_binding, TSNode path_binding,
-                                          uint32_t first, uint64_t *nodes) {
+                                           TSNode register_call, TSNode test_binding,
+                                           TSNode path_binding, uint32_t first, uint64_t *nodes) {
     TSNode args = cf_local_field(register_call, "arguments");
     TSNode test_statement = ts_node_parent(register_call);
     TSNode platforms = ts_node_parent(test_statement), platform_loop = ts_node_parent(platforms);
-    TSNode foreach_body = ts_node_parent(platform_loop), foreach_callback = ts_node_parent(foreach_body);
+    TSNode foreach_body = ts_node_parent(platform_loop),
+           foreach_callback = ts_node_parent(foreach_body);
     TSNode foreach = ts_node_parent(ts_node_parent(foreach_callback));
     TSNode foreach_statement = ts_node_parent(foreach), engines = ts_node_parent(foreach_statement);
     TSNode engine_loop = ts_node_parent(engines);
-    TSNode member = cf_local_field(foreach, "function"), langs_use = cf_local_field(member, "object");
+    TSNode member = cf_local_field(foreach, "function"),
+           langs_use = cf_local_field(member, "object");
     TSNode native_for_each = cf_local_field(member, "property");
     TSNode first_parameter = cf_local_field(foreach_callback, "parameters");
     uint32_t count;
@@ -7700,9 +7943,11 @@ static bool cf_commonjs_panel_registration(TSNode root, const char *source, TSNo
         !cf_local_same_text(source, cf_local_field(register_call, "function"), test_binding) ||
         !cf_equal(ts_node_type(test_statement), "expression_statement") ||
         !cf_local_text(source, cf_local_child(args, 0, NULL),
-            "`${engine} ${lang} ${mac ? \"mac\" : \"windows\"}: the quick panel's shortcut is recorded, refused, cleared`") ||
+                       "`${engine} ${lang} ${mac ? \"mac\" : \"windows\"}: the quick panel's "
+                       "shortcut is recorded, refused, cleared`") ||
         !cf_local_text(source, cf_local_child(cf_local_field(callback, "body"), 0, NULL),
-            "const browser = await (engine === \"webkit\" ? webkit.launch() : chromium.launch({ channel: \"chromium\" }));") ||
+                       "const browser = await (engine === \"webkit\" ? webkit.launch() : "
+                       "chromium.launch({ channel: \"chromium\" }));") ||
         !cf_commonjs_const_loop(source, platform_loop, "platform", "[\"MacIntel\", \"Win32\"]",
                                 "statement_block") ||
         !ts_node_eq(cf_local_child(platforms, 1, NULL), test_statement) ||
@@ -7711,20 +7956,26 @@ static bool cf_commonjs_panel_registration(TSNode root, const char *source, TSNo
         !ts_node_is_null(cf_local_child(foreach_body, 1, NULL)) ||
         !cf_equal(ts_node_type(foreach_callback), "arrow_function") ||
         !cf_equal(ts_node_type(ts_node_child(foreach_callback, 0)), "formal_parameters") ||
-        count != 1 || !cf_commonjs_identifier(source, lang) || !cf_local_text(source, lang, "lang") ||
-        !cf_local_plain_call(foreach) || !cf_equal(ts_node_type(member), "member_expression") ||
+        count != 1 || !cf_commonjs_identifier(source, lang) ||
+        !cf_local_text(source, lang, "lang") || !cf_local_plain_call(foreach) ||
+        !cf_equal(ts_node_type(member), "member_expression") ||
         !ts_node_is_null(cf_local_field(member, "optional_chain")) ||
         !cf_local_text(source, native_for_each, "forEach") ||
-        !ts_node_eq(cf_local_child(cf_local_field(foreach, "arguments"), 0, &count), foreach_callback) || count != 1 ||
-        !cf_equal(ts_node_type(foreach_statement), "expression_statement") ||
+        !ts_node_eq(cf_local_child(cf_local_field(foreach, "arguments"), 0, &count),
+                    foreach_callback) ||
+        count != 1 || !cf_equal(ts_node_type(foreach_statement), "expression_statement") ||
         !ts_node_is_null(cf_local_child(engines, 1, NULL)) ||
-        !cf_commonjs_const_loop(source, engine_loop, "engine",
-            "(process.env.BROWSER ? [process.env.BROWSER] : [\"chromium\", \"webkit\"])", "statement_block") ||
+        !cf_commonjs_const_loop(
+            source, engine_loop, "engine",
+            "(process.env.BROWSER ? [process.env.BROWSER] : [\"chromium\", \"webkit\"])",
+            "statement_block") ||
         !ts_node_eq(ts_node_parent(engine_loop), root) ||
-        !cf_commonjs_identifier(source, path_binding) || !cf_local_text(source, path_binding, "path"))
+        !cf_commonjs_identifier(source, path_binding) ||
+        !cf_local_text(source, path_binding, "path"))
         return false;
 
-    TSNode mac_statement = cf_local_child(platforms, 0, NULL), mac_decl = cf_commonjs_const(mac_statement);
+    TSNode mac_statement = cf_local_child(platforms, 0, NULL),
+           mac_decl = cf_commonjs_const(mac_statement);
     TSNode mac = cf_local_field(mac_decl, "name");
     if (!cf_commonjs_identifier(source, mac) || !cf_local_text(source, mac, "mac") ||
         !ts_node_is_null(cf_local_child(mac_statement, 1, NULL)) ||
@@ -7732,19 +7983,24 @@ static bool cf_commonjs_panel_registration(TSNode root, const char *source, TSNo
         return false;
 
     TSNode assets = cf_commonjs_next_statement(root, &first);
-    TSNode words = cf_commonjs_next_statement(root, &first), factory = cf_commonjs_next_statement(root, &first);
+    TSNode words = cf_commonjs_next_statement(root, &first),
+           factory = cf_commonjs_next_statement(root, &first);
     TSNode langs = cf_commonjs_next_statement(root, &first);
     TSNode words_decl = cf_commonjs_const(words), langs_decl = cf_commonjs_const(langs);
-    TSNode words_name = cf_local_field(words_decl, "name"), langs_name = cf_local_field(langs_decl, "name");
+    TSNode words_name = cf_local_field(words_decl, "name"),
+           langs_name = cf_local_field(langs_decl, "name");
     TSNode keys = cf_local_field(langs_decl, "value");
-    TSNode keys_member = cf_local_field(keys, "function"), native_keys = cf_local_field(keys_member, "property");
+    TSNode keys_member = cf_local_field(keys, "function"),
+           native_keys = cf_local_field(keys_member, "property");
     TSNode input = cf_local_child(cf_local_field(keys, "arguments"), 0, &count);
     if (!cf_local_text(source, assets, "const assets = path.resolve(__dirname, \"../assets\");") ||
         !cf_equal(ts_node_type(factory), "function_declaration") ||
-        !ts_node_is_null(cf_local_child(words, 1, NULL)) || !ts_node_is_null(cf_local_child(langs, 1, NULL)) ||
-        !cf_commonjs_identifier(source, words_name) || !cf_commonjs_identifier(source, langs_name) ||
-        !cf_commonjs_identifier(source, langs_use) || !cf_local_same_text(source, langs_name, langs_use) ||
-        !cf_local_plain_call(keys) || !cf_equal(ts_node_type(keys_member), "member_expression") ||
+        !ts_node_is_null(cf_local_child(words, 1, NULL)) ||
+        !ts_node_is_null(cf_local_child(langs, 1, NULL)) ||
+        !cf_commonjs_identifier(source, words_name) ||
+        !cf_commonjs_identifier(source, langs_name) || !cf_commonjs_identifier(source, langs_use) ||
+        !cf_local_same_text(source, langs_name, langs_use) || !cf_local_plain_call(keys) ||
+        !cf_equal(ts_node_type(keys_member), "member_expression") ||
         !ts_node_is_null(cf_local_field(keys_member, "optional_chain")) ||
         !cf_local_text(source, cf_local_field(keys_member, "object"), "Object") ||
         !cf_local_text(source, native_keys, "keys") || count != 1 ||
@@ -7759,15 +8015,17 @@ static bool cf_commonjs_panel_registration(TSNode root, const char *source, TSNo
            cf_commonjs_panel_names(root, source, mac, native_keys, native_for_each, nodes);
 }
 
-static bool cf_commonjs_quit_hooks(const char *source, TSNode helper, TSNode target, uint64_t *nodes) {
+static bool cf_commonjs_quit_hooks(const char *source, TSNode helper, TSNode target,
+                                   uint64_t *nodes) {
     TSNode body = cf_local_field(helper, "body"), awaited = ts_node_parent(target);
-    if (ts_node_is_null(body) || !cf_equal(ts_node_type(body), "statement_block") || ts_node_is_null(awaited) ||
-        !cf_equal(ts_node_type(awaited), "await_expression"))
+    if (ts_node_is_null(body) || !cf_equal(ts_node_type(body), "statement_block") ||
+        ts_node_is_null(awaited) || !cf_equal(ts_node_type(awaited), "await_expression"))
         return false;
     TSNode statement = ts_node_parent(awaited);
-    if (!cf_local_text(source, cf_local_field(helper, "parameters"), "(t, own = {}, web = false)") ||
-        !cf_equal(ts_node_type(ts_node_child(helper, 0)), "async") ||
-        ts_node_is_null(statement) || !cf_equal(ts_node_type(statement), "expression_statement") ||
+    if (!cf_local_text(source, cf_local_field(helper, "parameters"),
+                       "(t, own = {}, web = false)") ||
+        !cf_equal(ts_node_type(ts_node_child(helper, 0)), "async") || ts_node_is_null(statement) ||
+        !cf_equal(ts_node_type(statement), "expression_statement") ||
         !ts_node_eq(ts_node_parent(statement), body) ||
         !cf_local_text(source, cf_local_field(target, "arguments"), "(page)"))
         return false;
@@ -7813,10 +8071,11 @@ static bool cf_commonjs_quit_hooks(const char *source, TSNode helper, TSNode tar
              cf_equal(kind, "shorthand_property_identifier_pattern")) &&
             cf_local_same_text(source, node, context)) {
             TSNode call = ts_node_parent(ts_node_parent(node));
-            const char *hook = hooks == 0 ? "t.after(() => browser.close())" :
-                                            "t.after(() => assert.deepEqual(errors, []))";
+            const char *hook = hooks == 0 ? "t.after(() => browser.close())"
+                                          : "t.after(() => assert.deepEqual(errors, []))";
             if (hooks >= 2 || !cf_commonjs_context_use(source, helper, node) ||
-                !cf_local_text(source, call, hook) || ts_node_end_byte(call) >= ts_node_start_byte(target)) {
+                !cf_local_text(source, call, hook) ||
+                ts_node_end_byte(call) >= ts_node_start_byte(target)) {
                 valid = false;
                 break;
             }
@@ -7833,35 +8092,44 @@ done:
     return valid && hooks == 2;
 }
 
-static bool cf_commonjs_quit_registration(TSNode root, const char *source, TSNode helper, TSNode target,
-                                          TSNode test, uint32_t first, uint64_t *nodes) {
+static bool cf_commonjs_quit_registration(TSNode root, const char *source, TSNode helper,
+                                          TSNode target, TSNode test, uint32_t first,
+                                          uint64_t *nodes) {
     TSNode declaration = ts_node_parent(helper), statement = ts_node_parent(declaration);
     TSNode name = cf_local_field(declaration, "name");
-    if (!cf_local_text(source, name, "open") || !ts_node_eq(declaration, cf_commonjs_const(statement)) ||
+    if (!cf_local_text(source, name, "open") ||
+        !ts_node_eq(declaration, cf_commonjs_const(statement)) ||
         !ts_node_is_null(cf_local_child(statement, 1, NULL)))
         return false;
     TSNode scope = ts_node_parent(statement);
     if (ts_node_is_null(scope) || !cf_equal(ts_node_type(scope), "statement_block"))
         return false;
     TSNode width = ts_node_parent(scope);
-    if (ts_node_is_null(width) || !cf_commonjs_const_loop(source, width, "width", "[1100, 420]", "statement_block"))
+    if (ts_node_is_null(width) ||
+        !cf_commonjs_const_loop(source, width, "width", "[1100, 420]", "statement_block"))
         return false;
     TSNode lang = ts_node_parent(width);
-    if (ts_node_is_null(lang) || !cf_commonjs_const_loop(source, lang, "lang", "Object.keys(words)", "for_in_statement"))
+    if (ts_node_is_null(lang) ||
+        !cf_commonjs_const_loop(source, lang, "lang", "Object.keys(words)", "for_in_statement"))
         return false;
     TSNode engines = ts_node_parent(lang);
     if (ts_node_is_null(engines) || !cf_equal(ts_node_type(engines), "statement_block"))
         return false;
     TSNode engine = ts_node_parent(engines);
     if (ts_node_is_null(engine) ||
-        !cf_commonjs_const_loop(source, engine, "engine",
-             "(process.env.BROWSER ? [process.env.BROWSER] : [\"chromium\", \"webkit\"])", "statement_block") ||
-        !ts_node_eq(lang, cf_local_child(engines, 0, NULL)) || !ts_node_is_null(cf_local_child(engines, 1, NULL)) ||
-        !ts_node_eq(root, ts_node_parent(engine)) || !ts_node_eq(statement, cf_local_child(scope, 1, NULL)) ||
+        !cf_commonjs_const_loop(
+            source, engine, "engine",
+            "(process.env.BROWSER ? [process.env.BROWSER] : [\"chromium\", \"webkit\"])",
+            "statement_block") ||
+        !ts_node_eq(lang, cf_local_child(engines, 0, NULL)) ||
+        !ts_node_is_null(cf_local_child(engines, 1, NULL)) ||
+        !ts_node_eq(root, ts_node_parent(engine)) ||
+        !ts_node_eq(statement, cf_local_child(scope, 1, NULL)) ||
         !cf_local_text(source, cf_local_child(scope, 0, NULL), "const w = words[lang];"))
         return false;
 
-    TSNode assets = cf_commonjs_next_statement(root, &first), words = cf_commonjs_next_statement(root, &first);
+    TSNode assets = cf_commonjs_next_statement(root, &first),
+           words = cf_commonjs_next_statement(root, &first);
     TSNode serve = cf_commonjs_next_statement(root, &first);
     TSNode words_decl = cf_commonjs_const(words);
     if (!cf_local_text(source, assets, "const assets = path.resolve(__dirname, \"../assets\");") ||
@@ -7915,18 +8183,21 @@ static bool cf_commonjs_quit_registration(TSNode root, const char *source, TSNod
         TSNode context = cf_commonjs_test_context(source, callback);
         TSNode result = cf_local_child(cf_local_field(callback, "body"), 0, NULL);
         TSNode binding = cf_commonjs_const(result), awaited = cf_local_field(binding, "value");
-        if (ts_node_is_null(awaited) || !ts_node_eq(result, cf_commonjs_awaited_const_result(source, awaited, true, true)))
+        if (ts_node_is_null(awaited) ||
+            !ts_node_eq(result, cf_commonjs_awaited_const_result(source, awaited, true, true)))
             return false;
         TSNode invoke = cf_local_child(awaited, 0, NULL);
         TSNode args = cf_local_field(invoke, "arguments"), argument = cf_local_child(args, 0, NULL);
         test_uses[i] = cf_local_field(call, "function");
         helper_uses[i] = cf_local_field(invoke, "function");
-        if (!cf_local_text(source, cf_local_child(cf_local_field(call, "arguments"), 0, NULL), titles[i]) ||
+        if (!cf_local_text(source, cf_local_child(cf_local_field(call, "arguments"), 0, NULL),
+                           titles[i]) ||
             !cf_local_text(source, context, "t") || !cf_commonjs_identifier(source, argument) ||
             !cf_local_same_text(source, context, argument) ||
-            !cf_local_text(source, helper_uses[i], "open") || !cf_local_direct_callee(helper_uses[i]) ||
-            !cf_local_text(source, args, arguments[i]) ||
-            !cf_local_text(source, cf_local_field(binding, "name"), i == 2 ? "{ page }" : "{ page, saved }") ||
+            !cf_local_text(source, helper_uses[i], "open") ||
+            !cf_local_direct_callee(helper_uses[i]) || !cf_local_text(source, args, arguments[i]) ||
+            !cf_local_text(source, cf_local_field(binding, "name"),
+                           i == 2 ? "{ page }" : "{ page, saved }") ||
             !cf_local_closed_uses(callback, source, context, argument, false, nodes))
             return false;
     }
@@ -7945,7 +8216,8 @@ static bool cf_commonjs_quit_registration(TSNode root, const char *source, TSNod
         }
         if (cf_equal(kind, "identifier") || cf_equal(kind, "shorthand_property_identifier") ||
             cf_equal(kind, "shorthand_property_identifier_pattern")) {
-            bool is_open = cf_local_same_text(source, node, name), is_test = cf_local_same_text(source, node, test);
+            bool is_open = cf_local_same_text(source, node, name),
+                 is_test = cf_local_same_text(source, node, test);
             if (is_open || is_test) {
                 const TSNode *uses = is_open ? helper_uses : test_uses;
                 if (!ts_node_eq(node, is_open ? name : test) && !ts_node_eq(node, uses[0]) &&
@@ -7988,7 +8260,8 @@ static bool cf_commonjs_module_property(const char *source, TSNode node, bool lo
     const char *kind = ts_node_type(node);
     bool shorthand = cf_equal(kind, "shorthand_property_identifier");
     TSNode key = shorthand ? node : cf_local_field(node, "key");
-    if ((!shorthand && (!cf_equal(kind, "pair") || !cf_equal(ts_node_type(key), "property_identifier"))) ||
+    if ((!shorthand &&
+         (!cf_equal(kind, "pair") || !cf_equal(ts_node_type(key), "property_identifier"))) ||
         cf_local_text(source, key, "__proto__") || !cf_commonjs_ascii_identifier(source, key))
         return false;
     TSNode value = cf_local_field(node, "value");
@@ -8001,7 +8274,8 @@ static bool cf_commonjs_module_property(const char *source, TSNode node, bool lo
 
 static bool cf_commonjs_module_argument(const char *source, TSNode node, bool local_options) {
     const char *kind = ts_node_type(node);
-    if (cf_equal(kind, "identifier") || cf_equal(kind, "undefined") || cf_commonjs_module_scalar(source, node))
+    if (cf_equal(kind, "identifier") || cf_equal(kind, "undefined") ||
+        cf_commonjs_module_scalar(source, node))
         return true;
     bool array = cf_equal(kind, "array");
     if (!array && !cf_equal(kind, "object"))
@@ -8010,30 +8284,35 @@ static bool cf_commonjs_module_argument(const char *source, TSNode node, bool lo
     bool valid = ts_tree_cursor_goto_first_child(&cursor), needs_item = true;
     while (valid && ts_tree_cursor_goto_next_sibling(&cursor)) {
         TSNode child = ts_tree_cursor_current_node(&cursor);
-        if (ts_node_is_extra(child)) continue;
+        if (ts_node_is_extra(child))
+            continue;
         const char *token = ts_node_type(child);
-        if (cf_equal(token, array ? "]" : "}")) break;
+        if (cf_equal(token, array ? "]" : "}"))
+            break;
         if (cf_equal(token, ","))
             valid = !needs_item;
         else
-            valid = needs_item && (array ? cf_commonjs_module_scalar(source, child) :
-                                           cf_commonjs_module_property(source, child, local_options));
+            valid =
+                needs_item && (array ? cf_commonjs_module_scalar(source, child)
+                                     : cf_commonjs_module_property(source, child, local_options));
         needs_item = !needs_item;
     }
     ts_tree_cursor_delete(&cursor);
     return valid;
 }
 
-static bool cf_commonjs_otel_helper(TSNode root, const char *source, TSNode helper,
-                                   TSNode target, TSNode test_binding, CFCommonJSCheck *check) {
+static bool cf_commonjs_otel_helper(TSNode root, const char *source, TSNode helper, TSNode target,
+                                    TSNode test_binding, CFCommonJSCheck *check) {
     TSNode body = cf_local_field(helper, "body"), name = cf_local_field(helper, "name");
     TSNode statement = ts_node_parent(ts_node_parent(target));
     if (!ts_node_eq(ts_node_parent(helper), root) || !cf_local_text(source, name, "open") ||
         !cf_equal(ts_node_type(ts_node_child(helper, 0)), "async") ||
-        !cf_local_text(source, cf_local_field(helper, "parameters"), "(browser, lang, otel, width = 1100)") ||
+        !cf_local_text(source, cf_local_field(helper, "parameters"),
+                       "(browser, lang, otel, width = 1100)") ||
         !ts_node_eq(statement, cf_local_child(body, 7, NULL)) ||
         !cf_local_text(source, statement, "await settingsDrawn(page);") ||
-        !cf_local_text(source, cf_local_child(body, 2, NULL), "const page = await context.newPage();"))
+        !cf_local_text(source, cf_local_child(body, 2, NULL),
+                       "const page = await context.newPage();"))
         return false;
 
     uint64_t *nodes = &check->ast.nodes;
@@ -8045,10 +8324,13 @@ static bool cf_commonjs_otel_helper(TSNode root, const char *source, TSNode help
     static const char *const entries[] = {
         "const { context, page, posts, errors, saved } = await open(browser, \"en\", {});",
         "const { context, page, posts, errors, saved } = await open(browser, \"en\", hand);",
-        "const { context, page, errors, saved } = await open(browser, \"en\", { enabled: true, endpoint: "
-        "\"http://localhost:4318\", headers: { Authorization: \"Bearer other\", \"X-Other\": \"1\" } });",
+        "const { context, page, errors, saved } = await open(browser, \"en\", { enabled: true, "
+        "endpoint: "
+        "\"http://localhost:4318\", headers: { Authorization: \"Bearer other\", \"X-Other\": \"1\" "
+        "} });",
         "const { context, page, errors } = await open(browser, lang, { endpoint: "
-        "\"https://cloud.langfuse.com/api/public/otel\", headers: { Authorization: basic(\"pk-lf-1\", \"sk-lf-2\") } });",
+        "\"https://cloud.langfuse.com/api/public/otel\", headers: { Authorization: "
+        "basic(\"pk-lf-1\", \"sk-lf-2\") } });",
     };
     const unsigned count = sizeof(entries) / sizeof(*entries);
     unsigned seen = 0;
@@ -8095,26 +8377,30 @@ static bool cf_commonjs_otel_helper(TSNode root, const char *source, TSNode help
                 ts_node_is_null(registration) || ts_node_is_null(context) ||
                 !cf_equal(ts_node_type(ts_node_parent(registration)), "expression_statement") ||
                 (!ts_node_is_null(outer) && !ts_node_eq(outer, owner)) ||
-                !ts_node_eq(host, cf_commonjs_nested_entry(source, result, owner, helper, context))) {
+                !ts_node_eq(host,
+                            cf_commonjs_nested_entry(source, result, owner, helper, context))) {
                 valid = false;
                 break;
             }
             outer = owner;
             seen |= 1u << index;
         }
-        if (ts_tree_cursor_goto_first_child(&cursor)) continue;
+        if (ts_tree_cursor_goto_first_child(&cursor))
+            continue;
         while (!ts_tree_cursor_goto_next_sibling(&cursor)) {
-            if (!ts_tree_cursor_goto_parent(&cursor)) goto done;
+            if (!ts_tree_cursor_goto_parent(&cursor))
+                goto done;
         }
     }
 done:
     ts_tree_cursor_delete(&cursor);
     return valid && seen == (1u << count) - 1 &&
-           cf_commonjs_closed_binding(outer, source, cf_commonjs_test_context(source, outer), check, true);
+           cf_commonjs_closed_binding(outer, source, cf_commonjs_test_context(source, outer), check,
+                                      true);
 }
 
-static bool cf_commonjs_browser_access(TSNode root, const char *source, TSNode helper, TSNode target,
-                                       TSNode test_binding, uint64_t *nodes) {
+static bool cf_commonjs_browser_access(TSNode root, const char *source, TSNode helper,
+                                       TSNode target, TSNode test_binding, uint64_t *nodes) {
     TSNode declaration = ts_node_parent(helper), statement = ts_node_parent(declaration);
     TSNode name = cf_local_field(declaration, "name"), body = ts_node_parent(statement);
     TSNode outer = ts_node_parent(body), context = cf_commonjs_test_context(source, outer);
@@ -8123,63 +8409,94 @@ static bool cf_commonjs_browser_access(TSNode root, const char *source, TSNode h
     TSNode page_statement = cf_local_child(helper_body, 0, NULL);
     TSNode page = cf_commonjs_const(page_statement);
     TSNode tr = cf_commonjs_const(cf_local_child(helper_body, 10, NULL));
-    if (!cf_local_text(source, name, "open") || !ts_node_eq(declaration, cf_commonjs_const(statement)) ||
+    if (!cf_local_text(source, name, "open") ||
+        !ts_node_eq(declaration, cf_commonjs_const(statement)) ||
         !ts_node_eq(cf_local_field(declaration, "value"), helper) ||
         !ts_node_is_null(cf_local_child(statement, 1, NULL)) ||
         !cf_equal(ts_node_type(ts_node_child(helper, 0)), "async") ||
         !cf_local_text(source, cf_local_field(helper, "parameters"), "(lang, web, width = 900)") ||
-        !cf_equal(ts_node_type(outer), "arrow_function") || !cf_equal(ts_node_type(ts_node_child(outer, 0)), "async") ||
+        !cf_equal(ts_node_type(outer), "arrow_function") ||
+        !cf_equal(ts_node_type(ts_node_child(outer, 0)), "async") ||
         !ts_node_eq(body, cf_local_field(outer, "body")) || !cf_local_text(source, context, "t") ||
-        ts_node_is_null(registered) || !cf_equal(ts_node_type(ts_node_parent(registered)), "expression_statement") ||
+        ts_node_is_null(registered) ||
+        !cf_equal(ts_node_type(ts_node_parent(registered)), "expression_statement") ||
         !cf_local_text(source, cf_local_field(page, "name"), "page") ||
-        ts_node_is_null(cf_local_field(page, "value")) || !ts_node_is_null(cf_local_child(page_statement, 1, NULL)) ||
-        ts_node_is_null(tr) || !cf_local_text(source, ts_node_parent(tr),
-                       "const tr = (s, vars) => page.evaluate(([s, vars]) => t(s, vars), [s, vars]);") ||
+        ts_node_is_null(cf_local_field(page, "value")) ||
+        !ts_node_is_null(cf_local_child(page_statement, 1, NULL)) || ts_node_is_null(tr) ||
+        !cf_local_text(
+            source, ts_node_parent(tr),
+            "const tr = (s, vars) => page.evaluate(([s, vars]) => t(s, vars), [s, vars]);") ||
         !ts_node_eq(ts_node_parent(ts_node_parent(target)), cf_local_child(helper_body, 9, NULL)) ||
-        !cf_local_text(source, ts_node_parent(ts_node_parent(target)), "await settingsDrawn(page);")) return false;
+        !cf_local_text(source, ts_node_parent(ts_node_parent(target)),
+                       "await settingsDrawn(page);"))
+        return false;
 
     CFLocalProof page_binding = {.name = "page"};
-    if (!cf_local_inventory(helper_body, source, &page_binding, 1, nodes, NULL, 1)) return false;
+    if (!cf_local_inventory(helper_body, source, &page_binding, 1, nodes, NULL, 1))
+        return false;
     TSNode evaluate = cf_local_field(cf_local_field(tr, "value"), "body");
-    TSNode translate = cf_local_field(cf_local_child(cf_local_field(evaluate, "arguments"), 0, NULL), "body");
+    TSNode translate =
+        cf_local_field(cf_local_child(cf_local_field(evaluate, "arguments"), 0, NULL), "body");
     TSNode translation_use = cf_local_field(translate, "function");
-    if (!cf_local_text(source, translation_use, "t")) return false;
+    if (!cf_local_text(source, translation_use, "t"))
+        return false;
 
     static const char *const entries[] = {
         "const { page, errors, posts, tr } = await open(lang, false);",
         "const { page, errors, tr } = await open(\"zh\", false, 360);",
         "const { page, errors, gets } = await open(\"en\", true);",
     };
-    static const char *const titles[] = {"lang", "\"360px wide, Chinese\"", "\"a browser on the page has no Browser access\""};
+    static const char *const titles[] = {"lang", "\"360px wide, Chinese\"",
+                                         "\"a browser on the page has no Browser access\""};
     unsigned seen = 0, hooks = 0, subtests = 0;
     TSTreeCursor cursor = ts_tree_cursor_new(root);
     bool valid = true;
     for (;;) {
         TSNode use = ts_tree_cursor_current_node(&cursor);
         const char *kind = ts_node_type(use);
-        bool reference = cf_equal(kind, "identifier") || cf_equal(kind, "shorthand_property_identifier") ||
+        bool reference = cf_equal(kind, "identifier") ||
+                         cf_equal(kind, "shorthand_property_identifier") ||
                          cf_equal(kind, "shorthand_property_identifier_pattern");
-        if (++*nodes > CF_MAX_LOCAL_AST_NODES) { valid = false; break; }
+        if (++*nodes > CF_MAX_LOCAL_AST_NODES) {
+            valid = false;
+            break;
+        }
         if (reference && !ts_node_eq(use, name) && cf_local_same_text(source, use, name)) {
-            if (!cf_local_direct_callee(use)) { valid = false; break; }
+            if (!cf_local_direct_callee(use)) {
+                valid = false;
+                break;
+            }
             TSNode awaited = ts_node_parent(ts_node_parent(use));
-            if (ts_node_is_null(awaited) || !cf_equal(ts_node_type(awaited), "await_expression")) { valid = false; break; }
+            if (ts_node_is_null(awaited) || !cf_equal(ts_node_type(awaited), "await_expression")) {
+                valid = false;
+                break;
+            }
             TSNode result = ts_node_parent(ts_node_parent(awaited));
             unsigned index = 0;
-            while (index < 3 && !cf_local_text(source, result, entries[index])) index++;
-            if (index == 3 || (seen & (1u << index))) { valid = false; break; }
+            while (index < 3 && !cf_local_text(source, result, entries[index]))
+                index++;
+            if (index == 3 || (seen & (1u << index))) {
+                valid = false;
+                break;
+            }
             TSNode callback = cf_commonjs_nested_entry(source, result, outer, statement, context);
-            if (ts_node_is_null(callback)) { valid = false; break; }
+            if (ts_node_is_null(callback)) {
+                valid = false;
+                break;
+            }
             TSNode block = cf_local_field(callback, "body");
             TSNode registration = ts_node_parent(ts_node_parent(callback));
             TSNode parent = ts_node_parent(ts_node_parent(ts_node_parent(registration)));
             if (!ts_node_eq(result, cf_local_child(block, 0, NULL)) ||
-                !cf_local_text(source, cf_local_child(cf_local_field(registration, "arguments"), 0, NULL), titles[index]) ||
-                (index ? !ts_node_eq(parent, body) :
-                 !ts_node_eq(ts_node_parent(ts_node_parent(parent)), body) ||
-                 !ts_node_is_null(cf_local_child(parent, 1, NULL)) ||
-                 !cf_commonjs_const_loop(source, ts_node_parent(parent), "lang",
-                                         "[\"en\", \"zh\", \"zh-TW\", \"ja\", \"de\"]", "statement_block"))) {
+                !cf_local_text(source,
+                               cf_local_child(cf_local_field(registration, "arguments"), 0, NULL),
+                               titles[index]) ||
+                (index ? !ts_node_eq(parent, body)
+                       : !ts_node_eq(ts_node_parent(ts_node_parent(parent)), body) ||
+                             !ts_node_is_null(cf_local_child(parent, 1, NULL)) ||
+                             !cf_commonjs_const_loop(source, ts_node_parent(parent), "lang",
+                                                     "[\"en\", \"zh\", \"zh-TW\", \"ja\", \"de\"]",
+                                                     "statement_block"))) {
                 valid = false;
                 break;
             }
@@ -8187,14 +8504,22 @@ static bool cf_commonjs_browser_access(TSNode root, const char *source, TSNode h
         }
         if (reference && !ts_node_eq(use, context) && !ts_node_eq(use, translation_use) &&
             cf_local_same_text(source, use, context) &&
-            ts_node_start_byte(use) >= ts_node_start_byte(body) && ts_node_end_byte(use) <= ts_node_end_byte(body)) {
-            if (!cf_commonjs_context_use(source, outer, use)) { valid = false; break; }
-            if (cf_local_text(source, cf_local_field(ts_node_parent(use), "property"), "after")) hooks++;
-            else subtests++;
+            ts_node_start_byte(use) >= ts_node_start_byte(body) &&
+            ts_node_end_byte(use) <= ts_node_end_byte(body)) {
+            if (!cf_commonjs_context_use(source, outer, use)) {
+                valid = false;
+                break;
+            }
+            if (cf_local_text(source, cf_local_field(ts_node_parent(use), "property"), "after"))
+                hooks++;
+            else
+                subtests++;
         }
-        if (ts_tree_cursor_goto_first_child(&cursor)) continue;
+        if (ts_tree_cursor_goto_first_child(&cursor))
+            continue;
         while (!ts_tree_cursor_goto_next_sibling(&cursor)) {
-            if (!ts_tree_cursor_goto_parent(&cursor)) goto done;
+            if (!ts_tree_cursor_goto_parent(&cursor))
+                goto done;
         }
     }
 done:
@@ -8210,14 +8535,16 @@ static bool cf_commonjs_fonts_index(TSNode root, const char *source, TSNode valu
         !cf_commonjs_identifier(source, base) || !cf_equal(ts_node_type(index), "number"))
         return false;
     for (uint32_t i = ts_node_start_byte(index); i < ts_node_end_byte(index); i++)
-        if (source[i] < '0' || source[i] > '9') return false;
+        if (source[i] < '0' || source[i] > '9')
+            return false;
 
     TSNode binding = {0};
     uint32_t statements;
     cf_local_child(root, 0, &statements);
     for (uint32_t i = 0; i < statements; i++) {
         TSNode statement = cf_local_child(root, i, NULL);
-        if (ts_node_end_byte(statement) >= ts_node_start_byte(value)) break;
+        if (ts_node_end_byte(statement) >= ts_node_start_byte(value))
+            break;
         TSNode declaration = cf_commonjs_const(statement);
         TSNode name = cf_local_field(declaration, "name");
         if (cf_local_same_text(source, base, name) &&
@@ -8227,7 +8554,8 @@ static bool cf_commonjs_fonts_index(TSNode root, const char *source, TSNode valu
             break;
         }
     }
-    if (ts_node_is_null(binding)) return false;
+    if (ts_node_is_null(binding))
+        return false;
 
     /* Reject alternate bindings of the same spelling before trusting the index syntax. */
     TSTreeCursor cursor = ts_tree_cursor_new(root);
@@ -8240,33 +8568,40 @@ static bool cf_commonjs_fonts_index(TSNode root, const char *source, TSNode valu
             valid = false;
             break;
         }
-        bool reference = cf_equal(kind, "identifier") ||
-                         cf_equal(kind, "shorthand_property_identifier_pattern");
-        if (reference && parent_kind && !ts_node_eq(node, binding) && cf_local_same_text(source, node, binding) &&
+        bool reference =
+            cf_equal(kind, "identifier") || cf_equal(kind, "shorthand_property_identifier_pattern");
+        if (reference && parent_kind && !ts_node_eq(node, binding) &&
+            cf_local_same_text(source, node, binding) &&
             (cf_local_binding(parent, ts_tree_cursor_current_field_name(&cursor), node) ||
              cf_equal(parent_kind, "object_pattern") || cf_equal(parent_kind, "array_pattern") ||
              cf_equal(parent_kind, "rest_pattern") ||
-             (cf_equal(parent_kind, "assignment_pattern") && ts_node_eq(cf_local_field(parent, "left"), node)) ||
-             (cf_equal(parent_kind, "pair_pattern") && ts_node_eq(cf_local_field(parent, "value"), node)))) {
+             (cf_equal(parent_kind, "assignment_pattern") &&
+              ts_node_eq(cf_local_field(parent, "left"), node)) ||
+             (cf_equal(parent_kind, "pair_pattern") &&
+              ts_node_eq(cf_local_field(parent, "value"), node)))) {
             valid = false;
             break;
         }
-        if (ts_tree_cursor_goto_first_child(&cursor)) continue;
+        if (ts_tree_cursor_goto_first_child(&cursor))
+            continue;
         while (!ts_tree_cursor_goto_next_sibling(&cursor))
-            if (!ts_tree_cursor_goto_parent(&cursor)) goto done;
+            if (!ts_tree_cursor_goto_parent(&cursor))
+                goto done;
     }
 done:
     ts_tree_cursor_delete(&cursor);
     return valid;
 }
 
-static bool cf_commonjs_fonts_options(TSNode root, const char *source, TSNode object,
-                                      bool inner, uint64_t *nodes) {
-    if (!cf_equal(ts_node_type(object), "object")) return false;
+static bool cf_commonjs_fonts_options(TSNode root, const char *source, TSNode object, bool inner,
+                                      uint64_t *nodes) {
+    if (!cf_equal(ts_node_type(object), "object"))
+        return false;
     TSNode keys[8];
     uint32_t count;
     cf_local_child(object, 0, &count);
-    if (count > sizeof(keys) / sizeof(*keys)) return false;
+    if (count > sizeof(keys) / sizeof(*keys))
+        return false;
     for (uint32_t i = 0; i < count; i++) {
         TSNode property = cf_local_child(object, i, NULL);
         bool shorthand = cf_equal(ts_node_type(property), "shorthand_property_identifier");
@@ -8276,26 +8611,29 @@ static bool cf_commonjs_fonts_options(TSNode root, const char *source, TSNode ob
             !cf_commonjs_ascii_identifier(source, key) || cf_local_text(source, key, "__proto__"))
             return false;
         for (uint32_t j = 0; j < i; j++)
-            if (cf_local_same_text(source, key, keys[j])) return false;
+            if (cf_local_same_text(source, key, keys[j]))
+                return false;
         keys[i] = key;
-        if (shorthand) continue;
+        if (shorthand)
+            continue;
 
         TSNode value = cf_local_field(property, "value");
         if (cf_commonjs_identifier(source, value) || cf_commonjs_module_scalar(source, value) ||
             cf_commonjs_module_empty(value))
             continue;
-        if (cf_equal(ts_node_type(value), "array") && cf_commonjs_module_argument(source, value, false))
+        if (cf_equal(ts_node_type(value), "array") &&
+            cf_commonjs_module_argument(source, value, false))
             continue;
-        if (inner ? !cf_commonjs_fonts_index(root, source, value, nodes) :
-                    !cf_commonjs_fonts_options(root, source, value, true, nodes))
+        if (inner ? !cf_commonjs_fonts_index(root, source, value, nodes)
+                  : !cf_commonjs_fonts_options(root, source, value, true, nodes))
             return false;
     }
     return true;
 }
 
 static bool cf_commonjs_allow_ips_overrides(const char *source, TSNode node) {
-    static const char *const names[] = {"lan", "lanURLs", "onNetwork", "allowIPsEnv",
-                                        "allowIPsFromEnv", "allowIPs"};
+    static const char *const names[] = {"lan",         "lanURLs",         "onNetwork",
+                                        "allowIPsEnv", "allowIPsFromEnv", "allowIPs"};
     uint32_t count;
     cf_local_child(node, 0, &count);
     if (!cf_equal(ts_node_type(node), "object") || count > 8)
@@ -8323,10 +8661,11 @@ static bool cf_commonjs_allow_ips_overrides(const char *source, TSNode node) {
 }
 
 static bool cf_commonjs_allow_ips_posts(const char *source, TSNode argument, TSNode result,
-                                         uint64_t *nodes) {
+                                        uint64_t *nodes) {
     if (cf_local_text(source, argument, "[]"))
         return true;
-    TSNode body = ts_node_parent(result), declaration = cf_commonjs_const(cf_local_child(body, 0, NULL));
+    TSNode body = ts_node_parent(result),
+           declaration = cf_commonjs_const(cf_local_child(body, 0, NULL));
     TSNode binding = cf_local_field(declaration, "name");
     CFLocalProof posts = {.name = "posts"};
     if (!cf_local_text(source, argument, "posts") || !cf_local_text(source, binding, "posts") ||
@@ -8340,21 +8679,26 @@ static bool cf_commonjs_allow_ips_posts(const char *source, TSNode argument, TSN
     for (;;) {
         TSNode use = ts_tree_cursor_current_node(&cursor), member = ts_node_parent(use);
         TSNode call = ts_node_parent(member);
-        if (++*nodes > CF_MAX_LOCAL_AST_NODES) { valid = false; break; }
-        if ((cf_equal(ts_node_type(use), "identifier") ||
-             cf_equal(ts_node_type(use), "shorthand_property_identifier")) &&
-            cf_local_same_text(source, use, binding) &&
-            !ts_node_eq(use, binding) && !ts_node_eq(use, argument) &&
-            !(cf_equal(ts_node_type(member), "member_expression") &&
-              ts_node_eq(cf_local_field(member, "object"), use) &&
-              ts_node_eq(cf_local_field(call, "function"), member) &&
-              cf_local_plain_call(call) && cf_local_text(source, call, "posts.at(-1)"))) {
+        if (++*nodes > CF_MAX_LOCAL_AST_NODES) {
             valid = false;
             break;
         }
-        if (ts_tree_cursor_goto_first_child(&cursor)) continue;
+        if ((cf_equal(ts_node_type(use), "identifier") ||
+             cf_equal(ts_node_type(use), "shorthand_property_identifier")) &&
+            cf_local_same_text(source, use, binding) && !ts_node_eq(use, binding) &&
+            !ts_node_eq(use, argument) &&
+            !(cf_equal(ts_node_type(member), "member_expression") &&
+              ts_node_eq(cf_local_field(member, "object"), use) &&
+              ts_node_eq(cf_local_field(call, "function"), member) && cf_local_plain_call(call) &&
+              cf_local_text(source, call, "posts.at(-1)"))) {
+            valid = false;
+            break;
+        }
+        if (ts_tree_cursor_goto_first_child(&cursor))
+            continue;
         while (!ts_tree_cursor_goto_next_sibling(&cursor))
-            if (!ts_tree_cursor_goto_parent(&cursor)) goto done;
+            if (!ts_tree_cursor_goto_parent(&cursor))
+                goto done;
     }
 done:
     ts_tree_cursor_delete(&cursor);
@@ -8362,7 +8706,7 @@ done:
 }
 
 static bool cf_commonjs_allow_ips_translation(const char *source, TSNode use,
-                                               const TSNode results[5], uint64_t *nodes) {
+                                              const TSNode results[5], uint64_t *nodes) {
     if (!cf_local_direct_callee(use))
         return false;
     TSNode translate = ts_node_parent(use), arrow = ts_node_parent(translate);
@@ -8374,8 +8718,10 @@ static bool cf_commonjs_allow_ips_translation(const char *source, TSNode use,
     TSNode value = cf_local_child(cf_local_field(translate, "arguments"), 0, &arity);
     if (!ts_node_eq(cf_local_field(arrow, "body"), translate) ||
         !cf_local_same_text(source, parameter, value) ||
-        !(arity == 1 || (arity == 2 && cf_local_text(source,
-            cf_local_child(cf_local_field(translate, "arguments"), 1, NULL), "{ addr: \"203.0.113.50\" }"))) ||
+        !(arity == 1 ||
+          (arity == 2 &&
+           cf_local_text(source, cf_local_child(cf_local_field(translate, "arguments"), 1, NULL),
+                         "{ addr: \"203.0.113.50\" }"))) ||
         count != 2 || !ts_node_eq(first, arrow) ||
         cf_equal(ts_node_type(cf_local_child(args, 1, NULL)), "spread_element") ||
         !cf_local_plain_call(evaluate) || !cf_equal(ts_node_type(member), "member_expression") ||
@@ -8409,12 +8755,15 @@ static bool cf_commonjs_allow_ips_helper(TSNode root, const char *source, TSNode
     CFLocalProof page = {.name = "page"};
     if (!ts_node_eq(ts_node_parent(helper), root) || !cf_local_text(source, name, "open") ||
         !cf_equal(ts_node_type(ts_node_child(helper, 0)), "async") ||
-        !cf_local_text(source, cf_local_field(helper, "parameters"), "(browser, lang, posts, over)") ||
+        !cf_local_text(source, cf_local_field(helper, "parameters"),
+                       "(browser, lang, posts, over)") ||
         ts_node_start_byte(helper) < ts_node_end_byte(request) || count < 3 ||
         !ts_node_eq(statement, cf_local_child(body, count - 2, NULL)) ||
         !cf_local_text(source, statement, "await settingsDrawn(page);") ||
         !cf_local_text(source, cf_local_child(body, count - 1, NULL), "return { page, errors };") ||
-        !cf_local_text(source, cf_local_field(cf_commonjs_const(cf_local_child(body, 0, NULL)), "name"), "page") ||
+        !cf_local_text(source,
+                       cf_local_field(cf_commonjs_const(cf_local_child(body, 0, NULL)), "name"),
+                       "page") ||
         !cf_local_inventory(body, source, &page, 1, nodes, NULL, 1))
         return false;
 
@@ -8425,15 +8774,26 @@ static bool cf_commonjs_allow_ips_helper(TSNode root, const char *source, TSNode
     for (;;) {
         TSNode use = ts_tree_cursor_current_node(&cursor);
         const char *kind = ts_node_type(use);
-        bool reference = cf_equal(kind, "identifier") || cf_equal(kind, "shorthand_property_identifier") ||
+        bool reference = cf_equal(kind, "identifier") ||
+                         cf_equal(kind, "shorthand_property_identifier") ||
                          cf_equal(kind, "shorthand_property_identifier_pattern");
-        if (++*nodes > CF_MAX_LOCAL_AST_NODES) { valid = false; break; }
+        if (++*nodes > CF_MAX_LOCAL_AST_NODES) {
+            valid = false;
+            break;
+        }
         if (reference && !ts_node_eq(use, name) && cf_local_same_text(source, use, name)) {
-            if (entries == 5 || !cf_local_direct_callee(use)) { valid = false; break; }
+            if (entries == 5 || !cf_local_direct_callee(use)) {
+                valid = false;
+                break;
+            }
             TSNode call = ts_node_parent(use);
-            TSNode result = cf_commonjs_awaited_const_result(source, ts_node_parent(call), true, true);
+            TSNode result =
+                cf_commonjs_awaited_const_result(source, ts_node_parent(call), true, true);
             TSNode host = cf_local_function_owner(result);
-            if (ts_node_is_null(host)) { valid = false; break; }
+            if (ts_node_is_null(host)) {
+                valid = false;
+                break;
+            }
             TSNode owner = cf_local_function_owner(ts_node_parent(host));
             TSNode context = cf_commonjs_test_context(source, owner);
             TSNode registered = cf_commonjs_direct_test(source, owner, test_binding);
@@ -8444,29 +8804,35 @@ static bool cf_commonjs_allow_ips_helper(TSNode root, const char *source, TSNode
             TSNode block = ts_node_parent(ts_node_parent(ts_node_parent(subtest)));
             TSNode loop = ts_node_parent(block);
             bool language = cf_equal(ts_node_type(lang), "string") ||
-                (cf_local_text(source, lang, "lang") &&
-                 cf_commonjs_const_loop(source, loop, "lang", "[\"en\", \"zh\"]", "statement_block") &&
-                 ts_node_eq(ts_node_parent(loop), cf_local_field(owner, "body")));
+                            (cf_local_text(source, lang, "lang") &&
+                             cf_commonjs_const_loop(source, loop, "lang", "[\"en\", \"zh\"]",
+                                                    "statement_block") &&
+                             ts_node_eq(ts_node_parent(loop), cf_local_field(owner, "body")));
             if (!cf_local_text(source, context, "t") || ts_node_is_null(registered) ||
                 !cf_equal(ts_node_type(owner), "arrow_function") ||
                 !cf_equal(ts_node_type(ts_node_child(owner, 0)), "async") ||
                 !cf_equal(ts_node_type(ts_node_parent(registered)), "expression_statement") ||
                 (!ts_node_is_null(outer) && !ts_node_eq(outer, owner)) ||
-                !ts_node_eq(host, cf_commonjs_nested_entry(source, result, owner, helper, context)) ||
+                !ts_node_eq(host,
+                            cf_commonjs_nested_entry(source, result, owner, helper, context)) ||
                 !cf_equal(ts_node_type(pattern), "object_pattern") ||
                 !cf_local_text(source, cf_local_child(pattern, 0, NULL), "page") ||
                 !cf_local_text(source, browser, "browser") || !language || count < 3 || count > 4 ||
-                !cf_commonjs_allow_ips_posts(source, cf_local_child(args, 2, NULL), result, nodes) ||
-                (count == 4 && !cf_commonjs_allow_ips_overrides(source, cf_local_child(args, 3, NULL)))) {
+                !cf_commonjs_allow_ips_posts(source, cf_local_child(args, 2, NULL), result,
+                                             nodes) ||
+                (count == 4 &&
+                 !cf_commonjs_allow_ips_overrides(source, cf_local_child(args, 3, NULL)))) {
                 valid = false;
                 break;
             }
             outer = owner;
             results[entries++] = result;
         }
-        if (ts_tree_cursor_goto_first_child(&cursor)) continue;
+        if (ts_tree_cursor_goto_first_child(&cursor))
+            continue;
         while (!ts_tree_cursor_goto_next_sibling(&cursor))
-            if (!ts_tree_cursor_goto_parent(&cursor)) goto done;
+            if (!ts_tree_cursor_goto_parent(&cursor))
+                goto done;
     }
 done:
     ts_tree_cursor_delete(&cursor);
@@ -8483,18 +8849,30 @@ done:
     for (;;) {
         TSNode use = ts_tree_cursor_current_node(&cursor);
         const char *kind = ts_node_type(use);
-        if (++*nodes > CF_MAX_LOCAL_AST_NODES) { valid = false; break; }
-        if ((cf_equal(kind, "identifier") || cf_equal(kind, "shorthand_property_identifier") ||
-             cf_equal(kind, "shorthand_property_identifier_pattern")) && cf_local_text(source, use, "t")) {
-            if (cf_commonjs_context_use(source, outer, use)) {
-                if (cf_local_text(source, cf_local_field(ts_node_parent(use), "property"), "after")) hooks++;
-                else subtests++;
-            } else if (cf_commonjs_allow_ips_translation(source, use, results, nodes)) translations++;
-            else { valid = false; break; }
+        if (++*nodes > CF_MAX_LOCAL_AST_NODES) {
+            valid = false;
+            break;
         }
-        if (ts_tree_cursor_goto_first_child(&cursor)) continue;
+        if ((cf_equal(kind, "identifier") || cf_equal(kind, "shorthand_property_identifier") ||
+             cf_equal(kind, "shorthand_property_identifier_pattern")) &&
+            cf_local_text(source, use, "t")) {
+            if (cf_commonjs_context_use(source, outer, use)) {
+                if (cf_local_text(source, cf_local_field(ts_node_parent(use), "property"), "after"))
+                    hooks++;
+                else
+                    subtests++;
+            } else if (cf_commonjs_allow_ips_translation(source, use, results, nodes))
+                translations++;
+            else {
+                valid = false;
+                break;
+            }
+        }
+        if (ts_tree_cursor_goto_first_child(&cursor))
+            continue;
         while (!ts_tree_cursor_goto_next_sibling(&cursor))
-            if (!ts_tree_cursor_goto_parent(&cursor)) goto context_done;
+            if (!ts_tree_cursor_goto_parent(&cursor))
+                goto context_done;
     }
 context_done:
     ts_tree_cursor_delete(&cursor);
@@ -8531,22 +8909,25 @@ static bool cf_commonjs_module_entry(const char *source, TSNode use, TSNode test
             return false;
     }
     if (!cf_equal(ts_node_type(ts_node_parent(registration)), "expression_statement") ||
-        ts_node_start_byte(registration) < ts_node_end_byte(helper) || count < required || count > arity)
+        ts_node_start_byte(registration) < ts_node_end_byte(helper) || count < required ||
+        count > arity)
         return false;
     for (uint32_t i = 0; i < count; i++) {
         TSNode argument = cf_local_child(arguments, i, NULL);
-        bool accepted = nested ? cf_commonjs_identifier(source, argument) :
-                                 cf_commonjs_module_argument(source, argument, false);
+        bool accepted = nested ? cf_commonjs_identifier(source, argument)
+                               : cf_commonjs_module_argument(source, argument, false);
         if (fonts && !nested && i == 2 && cf_equal(ts_node_type(argument), "object"))
-            accepted = cf_commonjs_fonts_options(ts_node_parent(helper), source, argument, false, &check->ast.nodes);
-        if (!accepted) return false;
+            accepted = cf_commonjs_fonts_options(ts_node_parent(helper), source, argument, false,
+                                                 &check->ast.nodes);
+        if (!accepted)
+            return false;
     }
     return true;
 }
 
-static bool cf_commonjs_module_helper(TSNode root, const char *source, TSNode helper,
-                                      TSNode target, TSNode require, TSNode test_binding,
-                                      CFCommonJSCheck *check, bool fonts) {
+static bool cf_commonjs_module_helper(TSNode root, const char *source, TSNode helper, TSNode target,
+                                      TSNode require, TSNode test_binding, CFCommonJSCheck *check,
+                                      bool fonts) {
     uint64_t *nodes = &check->ast.nodes;
     TSNode body = cf_local_field(helper, "body"), name = cf_local_field(helper, "name");
     TSNode parameters = cf_local_field(helper, "parameters");
@@ -8597,15 +8978,18 @@ static bool cf_commonjs_module_helper(TSNode root, const char *source, TSNode he
         if ((cf_equal(kind, "identifier") || cf_equal(kind, "shorthand_property_identifier") ||
              cf_equal(kind, "shorthand_property_identifier_pattern")) &&
             !ts_node_eq(node, name) && cf_local_same_text(source, node, name)) {
-            if (!cf_commonjs_module_entry(source, node, test_binding, helper, required, arity, check, fonts)) {
+            if (!cf_commonjs_module_entry(source, node, test_binding, helper, required, arity,
+                                          check, fonts)) {
                 valid = false;
                 break;
             }
             used = true;
         }
-        if (ts_tree_cursor_goto_first_child(&cursor)) continue;
+        if (ts_tree_cursor_goto_first_child(&cursor))
+            continue;
         while (!ts_tree_cursor_goto_next_sibling(&cursor)) {
-            if (!ts_tree_cursor_goto_parent(&cursor)) goto done;
+            if (!ts_tree_cursor_goto_parent(&cursor))
+                goto done;
         }
     }
 done:
@@ -8619,9 +9003,10 @@ static TSNode cf_commonjs_next_statement(TSNode root, uint32_t *i) {
     TSNode statement;
     do {
         statement = ts_node_named_child(root, (*i)++);
-    } while (!ts_node_is_null(statement) && (ts_node_is_extra(statement) ||
-             (cf_equal(ts_node_type(statement), "expression_statement") &&
-              cf_equal(ts_node_type(cf_local_child(statement, 0, NULL)), "string"))));
+    } while (!ts_node_is_null(statement) &&
+             (ts_node_is_extra(statement) ||
+              (cf_equal(ts_node_type(statement), "expression_statement") &&
+               cf_equal(ts_node_type(cf_local_child(statement, 0, NULL)), "string"))));
     return statement;
 }
 
@@ -8635,8 +9020,8 @@ static TSNode cf_commonjs_dictionary_token(TSNode parent, uint32_t *index) {
     return (TSNode){0};
 }
 
-static bool cf_commonjs_dictionary_syntax_matches(TSNode actual, const char *bytes,
-                                                  TSNode expected, const char *grammar) {
+static bool cf_commonjs_dictionary_syntax_matches(TSNode actual, const char *bytes, TSNode expected,
+                                                  const char *grammar) {
     if (!cf_equal(ts_node_type(actual), ts_node_type(expected)))
         return false;
     if (!ts_node_child_count(expected)) {
@@ -8699,8 +9084,8 @@ static bool cf_commonjs_dictionary_module(CFBrowserSource *source) {
             !cf_local_text(bytes, cf_local_field(declaration, "name"), names[j]))
             return false;
         TSNode value = cf_local_field(declaration, "value");
-        if (j < 2 ? !cf_commonjs_require(bytes, value, requests[j]) :
-            !cf_local_text(bytes, value, "path.resolve(__dirname, \"../assets\")"))
+        if (j < 2 ? !cf_commonjs_require(bytes, value, requests[j])
+                  : !cf_local_text(bytes, value, "path.resolve(__dirname, \"../assets\")"))
             return false;
     }
     TSNode function = cf_commonjs_next_statement(root, &i);
@@ -8718,17 +9103,18 @@ static bool cf_commonjs_caller_keys_module(CFBrowserSource *source) {
     const char *bytes = source->bytes;
     uint32_t i = 0;
     const char *const names[] = {"fs", "path", "assets", "sum"};
-    const char *const requests[] = {"node:fs/promises", "node:path"};
+    const char *const requests[] = {"node:fs/promises", "node:path", NULL, NULL};
     for (size_t j = 0; j < sizeof(names) / sizeof(*names); j++) {
         TSNode statement = cf_commonjs_next_statement(root, &i);
         TSNode declaration = cf_commonjs_const(statement);
-        TSNode name = cf_local_field(declaration, "name"), value = cf_local_field(declaration, "value");
+        TSNode name = cf_local_field(declaration, "name"),
+               value = cf_local_field(declaration, "value");
         if (!cf_equal(ts_node_type(name), "identifier") || !cf_local_text(bytes, name, names[j]) ||
             !ts_node_is_null(cf_local_child(statement, 1, NULL)))
             return false;
-        if (j < 2 ? !cf_commonjs_require(bytes, value, requests[j]) :
-            j == 2 ? !cf_local_text(bytes, value, "path.resolve(__dirname, \"../../assets\")") :
-            !cf_equal(ts_node_type(value), "arrow_function"))
+        if (requests[j] ? !cf_commonjs_require(bytes, value, requests[j])
+            : j == 2    ? !cf_local_text(bytes, value, "path.resolve(__dirname, \"../../assets\")")
+                        : !cf_equal(ts_node_type(value), "arrow_function"))
             return false;
     }
     const char *const exports[] = {"fixture", "keyAction", "confirmKeyAction"};
@@ -8740,43 +9126,48 @@ static bool cf_commonjs_caller_keys_module(CFBrowserSource *source) {
     }
     TSNode last = cf_commonjs_next_statement(root, &i);
     return cf_equal(ts_node_type(last), "expression_statement") &&
-           cf_local_text(bytes, cf_local_child(last, 0, NULL), "module.exports = { fixture, keyAction, confirmKeyAction }") &&
+           cf_local_text(bytes, cf_local_child(last, 0, NULL),
+                         "module.exports = { fixture, keyAction, confirmKeyAction }") &&
            ts_node_is_null(cf_commonjs_next_statement(root, &i));
 }
 
 static TSNode cf_commonjs_caller_keys_binding(TSNode root, uint32_t i, const char *source) {
     TSNode statement = cf_commonjs_next_statement(root, &i);
-    TSNode declaration = cf_commonjs_const(statement), binding = cf_local_field(declaration, "name");
+    TSNode declaration = cf_commonjs_const(statement),
+           binding = cf_local_field(declaration, "name");
     uint32_t count;
     TSNode fixture = cf_local_child(binding, 0, &count);
     if (count != 1 || !ts_node_is_null(cf_local_child(statement, 1, NULL)) ||
         !cf_equal(ts_node_type(binding), "object_pattern") ||
         !cf_equal(ts_node_type(fixture), "shorthand_property_identifier_pattern") ||
         !cf_local_text(source, fixture, "fixture") ||
-        !cf_commonjs_require(source, cf_local_field(declaration, "value"), "./fixtures/caller-keys.cjs"))
+        !cf_commonjs_require(source, cf_local_field(declaration, "value"),
+                             "./fixtures/caller-keys.cjs"))
         return (TSNode){0};
     return fixture;
 }
 
 static CFBrowserSource *cf_commonjs_dependency(CBMCompilerFacts *facts, const char *canonical,
-                                             const CFFile *caller, CFBrowserSource *source,
-                                             const char *request, CFCommonJSCheck *check) {
+                                               const CFFile *caller, CFBrowserSource *source,
+                                               const char *request, CFCommonJSCheck *check) {
     char name[CF_PATH_SIZE], path[CF_PATH_SIZE];
     const char *slash = strrchr(caller->path, '/');
     if (!slash)
         return NULL;
-    int length = snprintf(name, sizeof(name), "%.*s/%s", (int)(slash - caller->path), caller->path, request + 2);
+    int length = snprintf(name, sizeof(name), "%.*s/%s", (int)(slash - caller->path), caller->path,
+                          request + 2);
     if (length < 0 || (size_t)length >= sizeof(name))
         return NULL;
     const CFFile *module = cf_file(facts, name);
     if (!module || module->length > 64 * 1024 || !cf_commonjs_path(canonical, module, path) ||
         !cf_commonjs_resolution(facts->proof_root, source->path, request, path))
         return NULL;
-    return cf_browser_source(&check->ast, path, module->sha256, module->length, tree_sitter_javascript());
+    return cf_browser_source(&check->ast, path, module->sha256, module->length,
+                             tree_sitter_javascript());
 }
 
-static bool cf_commonjs_dictionary_call(TSNode root, uint32_t i, const char *bytes,
-                                        TSNode binding, uint64_t *nodes) {
+static bool cf_commonjs_dictionary_call(TSNode root, uint32_t i, const char *bytes, TSNode binding,
+                                        uint64_t *nodes) {
     for (TSNode statement; !ts_node_is_null(statement = cf_commonjs_next_statement(root, &i));) {
         TSNode declaration = cf_commonjs_const(statement);
         TSNode pattern = cf_local_field(declaration, "name");
@@ -8795,7 +9186,8 @@ static bool cf_commonjs_dictionary_call(TSNode root, uint32_t i, const char *byt
     return false;
 }
 
-static bool cf_commonjs_cors_forwarding(const char *source, TSNode outer, TSNode binding, TSNode use) {
+static bool cf_commonjs_cors_forwarding(const char *source, TSNode outer, TSNode binding,
+                                        TSNode use) {
     if (!cf_local_direct_callee(use))
         return false;
     TSNode call = ts_node_parent(use), arrow = ts_node_parent(call);
@@ -8803,8 +9195,10 @@ static bool cf_commonjs_cors_forwarding(const char *source, TSNode outer, TSNode
     TSNode argument = cf_local_child(cf_local_field(call, "arguments"), 0, &count);
     TSNode parameter = cf_commonjs_wait_arrow_parameter(arrow);
     if (count != 1 || ts_node_is_null(parameter) || !cf_commonjs_identifier(source, parameter) ||
-        cf_local_same_text(source, parameter, binding) || !cf_equal(ts_node_type(argument), "identifier") ||
-        !cf_local_same_text(source, argument, parameter) || !ts_node_eq(cf_local_field(arrow, "body"), call))
+        cf_local_same_text(source, parameter, binding) ||
+        !cf_equal(ts_node_type(argument), "identifier") ||
+        !cf_local_same_text(source, argument, parameter) ||
+        !ts_node_eq(cf_local_field(arrow, "body"), call))
         return false;
 
     TSNode args = ts_node_parent(arrow);
@@ -8818,8 +9212,8 @@ static bool cf_commonjs_cors_forwarding(const char *source, TSNode outer, TSNode
     TSNode object = cf_local_field(method, "object");
     if (count != 2 || !ts_node_eq(first, arrow) || ts_node_is_null(method) ||
         !cf_equal(ts_node_type(method), "member_expression") ||
-        !ts_node_is_null(cf_local_field(method, "optional_chain")) ||
-        ts_node_is_null(object) || !cf_commonjs_identifier(source, object) ||
+        !ts_node_is_null(cf_local_field(method, "optional_chain")) || ts_node_is_null(object) ||
+        !cf_commonjs_identifier(source, object) ||
         !cf_local_text(source, cf_local_field(method, "property"), "evaluate"))
         return false;
 
@@ -8827,7 +9221,8 @@ static bool cf_commonjs_cors_forwarding(const char *source, TSNode outer, TSNode
     TSNode forward_parameter = cf_commonjs_wait_arrow_parameter(forward);
     if (ts_node_is_null(forward_parameter) || !cf_commonjs_identifier(source, forward_parameter) ||
         cf_local_same_text(source, forward_parameter, binding) ||
-        !cf_equal(ts_node_type(forwarded), "identifier") || !cf_local_same_text(source, forwarded, forward_parameter) ||
+        !cf_equal(ts_node_type(forwarded), "identifier") ||
+        !cf_local_same_text(source, forwarded, forward_parameter) ||
         !ts_node_eq(cf_local_field(forward, "body"), evaluate))
         return false;
     TSNode decl = ts_node_parent(forward);
@@ -8845,12 +9240,14 @@ static bool cf_commonjs_cors_forwarding(const char *source, TSNode outer, TSNode
     TSNode registration = ts_node_parent(registration_args);
     TSNode receiver = cf_local_field(cf_local_field(registration, "function"), "object");
     return ts_node_eq(cf_local_child(cf_local_field(registration, "arguments"), 1, NULL), child) &&
-           cf_local_same_text(source, receiver, binding) && cf_commonjs_context_use(source, outer, receiver);
+           cf_local_same_text(source, receiver, binding) &&
+           cf_commonjs_context_use(source, outer, receiver);
 }
 
 static bool cf_commonjs_cors_context(const char *source, TSNode outer, TSNode binding, TSNode call,
                                      const char *path, const char *name, uint64_t *nodes) {
-    if (!cf_equal(path, "internal/gui/tests/cors-origins.test.cjs") || !cf_equal(name, "settingsDrawn"))
+    if (!cf_equal(path, "internal/gui/tests/cors-origins.test.cjs") ||
+        !cf_equal(name, "settingsDrawn"))
         return false;
     uint32_t count;
     TSNode argument = cf_local_child(cf_local_field(call, "arguments"), 0, &count);
@@ -8865,13 +9262,15 @@ static bool cf_commonjs_cors_context(const char *source, TSNode outer, TSNode bi
     for (;;) {
         TSNode use = ts_tree_cursor_current_node(&cursor);
         const char *kind = ts_node_type(use);
-        bool reference = cf_equal(kind, "identifier") || cf_equal(kind, "shorthand_property_identifier") ||
+        bool reference = cf_equal(kind, "identifier") ||
+                         cf_equal(kind, "shorthand_property_identifier") ||
                          cf_equal(kind, "shorthand_property_identifier_pattern");
         if (++*nodes > CF_MAX_LOCAL_AST_NODES) {
             valid = false;
             break;
         }
-        if (reference && cf_local_same_text(source, use, binding) && !cf_commonjs_context_use(source, outer, use)) {
+        if (reference && cf_local_same_text(source, use, binding) &&
+            !cf_commonjs_context_use(source, outer, use)) {
             if (seen || !cf_commonjs_cors_forwarding(source, outer, binding, use)) {
                 valid = false;
                 break;
@@ -8889,12 +9288,14 @@ done:
     return valid && seen;
 }
 
-static bool cf_commonjs_caller(CBMCompilerFacts *facts, const char *canonical, const CFFile *caller_file,
-                               CFBrowserSource *source, yyjson_val *site, yyjson_val *proof,
-                               const char *name, CFCommonJSCheck *check, TSNode *caller) {
+static bool cf_commonjs_caller(CBMCompilerFacts *facts, const char *canonical,
+                               const CFFile *caller_file, CFBrowserSource *source, yyjson_val *site,
+                               yyjson_val *proof, const char *name, CFCommonJSCheck *check,
+                               TSNode *caller) {
     TSNode root = ts_tree_root_node(source->tree);
-    static const char *const requests[] = {"node:assert/strict", "node:fs/promises", "node:path",
-                                            "node:test", "playwright", "./reader.cjs"};
+    static const char *const requests[] = {"node:assert/strict", "node:fs/promises",
+                                           "node:path",          "node:test",
+                                           "playwright",         "./reader.cjs"};
     TSNode reader = {0}, test = {0}, strings = {0}, path_binding = {0};
     bool load_vm = false;
     uint32_t i = 0;
@@ -8918,7 +9319,8 @@ static bool cf_commonjs_caller(CBMCompilerFacts *facts, const char *canonical, c
             n--;
             continue;
         }
-        if (n == 5 && !load_vm && ts_node_is_null(strings) && cf_commonjs_require(source->bytes, value, "./strings.cjs")) {
+        if (n == 5 && !load_vm && ts_node_is_null(strings) &&
+            cf_commonjs_require(source->bytes, value, "./strings.cjs")) {
             uint32_t count;
             strings = cf_local_child(binding, 0, &count);
             if (!cf_equal(ts_node_type(binding), "object_pattern") || count != 1 ||
@@ -8936,22 +9338,26 @@ static bool cf_commonjs_caller(CBMCompilerFacts *facts, const char *canonical, c
         if (n == 5)
             reader = declaration;
     }
-    TSNode import = cf_local_node(root, cf_raw_id(proof, "binding_start"),
-                                  cf_raw_id(proof, "binding_end"), "shorthand_property_identifier_pattern");
+    TSNode import =
+        cf_local_node(root, cf_raw_id(proof, "binding_start"), cf_raw_id(proof, "binding_end"),
+                      "shorthand_property_identifier_pattern");
     TSNode request = cf_local_field(reader, "value");
     TSNode pattern = cf_local_field(reader, "name");
     TSNode test_binding = cf_local_child(test, 0, NULL);
     if (ts_node_is_null(import) || ts_node_is_null(pattern) || ts_node_is_null(test) ||
         ts_node_is_null(test_binding) || !cf_equal(ts_node_type(pattern), "object_pattern") ||
         !cf_local_children_are(pattern, "shorthand_property_identifier_pattern", true) ||
-        !ts_node_eq(ts_node_parent(import), pattern) || !cf_local_text(source->bytes, import, name) ||
+        !ts_node_eq(ts_node_parent(import), pattern) ||
+        !cf_local_text(source->bytes, import, name) ||
         ts_node_start_byte(request) != cf_raw_id(proof, "require_start") ||
         ts_node_end_byte(request) != cf_raw_id(proof, "require_end") ||
-        !cf_equal(ts_node_type(test), "object_pattern") || !ts_node_is_null(cf_local_child(test, 1, NULL)) ||
+        !cf_equal(ts_node_type(test), "object_pattern") ||
+        !ts_node_is_null(cf_local_child(test, 1, NULL)) ||
         !cf_equal(ts_node_type(test_binding), "shorthand_property_identifier_pattern") ||
         !cf_local_text(source->bytes, test_binding, "test"))
         return false;
-    TSNode call = cf_local_node(root, cf_raw_id(site, "start"), cf_raw_id(site, "end"), "call_expression");
+    TSNode call =
+        cf_local_node(root, cf_raw_id(site, "start"), cf_raw_id(site, "end"), "call_expression");
     TSNode callee = cf_local_field(call, "function");
     TSNode callback = cf_local_function_owner(call);
     bool module_helper = cf_equal(ts_node_type(callback), "function_declaration");
@@ -8962,18 +9368,20 @@ static bool cf_commonjs_caller(CBMCompilerFacts *facts, const char *canonical, c
         ts_node_end_byte(callee) != cf_raw_id(site, "callee_end"))
         return false;
     uint64_t *nodes = &check->ast.nodes;
-    TSNode fixture = ts_node_is_null(strings) ? cf_commonjs_caller_keys_binding(root, i, source->bytes) : (TSNode){0};
+    TSNode fixture = ts_node_is_null(strings)
+                         ? cf_commonjs_caller_keys_binding(root, i, source->bytes)
+                         : (TSNode){0};
     bool caller_keys = !ts_node_is_null(fixture);
     if (!source->commonjs_prefix_closed) {
         if (!ts_node_is_null(strings) &&
             (!cf_commonjs_dictionary_call(root, i, source->bytes, strings, nodes) ||
-             !cf_commonjs_dictionary_module(cf_commonjs_dependency(facts, canonical, caller_file, source,
-                                                                    "./strings.cjs", check))))
+             !cf_commonjs_dictionary_module(cf_commonjs_dependency(
+                 facts, canonical, caller_file, source, "./strings.cjs", check))))
             return false;
         if (caller_keys &&
             (!cf_local_closed_uses(root, source->bytes, fixture, (TSNode){0}, true, nodes) ||
-             !cf_commonjs_caller_keys_module(cf_commonjs_dependency(facts, canonical, caller_file, source,
-                                                                    "./fixtures/caller-keys.cjs", check))))
+             !cf_commonjs_caller_keys_module(cf_commonjs_dependency(
+                 facts, canonical, caller_file, source, "./fixtures/caller-keys.cjs", check))))
             return false;
         if (!cf_local_closed_uses(root, source->bytes, test_binding, (TSNode){0}, true, nodes) ||
             !cf_local_closed_uses(root, source->bytes, cf_local_field(request, "function"),
@@ -8984,7 +9392,8 @@ static bool cf_commonjs_caller(CBMCompilerFacts *facts, const char *canonical, c
     if (module_helper && !load_vm && ts_node_is_null(strings) && !caller_keys &&
         cf_equal(name, "settingsDrawn") &&
         cf_equal(caller_file->path, "internal/gui/tests/allow-ips.test.cjs")) {
-        if (!cf_commonjs_allow_ips_helper(root, source->bytes, callback, call, test_binding, request, nodes) ||
+        if (!cf_commonjs_allow_ips_helper(root, source->bytes, callback, call, test_binding,
+                                          request, nodes) ||
             !cf_commonjs_closed_binding(root, source->bytes, import, check, false))
             return false;
         *caller = cf_local_field(callback, "name");
@@ -9004,25 +9413,30 @@ static bool cf_commonjs_caller(CBMCompilerFacts *facts, const char *canonical, c
                      cf_equal(name, "settingsDrawn") &&
                      cf_equal(caller_file->path, "internal/gui/tests/fonts.test.cjs") &&
                      cf_local_text(source->bytes, cf_local_field(callback, "name"), "open");
-        if (!cf_commonjs_module_helper(root, source->bytes, callback, call, reader, test_binding, check, fonts) ||
+        if (!cf_commonjs_module_helper(root, source->bytes, callback, call, reader, test_binding,
+                                       check, fonts) ||
             !cf_commonjs_closed_binding(root, source->bytes, import, check, false))
             return false;
-        if (fonts) *caller = cf_local_field(callback, "name");
+        if (fonts)
+            *caller = cf_local_field(callback, "name");
         return true;
     }
     TSNode args = ts_node_parent(callback), helper_binding = {0};
     bool local_helper = cf_equal(ts_node_type(args), "variable_declarator");
     if (local_helper && !load_vm && ts_node_is_null(strings) && !caller_keys &&
-        cf_equal(name, "settingsDrawn") && cf_equal(caller_file->path, "internal/gui/tests/browser-access.test.cjs")) {
+        cf_equal(name, "settingsDrawn") &&
+        cf_equal(caller_file->path, "internal/gui/tests/browser-access.test.cjs")) {
         if (!cf_commonjs_browser_access(root, source->bytes, callback, call, test_binding, nodes) ||
-            !cf_commonjs_closed_binding(root, source->bytes, import, check, false)) return false;
+            !cf_commonjs_closed_binding(root, source->bytes, import, check, false))
+            return false;
         *caller = cf_local_field(args, "name");
         return true;
     }
     if (local_helper && !load_vm && ts_node_is_null(strings) && !caller_keys &&
         cf_equal(name, "settingsDrawn") &&
         cf_local_path_suffix(caller_file->path, "/quit-ask-setting.test.cjs") &&
-        cf_commonjs_quit_registration(root, source->bytes, callback, call, test_binding, i, nodes)) {
+        cf_commonjs_quit_registration(root, source->bytes, callback, call, test_binding, i,
+                                      nodes)) {
         *caller = cf_local_field(args, "name");
         return cf_commonjs_closed_binding(root, source->bytes, import, check, false);
     }
@@ -9033,11 +9447,13 @@ static bool cf_commonjs_caller(CBMCompilerFacts *facts, const char *canonical, c
         uint32_t count;
         TSNode parameters = cf_local_field(callback, "parameters");
         TSNode state = cf_local_child(parameters, 0, &count);
-        panel_options = !load_vm && ts_node_is_null(strings) && !caller_keys && count == 2 &&
-                        cf_commonjs_identifier(source->bytes, state) &&
-                        cf_commonjs_panel_options(source->bytes, cf_local_child(parameters, 1, NULL));
-        callback = cf_commonjs_helper_host(source->bytes, callback, check, !ts_node_is_null(strings), caller_keys,
-                                         &helper_arity, &nested_helper, panel_options);
+        panel_options =
+            !load_vm && ts_node_is_null(strings) && !caller_keys && count == 2 &&
+            cf_commonjs_identifier(source->bytes, state) &&
+            cf_commonjs_panel_options(source->bytes, cf_local_child(parameters, 1, NULL));
+        callback =
+            cf_commonjs_helper_host(source->bytes, callback, check, !ts_node_is_null(strings),
+                                    caller_keys, &helper_arity, &nested_helper, panel_options);
         if (ts_node_is_null(callback))
             return false;
         args = ts_node_parent(callback);
@@ -9056,7 +9472,8 @@ static bool cf_commonjs_caller(CBMCompilerFacts *facts, const char *canonical, c
         if (ts_node_is_null(context) || !cf_commonjs_identifier(source->bytes, helper_binding) ||
             !cf_equal(ts_node_type(ts_node_child(callback, 0)), "async") ||
             !cf_equal(ts_node_type(ts_node_parent(register_call)), "expression_statement") ||
-            (!nested_helper && !cf_commonjs_closed_binding(callback, source->bytes, context, check, true)))
+            (!nested_helper &&
+             !cf_commonjs_closed_binding(callback, source->bytes, context, check, true)))
             return false;
     }
     if (subtest) {
@@ -9071,13 +9488,15 @@ static bool cf_commonjs_caller(CBMCompilerFacts *facts, const char *canonical, c
             !cf_local_text(source->bytes, cf_local_field(register_callee, "property"), "test") ||
             !cf_commonjs_context_use(source->bytes, outer, receiver) ||
             (!cf_commonjs_closed_binding(outer, source->bytes, context, check, true) &&
-             !cf_commonjs_cors_context(source->bytes, outer, context, call, caller_file->path, name, nodes)))
+             !cf_commonjs_cors_context(source->bytes, outer, context, call, caller_file->path, name,
+                                       nodes)))
             return false;
         callback = outer;
     }
-    if (panel_options ? !cf_commonjs_panel_registration(root, source->bytes, callback, register_call,
-                                                        test_binding, path_binding, i, nodes)
-                      : ts_node_is_null(cf_commonjs_direct_test(source->bytes, callback, test_binding)))
+    if (panel_options
+            ? !cf_commonjs_panel_registration(root, source->bytes, callback, register_call,
+                                              test_binding, path_binding, i, nodes)
+            : ts_node_is_null(cf_commonjs_direct_test(source->bytes, callback, test_binding)))
         return false;
     if (!cf_commonjs_closed_binding(root, source->bytes, import, check, false))
         return false;
@@ -9086,7 +9505,8 @@ static bool cf_commonjs_caller(CBMCompilerFacts *facts, const char *canonical, c
     return true;
 }
 
-static bool cf_commonjs_target(const CFBrowserSource *source, yyjson_val *symbol, yyjson_val *proof) {
+static bool cf_commonjs_target(const CFBrowserSource *source, yyjson_val *symbol,
+                               yyjson_val *proof) {
     TSNode root = ts_tree_root_node(source->tree);
     yyjson_val *decl = yyjson_obj_get(symbol, "declaration");
     TSNode variable = cf_local_node(root, cf_raw_id(decl, "start"), cf_raw_id(decl, "end"),
@@ -9095,7 +9515,8 @@ static bool cf_commonjs_target(const CFBrowserSource *source, yyjson_val *symbol
         return false;
     TSNode init = cf_local_field(variable, "value"), declaration = ts_node_parent(variable);
     TSNode binding = cf_local_field(variable, "name");
-    if (!cf_browser_target(source, symbol) || !ts_node_is_null(cf_local_child(declaration, 1, NULL)) ||
+    if (!cf_browser_target(source, symbol) ||
+        !ts_node_is_null(cf_local_child(declaration, 1, NULL)) ||
         ts_node_start_byte(init) != cf_raw_id(proof, "initializer_start") ||
         ts_node_end_byte(init) != cf_raw_id(proof, "initializer_end"))
         return false;
@@ -9135,8 +9556,10 @@ static bool cf_commonjs_target(const CFBrowserSource *source, yyjson_val *symbol
             TSNode id = cf_local_field(node, "name");
             if (ts_node_is_null(id) || !cf_equal(ts_node_type(id), "identifier") ||
                 cf_local_same_text(source->bytes, id, binding) ||
-                cf_local_text(source->bytes, id, "module") || cf_local_text(source->bytes, id, "exports") ||
-                cf_local_text(source->bytes, id, "Set") || cf_local_text(source->bytes, id, "WeakSet"))
+                cf_local_text(source->bytes, id, "module") ||
+                cf_local_text(source->bytes, id, "exports") ||
+                cf_local_text(source->bytes, id, "Set") ||
+                cf_local_text(source->bytes, id, "WeakSet"))
                 return false;
             continue;
         }
@@ -9144,9 +9567,11 @@ static bool cf_commonjs_target(const CFBrowserSource *source, yyjson_val *symbol
         TSNode id = cf_local_field(item, "name");
         if (ts_node_is_null(item) || ts_node_is_null(value) || ts_node_is_null(id) ||
             !ts_node_is_null(cf_local_child(node, 1, NULL)) ||
-            !cf_equal(ts_node_type(id), "identifier") || cf_local_same_text(source->bytes, id, binding) ||
+            !cf_equal(ts_node_type(id), "identifier") ||
+            cf_local_same_text(source->bytes, id, binding) ||
             cf_local_text(source->bytes, id, "Set") ||
-            cf_local_text(source->bytes, id, "WeakSet") || cf_local_text(source->bytes, id, "module") ||
+            cf_local_text(source->bytes, id, "WeakSet") ||
+            cf_local_text(source->bytes, id, "module") ||
             cf_local_text(source->bytes, id, "exports"))
             return false;
         if (cf_equal(ts_node_type(value), "arrow_function"))
@@ -9156,8 +9581,10 @@ static bool cf_commonjs_target(const CFBrowserSource *source, yyjson_val *symbol
         TSNode argument = cf_local_child(cf_local_field(value, "arguments"), 0, &count);
         if (!cf_equal(ts_node_type(value), "new_expression") ||
             !((count == 0 && cf_local_text(source->bytes, constructor, "WeakSet")) ||
-              (count == 1 && !ts_node_is_null(argument) && cf_local_text(source->bytes, constructor, "Set") &&
-               cf_equal(ts_node_type(argument), "array") && cf_local_children_are(argument, "string", true))))
+              (count == 1 && !ts_node_is_null(argument) &&
+               cf_local_text(source->bytes, constructor, "Set") &&
+               cf_equal(ts_node_type(argument), "array") &&
+               cf_local_children_are(argument, "string", true))))
             return false;
     }
     return true;
@@ -9175,34 +9602,37 @@ static bool cf_commonjs_source_safe(CFBrowserSource *source) {
 }
 
 static bool cf_commonjs_const_proof(CBMCompilerFacts *facts, const char *canonical,
-                                    yyjson_val *site, CFCommonJSCheck *check,
-                                    const CFGraph *graph, const char **caller_qn) {
-    static const char *const fields[] = {"require_start", "require_end", "binding_start", "binding_end",
-                                          "initializer_start", "initializer_end"};
+                                    yyjson_val *site, CFCommonJSCheck *check, const CFGraph *graph,
+                                    const char **caller_qn) {
+    static const char *const fields[] = {"require_start", "require_end",       "binding_start",
+                                         "binding_end",   "initializer_start", "initializer_end"};
     yyjson_val *proof = yyjson_obj_get(yyjson_obj_get(site, "proof"), "commonjs");
     uint64_t id = cf_raw_id(site, "target_symbol");
     if (!id || id > facts->symbol_count || !cf_object_fields(proof, fields, 6) ||
-        !cf_equal(cf_str(site, "dispatch"), "static") || ++check->ast.proofs > CF_BROWSER_MAX_PROOFS)
+        !cf_equal(cf_str(site, "dispatch"), "static") ||
+        ++check->ast.proofs > CF_BROWSER_MAX_PROOFS)
         return false;
     for (size_t i = 0; i < sizeof(fields) / sizeof(*fields); i++)
-        if (!yyjson_is_uint(yyjson_obj_get(proof, fields[i])) || cf_raw_id(proof, fields[i]) > UINT32_MAX)
+        if (!yyjson_is_uint(yyjson_obj_get(proof, fields[i])) ||
+            cf_raw_id(proof, fields[i]) > UINT32_MAX)
             return false;
     const CFSymbol *indexed = &facts->symbols[id - 1];
     yyjson_val *symbol = indexed->json.raw, *decl = yyjson_obj_get(symbol, "declaration");
     const CFFile *caller = cf_file(facts, cf_str(site, "path"));
     const CFFile *target = cf_file(facts, cf_str(decl, "path"));
-    if (!caller || !target || caller == target || !cf_equal(cf_str(symbol, "kind"), "ConstFunction") ||
-        indexed->external || indexed->excluded || !cf_equal(cf_str(decl, "sha256"), target->sha256))
+    if (!caller || !target || caller == target ||
+        !cf_equal(cf_str(symbol, "kind"), "ConstFunction") || indexed->external ||
+        indexed->excluded || !cf_equal(cf_str(decl, "sha256"), target->sha256))
         return false;
     const char *a = strrchr(caller->path, '/'), *b = strrchr(target->path, '/');
     const char *name = cf_str(symbol, "name");
     char caller_path[CF_PATH_SIZE], target_path[CF_PATH_SIZE];
     if (!name || !*name || cf_equal(name, "module") || cf_equal(name, "exports") ||
-        !cf_local_path_suffix(caller->path, ".test.cjs") ||
-        !a || !b || a - caller->path != b - target->path ||
+        !cf_local_path_suffix(caller->path, ".test.cjs") || !a || !b ||
+        a - caller->path != b - target->path ||
         memcmp(caller->path, target->path, (size_t)(a - caller->path)) != 0 ||
-        !cf_equal(b + 1, "reader.cjs") ||
-        !cf_commonjs_path(canonical, caller, caller_path) || !cf_commonjs_path(canonical, target, target_path) ||
+        !cf_equal(b + 1, "reader.cjs") || !cf_commonjs_path(canonical, caller, caller_path) ||
+        !cf_commonjs_path(canonical, target, target_path) ||
         !cf_commonjs_config(facts->proof_root, site, canonical) ||
         !cf_commonjs_resolution(facts->proof_root, caller_path, "./reader.cjs", target_path))
         return false;
@@ -9221,7 +9651,8 @@ static bool cf_commonjs_const_proof(CBMCompilerFacts *facts, const char *canonic
         *caller_qn = match && !match->go_physical && match->callable_kind && match->name &&
                              strlen(match->name) == end - start &&
                              memcmp(match->name, s->bytes + start, end - start) == 0
-                         ? match->qn : "";
+                         ? match->qn
+                         : "";
     }
     return true;
 }
@@ -9230,16 +9661,18 @@ static void cf_browser_check_free(CFBrowserCheck *check) {
     for (size_t i = 0; i < check->count; i++) {
         CFBrowserSource *source = &check->sources[i];
         ts_tree_delete(source->tree);
-        free(source->bytes);
-        free((void *)source->path);
+        cbm_free(CBM_MEM_CLASS_RESOLVE, source->bytes);
+        cbm_free(CBM_MEM_CLASS_RESOLVE, (void *)source->path);
     }
 }
 
 static const char *cf_ts_physical_proofs(CBMCompilerFacts *facts, yyjson_val *sites,
-                                          const char *canonical, const CFGraph *graph) {
-    CFBrowserSource browser_sources[CF_BROWSER_MAX_SOURCES], commonjs_sources[CF_COMMONJS_MAX_SOURCES];
+                                         const char *canonical, const CFGraph *graph) {
+    CFBrowserSource browser_sources[CF_BROWSER_MAX_SOURCES],
+        commonjs_sources[CF_COMMONJS_MAX_SOURCES];
     CFBrowserCheck check = {.sources = browser_sources, .source_limit = CF_BROWSER_MAX_SOURCES};
-    CFCommonJSCheck commonjs = {.ast = {.sources = commonjs_sources, .source_limit = CF_COMMONJS_MAX_SOURCES}};
+    CFCommonJSCheck commonjs = {
+        .ast = {.sources = commonjs_sources, .source_limit = CF_COMMONJS_MAX_SOURCES}};
     const char *reason = NULL;
     size_t i, count;
     yyjson_val *site;
@@ -9256,9 +9689,10 @@ static const char *cf_ts_physical_proofs(CBMCompilerFacts *facts, yyjson_val *si
         CFRow *row = NULL;
         if (graph && (realm || caller_qn)) {
             CFRow key = {.site = {.path = cf_str(site, "path"),
-                                 .start_byte = (uint32_t)cf_raw_id(site, "start"),
-                                 .end_byte = (uint32_t)cf_raw_id(site, "end")}};
-            row = bsearch(&key, facts->rows, facts->row_count, sizeof(*facts->rows), cf_row_compare);
+                                  .start_byte = (uint32_t)cf_raw_id(site, "start"),
+                                  .end_byte = (uint32_t)cf_raw_id(site, "end")}};
+            row =
+                bsearch(&key, facts->rows, facts->row_count, sizeof(*facts->rows), cf_row_compare);
             if (!row) {
                 reason = "missing TypeScript physical proof occurrence";
                 break;
@@ -9284,7 +9718,6 @@ static const char *cf_ts_physical_proofs(CBMCompilerFacts *facts, yyjson_val *si
     return reason;
 }
 
-
 static bool cf_ts_proof_site(yyjson_val *root, yyjson_val *site, const CFType *types,
                              CFTSClosure *closure, const CFTSProjectIndex *index) {
     yyjson_val *proof = yyjson_obj_get(site, "proof");
@@ -9295,8 +9728,8 @@ static bool cf_ts_proof_site(yyjson_val *root, yyjson_val *site, const CFType *t
     bool page_realm = cf_equal(cf_str(target, "reason"), "browser_page_realm");
     bool commonjs = cf_equal(cf_str(target, "reason"), "commonjs_const_target");
     if (browser != (yyjson_obj_get(proof, "browser") != NULL) ||
-        (browser && (!cf_equal(cf_str(target, "status"), "available") ||
-                     yyjson_obj_get(proof, "lexical"))))
+        (browser &&
+         (!cf_equal(cf_str(target, "status"), "available") || yyjson_obj_get(proof, "lexical"))))
         return false;
     if (page_realm != (yyjson_obj_get(proof, "page_realm") != NULL))
         return false;
@@ -9325,8 +9758,8 @@ static bool cf_ts_proof_site(yyjson_val *root, yyjson_val *site, const CFType *t
         const char *context = cf_str(part, "context");
         uint64_t start, end;
         if (!cf_object_fields(part, fields, 5) ||
-            !(cf_equal(status, "available") || cf_equal(status, "unavailable")) ||
-            !reason || !*reason || !context || !cf_ts_member(contexts, context) ||
+            !(cf_equal(status, "available") || cf_equal(status, "unavailable")) || !reason ||
+            !*reason || !context || !cf_ts_member(contexts, context) ||
             !cf_uint(part, "start", &start) || start != cf_raw_id(site, "start") ||
             !cf_uint(part, "end", &end) || end != cf_raw_id(site, "end"))
             return false;
@@ -9343,8 +9776,7 @@ static bool cf_ts_proof_site(yyjson_val *root, yyjson_val *site, const CFType *t
                 if (!yyjson_is_obj(yyjson_obj_get(proof, "lexical")))
                     return false;
             } else {
-                if (!cf_equal(reason, "checker_context") &&
-                    !(p == 0 && (browser || commonjs)))
+                if (!cf_equal(reason, "checker_context") && !(p == 0 && (browser || commonjs)))
                     return false;
                 for (size_t c = 0; c < yyjson_arr_size(contexts); c++)
                     if (cf_ts_proof_diagnosed(root, cf_string(yyjson_arr_get(contexts, c))))
@@ -9405,14 +9837,14 @@ static bool cf_ts_proof_site(yyjson_val *root, yyjson_val *site, const CFType *t
 }
 
 static const char *cf_ts_proof_sites(CBMCompilerFacts *facts, yyjson_val *rows,
-                                    const char *canonical, const CFTSProjectIndex *index) {
+                                     const char *canonical, const CFTSProjectIndex *index) {
     yyjson_val *sites = yyjson_obj_get(rows, "sites");
     CFTSClosure closure = {.type_count = facts->type_count};
-    closure.types = calloc(closure.type_count + 1, sizeof(bool));
-    closure.queue = malloc((closure.type_count + 1) * sizeof(size_t));
+    closure.types = cbm_calloc_array(CBM_MEM_CLASS_RESOLVE, closure.type_count + 1, sizeof(bool));
+    closure.queue = cbm_alloc(CBM_MEM_CLASS_RESOLVE, (closure.type_count + 1) * sizeof(size_t));
     if (!closure.types || !closure.queue) {
-        free(closure.types);
-        free(closure.queue);
+        cbm_free(CBM_MEM_CLASS_RESOLVE, closure.types);
+        cbm_free(CBM_MEM_CLASS_RESOLVE, closure.queue);
         return "out of memory";
     }
     const char *reason = NULL;
@@ -9424,8 +9856,8 @@ static const char *cf_ts_proof_sites(CBMCompilerFacts *facts, yyjson_val *rows,
             break;
         }
     }
-    free(closure.types);
-    free(closure.queue);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, closure.types);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, closure.queue);
     if (!reason)
         reason = cf_ts_physical_proofs(facts, sites, canonical, NULL);
     return reason ? reason : cf_local_proofs(facts, rows, canonical);
@@ -9445,15 +9877,15 @@ static const char *cf_ts_closure(const CBMCompilerFacts *check, yyjson_val *chun
                                  const CFTSNominal *nominal, size_t nominal_count) {
     size_t nt = check->type_count, ns = check->symbol_count;
     CFTSClosure closure = {.type_count = nt, .symbol_count = ns};
-    closure.types = calloc(nt + 1, sizeof(bool));
-    closure.symbols = calloc(ns + 1, sizeof(bool));
-    closure.queue = malloc((nt + 1) * sizeof(size_t));
-    closure.symbol_queue = malloc((ns + 1) * sizeof(size_t));
+    closure.types = cbm_calloc_array(CBM_MEM_CLASS_RESOLVE, nt + 1, sizeof(bool));
+    closure.symbols = cbm_calloc_array(CBM_MEM_CLASS_RESOLVE, ns + 1, sizeof(bool));
+    closure.queue = cbm_alloc(CBM_MEM_CLASS_RESOLVE, (nt + 1) * sizeof(size_t));
+    closure.symbol_queue = cbm_alloc(CBM_MEM_CLASS_RESOLVE, (ns + 1) * sizeof(size_t));
     if (!closure.types || !closure.symbols || !closure.queue || !closure.symbol_queue) {
-        free(closure.types);
-        free(closure.symbols);
-        free(closure.queue);
-        free(closure.symbol_queue);
+        cbm_free(CBM_MEM_CLASS_RESOLVE, closure.types);
+        cbm_free(CBM_MEM_CLASS_RESOLVE, closure.symbols);
+        cbm_free(CBM_MEM_CLASS_RESOLVE, closure.queue);
+        cbm_free(CBM_MEM_CLASS_RESOLVE, closure.symbol_queue);
         return "out of memory";
     }
     const char *path = cf_str(chunk, "path"), *reason = NULL;
@@ -9484,14 +9916,15 @@ static const char *cf_ts_closure(const CBMCompilerFacts *check, yyjson_val *chun
             yyjson_val *type = check->types[closure.queue[ti++] - 1].json.raw;
             cf_ts_row_refs(&closure, type);
             CFTSNominal key = {.declaration = yyjson_obj_get(type, "declaration")};
-            const CFTSNominal *match = nominal_count
-                ? bsearch(&key, nominal, nominal_count, sizeof(*nominal), cf_ts_nominal_compare)
-                : NULL;
+            const CFTSNominal *match =
+                nominal_count
+                    ? bsearch(&key, nominal, nominal_count, sizeof(*nominal), cf_ts_nominal_compare)
+                    : NULL;
             if (match) {
                 while (match > nominal && cf_ts_nominal_compare(&key, match - 1) == 0)
                     match--;
-                for (; match < nominal + nominal_count &&
-                       cf_ts_nominal_compare(&key, match) == 0; match++)
+                for (; match < nominal + nominal_count && cf_ts_nominal_compare(&key, match) == 0;
+                     match++)
                     cf_ts_mark_symbol(&closure, match->symbol);
             }
         }
@@ -9499,10 +9932,10 @@ static const char *cf_ts_closure(const CBMCompilerFacts *check, yyjson_val *chun
     if (!reason && (!cf_ts_exact_ids(yyjson_obj_get(chunk, "types"), closure.types, nt) ||
                     !cf_ts_exact_ids(yyjson_obj_get(chunk, "symbols"), closure.symbols, ns)))
         reason = "TypeScript support closure differs";
-    free(closure.types);
-    free(closure.symbols);
-    free(closure.queue);
-    free(closure.symbol_queue);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, closure.types);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, closure.symbols);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, closure.queue);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, closure.symbol_queue);
     return reason;
 }
 
@@ -9516,7 +9949,7 @@ static bool cf_ts_remap_id(yyjson_mut_val *value, const size_t *map, size_t coun
 }
 
 static bool cf_ts_remap_row(yyjson_mut_val *row, const size_t *types, size_t nt,
-                             const size_t *symbols, size_t ns) {
+                            const size_t *symbols, size_t ns) {
     if (!cf_ts_remap_id(yyjson_mut_obj_get(row, "target_symbol"), symbols, ns))
         return false;
     for (size_t i = 0; i < sizeof(cf_ts_scalar_refs) / sizeof(*cf_ts_scalar_refs); i++) {
@@ -9541,7 +9974,7 @@ static bool cf_ts_remap_row(yyjson_mut_val *row, const size_t *types, size_t nt,
 }
 
 static const char *cf_ts_dense_rows(CBMCompilerFacts *facts, yyjson_val *chunk,
-                                     yyjson_doc **document) {
+                                    yyjson_doc **document) {
     yyjson_doc *raw = NULL;
     const char *reason = cf_ts_read_rows(facts, chunk, &raw);
     if (reason)
@@ -9553,7 +9986,8 @@ static const char *cf_ts_dense_rows(CBMCompilerFacts *facts, yyjson_val *chunk,
     yyjson_val *ledger = yyjson_obj_get(cbm_compiler_facts_json(facts), "ledger");
     size_t nt = yyjson_arr_size(yyjson_obj_get(ledger, "types"));
     size_t ns = yyjson_arr_size(yyjson_obj_get(ledger, "symbols"));
-    size_t *tm = calloc(nt + 1, sizeof(*tm)), *sm = calloc(ns + 1, sizeof(*sm));
+    size_t *tm = cbm_calloc_array(CBM_MEM_CLASS_RESOLVE, nt + 1, sizeof(*tm)),
+           *sm = cbm_calloc_array(CBM_MEM_CLASS_RESOLVE, ns + 1, sizeof(*sm));
     if (!tm || !sm)
         reason = "out of memory";
     const char *names[] = {"types", "symbols", "sites"};
@@ -9578,8 +10012,8 @@ static const char *cf_ts_dense_rows(CBMCompilerFacts *facts, yyjson_val *chunk,
         if (!*document)
             reason = "out of memory";
     }
-    free(tm);
-    free(sm);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, tm);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, sm);
     yyjson_mut_doc_free(doc);
     return reason;
 }
@@ -9587,7 +10021,7 @@ static const char *cf_ts_dense_rows(CBMCompilerFacts *facts, yyjson_val *chunk,
 static const char *cf_ts_load(CBMCompilerFacts *facts, yyjson_val *chunk,
                               CBMCompilerFacts **result) {
     *result = NULL;
-    CBMCompilerFacts *view = calloc(1, sizeof(*view));
+    CBMCompilerFacts *view = cbm_calloc(CBM_MEM_CLASS_RESOLVE, sizeof(*view));
     if (!view)
         return "out of memory";
     view->borrowed_tables = true;
@@ -9604,8 +10038,8 @@ static const char *cf_ts_load(CBMCompilerFacts *facts, yyjson_val *chunk,
     CFValue types = cf_value(yyjson_obj_get(root, "types"));
     CFValue symbols = cf_value(yyjson_obj_get(root, "symbols"));
     CFValue sites = cf_value(yyjson_obj_get(root, "sites"));
-    CFGraph graph = {.facts = facts, .items = facts->declarations,
-                     .count = facts->declaration_count};
+    CFGraph graph = {
+        .facts = facts, .items = facts->declarations, .count = facts->declaration_count};
     if (!reason)
         reason = cf_types(view, types, cfv_size(symbols), false);
     if (!reason)
@@ -9655,21 +10089,20 @@ CBMCompilerFacts *cbm_compiler_facts_parse_ts_chunk_index(
     }
     cf_slashes(canonical);
     cf_slashes(directory);
-    facts = calloc(1, sizeof(*facts));
+    facts = cbm_calloc(CBM_MEM_CLASS_RESOLVE, sizeof(*facts));
     if (!facts)
         goto reject;
     facts->chunk_index = facts->ts_chunk_index = true;
     facts->active_chunk = SIZE_MAX;
-    facts->fragment_directory = malloc(strlen(directory) + 1);
+    facts->fragment_directory = cbm_alloc(CBM_MEM_CLASS_RESOLVE, strlen(directory) + 1);
     if (!facts->fragment_directory)
         goto reject;
     strcpy(facts->fragment_directory, directory);
     facts->doc = yyjson_read(json, length, 0);
     yyjson_val *value = cbm_compiler_facts_json(facts);
     uint64_t schema;
-    if (!yyjson_is_obj(value) || !cf_json_shape(value, 0) ||
-        !cf_uint(value, "schema", &schema) || schema != 3 ||
-        !cf_equal(cf_str(value, "kind"), "typescript_chunk_index") ||
+    if (!yyjson_is_obj(value) || !cf_json_shape(value, 0) || !cf_uint(value, "schema", &schema) ||
+        schema != 3 || !cf_equal(cf_str(value, "kind"), "typescript_chunk_index") ||
         !(cf_equal(cf_str(value, "profile"), "file_index_v1") ||
           cf_equal(cf_str(value, "profile"), "proof_index_v1")) ||
         !cf_equal(cf_str(value, "language"), "typescript") ||
@@ -9681,19 +10114,18 @@ CBMCompilerFacts *cbm_compiler_facts_parse_ts_chunk_index(
               : cf_equal(cf_str(value, "status"), "ok") &&
                     yyjson_is_true(yyjson_obj_get(value, "complete")) &&
                     cf_empty_array(value, "diagnostics")) ||
-        !cf_empty_array(value, "errors") ||
-        !yyjson_is_arr(yyjson_obj_get(value, "types")) ||
+        !cf_empty_array(value, "errors") || !yyjson_is_arr(yyjson_obj_get(value, "types")) ||
         !yyjson_is_arr(yyjson_obj_get(value, "symbols")) ||
-        !yyjson_is_arr(yyjson_obj_get(value, "sites")) ||
-        !cf_empty_array(value, "types") || !cf_empty_array(value, "symbols") ||
-        !cf_empty_array(value, "sites") || !cf_path_equal(cf_str(value, "root"), canonical)) {
+        !yyjson_is_arr(yyjson_obj_get(value, "sites")) || !cf_empty_array(value, "types") ||
+        !cf_empty_array(value, "symbols") || !cf_empty_array(value, "sites") ||
+        !cf_path_equal(cf_str(value, "root"), canonical)) {
         reason = "unsupported or incomplete TypeScript file index";
         goto reject;
     }
     facts->proof_index = cf_equal(cf_str(value, "profile"), "proof_index_v1");
     yyjson_val *coverage_encoding = yyjson_obj_get(value, "coverage_encoding");
-    if (coverage_encoding && (!facts->proof_index ||
-                              !cf_equal(cf_string(coverage_encoding), "indexed_file_v1"))) {
+    if (coverage_encoding &&
+        (!facts->proof_index || !cf_equal(cf_string(coverage_encoding), "indexed_file_v1"))) {
         reason = "invalid TypeScript coverage encoding";
         goto reject;
     }
@@ -9711,18 +10143,22 @@ CBMCompilerFacts *cbm_compiler_facts_parse_ts_chunk_index(
     yyjson_val *counts = yyjson_obj_get(value, "counts");
     const char *names[] = {"types", "symbols", "sites"};
     static const char *const ledger_fields[] = {
-        "file", "byte_length", "sha256", "types", "symbols", "sites", "site_encoding",
-        "descriptor_encoding"};
-    static const char *const count_fields[] = {
-        "types", "symbols", "raw_sites", "sites", "observed_calls"};
+        "file",    "byte_length", "sha256",        "types",
+        "symbols", "sites",       "site_encoding", "descriptor_encoding"};
+    static const char *const count_fields[] = {"types", "symbols", "raw_sites", "sites",
+                                               "observed_calls"};
     uint64_t total, raw_sites;
     yyjson_val *encoding = yyjson_obj_get(ledger, "site_encoding");
     bool indexed_packages = cf_equal(cf_string(encoding), "indexed_proof_v2");
     yyjson_val *descriptor_encoding = yyjson_obj_get(ledger, "descriptor_encoding");
-    facts->ts_base64url_digests = cf_equal(cf_string(descriptor_encoding), "implicit_offset_base64url_v1");
+    facts->ts_base64url_digests =
+        cf_equal(cf_string(descriptor_encoding), "implicit_offset_base64url_v1");
     bool implicit_offset = facts->ts_base64url_digests ||
                            cf_equal(cf_string(descriptor_encoding), "implicit_offset_v1");
-    if (!cf_object_fields(ledger, ledger_fields, descriptor_encoding ? 8 : encoding ? 7 : 6) ||
+    if (!cf_object_fields(ledger, ledger_fields,
+                          descriptor_encoding ? 8
+                          : encoding          ? 7
+                                              : 6) ||
         (descriptor_encoding && (!indexed_packages || !implicit_offset)) ||
         (encoding && (!facts->proof_index ||
                       (!indexed_packages && !cf_equal(cf_string(encoding), "indexed_proof_v1")))) ||
@@ -9735,7 +10171,8 @@ CBMCompilerFacts *cbm_compiler_facts_parse_ts_chunk_index(
         goto reject;
     }
     if (encoding || coverage_encoding) {
-        facts->ts_file_ordinals = malloc(input_count * sizeof(*facts->ts_file_ordinals));
+        facts->ts_file_ordinals =
+            cbm_alloc(CBM_MEM_CLASS_RESOLVE, input_count * sizeof(*facts->ts_file_ordinals));
         if (!facts->ts_file_ordinals) {
             reason = "out of memory";
             goto reject;
@@ -9747,7 +10184,8 @@ CBMCompilerFacts *cbm_compiler_facts_parse_ts_chunk_index(
             facts->ts_file_ordinals[i] = cf_file(facts, cf_str(file, "path"));
     }
     if (indexed_packages) {
-        facts->ts_site_package_ids = malloc(facts->package_count * sizeof(*facts->ts_site_package_ids));
+        facts->ts_site_package_ids = cbm_alloc(
+            CBM_MEM_CLASS_RESOLVE, facts->package_count * sizeof(*facts->ts_site_package_ids));
         if (!facts->ts_site_package_ids) {
             reason = "out of memory";
             goto reject;
@@ -9771,7 +10209,8 @@ CBMCompilerFacts *cbm_compiler_facts_parse_ts_chunk_index(
         }
         if (count) {
             /* Object arrays in yyjson require a scan for each indexed lookup. */
-            facts->ts_descriptors[group] = malloc((size_t)count * sizeof(*facts->ts_descriptors[group]));
+            facts->ts_descriptors[group] = cbm_alloc(
+                CBM_MEM_CLASS_RESOLVE, (size_t)count * sizeof(*facts->ts_descriptors[group]));
             if (!facts->ts_descriptors[group]) {
                 reason = "out of memory";
                 goto reject;
@@ -9780,8 +10219,9 @@ CBMCompilerFacts *cbm_compiler_facts_parse_ts_chunk_index(
         size_t i, n;
         yyjson_val *descriptor;
         yyjson_arr_foreach(descriptors, i, n, descriptor) {
-            if (!cf_ts_descriptor(descriptor, facts->proof_index, implicit_offset, facts->ts_base64url_digests,
-                                  &offset, (uint32_t)total, &facts->ts_descriptors[group][i])) {
+            if (!cf_ts_descriptor(descriptor, facts->proof_index, implicit_offset,
+                                  facts->ts_base64url_digests, &offset, (uint32_t)total,
+                                  &facts->ts_descriptors[group][i])) {
                 reason = "invalid TypeScript ledger descriptor";
                 goto reject;
             }
@@ -9802,8 +10242,8 @@ CBMCompilerFacts *cbm_compiler_facts_parse_ts_chunk_index(
     }
     if (graph.count > 1)
         qsort(graph.items, graph.count, sizeof(*graph.items), cf_declaration_compare);
-    facts->file_chunks = malloc(input_count * sizeof(size_t));
-    facts->file_eligible = calloc(input_count, sizeof(bool));
+    facts->file_chunks = cbm_alloc(CBM_MEM_CLASS_RESOLVE, input_count * sizeof(size_t));
+    facts->file_eligible = cbm_calloc_array(CBM_MEM_CLASS_RESOLVE, input_count, sizeof(bool));
     if (!facts->file_chunks || !facts->file_eligible) {
         reason = "out of memory";
         goto reject;
@@ -9816,12 +10256,13 @@ CBMCompilerFacts *cbm_compiler_facts_parse_ts_chunk_index(
     if (indexed_packages)
         arrays += facts->package_count * sizeof(*facts->ts_site_package_ids);
     for (size_t group = 0; group < 3; group++)
-        arrays += yyjson_arr_size(yyjson_obj_get(ledger, names[group])) * sizeof(*facts->ts_descriptors[group]);
+        arrays += yyjson_arr_size(yyjson_obj_get(ledger, names[group])) *
+                  sizeof(*facts->ts_descriptors[group]);
     if ((reason = cf_own_declarations(facts, &graph, arrays)))
         goto reject;
     graph.items = facts->declarations;
     graph.count = facts->declaration_count;
-    check = calloc(1, sizeof(*check));
+    check = cbm_calloc(CBM_MEM_CLASS_RESOLVE, sizeof(*check));
     if (!check) {
         reason = "out of memory";
         goto reject;
@@ -9849,7 +10290,7 @@ CBMCompilerFacts *cbm_compiler_facts_parse_ts_chunk_index(
         reason = "duplicate TypeScript ledger occurrence";
         goto reject;
     }
-    nominal = calloc(cfv_size(symbols) + 1, sizeof(*nominal));
+    nominal = cbm_calloc_array(CBM_MEM_CLASS_RESOLVE, cfv_size(symbols) + 1, sizeof(*nominal));
     if (!nominal) {
         reason = "out of memory";
         goto reject;
@@ -9865,7 +10306,7 @@ CBMCompilerFacts *cbm_compiler_facts_parse_ts_chunk_index(
     if (nominal_count > 1)
         qsort(nominal, nominal_count, sizeof(*nominal), cf_ts_nominal_compare);
     if (cfv_size(sites)) {
-        site_rows = malloc(cfv_size(sites) * sizeof(*site_rows));
+        site_rows = cbm_alloc(CBM_MEM_CLASS_RESOLVE, cfv_size(sites) * sizeof(*site_rows));
         if (!site_rows) {
             reason = "out of memory";
             goto reject;
@@ -9882,9 +10323,11 @@ CBMCompilerFacts *cbm_compiler_facts_parse_ts_chunk_index(
                 reason = "invalid TypeScript ledger reference";
                 goto reject;
             }
-            const char *path = group == 2 ? cf_str(row, "path")
-                              : cf_ts_owned(row, cf_str(yyjson_obj_get(row, "declaration"), "path"))
-                                  ? cf_str(yyjson_obj_get(row, "declaration"), "path") : NULL;
+            const char *path =
+                group == 2 ? cf_str(row, "path")
+                : cf_ts_owned(row, cf_str(yyjson_obj_get(row, "declaration"), "path"))
+                    ? cf_str(yyjson_obj_get(row, "declaration"), "path")
+                    : NULL;
             if (!cf_ts_row_context(&project_index, row, group == 0, path)) {
                 reason = "TypeScript row context membership differs";
                 goto reject;
@@ -9897,11 +10340,11 @@ CBMCompilerFacts *cbm_compiler_facts_parse_ts_chunk_index(
     }
     if (facts->proof_index &&
         ((reason = cf_ts_proof_coverage(facts, value, sites.raw, canonical, &project_index,
-                                       coverage_encoding != NULL)) ||
+                                        coverage_encoding != NULL)) ||
          (reason = cf_ts_proof_sites(check, rows, canonical, &project_index))))
         goto reject;
     yyjson_val *chunks = yyjson_obj_get(value, "chunks");
-    site_seen = calloc(cfv_size(sites) + 1, sizeof(bool));
+    site_seen = cbm_calloc_array(CBM_MEM_CLASS_RESOLVE, cfv_size(sites) + 1, sizeof(bool));
     if (!site_seen || !yyjson_is_arr(chunks) || yyjson_arr_size(chunks) != input_count) {
         reason = "invalid TypeScript chunk inventory";
         goto reject;
@@ -9961,18 +10404,18 @@ CBMCompilerFacts *cbm_compiler_facts_parse_ts_chunk_index(
     }
     facts->verified_sites = check->row_count;
     cf_ts_project_index_free(&project_index);
-    free(nominal);
-    free(site_seen);
-    free(site_rows);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, nominal);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, site_seen);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, site_rows);
     cbm_compiler_facts_free(check);
     return facts;
 reject:
     cf_ts_project_index_free(&project_index);
     if (!facts || graph.items != facts->declarations)
-        free(graph.items);
-    free(site_seen);
-    free(site_rows);
-    free(nominal);
+        cbm_free(CBM_MEM_CLASS_RESOLVE, graph.items);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, site_seen);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, site_rows);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, nominal);
     cbm_compiler_facts_free(check);
     cbm_compiler_facts_free(facts);
     if (error && error_size)
@@ -9990,13 +10433,13 @@ size_t cbm_compiler_facts_file_order(const CBMCompilerFacts *facts, const char *
 }
 
 bool cbm_compiler_facts_file_matches(const CBMCompilerFacts *facts, const char *path,
-                                      const char *sha256) {
+                                     const char *sha256) {
     const CFFile *file = facts ? cf_file(facts, path) : NULL;
     return file && cf_hash(sha256) && cf_equal(file->sha256, sha256);
 }
 
 bool cbm_compiler_facts_go_file_unselected(const CBMCompilerFacts *facts, const char *path,
-                                          const char *sha256) {
+                                           const char *sha256) {
     const CFFile *file = facts && facts->go_unselected ? cf_file(facts, path) : NULL;
     return file && facts->go_unselected[file - facts->files] && cf_equal(file->sha256, sha256);
 }
@@ -10014,7 +10457,7 @@ bool cbm_compiler_facts_go_selection_digest(const CBMCompilerFacts *facts, char 
 }
 
 static bool cf_chunk_failure(CBMCompilerFacts *facts, const char *reason, char *error,
-                               size_t error_size) {
+                             size_t error_size) {
     if (facts && facts->chunk_index) {
         facts->chunks_failed = true;
         cbm_compiler_facts_free(facts->active_view);
@@ -10028,8 +10471,8 @@ static bool cf_chunk_failure(CBMCompilerFacts *facts, const char *reason, char *
 }
 
 bool cbm_compiler_facts_acquire_file(CBMCompilerFacts *facts, const char *path,
-                                      const CBMCompilerFacts **view, char *error,
-                                      size_t error_size) {
+                                     const CBMCompilerFacts **view, char *error,
+                                     size_t error_size) {
     if (error && error_size)
         error[0] = '\0';
     if (view)
@@ -10045,20 +10488,20 @@ bool cbm_compiler_facts_acquire_file(CBMCompilerFacts *facts, const char *path,
     const CFFile *file = cf_file(facts, path);
     if (!file || !cf_chunk_source_current(cf_str(cbm_compiler_facts_json(facts), "root"), file))
         return cf_chunk_failure(facts, "chunk source hash, length or path changed", error,
-                                  error_size);
+                                error_size);
     size_t file_index = (size_t)(file - facts->files);
     size_t chunk_index = facts->file_chunks[file_index];
     if (chunk_index != SIZE_MAX && chunk_index != facts->active_chunk) {
         if (chunk_index < facts->next_chunk)
-            return cf_chunk_failure(facts, "chunk consumption order moved backwards",
-                                      error, error_size);
+            return cf_chunk_failure(facts, "chunk consumption order moved backwards", error,
+                                    error_size);
         cbm_compiler_facts_free(facts->active_view);
         facts->active_view = NULL;
         facts->active_chunk = SIZE_MAX;
         yyjson_val *chunks = yyjson_obj_get(cbm_compiler_facts_json(facts), "chunks");
         yyjson_val *chunk = yyjson_arr_get(chunks, chunk_index);
-        const char *reason = facts->ts_chunk_index
-                                 ? NULL : cf_chunk_sources(facts, yyjson_obj_get(chunk, "files"));
+        const char *reason =
+            facts->ts_chunk_index ? NULL : cf_chunk_sources(facts, yyjson_obj_get(chunk, "files"));
         size_t expanded = 0;
         yyjson_val *fragments = yyjson_obj_get(chunk, "fragments");
         for (size_t i = 0; !reason && i < yyjson_arr_size(fragments); i++) {
@@ -10070,9 +10513,9 @@ bool cbm_compiler_facts_acquire_file(CBMCompilerFacts *facts, const char *path,
                 expanded += bytes;
         }
         if (!reason)
-            reason = facts->ts_chunk_index ? cf_ts_load(facts, chunk, &facts->active_view)
-                                            : cf_chunk_load(facts, facts->index_packages, chunk,
-                                                            &facts->active_view);
+            reason = facts->ts_chunk_index
+                         ? cf_ts_load(facts, chunk, &facts->active_view)
+                         : cf_chunk_load(facts, facts->index_packages, chunk, &facts->active_view);
         if (reason)
             return cf_chunk_failure(facts, reason, error, error_size);
         facts->consumed_expanded += expanded;
@@ -10099,26 +10542,27 @@ static const char *cf_chunk_files_current(const CBMCompilerFacts *facts, const c
 }
 
 static const char *cf_ts_context_current(const CBMCompilerFacts *facts) {
-    CBMCompilerInput *inputs = calloc(facts->file_count, sizeof(*inputs));
+    CBMCompilerInput *inputs =
+        cbm_calloc_array(CBM_MEM_CLASS_RESOLVE, facts->file_count, sizeof(*inputs));
     if (!inputs)
         return "out of memory";
     for (size_t i = 0; i < facts->file_count; i++)
         inputs[i] = (CBMCompilerInput){facts->files[i].path, facts->files[i].sha256,
-                                      facts->files[i].length};
-    const char *reason = cf_context(cbm_compiler_facts_json(facts), false, false, inputs,
-                                    facts->file_count);
-    free(inputs);
+                                       facts->files[i].length};
+    const char *reason =
+        cf_context(cbm_compiler_facts_json(facts), false, false, inputs, facts->file_count);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, inputs);
     return reason;
 }
 
 static const char *cf_ts_ledger_current(const CBMCompilerFacts *facts) {
     yyjson_val *ledger = yyjson_obj_get(cbm_compiler_facts_json(facts), "ledger");
-    char *raw = cf_fragment_read(
-        facts->fragment_directory, "facts.jsonl",
-        (size_t)yyjson_get_uint(yyjson_obj_get(ledger, "byte_length")), cf_str(ledger, "sha256"));
+    char *raw = cf_fragment_read(facts->fragment_directory, "facts.jsonl",
+                                 (size_t)yyjson_get_uint(yyjson_obj_get(ledger, "byte_length")),
+                                 cf_str(ledger, "sha256"));
     if (!raw)
         return "TypeScript ledger changed";
-    free(raw);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, raw);
     return NULL;
 }
 
@@ -10128,26 +10572,26 @@ static const char *cf_go_chunks_current(const CBMCompilerFacts *facts) {
         yyjson_val *fragments = yyjson_obj_get(yyjson_arr_get(chunks, i), "fragments");
         for (size_t j = 0; j < yyjson_arr_size(fragments); j++) {
             yyjson_val *descriptor = yyjson_arr_get(fragments, j);
-            char *compressed = cf_fragment_read(
-                facts->fragment_directory, cf_str(descriptor, "file"),
-                (size_t)yyjson_get_uint(yyjson_obj_get(descriptor, "byte_length")),
-                cf_str(descriptor, "sha256"));
+            char *compressed =
+                cf_fragment_read(facts->fragment_directory, cf_str(descriptor, "file"),
+                                 (size_t)yyjson_get_uint(yyjson_obj_get(descriptor, "byte_length")),
+                                 cf_str(descriptor, "sha256"));
             if (!compressed)
                 return "compressed chunk changed before finish";
-            free(compressed);
+            cbm_free(CBM_MEM_CLASS_RESOLVE, compressed);
         }
     }
     return NULL;
 }
 
 bool cbm_compiler_facts_revalidate_ts_chunk(const CBMCompilerFacts *facts, const char *root,
-                                           char *error, size_t error_size) {
+                                            char *error, size_t error_size) {
     if (error && error_size)
         error[0] = '\0';
     char canonical[CF_PATH_SIZE];
     const char *reason = "invalid canonical TypeScript index root";
-    if (facts && facts->ts_chunk_index &&
-        cbm_canonical_path(root, canonical, sizeof(canonical)) && !cf_temporary(canonical)) {
+    if (facts && facts->ts_chunk_index && cbm_canonical_path(root, canonical, sizeof(canonical)) &&
+        !cf_temporary(canonical)) {
         cf_slashes(canonical);
         if (cf_path_equal(cf_str(cbm_compiler_facts_json(facts), "root"), canonical)) {
             reason = cf_ts_context_current(facts);
@@ -10189,28 +10633,29 @@ bool cbm_compiler_facts_finish_files(CBMCompilerFacts *facts, char *error, size_
 
 CBMCompilerFacts *cbm_compiler_facts_rebind(const CBMCompilerFacts *facts, const char *root,
                                             const CBMCompilerInput *inputs, size_t input_count,
-                                            const cbm_gbuf_t *gbuf, char *error, size_t error_size) {
+                                            const cbm_gbuf_t *gbuf, char *error,
+                                            size_t error_size) {
     size_t length = 0;
-    char *json = facts ? yyjson_write(facts->doc, 0, &length) : NULL;
+    char *json =
+        facts ? yyjson_write_opts(facts->doc, 0, cbm_json_writer_allocator(), &length, NULL) : NULL;
     CBMCompilerFacts *bound =
         facts && facts->ts_chunk_index
-            ? cbm_compiler_facts_parse_ts_chunk_index(
-                  json, length, root, inputs, input_count, gbuf,
-                  facts->fragment_directory, error, error_size)
+            ? cbm_compiler_facts_parse_ts_chunk_index(json, length, root, inputs, input_count, gbuf,
+                                                      facts->fragment_directory, error, error_size)
         : facts && facts->compact_index
-            ? cbm_compiler_facts_parse_compact_chunk_index(
-                  json, length, root, inputs, input_count, gbuf,
-                  facts->fragment_directory, error, error_size)
+            ? cbm_compiler_facts_parse_compact_chunk_index(json, length, root, inputs, input_count,
+                                                           gbuf, facts->fragment_directory, error,
+                                                           error_size)
         : facts && facts->chunk_index
             ? cbm_compiler_facts_parse_chunk_index(json, length, root, inputs, input_count, gbuf,
-                                                    facts->fragment_directory, error, error_size)
+                                                   facts->fragment_directory, error, error_size)
         : facts && facts->package_index
             ? cbm_compiler_facts_parse_index(json, length, root, inputs, input_count, gbuf,
-                                              facts->fragment_directory, error, error_size)
-            : cbm_compiler_facts_parse(
-                  json, length, root, cf_str(cbm_compiler_facts_json(facts), "language"), inputs,
-                  input_count, gbuf, error, error_size);
-    free(json);
+                                             facts->fragment_directory, error, error_size)
+            : cbm_compiler_facts_parse(json, length, root,
+                                       cf_str(cbm_compiler_facts_json(facts), "language"), inputs,
+                                       input_count, gbuf, error, error_size);
+    cbm_free(CBM_MEM_CLASS_OTHER, json);
     return bound;
 }
 
@@ -10220,42 +10665,42 @@ void cbm_compiler_facts_free(CBMCompilerFacts *facts) {
     cbm_compiler_facts_free(facts->active_view);
     for (size_t i = 0; i < facts->child_count; i++)
         cbm_compiler_facts_free(facts->children[i]);
-    free(facts->children);
-    free(facts->fragment_directory);
-    free(facts->index_packages);
-    free(facts->go_unselected);
-    free(facts->file_eligible);
-    free(facts->file_members);
-    free(facts->file_chunks);
-    free(facts->file_package_ids);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, facts->children);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, facts->fragment_directory);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, facts->index_packages);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, facts->go_unselected);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, facts->file_eligible);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, facts->file_members);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, facts->file_chunks);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, facts->file_package_ids);
     for (size_t group = 0; group < 3; group++)
-        free(facts->ts_descriptors[group]);
-    free(facts->ts_file_ordinals);
-    free(facts->ts_site_package_ids);
-    free(facts->declarations);
+        cbm_free(CBM_MEM_CLASS_RESOLVE, facts->ts_descriptors[group]);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, facts->ts_file_ordinals);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, facts->ts_site_package_ids);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, facts->declarations);
     cbm_arena_destroy(&facts->declaration_arena);
     for (size_t i = 0; i < facts->symbol_count; i++) {
-        free(facts->symbols ? facts->symbols[i].qn : NULL);
-        free(facts->symbols ? facts->symbols[i].external_name : NULL);
+        cbm_free(CBM_MEM_CLASS_RESOLVE, facts->symbols ? facts->symbols[i].qn : NULL);
+        cbm_free(CBM_MEM_CLASS_RESOLVE, facts->symbols ? facts->symbols[i].external_name : NULL);
     }
     if (!facts->borrowed_tables) {
-        free(facts->files);
-        free(facts->packages);
+        cbm_free(CBM_MEM_CLASS_RESOLVE, facts->files);
+        cbm_free(CBM_MEM_CLASS_RESOLVE, facts->packages);
     }
-    free(facts->symbols);
-    free(facts->rows);
-    free(facts->matches);
-    free(facts->conflicts);
-    free(facts->types);
-    free(facts->bindings);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, facts->symbols);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, facts->rows);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, facts->matches);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, facts->conflicts);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, facts->types);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, facts->bindings);
     if (facts->compact) {
-        free(facts->compact->strings);
-        free(facts->compact->schemas);
-        free(facts->compact);
+        cbm_free(CBM_MEM_CLASS_RESOLVE, facts->compact->strings);
+        cbm_free(CBM_MEM_CLASS_RESOLVE, facts->compact->schemas);
+        cbm_free(CBM_MEM_CLASS_RESOLVE, facts->compact);
     }
     cbm_arena_destroy(&facts->arena);
     yyjson_doc_free(facts->doc);
-    free(facts);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, facts);
 }
 
 size_t cbm_compiler_facts_count(const CBMCompilerFacts *facts) {
@@ -10266,9 +10711,9 @@ const CBMCompilerSite *cbm_compiler_facts_site(const CBMCompilerFacts *facts, si
     return facts && index < facts->row_count ? &facts->rows[index].site : NULL;
 }
 
-const CBMCompilerSite *cbm_compiler_facts_find_occurrence(
-    const CBMCompilerFacts *facts, const char *path, const char *sha256, uint32_t start,
-    uint32_t end) {
+const CBMCompilerSite *cbm_compiler_facts_find_occurrence(const CBMCompilerFacts *facts,
+                                                          const char *path, const char *sha256,
+                                                          uint32_t start, uint32_t end) {
     if (!facts || !facts->row_count || !cf_relative(path) || !cf_hash(sha256) || start >= end)
         return NULL;
     CFRow key = {.site = {.path = path, .start_byte = start, .end_byte = end}};
@@ -10376,7 +10821,7 @@ static CFOwnedType *cf_owned_entry(CFOwnedProjection *owned, const CBMType *sour
             owned->failed = true;
             return NULL;
         }
-        CFOwnedType *types = calloc(capacity, sizeof(*types));
+        CFOwnedType *types = cbm_calloc_array(CBM_MEM_CLASS_RESOLVE, capacity, sizeof(*types));
         if (!types) {
             owned->failed = true;
             return NULL;
@@ -10390,7 +10835,7 @@ static CFOwnedType *cf_owned_entry(CFOwnedProjection *owned, const CBMType *sour
                 slot = (slot + 1) & (capacity - 1);
             types[slot] = entry;
         }
-        free(owned->types);
+        cbm_free(CBM_MEM_CLASS_RESOLVE, owned->types);
         owned->types = types;
         owned->capacity = capacity;
     }
@@ -10557,10 +11002,16 @@ static bool cf_merge_fields(CFOwnedProjection *owned, const char *const *old_nam
     size_t old_count = cf_name_vector_count(old_names), new_count = cf_name_vector_count(new_names);
     const char **names = cf_owned_alloc(owned, (old_count + new_count + 1) * sizeof(*names));
     const CBMType **types = cf_owned_alloc(owned, (old_count + new_count + 1) * sizeof(*types));
-    CFMergeField *order = old_count + new_count
-                              ? cf_owned_alloc(owned, (old_count + new_count) * sizeof(*order))
-                              : NULL;
-    if (!names || !types || ((old_count + new_count) && !order))
+    size_t field_count = old_count + new_count;
+    if (!names || !types)
+        return false;
+    if (!field_count) {
+        *names_out = names;
+        *types_out = types;
+        return true;
+    }
+    CFMergeField *order = cf_owned_alloc(owned, field_count * sizeof(*order));
+    if (!order)
         return false;
     for (size_t i = 0; i < old_count; i++) {
         names[i] = old_names[i];
@@ -10862,8 +11313,8 @@ static bool cf_merge_binding(const CBMCompilerFacts *facts, const CFBinding *bin
         if (old_count)
             memcpy(out, type->embedded_types, old_count * sizeof(*out));
         for (size_t i = 0; i < count; i++) {
-            const char *embed = cf_type_qn(
-                cbm_compiler_facts_type(facts, (size_t)cfv_get_uint(cfv_at(embeds, i))));
+            const char *embed =
+                cf_type_qn(cbm_compiler_facts_type(facts, (size_t)cfv_get_uint(cfv_at(embeds, i))));
             size_t j = 0;
             while (embed && j < old_count && strcmp(out[j], embed) != 0)
                 j++;
@@ -10941,7 +11392,8 @@ static bool cf_merge_binding(const CBMCompilerFacts *facts, const CFBinding *bin
     }
     CFValue signatures = cfv_get(shape, "signatures");
     const CBMType *signature =
-        cf_equal(cfv_str(shape, "kind"), "function") || cf_equal(cfv_str(shape, "kind"), "signature")
+        cf_equal(cfv_str(shape, "kind"), "function") ||
+                cf_equal(cfv_str(shape, "kind"), "signature")
             ? cbm_compiler_facts_type(facts, cf_id(shape, "id"))
         : cfv_size(signatures) == 1
             ? cbm_compiler_facts_type(facts, (size_t)cfv_get_uint(cfv_at(signatures, 0)))
@@ -10987,6 +11439,6 @@ bool cbm_compiler_facts_merge_registry(const CBMCompilerFacts *facts, CBMTypeReg
         while (i + 1 < end && cf_binding_compare(binding, &facts->bindings[i + 1]) == 0)
             i++;
     }
-    free(owned.types);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, owned.types);
     return ok && !owned.failed;
 }

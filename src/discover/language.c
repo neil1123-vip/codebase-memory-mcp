@@ -1243,6 +1243,13 @@ static void lang_head_text(char *dst, size_t cap, const unsigned char *head, siz
     dst[len] = '\0';
 }
 
+static const char *lang_skip_utf8_bom(const char *text) {
+    return (unsigned char)text[0] == 0xef && (unsigned char)text[1] == 0xbb &&
+                   (unsigned char)text[2] == 0xbf
+               ? text + SLEN("\xEF\xBB\xBF")
+               : text;
+}
+
 /* The first `cap` bytes of a file, raw. false when the file cannot be opened.
  * A read error keeps the bytes read before it, as the probes always did. */
 static bool lang_read_head(const char *path, unsigned char *buf, size_t cap, size_t *n) {
@@ -1454,7 +1461,7 @@ static bool has_vb6_markers(const char *buf) {
  * FORM on any doubt (preserves existing behaviour). */
 static CBMLanguage lang_frm_text(const char *buf) {
     /* VB6 form files open with "VERSION x.yy" on line 1. */
-    if (strncmp(buf, "VERSION ", SLEN("VERSION ")) == 0 &&
+    if (buf[0] == 'V' && strncmp(buf, "VERSION ", SLEN("VERSION ")) == 0 &&
         isdigit((unsigned char)buf[SLEN("VERSION ")])) {
         return CBM_LANG_COUNT;
     }
@@ -1565,10 +1572,7 @@ static CBMLanguage lang_d_text(const char *buf, size_t n) {
     /* A colon at the end of buf only ends the rule if nothing was cut off. */
     bool whole_file = n < LANG_PROBE_HEAD && strlen(buf) == n;
 
-    const char *p = buf;
-    if (strncmp(p, "\xEF\xBB\xBF", SLEN("\xEF\xBB\xBF")) == 0) {
-        p += SLEN("\xEF\xBB\xBF");
-    }
+    const char *p = lang_skip_utf8_bom(buf);
     while (*p && isspace((unsigned char)*p)) {
         p++;
     }
@@ -1788,7 +1792,7 @@ CBMLanguage cbm_disambiguate_inc(const char *path) {
 /* Case-insensitive prefix match (portable — no strncasecmp dependency). */
 static bool starts_with_ci(const char *s, const char *prefix) {
     for (; *prefix; s++, prefix++) {
-        if (tolower((unsigned char)*s) != tolower((unsigned char)*prefix)) {
+        if (!*s || tolower((unsigned char)*s) != tolower((unsigned char)*prefix)) {
             return false;
         }
     }
@@ -1915,6 +1919,9 @@ static const st_head_keyword_t ST_HEAD_KEYWORDS[] = {
  * word) followed by an identifier. The identifier requirement keeps out
  * "Class {" (Pharo/Tonel) and "program(x) ::=" (StringTemplate). */
 static bool st_head_is_declaration(const char *p) {
+    if (!*p) {
+        return false;
+    }
     for (size_t i = 0; i < sizeof(ST_HEAD_KEYWORDS) / sizeof(ST_HEAD_KEYWORDS[0]); i++) {
         const char *kw = ST_HEAD_KEYWORDS[i].keyword;
         size_t len = strlen(kw);
@@ -1930,10 +1937,7 @@ static bool st_head_is_declaration(const char *p) {
 /* A head is Structured Text when its first token, past a UTF-8 BOM, comments
  * and pragmas, is an IEC declaration keyword followed by a name. */
 static CBMLanguage lang_st_text(const char *buf) {
-    const char *p = buf;
-    if (strncmp(p, "\xEF\xBB\xBF", SLEN("\xEF\xBB\xBF")) == 0) {
-        p += SLEN("\xEF\xBB\xBF");
-    }
+    const char *p = lang_skip_utf8_bom(buf);
     return st_head_is_declaration(st_skip_trivia(p, true)) ? CBM_LANG_ST : CBM_LANG_COUNT;
 }
 
@@ -1976,7 +1980,8 @@ static bool lang_name_in(const char *name, const char *const *list) {
 
 /* The content rule a name needs, or NULL. */
 static const char *lang_probe_extension(const char *filename) {
-    static const char *const PROBED[] = {".m", ".cls", ".inc", ".cfc", ".frm", ".res", ".pkl", NULL};
+    static const char *const PROBED[] = {".m",   ".cls", ".inc", ".cfc",
+                                         ".frm", ".res", ".pkl", NULL};
     const char *dot = strrchr(filename, '.');
     return (dot && lang_name_in(dot, PROBED)) ? dot : NULL;
 }
@@ -2074,9 +2079,8 @@ CBMLanguage cbm_language_classify_with(const cbm_userconfig_t *config, const cha
         } else if (strcmp(ext, ".pkl") == 0) {
             /* Pkl source shares its suffix with binary Python pickle caches. */
             size_t n = head_len < LANG_PROBE_HEAD ? head_len : LANG_PROBE_HEAD;
-            lang = readable && n > 0 && (head[0] == 0x80 || memchr(head, '\0', n))
-                       ? CBM_LANG_COUNT
-                       : CBM_LANG_PKL;
+            lang = readable && n > 0 && (head[0] == 0x80 || memchr(head, '\0', n)) ? CBM_LANG_COUNT
+                                                                                   : CBM_LANG_PKL;
         } else {
             /* .res: ReScript, or a binary Godot / Windows resource (#2176) */
             lang = readable ? lang_res_bytes(head, head_len) : CBM_LANG_RESCRIPT;

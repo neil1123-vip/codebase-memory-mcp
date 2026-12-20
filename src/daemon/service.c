@@ -941,8 +941,7 @@ static bool windows_lock_exclusive(HANDLE file, OVERLAPPED *range) {
     uint64_t deadline = cbm_now_ms() + DAEMON_SERVICE_LOG_LOCK_TIMEOUT_MS;
     do {
         memset(range, 0, sizeof(*range));
-        if (LockFileEx(file, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0,
-                       range)) {
+        if (LockFileEx(file, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, range)) {
             return true;
         }
         if (GetLastError() != ERROR_LOCK_VIOLATION) {

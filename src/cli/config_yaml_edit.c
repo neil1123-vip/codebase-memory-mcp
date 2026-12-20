@@ -3500,7 +3500,7 @@ static bool yaml_owned_entry_is_prior_shape(const char *data, size_t len, const 
                                               lines[1].len - (sizeof(cmd_prefix) - 1U));
     }
     size_t i = 1U;
-    if (i < count && lines[i].len == sizeof(goose_name) - 1U &&
+    if (lines[i].len == sizeof(goose_name) - 1U &&
         memcmp(lines[i].text, goose_name, lines[i].len) == 0) {
         i++;
     }

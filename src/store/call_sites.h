@@ -63,8 +63,8 @@ int cbm_store_call_site_match(cbm_store_t *store, const char *project, const cha
                               cbm_call_site_t *out);
 void cbm_call_site_match_free(cbm_call_site_t *site);
 
-/* Match a unique indexed declaration by its raw source name range. The caller
- * owns *out_qn on success. The result codes match cbm_store_call_site_match. */
+/* Match a unique indexed declaration by its raw source name range. Release
+ * *out_qn with cbm_free(CBM_MEM_CLASS_STORE, ...). */
 int cbm_store_call_site_target_match(cbm_store_t *store, const char *project, const char *rel_path,
                                      const char *sha256, const char *label, uint32_t start,
                                      uint32_t end, char **out_qn);

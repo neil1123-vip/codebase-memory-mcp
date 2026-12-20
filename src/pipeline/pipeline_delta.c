@@ -544,7 +544,8 @@ static char *delta_owner_props(const char *project, const char *name, const char
     const char *prel = delta_rel(project, parent);
     size_t pl = strlen(prel);
     size_t nl = name ? strlen(name) : 0;
-    if (strlen(rel) == pl + 1 + nl && strncmp(rel, prel, pl) == 0 && rel[pl] == '.' &&
+    size_t rl = strlen(rel);
+    if (pl < rl && rl - pl - 1 == nl && strncmp(rel, prel, pl) == 0 && rel[pl] == '.' &&
         (nl == 0 || memcmp(rel + pl + 1, name, nl) == 0)) {
         return NULL;
     }
@@ -685,9 +686,9 @@ int64_t cbm_delta_preseed(cbm_store_t *store, const char *project, cbm_gbuf_t *g
      *
      * Exact declaration identity also survives on Go/JS/TS proxies. A
      * compiler target must match the final node, including after an
-       * incremental repair; keeping just its QN would lose that proof.
-       * Preserve Go identity values verbatim: true is not integer 1, and
-       * an absent field is not an explicit null.
+     * incremental repair; keeping just its QN would lose that proof.
+     * Preserve Go identity values verbatim: true is not integer 1, and
+     * an absent field is not an explicit null.
      *
      * And a generated member's mark (a Java record's implicit accessor, a
      * Method node): the registry seed reads it to register the member by
@@ -706,15 +707,15 @@ int64_t cbm_delta_preseed(cbm_store_t *store, const char *project, cbm_gbuf_t *g
     if (sqlite3_prepare_v2(
             db,
             "SELECT id, label, name, qualified_name, file_path,"
-              " CASE WHEN physical_decl IS NULL AND logical_qn IS NULL THEN proxy_props"
-              " WHEN physical_decl IS NULL"
-              " THEN json_set(proxy_props, '$.go_logical_qn', json(logical_qn))"
-              " WHEN logical_qn IS NULL"
-              " THEN json_set(proxy_props, '$.go_physical_decl', json(physical_decl))"
-              " ELSE json_set(proxy_props, '$.go_physical_decl', json(physical_decl),"
-              " '$.go_logical_qn', json(logical_qn)) END,"
-              " start_line, end_line, parent_class, generated, is_test, typed_only"
-              " FROM (SELECT id, label, name, qualified_name, file_path,"
+            " CASE WHEN physical_decl IS NULL AND logical_qn IS NULL THEN proxy_props"
+            " WHEN physical_decl IS NULL"
+            " THEN json_set(proxy_props, '$.go_logical_qn', json(logical_qn))"
+            " WHEN logical_qn IS NULL"
+            " THEN json_set(proxy_props, '$.go_physical_decl', json(physical_decl))"
+            " ELSE json_set(proxy_props, '$.go_physical_decl', json(physical_decl),"
+            " '$.go_logical_qn', json(logical_qn)) END,"
+            " start_line, end_line, parent_class, generated, is_test, typed_only"
+            " FROM (SELECT id, label, name, qualified_name, file_path,"
             " json_patch(CASE WHEN instr(properties, '\"name_start_byte\"') > 0"
             " OR instr(properties, '\"decl_ambiguous\"') > 0"
             " THEN json_object("
@@ -746,26 +747,27 @@ int64_t cbm_delta_preseed(cbm_store_t *store, const char *project, cbm_gbuf_t *g
             " THEN json_object('base_classes', json_extract(properties, '$.base_classes'))"
             " ELSE '{}' END,"
             " CASE WHEN label = 'Function' AND json_type(properties, '$.cgo_preamble') = 'text'"
-              " THEN json_object('cgo_preamble', json_extract(properties, '$.cgo_preamble'),"
-              " 'fp', json_extract(properties, '$.fp'))"
+            " THEN json_object('cgo_preamble', json_extract(properties, '$.cgo_preamble'),"
+            " 'fp', json_extract(properties, '$.fp'))"
             " WHEN label IN ('Function','Method')"
             " AND json_type(properties, '$.fp') = 'text'"
-              " THEN json_object('fp', json_extract(properties, '$.fp')) ELSE '{}' END) AS proxy_props,"
+            " THEN json_object('fp', json_extract(properties, '$.fp')) ELSE '{}' END) AS "
+            "proxy_props,"
             " start_line, end_line,"
             " CASE WHEN label IN ('Method','Variable')"
             " AND instr(properties, '\"parent_class\"') > 0"
-              " THEN json_extract(properties, '$.parent_class') END AS parent_class,"
+            " THEN json_extract(properties, '$.parent_class') END AS parent_class,"
             " CASE WHEN label = 'Method'"
             " AND instr(properties, '\"" CBM_PROP_GENERATED "\"') > 0"
-              " THEN json_extract(properties, '$." CBM_PROP_GENERATED "') END AS generated,"
-              " instr(properties, '\"is_test\":true') > 0 AS is_test,"
-              " instr(properties, '\"" CBM_PROP_TYPED_ONLY "\":\"" CBM_TYPED_ONLY_TRUE "\"')"
-              " > 0 AS typed_only,"
-              " properties -> '$.go_physical_decl' AS physical_decl,"
-              " properties -> '$.go_logical_qn' AS logical_qn"
+            " THEN json_extract(properties, '$." CBM_PROP_GENERATED "') END AS generated,"
+            " instr(properties, '\"is_test\":true') > 0 AS is_test,"
+            " instr(properties, '\"" CBM_PROP_TYPED_ONLY "\":\"" CBM_TYPED_ONLY_TRUE "\"')"
+            " > 0 AS typed_only,"
+            " properties -> '$.go_physical_decl' AS physical_decl,"
+            " properties -> '$.go_logical_qn' AS logical_qn"
             " FROM nodes"
             " WHERE project = ?1 AND label NOT IN"
-              " ('Macro','Comment','Section','Branch','Commit','Tag'))"
+            " ('Macro','Comment','Section','Branch','Commit','Tag'))"
             " ORDER BY id",
             CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK) {
         return -1;

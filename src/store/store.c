@@ -7995,8 +7995,7 @@ int cbm_store_search(cbm_store_t *s, const cbm_search_params_t *params, cbm_sear
         if (!prefix_complete) {
             char first_page_sql[CBM_SZ_8K];
             const char *ids_sql = ranged_sql ? ranged_sql : page_sql;
-            if (!ranged_sql && params->project && params->project[0] && !offset &&
-                !total_known) {
+            if (!ranged_sql && params->project && params->project[0] && !offset && !total_known) {
                 rc = search_count(s, count_sql, binds, bind_idx, &out->total);
                 total_known = rc == SQLITE_OK;
             }

@@ -496,9 +496,12 @@ static void mdr_member_names(const char *member, const char **name, size_t *name
 /* The QN segment before the node's own name ends with `owner`. */
 static bool mdr_owned_by(const cbm_gbuf_node_t *n, const char *owner, size_t owner_len) {
     const char *qn = n->qualified_name;
-    size_t ql = qn ? strlen(qn) : 0;
+    if (!qn || !owner) {
+        return false;
+    }
+    size_t ql = strlen(qn);
     size_t nl = n->name ? strlen(n->name) : 0;
-    if (!owner || ql < nl + owner_len + PAIR_LEN) {
+    if (ql < nl + owner_len + PAIR_LEN) {
         return false;
     }
     size_t end = ql - nl - SKIP_ONE; /* the '.' before the name */

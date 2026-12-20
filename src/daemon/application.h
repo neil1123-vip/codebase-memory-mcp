@@ -183,8 +183,7 @@ bool cbm_daemon_application_restore_project_watch(cbm_daemon_application_t *appl
 
 /* 定期回收已完成的索引线程（包括未启用监视时），再重试待恢复项目。
  * 仅返回成功恢复的项目数，并为这些项目安排一次后台强制刷新。 */
-size_t cbm_daemon_application_retry_pending_project_watches(
-    cbm_daemon_application_t *application);
+size_t cbm_daemon_application_retry_pending_project_watches(cbm_daemon_application_t *application);
 
 /* 项目删除后清理 application 与物理 watcher 中的项目状态。 */
 void cbm_daemon_application_project_deleted(cbm_daemon_application_t *application,

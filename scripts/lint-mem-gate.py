@@ -53,7 +53,7 @@ MIN_TRIED = 40
 # Keep the check name separate from that suffix so the gate still matches the
 # same whitelist key instead of silently dropping the finding.
 FINDING_RE = re.compile(
-    r"^(?P<file>[^:]+):(?P<line>\d+):\d+:\s+(?:error|warning):\s+"
+    r"^(?P<file>(?:[A-Za-z]:)?[^:]+):(?P<line>\d+):\d+:\s+(?:error|warning):\s+"
     r"(?P<msg>.*?)\s*\[(?P<check>[\w.-]+)(?:,-warnings-as-errors)?\]\s*$"
 )
 
@@ -215,8 +215,12 @@ def main():
         # the build's own -Werror, not here.
         if not f["check"].startswith("clang-analyzer-"):
             continue
-        if "/vendored/" in f["file"]:
+        path = Path(f["file"].replace("\\", "/"))
+        if "vendored" in path.parts:
             continue
+        if path.is_absolute() and path.is_relative_to(Path.cwd()):
+            path = path.relative_to(Path.cwd())
+        f["file"] = path.as_posix()
         findings.append(f)
 
     # One diagnostic can be reported once per translation unit that includes it.

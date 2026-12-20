@@ -29,6 +29,7 @@
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <inttypes.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -1069,7 +1070,7 @@ static struct sb_lex *sb_lex(cbm_site_file_t *sf) {
     if (lx->nnews > SKIP_ONE) {
         qsort(lx->news, (size_t)lx->nnews, sizeof(*lx->news), sb_body_cmp);
     }
-    while (lx->nany < lx->nshadows && !lx->shadows[lx->nany].name) {
+    while (lx->shadows && lx->nany < lx->nshadows && !lx->shadows[lx->nany].name) {
         lx->nany++; /* counted once per file */
     }
     bool ok = sb_link(lx->shadows, lx->nshadows, sizeof(*lx->shadows), &lx->shadow_parent, true) &&
@@ -1579,6 +1580,8 @@ static bool sb_lex_resolve(cbm_site_file_t *sf, struct sb_lex *lx) {
     const cbm_closure_t *cl = sf->ctx->site_scope->closure;
     const CBMImportArray *imps = &sf->result->imports;
     lx->wild_unknown_from = UINT32_MAX; /* set again below as wildcards resolve */
+    if (lx->npkgs > 0 && (!lx->pkgs || !lx->pkg_open))
+        return false;
     for (int p = 0; p < lx->npkgs; p++) {
         bool is_object = false;
         lx->pkg_open[p] = sb_open_object(cl, lx->pkgs[p], &is_object);
@@ -2449,9 +2452,10 @@ static cbm_site_answer_t sb_scala_call(cbm_site_file_t *sf, const CBMCall *call,
     bool refused = r.verdict != CBM_CLOSURE_NO_ANSWER && !sb_scala_callable(target);
     const cbm_site_scope_t *sc = sf->ctx->site_scope;
     if (sc->dump) { /* after the gate: a refused answer is printed as refused */
-        fprintf(sc->dump, "C\t%s\t%u\t%u\t%s\t%s\t%s\t%s\t%u\n", sf->rel, call->site_start_byte,
-                call->site_end_byte, callee, refused ? "refused" : sb_verdict_name(r.verdict),
-                r.qn ? r.qn : "", r.full ? r.full : "", r.why);
+        fprintf(sc->dump, "C\t%s\t%" PRIu32 "\t%" PRIu32 "\t%s\t%s\t%s\t%s\t%" PRIu32 "\n", sf->rel,
+                call->site_start_byte, call->site_end_byte, callee,
+                refused ? "refused" : sb_verdict_name(r.verdict), r.qn ? r.qn : "",
+                r.full ? r.full : "", r.why);
     }
     if (r.verdict == CBM_CLOSURE_NO_ANSWER || refused) {
         return sb_no_answer();
@@ -2563,8 +2567,8 @@ cbm_site_answer_t cbm_pipeline_site_bind_usage(cbm_site_file_t *sf, const CBMUsa
     const cbm_site_scope_t *sc = sf->ctx->site_scope;
     cbm_closure_answer_t a = cbm_closure_lookup(sc->closure, sb_memo(sf), sf->file, &ref);
     if (sc->dump) {
-        fprintf(sc->dump, "A\t%s\t%u\t%u\t%s\t%s\t%s\t%s\t%s\t%u\t%d\n", sf->rel,
-                usage->site_start_byte, usage->site_end_byte, usage->ref_name, written,
+        fprintf(sc->dump, "A\t%s\t%" PRIu32 "\t%" PRIu32 "\t%s\t%s\t%s\t%s\t%s\t%" PRIu32 "\t%d\n",
+                sf->rel, usage->site_start_byte, usage->site_end_byte, usage->ref_name, written,
                 sb_verdict_name(a.verdict), a.qn ? a.qn : "", a.full ? a.full : "", a.why,
                 a.visible);
     }
@@ -2690,8 +2694,8 @@ void cbm_pipeline_site_bind_end(cbm_site_file_t *sf, cbm_gbuf_t *edges) {
         }
         if (sc && sc->dump) {
             uint32_t at = p->is_call ? 0 : sf->result->usages.items[p->index].site_start_byte;
-            fprintf(sc->dump, "S\t%s\t%u\t%s\t%s\t%s\n", sf->rel ? sf->rel : "", at, outcome,
-                    p->target->qualified_name,
+            fprintf(sc->dump, "S\t%s\t%" PRIu32 "\t%s\t%s\t%s\n", sf->rel ? sf->rel : "", at,
+                    outcome, p->target->qualified_name,
                     main_target && main_target->qualified_name ? main_target->qualified_name : "");
         }
     }

@@ -2689,6 +2689,9 @@ static bool build_name_scopes(cs_index_t *ix) {
  * entity's declarations into every region that imports it. */
 static bool build_using_index(cs_index_t *ix, const cs_using_t *us, int n,
                               cs_using_index_t *index) {
+    if (n > 0 && !us) {
+        return false;
+    }
     cs_using_index_t out = {0};
     for (int i = 0; i < n; i++) {
         cs_index_work(SKIP_ONE);
@@ -5585,7 +5588,9 @@ static cs_res_t resolve_docid(const cs_ctx_t *c, const cs_ref_t *r) {
     }
 }
 
-static cs_res_t resolve_form(const cs_ctx_t *c, const cs_ref_t *r) {
+static cs_res_t resolve_form(cs_ctx_t context, const cs_ref_t *r, bool *passed_over) {
+    context.passed_over = passed_over;
+    const cs_ctx_t *c = &context;
     if (r->op) {
         return resolve_operator(c, r);
     }
@@ -5611,16 +5616,13 @@ static bool reason_is_nothing(const cs_res_t *res) {
  * it has without that namespace. */
 static cs_res_t resolve_ref(const cs_ctx_t *c, const cs_ref_t *r) {
     bool passed_over = false;
-    cs_ctx_t seen = *c;
-    seen.passed_over = &passed_over;
-    cs_res_t res = resolve_form(&seen, r);
+    cs_res_t res = resolve_form(*c, r, &passed_over);
     if (!passed_over || !reason_is_nothing(&res)) {
         return res;
     }
     cs_ctx_t as_test = *c;
     as_test.prod = false;
-    as_test.passed_over = NULL;
-    cs_res_t there = resolve_form(&as_test, r);
+    cs_res_t there = resolve_form(as_test, r, NULL);
     bool nothing = reason_is_nothing(&there) ||
                    (there.st == CS_UNRES && there.reason == CBM_DOCLINK_REASON_UNPARSEABLE);
     return nothing ? res : res_unres(CBM_DOCLINK_REASON_TEST_ONLY);

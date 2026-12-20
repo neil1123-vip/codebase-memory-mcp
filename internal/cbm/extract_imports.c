@@ -862,7 +862,7 @@ static bool py_ns_all_literal(PyNamespaceBuilder *b, TSNode node, CBMPyNamespace
                 continue;
             const char *text = NULL;
             size_t len = 0;
-            if (!py_ns_plain_string(b, child, &text, &len) ||
+            if ((uint32_t)used >= count || !py_ns_plain_string(b, child, &text, &len) ||
                 !(names[used] = py_ns_copy(b, text, len))) {
                 ok = false;
                 break;
@@ -1508,7 +1508,8 @@ static bool py_ns_allowed_call(PyNamespaceBuilder *b, TSNode call) {
         !py_ns_call_arguments_safe(b, ts_node_child_by_field_name(call, TS_FIELD("arguments"))))
         return false;
     int at = py_ns_latest_binding(b, name, len);
-    if (at < 0 || b->facts.items[at].kind != CBM_PY_NS_OWN_DEF ||
+    if (at < 0 || at >= b->facts.count || !b->facts.items ||
+        b->facts.items[at].kind != CBM_PY_NS_OWN_DEF ||
         b->facts.items[at].def_kind != CBM_PY_NS_DEF_FUNCTION)
         return false;
     int lo = 0, hi = b->function_count - 1;

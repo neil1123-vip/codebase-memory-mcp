@@ -1,6 +1,7 @@
 #include "store/call_sites.h"
 #include "cbm.h"
 #include "foundation/compat.h"
+#include "foundation/mem_core.h"
 #include "pipeline/compiler_facts.h"
 
 #include <sqlite3.h>
@@ -70,12 +71,12 @@ static int site_bind_text(sqlite3_stmt *stmt, int index, const char *text) {
 
 void cbm_call_site_match_free(cbm_call_site_t *site) {
     if (site) {
-        free((void *)site->leaf);
-        free((void *)site->caller_qn);
-        free((void *)site->category);
-        free((void *)site->target_qn);
-        free((void *)site->reason);
-        free((void *)site->strategy);
+        cbm_free(CBM_MEM_CLASS_STORE, (void *)site->leaf);
+        cbm_free(CBM_MEM_CLASS_STORE, (void *)site->caller_qn);
+        cbm_free(CBM_MEM_CLASS_STORE, (void *)site->category);
+        cbm_free(CBM_MEM_CLASS_STORE, (void *)site->target_qn);
+        cbm_free(CBM_MEM_CLASS_STORE, (void *)site->reason);
+        cbm_free(CBM_MEM_CLASS_STORE, (void *)site->strategy);
         *site = (cbm_call_site_t){0};
     }
 }
@@ -88,7 +89,7 @@ static int site_match_read(sqlite3_stmt *stmt, cbm_call_site_t *site) {
         if (!text) {
             return site_error("call site match", "unavailable field");
         }
-        *columns[i] = cbm_strdup(text);
+        *columns[i] = cbm_mem_strdup(CBM_MEM_CLASS_STORE, text);
         if (!*columns[i]) {
             return site_error("call site match", "out of memory");
         }
@@ -121,8 +122,8 @@ static bool site_target_js_alias(sqlite3_stmt *stmt, const char *logical, const 
     }
     CBMArena arena;
     cbm_arena_init(&arena);
-    const char *expected = cbm_compiler_js_declaration_qn(
-        &arena, logical, path, label, sha256, start, end, CBM_SOURCE_ORIGIN_RAW);
+    const char *expected = cbm_compiler_js_declaration_qn(&arena, logical, path, label, sha256,
+                                                          start, end, CBM_SOURCE_ORIGIN_RAW);
     bool matches = expected && strcmp(qn, expected) == 0;
     cbm_arena_destroy(&arena);
     return matches;
@@ -189,14 +190,14 @@ int cbm_store_call_site_target_match(cbm_store_t *store, const char *project, co
         goto done;
     }
     const char *column = (const char *)sqlite3_column_text(stmt, 0);
-    qn = column ? cbm_strdup(column) : NULL;
+    qn = column ? cbm_mem_strdup(CBM_MEM_CLASS_STORE, column) : NULL;
     if (!qn) {
         result = site_error("call site target", "unavailable qualified name");
         goto done;
     }
     if (sqlite3_column_int(stmt, 2)) {
         column = (const char *)sqlite3_column_text(stmt, 1);
-        name = column ? cbm_strdup(column) : NULL;
+        name = column ? cbm_mem_strdup(CBM_MEM_CLASS_STORE, column) : NULL;
         if (!name) {
             result = site_error("call site target", "unavailable declaration name");
             goto done;
@@ -207,8 +208,8 @@ int cbm_store_call_site_target_match(cbm_store_t *store, const char *project, co
      * physical declaration can disambiguate its own aggregate only. */
     if (row == SQLITE_ROW && name &&
         site_target_js_alias(stmt, qn, name, rel_path, sha256, label, start, end)) {
-        free(qn);
-        qn = cbm_strdup((const char *)sqlite3_column_text(stmt, 0));
+        cbm_free(CBM_MEM_CLASS_STORE, qn);
+        qn = cbm_mem_strdup(CBM_MEM_CLASS_STORE, (const char *)sqlite3_column_text(stmt, 0));
         if (!qn) {
             result = site_error("call site target", "unavailable physical qualified name");
             goto done;
@@ -224,8 +225,8 @@ int cbm_store_call_site_target_match(cbm_store_t *store, const char *project, co
                                    : site_sql_error(db, "call site target uniqueness");
     }
 done:
-    free(name);
-    free(qn);
+    cbm_free(CBM_MEM_CLASS_STORE, name);
+    cbm_free(CBM_MEM_CLASS_STORE, qn);
     sqlite3_finalize(stmt);
     return result;
 }
@@ -380,7 +381,7 @@ static int site_delete(sqlite3 *db, const char *sql, const char *project, const 
 
 cbm_call_site_spool_t *cbm_call_site_spool_new(void) {
     call_site_error[0] = '\0';
-    cbm_call_site_spool_t *spool = calloc(1, sizeof(*spool));
+    cbm_call_site_spool_t *spool = cbm_calloc(CBM_MEM_CLASS_STORE, sizeof(*spool));
     if (!spool) {
         site_error("call site spool", "out of memory");
         return NULL;
@@ -405,7 +406,7 @@ cbm_call_site_spool_t *cbm_call_site_spool_new(void) {
 void cbm_call_site_spool_free(cbm_call_site_spool_t *spool) {
     if (spool) {
         sqlite3_close(spool->db);
-        free(spool);
+        cbm_free(CBM_MEM_CLASS_STORE, spool);
     }
 }
 

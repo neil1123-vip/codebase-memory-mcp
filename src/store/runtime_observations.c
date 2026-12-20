@@ -51,20 +51,22 @@ static const char put_site[] =
     "caller_qn=?7"
     " AND target_path=?8 AND target_sha256=?9 AND target_start=?10 AND target_end=?11"
     " AND target_qn=?12 AND caller_leaf=?13 AND target_label=?14"
-    " AND target_package IS ?16 AND target_package_version IS ?17 AND target_package_integrity IS ?18"
+    " AND target_package IS ?16 AND target_package_version IS ?17 AND target_package_integrity IS "
+    "?18"
     " AND target_is_host=?19"
     ")";
 
-#define RUNTIME_SITE_SELECT                                                                        \
-    "SELECT r.provenance,s.generation,s.first_seen,"                                                \
-    " s.caller_path,s.caller_sha256,s.caller_start,s.caller_end,s.caller_qn,"                        \
-    " s.target_path,s.target_sha256,s.target_start,s.target_end,s.target_qn,"                        \
+#define RUNTIME_SITE_SELECT                                                   \
+    "SELECT r.provenance,s.generation,s.first_seen,"                          \
+    " s.caller_path,s.caller_sha256,s.caller_start,s.caller_end,s.caller_qn," \
+    " s.target_path,s.target_sha256,s.target_start,s.target_end,s.target_qn," \
     " s.caller_leaf,s.target_label,"
-#define RUNTIME_SITE_FROM                                                                          \
-    " FROM runtime_runs r JOIN runtime_sites s USING(root,report_sha256)"                          \
+#define RUNTIME_SITE_FROM                                                 \
+    " FROM runtime_runs r JOIN runtime_sites s USING(root,report_sha256)" \
     " WHERE root=?1 AND report_sha256=?2 ORDER BY s.caller_path,s.caller_start,s.caller_end"
 
-#define RUNTIME_PACKAGE_SELECT "s.target_package,s.target_package_version,s.target_package_integrity,"
+#define RUNTIME_PACKAGE_SELECT \
+    "s.target_package,s.target_package_version,s.target_package_integrity,"
 
 typedef enum {
     RUNTIME_SCHEMA_INVALID,
@@ -76,8 +78,8 @@ typedef enum {
 static const char *const read_runs[] = {
     [RUNTIME_SCHEMA_DECLARATION] = RUNTIME_SITE_SELECT "NULL,NULL,NULL,0" RUNTIME_SITE_FROM,
     [RUNTIME_SCHEMA_PACKAGE] = RUNTIME_SITE_SELECT RUNTIME_PACKAGE_SELECT "0" RUNTIME_SITE_FROM,
-    [RUNTIME_SCHEMA_HOST] = RUNTIME_SITE_SELECT RUNTIME_PACKAGE_SELECT "s.target_is_host"
-        RUNTIME_SITE_FROM,
+    [RUNTIME_SCHEMA_HOST] =
+        RUNTIME_SITE_SELECT RUNTIME_PACKAGE_SELECT "s.target_is_host" RUNTIME_SITE_FROM,
 };
 
 enum {
@@ -152,8 +154,8 @@ static bool valid_site(const cbm_runtime_observation_t *site) {
                target->path && *target->path && is_digest(target->sha256);
     }
     return valid_endpoint(target, package) &&
-           (!package || (id->name && *id->name && id->version && *id->version &&
-                         id->integrity && *id->integrity));
+           (!package || (id->name && *id->name && id->version && *id->version && id->integrity &&
+                         *id->integrity));
 }
 
 static bool valid_provenance(const char *json) {
@@ -242,20 +244,22 @@ static int write_sites(sqlite3 *db, const char *root, const char *digest, const 
 static int check_run_limit(sqlite3 *db, const char *root, const char *digest) {
     const char sql[] =
         "SELECT count(*),max(target_is_host),"
-        " count(*) FILTER (WHERE target_is_host=1 AND target_path GLOB '"
-        CBM_RUNTIME_REPOSITORY_MODULE_PREFIX "*'),count(DISTINCT target_path),"
+        " count(*) FILTER (WHERE target_is_host=1 AND target_path GLOB "
+        "'" CBM_RUNTIME_REPOSITORY_MODULE_PREFIX "*'),count(DISTINCT target_path),"
         " count(DISTINCT target_sha256),"
         " count(*) FILTER (WHERE target_is_host=1 AND target_path='" CBM_RUNTIME_EDGE_MODULE
-        "' AND target_label IN ('" CBM_RUNTIME_EDGE_DOM_APPEND_MEMBER "','"
-        CBM_RUNTIME_EDGE_DOM_FRAGMENT_APPEND_MEMBER "')),"
-        " (SELECT CASE WHEN json_valid(provenance) THEN json_extract(provenance,'$.schema')='"
-        CBM_RUNTIME_EDGE_DOM_APPEND_SCHEMA "' END FROM runtime_runs WHERE root=?1 AND report_sha256=?2),"
+        "' AND target_label IN ('" CBM_RUNTIME_EDGE_DOM_APPEND_MEMBER
+        "','" CBM_RUNTIME_EDGE_DOM_FRAGMENT_APPEND_MEMBER "')),"
+        " (SELECT CASE WHEN json_valid(provenance) THEN "
+        "json_extract(provenance,'$.schema')='" CBM_RUNTIME_EDGE_DOM_APPEND_SCHEMA
+        "' END FROM runtime_runs WHERE root=?1 AND report_sha256=?2),"
         " count(*) FILTER (WHERE target_is_host=1 AND target_path='" CBM_RUNTIME_NODE_TEST_MODULE
-        "' AND caller_leaf IN ('after','test') AND target_label='"
-        CBM_RUNTIME_NODE_TEST_MEMBER_PREFIX "'||caller_leaf),"
+        "' AND caller_leaf IN ('after','test') AND "
+        "target_label='" CBM_RUNTIME_NODE_TEST_MEMBER_PREFIX "'||caller_leaf),"
         " count(DISTINCT target_label),"
-        " (SELECT CASE WHEN json_valid(provenance) THEN json_extract(provenance,'$.schema')='"
-        CBM_RUNTIME_NODE_TEST_SCHEMA "' END FROM runtime_runs WHERE root=?1 AND report_sha256=?2)"
+        " (SELECT CASE WHEN json_valid(provenance) THEN "
+        "json_extract(provenance,'$.schema')='" CBM_RUNTIME_NODE_TEST_SCHEMA
+        "' END FROM runtime_runs WHERE root=?1 AND report_sha256=?2)"
         " FROM runtime_sites "
         "WHERE root=?1 AND report_sha256=?2";
     sqlite3_stmt *stmt = NULL;
@@ -269,9 +273,11 @@ static int check_run_limit(sqlite3 *db, const char *root, const char *digest) {
                               sqlite3_column_int(stmt, 6) == 1 && sqlite3_column_int(stmt, 8) == 1;
         bool one_test_member = one_module && count == sqlite3_column_int64(stmt, 7) &&
                                sqlite3_column_int(stmt, 8) == 1 && sqlite3_column_int(stmt, 9) == 1;
-        rc = host && count > 1 && !one_repo_module && !one_dom_member && !one_test_member
-                 ? CBM_RUNTIME_OBSERVATION_CONFLICT :
-             count > CBM_RUNTIME_OBSERVATION_MAX_SITES ? CBM_RUNTIME_OBSERVATION_LIMIT : CBM_STORE_OK;
+        rc = count > CBM_RUNTIME_OBSERVATION_MAX_SITES ? CBM_RUNTIME_OBSERVATION_LIMIT
+                                                       : CBM_STORE_OK;
+        if (host && count > 1 && !one_repo_module && !one_dom_member && !one_test_member) {
+            rc = CBM_RUNTIME_OBSERVATION_CONFLICT;
+        }
     }
     sqlite3_finalize(stmt);
     return rc;
@@ -279,11 +285,10 @@ static int check_run_limit(sqlite3 *db, const char *root, const char *digest) {
 
 /* Use the same transaction for detection and migration, including on replay. */
 static runtime_schema_t runtime_schema(sqlite3 *db) {
-    const char sql[] =
-        "SELECT count(*) FILTER (WHERE name IN"
-        " ('target_package','target_package_version','target_package_integrity')),"
-        " count(*) FILTER (WHERE name='target_is_host')"
-        " FROM pragma_table_info('runtime_sites','main')";
+    const char sql[] = "SELECT count(*) FILTER (WHERE name IN"
+                       " ('target_package','target_package_version','target_package_integrity')),"
+                       " count(*) FILTER (WHERE name='target_is_host')"
+                       " FROM pragma_table_info('runtime_sites','main')";
     sqlite3_stmt *stmt = NULL;
     runtime_schema_t version = RUNTIME_SCHEMA_INVALID;
     if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK &&
@@ -422,10 +427,12 @@ static bool read_target_metadata(sqlite3_stmt *stmt, cbm_runtime_observation_t *
         return no_package;
     }
     site->target_package = (cbm_runtime_package_identity_t){
-        read_text(stmt, READ_PACKAGE), read_text(stmt, READ_PACKAGE_VERSION),
+        read_text(stmt, READ_PACKAGE),
+        read_text(stmt, READ_PACKAGE_VERSION),
         read_text(stmt, READ_PACKAGE_INTEGRITY),
     };
-    return site->target_package.name && site->target_package.version && site->target_package.integrity;
+    return site->target_package.name && site->target_package.version &&
+           site->target_package.integrity;
 }
 
 int cbm_runtime_observations_read(const char *graph_path, const char *root_path,
@@ -451,10 +458,12 @@ int cbm_runtime_observations_read(const char *graph_path, const char *root_path,
     int rc = CBM_STORE_ERR;
     sqlite3_stmt *stmt = NULL;
     runtime_schema_t version = sqlite3_exec(db, "BEGIN", NULL, NULL, NULL) == SQLITE_OK
-                                   ? runtime_schema(db) : RUNTIME_SCHEMA_INVALID;
+                                   ? runtime_schema(db)
+                                   : RUNTIME_SCHEMA_INVALID;
     const char *select = read_runs[version];
     if (select &&
-        (version != RUNTIME_SCHEMA_HOST || check_run_limit(db, root_path, report_sha256) == CBM_STORE_OK) &&
+        (version != RUNTIME_SCHEMA_HOST ||
+         check_run_limit(db, root_path, report_sha256) == CBM_STORE_OK) &&
         prepare_run(db, &stmt, select, root_path, report_sha256)) {
         rc = CBM_STORE_NOT_FOUND;
         size_t seen = 0;
@@ -474,8 +483,8 @@ int cbm_runtime_observations_read(const char *graph_path, const char *root_path,
             };
             if (++seen > CBM_RUNTIME_OBSERVATION_MAX_SITES || !row.provenance_json ||
                 !row.accepted_generation || !row.first_seen ||
-                !read_target_metadata(stmt, &row.site) ||
-                !valid_site(&row.site) || !visit(&row, userdata)) {
+                !read_target_metadata(stmt, &row.site) || !valid_site(&row.site) ||
+                !visit(&row, userdata)) {
                 break;
             }
             rc = CBM_STORE_OK;

@@ -4,8 +4,10 @@ static bool tpt_read_valid(tpt_context *c, size_t index, uint64_t limit,
                            const unsigned char *prefix, size_t capacity, const size_t *copied) {
     cbm_pinned_tree_t *t = c->tree;
     if (!t || !t->ready || !copied || !c->control || !c->control->deadline_ms || !limit ||
-        index >= t->view.file_count || (capacity && !prefix))
-        return tpt_fail(c, CBM_PINNED_TREE_INVALID, "invalid prefix read arguments");
+        index >= t->view.file_count || (capacity && !prefix)) {
+        tpt_fail(c, CBM_PINNED_TREE_INVALID, "invalid prefix read arguments");
+        return false;
+    }
     if (t->files[index].content_length > limit)
         return tpt_fail(c, CBM_PINNED_TREE_LIMIT, "prefix full-content bound");
     return true;

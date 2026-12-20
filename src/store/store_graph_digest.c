@@ -680,7 +680,7 @@ static bool gd_column_value(gd_context_t *g, int index, const gd_column_t *colum
         return gd_value(g, tag, bytes, sizeof(bytes));
     }
     if (tag == GD_TEXT) {
-        gd_text_t value;
+        gd_text_t value = {0};
         return gd_read_text(g, index, &value) && gd_value(g, tag, value.data, value.length);
     }
     const void *blob = sqlite3_column_blob(g->stmt, index);

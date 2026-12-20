@@ -2,6 +2,7 @@
 
 #include "foundation/compat.h"
 #include "foundation/compat_fs.h"
+#include "foundation/json_writer.h"
 #include "foundation/log.h"
 #include "foundation/platform.h"
 #include "foundation/profile.h"
@@ -157,7 +158,7 @@ static bool source_snapshot(const char *root, const char *relative, char hash[65
     if (!file) {
         return false;
     }
-    char *source = contents ? malloc((size_t)info.size + 1U) : NULL;
+    char *source = contents ? cbm_alloc(CBM_MEM_CLASS_RESOLVE, (size_t)info.size + 1U) : NULL;
     if (contents && !source) {
         (void)fclose(file);
         return false;
@@ -183,7 +184,7 @@ static bool source_snapshot(const char *root, const char *relative, char hash[65
         ok = false;
     }
     if (!ok) {
-        free(source);
+        cbm_free(CBM_MEM_CLASS_RESOLVE, source);
         return false;
     }
     cbm_sha256_final(&digest, bytes);
@@ -235,7 +236,8 @@ static bool html_name(const char *source, TSNode node, const char *word) {
 }
 
 static bool html_script_context(const char *source, TSNode script) {
-    for (TSNode node = ts_node_parent(script); !ts_node_is_null(node); node = ts_node_parent(node)) {
+    for (TSNode node = ts_node_parent(script); !ts_node_is_null(node);
+         node = ts_node_parent(node)) {
         if (html_kind(node, "document"))
             return true;
         TSNode open = ts_node_named_child(node, 0);
@@ -264,8 +266,8 @@ static bool html_script_src(const char *s, size_t n) {
             start = i + 1;
         } else {
             char c = html_ascii_lower(s[i]);
-            if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
-                  c == '-' || c == '_' || c == '.'))
+            if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' ||
+                  c == '.'))
                 return false;
         }
     }
@@ -276,12 +278,11 @@ static bool html_script(const char *source, TSNode node, browser_script_t *scrip
     TSNode open = ts_node_named_child(node, 0), close = ts_node_named_child(node, 2);
     TSNode raw = ts_node_named_child(node, 1);
     TSNode attribute = ts_node_named_child(open, 1);
-    if (!html_script_context(source, node) ||
-        !html_kind(open, "start_tag") || !html_kind(raw, "raw_text") ||
-        !html_kind(close, "end_tag") || ts_node_named_child_count(node) != 3 ||
-        ts_node_named_child_count(open) != 2 ||
-        ts_node_end_byte(open) != ts_node_start_byte(close) ||
-        !html_kind(attribute, "attribute") || ts_node_named_child_count(attribute) != 2 ||
+    if (!html_script_context(source, node) || !html_kind(open, "start_tag") ||
+        !html_kind(raw, "raw_text") || !html_kind(close, "end_tag") ||
+        ts_node_named_child_count(node) != 3 || ts_node_named_child_count(open) != 2 ||
+        ts_node_end_byte(open) != ts_node_start_byte(close) || !html_kind(attribute, "attribute") ||
+        ts_node_named_child_count(attribute) != 2 ||
         !html_name(source, ts_node_named_child(attribute, 0), "src"))
         return false;
     TSNode wrapper = ts_node_named_child(attribute, 1);
@@ -289,16 +290,16 @@ static bool html_script(const char *source, TSNode node, browser_script_t *scrip
     if (!html_kind(wrapper, "quoted_attribute_value") || !html_kind(value, "attribute_value"))
         return false;
     *script = (browser_script_t){ts_node_start_byte(node), ts_node_end_byte(node),
-                                ts_node_start_byte(value), ts_node_end_byte(value)};
+                                 ts_node_start_byte(value), ts_node_end_byte(value)};
     return html_script_src(source + script->value_start, script->value_end - script->value_start);
 }
 
 static bool html_tag_is_ambiguous(const char *source, TSNode tag) {
     TSNode name = ts_node_named_child(tag, 0);
     static const char *const excluded[] = {
-        "base", "iframe", "object", "embed", "applet", "frame", "frameset",
-        "portal", "noscript", "noembed", "noframes", "xmp", "plaintext", "textarea",
-        "foreignobject", "math", "select",
+        "base",      "iframe",   "object",        "embed",   "applet",   "frame",
+        "frameset",  "portal",   "noscript",      "noembed", "noframes", "xmp",
+        "plaintext", "textarea", "foreignobject", "math",    "select",
     };
     if (!html_kind(name, "tag_name"))
         return true;
@@ -314,6 +315,8 @@ static bool html_tag_is_ambiguous(const char *source, TSNode tag) {
     return false;
 }
 
+/* Tree-sitter's parse progress callback takes TSParseState *. */
+// cppcheck-suppress constParameterCallback
 static bool html_parse_cancel(TSParseState *state) {
     return cancelled(state->payload);
 }
@@ -370,8 +373,9 @@ done:
 }
 
 static size_t write_browser_documents(yyjson_mut_doc *doc, yyjson_mut_val *manifest,
-                                      const char *root, const cbm_file_info_t *files, int file_count,
-                                      uint64_t source_remaining, const atomic_int *cancel,
+                                      const char *root, const cbm_file_info_t *files,
+                                      int file_count, uint64_t source_remaining,
+                                      const atomic_int *cancel,
                                       browser_document_t documents[RUN_MAX_BROWSER_DOCUMENTS]) {
     TSParser *parser = ts_parser_new();
     if (!parser)
@@ -381,12 +385,12 @@ static size_t write_browser_documents(yyjson_mut_doc *doc, yyjson_mut_val *manif
         return 0;
     }
     yyjson_mut_val *list = yyjson_mut_arr(doc);
-    uint64_t remaining = source_remaining < RUN_MAX_BROWSER_SOURCE
-                             ? source_remaining : RUN_MAX_BROWSER_SOURCE;
+    uint64_t remaining =
+        source_remaining < RUN_MAX_BROWSER_SOURCE ? source_remaining : RUN_MAX_BROWSER_SOURCE;
     size_t count = 0, wire_bytes = 0;
     bool ok = list != NULL;
-    for (int i = 0; ok && i < file_count && count < RUN_MAX_BROWSER_DOCUMENTS &&
-                    !cancelled(cancel); i++) {
+    for (int i = 0; ok && i < file_count && count < RUN_MAX_BROWSER_DOCUMENTS && !cancelled(cancel);
+         i++) {
         const char *path = files[i].rel_path;
         if (files[i].language != CBM_LANG_HTML || !path)
             continue;
@@ -405,7 +409,7 @@ static size_t write_browser_documents(yyjson_mut_doc *doc, yyjson_mut_val *manif
             for (size_t s = 0; s < script_count; s++)
                 cost += 64 + scripts[s].value_end - scripts[s].value_start;
             if (wire_bytes + cost > RUN_MAX_BROWSER_MANIFEST) {
-                free(source);
+                cbm_free(CBM_MEM_CLASS_RESOLVE, source);
                 break;
             }
             yyjson_mut_val *page = yyjson_mut_obj(doc), *rows = yyjson_mut_arr(doc);
@@ -415,8 +419,9 @@ static size_t write_browser_documents(yyjson_mut_doc *doc, yyjson_mut_val *manif
             for (size_t s = 0; ok && s < script_count; s++) {
                 browser_script_t span = scripts[s];
                 yyjson_mut_val *row = yyjson_mut_obj(doc);
-                ok = row && yyjson_mut_obj_add_strncpy(doc, row, "src", source + span.value_start,
-                                                       span.value_end - span.value_start) &&
+                ok = row &&
+                     yyjson_mut_obj_add_strncpy(doc, row, "src", source + span.value_start,
+                                                span.value_end - span.value_start) &&
                      yyjson_mut_obj_add_uint(doc, row, "start", span.start) &&
                      yyjson_mut_obj_add_uint(doc, row, "end", span.end) &&
                      yyjson_mut_arr_add_val(rows, row);
@@ -427,11 +432,11 @@ static size_t write_browser_documents(yyjson_mut_doc *doc, yyjson_mut_val *manif
                 wire_bytes += cost;
             }
         }
-        free(source);
+        cbm_free(CBM_MEM_CLASS_RESOLVE, source);
     }
     ts_parser_delete(parser);
-    return ok && count && yyjson_mut_obj_add_val(doc, manifest, "browser_documents", list)
-               ? count : 0;
+    return ok && count && yyjson_mut_obj_add_val(doc, manifest, "browser_documents", list) ? count
+                                                                                           : 0;
 }
 
 static int compare_input(const void *a, const void *b) {
@@ -474,42 +479,43 @@ static char *serialize_manifest(const CBMCompilerInput *inputs, size_t count,
     if (ok && documents)
         *document_count = write_browser_documents(doc, root, project_root, discovery, file_count,
                                                   source_remaining, cancel, documents);
-    char *json = ok ? yyjson_mut_write(doc, 0, length) : NULL;
+    char *json =
+        ok ? yyjson_mut_write_opts(doc, 0, cbm_json_writer_allocator(), length, NULL) : NULL;
     if (*document_count && (!json || *length > RUN_MAX_MANIFEST)) {
-        free(json);
+        cbm_free(CBM_MEM_CLASS_OTHER, json);
         (void)yyjson_mut_obj_remove_key(root, "browser_documents");
         *document_count = 0;
-        json = yyjson_mut_write(doc, 0, length);
+        json = yyjson_mut_write_opts(doc, 0, cbm_json_writer_allocator(), length, NULL);
     }
     yyjson_mut_doc_free(doc);
     if (!json || *length > RUN_MAX_MANIFEST) {
-        free(json);
+        cbm_free(CBM_MEM_CLASS_OTHER, json);
         return NULL;
     }
     return json;
 }
 
 static bool write_manifest(const char *path, const CBMCompilerInput *inputs, size_t count,
-                           const char *project_root, const cbm_file_info_t *discovery, int file_count,
-                           uint64_t source_remaining, const atomic_int *cancel,
+                           const char *project_root, const cbm_file_info_t *discovery,
+                           int file_count, uint64_t source_remaining, const atomic_int *cancel,
                            browser_document_t *documents, size_t *document_count,
                            bool compact_ledger_descriptors) {
     size_t length;
-    char *json = serialize_manifest(inputs, count, project_root, discovery, file_count,
-                                    source_remaining, cancel, documents, document_count,
-                                    compact_ledger_descriptors, &length);
+    char *json =
+        serialize_manifest(inputs, count, project_root, discovery, file_count, source_remaining,
+                           cancel, documents, document_count, compact_ledger_descriptors, &length);
     FILE *file = json ? cbm_fopen(path, "wb") : NULL;
     bool ok = file && fwrite(json, 1, length, file) == length;
     if (file && fclose(file) != 0)
         ok = false;
-    free(json);
+    cbm_free(CBM_MEM_CLASS_OTHER, json);
     return ok;
 }
 
 static const char *collect_manifest_inputs(const char *root, const cbm_file_info_t *files,
-                                          int file_count, int group, const atomic_int *cancel,
-                                          bool cgo_headers, CBMCompilerInput *inputs,
-                                          char (*hashes)[65], size_t *count, uint64_t *total) {
+                                           int file_count, int group, const atomic_int *cancel,
+                                           bool cgo_headers, CBMCompilerInput *inputs,
+                                           char (*hashes)[65], size_t *count, uint64_t *total) {
     *count = 0;
     *total = 0;
     for (int i = 0; i < file_count; i++) {
@@ -620,14 +626,14 @@ static char *read_output(const char *path, size_t *length, size_t limit) {
         return NULL;
     }
     FILE *file = cbm_fopen(path, "rb");
-    char *json = file ? malloc((size_t)info.size + 1) : NULL;
+    char *json = file ? cbm_alloc(CBM_MEM_CLASS_OTHER, (size_t)info.size + 1) : NULL;
     bool ok = json && fread(json, 1, (size_t)info.size, file) == (size_t)info.size &&
               fgetc(file) == EOF && !ferror(file);
     if (file && fclose(file) != 0) {
         ok = false;
     }
     if (!ok) {
-        free(json);
+        cbm_free(CBM_MEM_CLASS_OTHER, json);
         return NULL;
     }
     *length = (size_t)info.size;
@@ -656,16 +662,16 @@ static bool make_helper_directory(char directory[RUN_PATH_MAX]) {
 static bool replay_ts_resolution(const char *node, const char *script, const char *node_options,
                                  yyjson_val *resolution, atomic_int *cancel) {
     size_t length;
-    char *json = yyjson_val_write(resolution, 0, &length);
+    char *json = yyjson_val_write_opts(resolution, 0, cbm_json_writer_allocator(), &length, NULL);
     char temporary[RUN_PATH_MAX], input[RUN_PATH_MAX], output[RUN_PATH_MAX], log[RUN_PATH_MAX];
     if (!json || length > RUN_TS_REPLAY_INPUT || cancelled(cancel) ||
         !make_helper_directory(temporary)) {
-        free(json);
+        cbm_free(CBM_MEM_CLASS_OTHER, json);
         return false;
     }
     if (!join_path(input, temporary, "resolution.json") ||
         !join_path(output, temporary, "result.json") || !join_path(log, temporary, "stderr.log")) {
-        free(json);
+        cbm_free(CBM_MEM_CLASS_OTHER, json);
         (void)cbm_rmdir(temporary);
         return false;
     }
@@ -673,21 +679,26 @@ static bool replay_ts_resolution(const char *node, const char *script, const cha
     bool ok = file && fwrite(json, 1, length, file) == length;
     if (file && fclose(file) != 0)
         ok = false;
-    free(json);
+    cbm_free(CBM_MEM_CLASS_OTHER, json);
     char options[sizeof("NODE_OPTIONS=") + RUN_PATH_MAX];
     snprintf(options, sizeof(options), "NODE_OPTIONS=%s", node_options);
     const char *const env[] = {options, NULL};
     const char *const argv[] = {node, script, NULL};
     cbm_proc_opts_t opts = {
-        .bin = node, .argv = argv, .env_overrides = env,
-        .stdin_file = input, .stdout_file = output, .log_file = log,
-        .quiet_timeout_ms = RUN_TS_REPLAY_TIMEOUT_MS, .cancel_grace_ms = 100,
+        .bin = node,
+        .argv = argv,
+        .env_overrides = env,
+        .stdin_file = input,
+        .stdout_file = output,
+        .log_file = log,
+        .quiet_timeout_ms = RUN_TS_REPLAY_TIMEOUT_MS,
+        .cancel_grace_ms = 100,
     };
     run_status_t status = {0};
     bool quiesced = true;
     if (ok)
-        ok = execute(&opts, RUN_TS_REPLAY_TIMEOUT_MS, RUN_TS_REPLAY_OUTPUT,
-                     cancel, &status, &quiesced);
+        ok = execute(&opts, RUN_TS_REPLAY_TIMEOUT_MS, RUN_TS_REPLAY_OUTPUT, cancel, &status,
+                     &quiesced);
     if (!quiesced)
         return false;
     if (ok) {
@@ -697,7 +708,7 @@ static bool replay_ts_resolution(const char *node, const char *script, const cha
         ok = yyjson_obj_size(result) == 2 && yyjson_is_true(yyjson_obj_get(result, "current")) &&
              yyjson_equals_str(yyjson_obj_get(result, "reason"), "");
         yyjson_doc_free(doc);
-        free(reply);
+        cbm_free(CBM_MEM_CLASS_OTHER, reply);
     }
     bool cleaned = remove_owned(input);
     cleaned = remove_owned(output) && cleaned;
@@ -712,14 +723,16 @@ bool cbm_compiler_runner_ts_noop_current(const char *root, const cbm_file_info_t
     if (helper_changed)
         *helper_changed = false;
     char helper[RUN_PATH_MAX], node[RUN_PATH_MAX], sdk[RUN_PATH_MAX], canonical[RUN_PATH_MAX];
-    char node_options[RUN_PATH_MAX], runtime[RUN_PATH_MAX], main[RUN_PATH_MAX], script[RUN_PATH_MAX];
+    char node_options[RUN_PATH_MAX], runtime[RUN_PATH_MAX], main[RUN_PATH_MAX],
+        script[RUN_PATH_MAX];
     char profile[64];
     yyjson_val *context = yyjson_obj_get(old_ts, "context");
     yyjson_val *resolution = yyjson_obj_get(context, "node_resolution");
     if (!root || !files || file_count <= 0 || cancelled(cancel) ||
         !yyjson_is_str(yyjson_obj_get(context, "noop_manifest_sha256")) ||
         yyjson_get_uint(yyjson_obj_get(resolution, "version")) != 1 ||
-        yyjson_obj_get(old_ts, "deferred_time_limit") || yyjson_obj_get(context, "path_probe_incomplete") ||
+        yyjson_obj_get(old_ts, "deferred_time_limit") ||
+        yyjson_obj_get(context, "path_probe_incomplete") ||
         !cbm_safe_getenv("CBM_TS_FACTS_PROFILE", profile, sizeof(profile), "") ||
         strcmp(profile, "proof_index_v1") != 0 ||
         !cbm_safe_getenv("CBM_TS_FACTS_HELPER", helper, sizeof(helper), "") || !helper[0] ||
@@ -750,27 +763,28 @@ bool cbm_compiler_runner_ts_noop_current(const char *root, const cbm_file_info_t
     if (!file_total || file_total > RUN_MAX_FILES ||
         yyjson_get_uint(yyjson_obj_get(old_ts, "files")) != file_total)
         return false;
-    CBMCompilerInput *inputs = calloc(file_total, sizeof(*inputs));
-    char (*hashes)[65] = calloc(file_total, sizeof(*hashes));
-    browser_document_t *documents = calloc(RUN_MAX_BROWSER_DOCUMENTS, sizeof(*documents));
+    CBMCompilerInput *inputs = cbm_calloc_array(CBM_MEM_CLASS_RESOLVE, file_total, sizeof(*inputs));
+    char (*hashes)[65] = cbm_calloc_array(CBM_MEM_CLASS_RESOLVE, file_total, sizeof(*hashes));
+    browser_document_t *documents =
+        cbm_calloc_array(CBM_MEM_CLASS_RESOLVE, RUN_MAX_BROWSER_DOCUMENTS, sizeof(*documents));
     char *json = NULL;
-    size_t count, document_count, length;
+    size_t count, document_count, length = 0;
     uint64_t total;
     if (inputs && hashes && documents &&
-        !collect_manifest_inputs(canonical, files, file_count, 1, cancel, false,
-                                 inputs, hashes, &count, &total))
-        json = serialize_manifest(inputs, count, canonical, files, file_count,
-                                  RUN_MAX_SOURCE - total, cancel, documents, &document_count,
-                                  true, &length);
-    bool current = json && !cancelled(cancel) &&
-                   !cbm_compiler_facts_check_ts_noop_inputs(
-                       old_ts, canonical, json, length, inputs, count,
-                       main, node, node_options, sdk, helper_changed) &&
-                   replay_ts_resolution(runtime, script, node_options, resolution, cancel);
-    free(json);
-    free(documents);
-    free(hashes);
-    free(inputs);
+        !collect_manifest_inputs(canonical, files, file_count, 1, cancel, false, inputs, hashes,
+                                 &count, &total))
+        json =
+            serialize_manifest(inputs, count, canonical, files, file_count, RUN_MAX_SOURCE - total,
+                               cancel, documents, &document_count, true, &length);
+    bool current =
+        json && !cancelled(cancel) &&
+        !cbm_compiler_facts_check_ts_noop_inputs(old_ts, canonical, json, length, inputs, count,
+                                                 main, node, node_options, sdk, helper_changed) &&
+        replay_ts_resolution(runtime, script, node_options, resolution, cancel);
+    cbm_free(CBM_MEM_CLASS_OTHER, json);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, documents);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, hashes);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, inputs);
     return current;
 }
 
@@ -785,8 +799,8 @@ static bool remove_chunk_directory(const char *path) {
             continue;
         char joined[RUN_PATH_MAX];
         cbm_path_info_t info;
-        if (strchr(entry->name, '/') || strchr(entry->name, '\\') ||
-            strchr(entry->name, ':') || !join_path(joined, path, entry->name) ||
+        if (strchr(entry->name, '/') || strchr(entry->name, '\\') || strchr(entry->name, ':') ||
+            !join_path(joined, path, entry->name) ||
             cbm_path_info_utf8(joined, &info) != CBM_PATH_INFO_OK ||
             (!info.is_regular && !info.is_symlink) || !remove_owned(joined))
             ok = false;
@@ -801,7 +815,7 @@ static void release_chunk_storage(run_chunk_storage_t *storage) {
         char chunks[RUN_PATH_MAX];
         if (join_path(chunks, storage->directory, "chunks") && remove_chunk_directory(chunks))
             (void)cbm_rmdir(storage->directory);
-        free(storage);
+        cbm_free(CBM_MEM_CLASS_RESOLVE, storage);
     }
 }
 
@@ -814,18 +828,19 @@ static CBMCompilerFacts *run_language(const char *root, const cbm_file_info_t *f
     CBMCompilerFacts *facts = NULL;
     browser_document_t *documents = NULL;
     size_t document_count = 0;
-    CBMCompilerInput *inputs = calloc(status->files, sizeof(*inputs));
-    char (*hashes)[65] = calloc(status->files, sizeof(*hashes));
+    CBMCompilerInput *inputs =
+        cbm_calloc_array(CBM_MEM_CLASS_RESOLVE, status->files, sizeof(*inputs));
+    char (*hashes)[65] = cbm_calloc_array(CBM_MEM_CLASS_RESOLVE, status->files, sizeof(*hashes));
     if (!inputs || !hashes) {
-        free(inputs);
-        free(hashes);
+        cbm_free(CBM_MEM_CLASS_RESOLVE, inputs);
+        cbm_free(CBM_MEM_CLASS_RESOLVE, hashes);
         reject(status, "allocation_failed");
         return NULL;
     }
     size_t count;
     uint64_t total;
-    const char *manifest_error = collect_manifest_inputs(root, files, file_count, group, cancel,
-                                                       cgo_headers, inputs, hashes, &count, &total);
+    const char *manifest_error = collect_manifest_inputs(
+        root, files, file_count, group, cancel, cgo_headers, inputs, hashes, &count, &total);
     if (manifest_error) {
         reject(status, manifest_error);
         goto done;
@@ -864,16 +879,16 @@ static CBMCompilerFacts *run_language(const char *root, const cbm_file_info_t *f
         }
     }
     char cache[RUN_PATH_MAX] = {0}, profile_buffer[64];
-    const char *profile = cbm_safe_getenv(
-        group == 0 ? "CBM_GO_FACTS_PROFILE" : "CBM_TS_FACTS_PROFILE",
-        profile_buffer, sizeof(profile_buffer), "");
+    const char *profile =
+        cbm_safe_getenv(group == 0 ? "CBM_GO_FACTS_PROFILE" : "CBM_TS_FACTS_PROFILE",
+                        profile_buffer, sizeof(profile_buffer), "");
     bool compact_profile = group == 0 && profile && strcmp(profile, "chunk_index_v2") == 0;
     bool ts_proof_profile = group == 1 && profile && strcmp(profile, "proof_index_v1") == 0;
     /* The proof profile verifies browser dependencies after writing the ledger. */
     argv[n++] = "--budget-ms";
     argv[n++] = group == 0 ? "60000" : ts_proof_profile ? "40000" : "30000";
-    bool ts_chunk_profile = ts_proof_profile ||
-                            (group == 1 && profile && strcmp(profile, "file_index_v1") == 0);
+    bool ts_chunk_profile =
+        ts_proof_profile || (group == 1 && profile && strcmp(profile, "file_index_v1") == 0);
     bool chunk_profile = compact_profile || ts_chunk_profile ||
                          (group == 0 && profile && strcmp(profile, "chunk_index_v1") == 0);
     if (!profile || (profile[0] && !chunk_profile)) {
@@ -881,7 +896,8 @@ static CBMCompilerFacts *run_language(const char *root, const cbm_file_info_t *f
         goto cleanup;
     }
     if (ts_proof_profile)
-        documents = calloc(RUN_MAX_BROWSER_DOCUMENTS, sizeof(*documents));
+        documents =
+            cbm_calloc_array(CBM_MEM_CLASS_RESOLVE, RUN_MAX_BROWSER_DOCUMENTS, sizeof(*documents));
     if (!write_manifest(manifest, inputs, count, root, files, file_count, RUN_MAX_SOURCE - total,
                         cancel, documents, &document_count, ts_proof_profile)) {
         reject(status, "manifest_write_or_budget");
@@ -889,8 +905,8 @@ static CBMCompilerFacts *run_language(const char *root, const cbm_file_info_t *f
     }
     const char *cache_base = cbm_resolve_cache_dir();
     bool cache_available = chunk_profile
-        ? join_path(cache, temporary, "chunks") && cbm_mkdir_p(cache, 0700)
-        : cache_base && join_path(cache, cache_base, "compiler-facts");
+                               ? join_path(cache, temporary, "chunks") && cbm_mkdir_p(cache, 0700)
+                               : cache_base && join_path(cache, cache_base, "compiler-facts");
     private_chunks = chunk_profile && cache_available;
     if (chunk_profile && !cache_available) {
         reject(status, "chunk_directory_failed");
@@ -900,8 +916,9 @@ static CBMCompilerFacts *run_language(const char *root, const cbm_file_info_t *f
         argv[n++] = ts_chunk_profile ? "--chunk-index-dir" : "--cache";
         argv[n++] = cache;
         if (group == 0) {
-            argv[n++] = compact_profile ? "--chunk-index-v2" :
-                        chunk_profile ? "--chunk-index" : "--package-index";
+            argv[n++] = compact_profile ? "--chunk-index-v2"
+                        : chunk_profile ? "--chunk-index"
+                                        : "--package-index";
         }
     }
     if (ts_proof_profile) {
@@ -911,13 +928,18 @@ static CBMCompilerFacts *run_language(const char *root, const cbm_file_info_t *f
     argv[n] = NULL;
     int timeout_ms = group == 0 ? 65000 : ts_proof_profile ? 45000 : 35000;
     /* Keep the manifest identity and legacy helper CLI unchanged. */
-    const char *const transport_env[] = {
-        ts_proof_profile ? "CBM_TS_FACTS_COVERAGE_ENCODING=indexed_file_v1"
-                         : "CBM_TS_FACTS_COVERAGE_ENCODING=", NULL};
+    const char *const transport_env[] = {ts_proof_profile
+                                             ? "CBM_TS_FACTS_COVERAGE_ENCODING=indexed_file_v1"
+                                             : "CBM_TS_FACTS_COVERAGE_ENCODING=",
+                                         NULL};
     cbm_proc_opts_t opts = {
-        .bin = argv[0], .argv = argv, .stdout_file = output, .log_file = log,
+        .bin = argv[0],
+        .argv = argv,
+        .stdout_file = output,
+        .log_file = log,
         .env_overrides = group == 1 ? transport_env : NULL,
-        .quiet_timeout_ms = timeout_ms, .cancel_grace_ms = 100,
+        .quiet_timeout_ms = timeout_ms,
+        .cancel_grace_ms = 100,
     };
     CBM_PROF_START(t_helper);
     bool executed = execute(&opts, timeout_ms, RUN_MAX_OUTPUT, cancel, status, &quiesced);
@@ -956,33 +978,33 @@ static CBMCompilerFacts *run_language(const char *root, const cbm_file_info_t *f
     const char *kind = yyjson_get_str(yyjson_obj_get(envelope, "kind"));
     const char *actual_profile = yyjson_get_str(yyjson_obj_get(envelope, "profile"));
     bool ts_profile_matches = group != 1 || !ts_chunk_profile ||
-        (schema == 3 && kind && strcmp(kind, "typescript_chunk_index") == 0 &&
-         actual_profile && strcmp(actual_profile, profile) == 0) ||
-        (!ts_proof_profile && schema == 2 && kind &&
-         strcmp(kind, "typescript_local_target_index") == 0);
+                              (schema == 3 && kind && strcmp(kind, "typescript_chunk_index") == 0 &&
+                               actual_profile && strcmp(actual_profile, profile) == 0) ||
+                              (!ts_proof_profile && schema == 2 && kind &&
+                               strcmp(kind, "typescript_local_target_index") == 0);
     bool package_index = group == 0 && schema == 2;
-    bool ts_partial_index = group == 1 && schema == 2 && kind &&
-                            strcmp(kind, "typescript_local_target_index") == 0;
+    bool ts_partial_index =
+        group == 1 && schema == 2 && kind && strcmp(kind, "typescript_local_target_index") == 0;
     bool chunk_index = group == 0 ? schema == 3 || schema == 4 : schema == 3;
     bool requested_chunk = chunk_profile && schema == (compact_profile ? 4 : 3);
     yyjson_val *errors = yyjson_obj_get(envelope, "errors");
-    bool go_timed_out = group == 0 && schema >= 1 && schema <= 4 &&
-                        yyjson_is_false(yyjson_obj_get(envelope, "complete")) &&
-                        yyjson_arr_size(errors) == 1 &&
-                        yyjson_equals_str(yyjson_arr_get_first(errors), "context deadline exceeded");
+    bool go_timed_out =
+        group == 0 && schema >= 1 && schema <= 4 &&
+        yyjson_is_false(yyjson_obj_get(envelope, "complete")) && yyjson_arr_size(errors) == 1 &&
+        yyjson_equals_str(yyjson_arr_get_first(errors), "context deadline exceeded");
     yyjson_val *message = yyjson_obj_get(envelope, "message");
-    bool ts_budget_exceeded = group == 1 && schema == 1 &&
-                              yyjson_is_false(yyjson_obj_get(envelope, "complete")) &&
-                              yyjson_equals_str(yyjson_obj_get(envelope, "language"), "typescript") &&
-                              yyjson_equals_str(yyjson_obj_get(envelope, "status"), "budget_exceeded");
+    bool ts_budget_exceeded =
+        group == 1 && schema == 1 && yyjson_is_false(yyjson_obj_get(envelope, "complete")) &&
+        yyjson_equals_str(yyjson_obj_get(envelope, "language"), "typescript") &&
+        yyjson_equals_str(yyjson_obj_get(envelope, "status"), "budget_exceeded");
     bool ts_timed_out = ts_budget_exceeded &&
                         (yyjson_equals_str(message, "Worker exceeded its time budget") ||
                          yyjson_equals_str(message, "Project analysis exceeded its time budget"));
     bool ts_type_budget = ts_budget_exceeded && yyjson_equals_str(message, "Type budget exceeded");
-    bool ts_resource_limit = group == 1 && schema == 1 &&
-                             yyjson_is_false(yyjson_obj_get(envelope, "complete")) &&
-                             yyjson_equals_str(yyjson_obj_get(envelope, "language"), "typescript") &&
-                             yyjson_equals_str(yyjson_obj_get(envelope, "status"), "resource_limit");
+    bool ts_resource_limit =
+        group == 1 && schema == 1 && yyjson_is_false(yyjson_obj_get(envelope, "complete")) &&
+        yyjson_equals_str(yyjson_obj_get(envelope, "language"), "typescript") &&
+        yyjson_equals_str(yyjson_obj_get(envelope, "status"), "resource_limit");
     yyjson_doc_free(metadata);
     if (ts_timed_out) {
         snprintf(parse_error, sizeof(parse_error), "helper_timeout");
@@ -1014,22 +1036,22 @@ static CBMCompilerFacts *run_language(const char *root, const cbm_file_info_t *f
             snprintf(envelope_bytes, sizeof(envelope_bytes), "%zu", json_length);
             snprintf(ledger_bytes, sizeof(ledger_bytes), "%zu",
                      (size_t)yyjson_get_uint(yyjson_obj_get(ledger, "byte_length")));
-            cbm_log_info("compiler_facts.typescript_ledger", "encoding", encoding ? encoding : "object",
-                         "envelope_bytes", envelope_bytes, "ledger_bytes", ledger_bytes, "sha256", digest);
+            cbm_log_info("compiler_facts.typescript_ledger", "encoding",
+                         encoding ? encoding : "object", "envelope_bytes", envelope_bytes,
+                         "ledger_bytes", ledger_bytes, "sha256", digest);
         }
     } else if (chunk_index && chunk_profile) {
         facts = cbm_compiler_facts_parse_go_chunks(json, json_length, root, inputs, count, gbuf,
-                                                  cache, parse_error, sizeof(parse_error),
-                                                  compact_profile, workers, cancel);
+                                                   cache, parse_error, sizeof(parse_error),
+                                                   compact_profile, workers, cancel);
     } else if (package_index && !chunk_profile) {
-        facts = cbm_compiler_facts_parse_index(json, json_length, root, inputs, count, gbuf,
-                                               cache, parse_error, sizeof(parse_error));
+        facts = cbm_compiler_facts_parse_index(json, json_length, root, inputs, count, gbuf, cache,
+                                               parse_error, sizeof(parse_error));
     } else {
-        facts = cbm_compiler_facts_parse(json, json_length, root,
-                                         group == 0 ? "go" : "typescript", inputs, count, gbuf,
-                                         parse_error, sizeof(parse_error));
+        facts = cbm_compiler_facts_parse(json, json_length, root, group == 0 ? "go" : "typescript",
+                                         inputs, count, gbuf, parse_error, sizeof(parse_error));
     }
-    free(json);
+    cbm_free(CBM_MEM_CLASS_OTHER, json);
     if (!facts) {
         reject(status, parse_error[0] ? parse_error : "facts_rejected");
     } else if (cancelled(cancel)) {
@@ -1041,11 +1063,12 @@ static CBMCompilerFacts *run_language(const char *root, const cbm_file_info_t *f
         bool complete = yyjson_is_true(yyjson_obj_get(document, "complete"));
         status->status = complete ? "complete" : "partial";
         if (!complete) {
-            const char *kind = yyjson_get_str(yyjson_obj_get(document, "kind"));
+            const char *document_kind = yyjson_get_str(yyjson_obj_get(document, "kind"));
             snprintf(status->reason, sizeof(status->reason), "%s",
-                     ts_proof_profile ? "proof_index_partial" :
-                     kind && strcmp(kind, "typescript_local_target_index") == 0
-                         ? "project_errors_local_targets_only" : "package_index_incomplete");
+                     ts_proof_profile ? "proof_index_partial"
+                     : document_kind && strcmp(document_kind, "typescript_local_target_index") == 0
+                         ? "project_errors_local_targets_only"
+                         : "package_index_incomplete");
         }
     }
 cleanup:
@@ -1053,7 +1076,7 @@ cleanup:
     if (quiesced) {
         bool retained = facts && cbm_compiler_facts_is_chunk_index(facts);
         if (retained) {
-            *storage = calloc(1, sizeof(**storage));
+            *storage = cbm_calloc(CBM_MEM_CLASS_RESOLVE, sizeof(**storage));
             if (*storage) {
                 strcpy((*storage)->directory, temporary);
                 (*storage)->references = 1;
@@ -1088,8 +1111,8 @@ cleanup:
                 current = cbm_compiler_facts_revalidate_ts_chunk(facts, root, error, sizeof(error));
                 CBM_PROF_END("compiler_facts", "typescript_chunk_revalidate", t_revalidate_ts);
             } else {
-                CBMCompilerFacts *rebound = cbm_compiler_facts_rebind(
-                    facts, root, inputs, count, gbuf, error, sizeof(error));
+                CBMCompilerFacts *rebound = cbm_compiler_facts_rebind(facts, root, inputs, count,
+                                                                      gbuf, error, sizeof(error));
                 cbm_compiler_facts_free(facts);
                 facts = rebound;
                 current = facts != NULL;
@@ -1099,15 +1122,16 @@ cleanup:
                 facts = NULL;
                 release_chunk_storage(*storage);
                 *storage = NULL;
-                reject(status, current ? "cancelled" :
-                               error[0] ? error : "facts_rejected_after_cleanup");
+                reject(status, current    ? "cancelled"
+                               : error[0] ? error
+                                          : "facts_rejected_after_cleanup");
             }
         }
     }
 done:
-    free(documents);
-    free(inputs);
-    free(hashes);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, documents);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, inputs);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, hashes);
     return facts;
 }
 
@@ -1130,9 +1154,11 @@ static bool make_status(CBMCompilerRun *run, const run_status_t status[2]) {
         char selection_digest[CBM_SHA256_HEX_LEN + 1];
         if (ok && i == 0 && strcmp(status[i].status, "complete") == 0 &&
             cbm_compiler_facts_go_selection_digest(run->facts[i], selection_digest))
-            ok = yyjson_mut_obj_add_strcpy(doc, item, "selection_evidence_sha256", selection_digest);
-        if (ok && facts && (strcmp(status[i].status, "complete") == 0 ||
-                            strcmp(status[i].status, "partial") == 0)) {
+            ok =
+                yyjson_mut_obj_add_strcpy(doc, item, "selection_evidence_sha256", selection_digest);
+        if (ok && facts &&
+            (strcmp(status[i].status, "complete") == 0 ||
+             strcmp(status[i].status, "partial") == 0)) {
             yyjson_val *context = yyjson_obj_get(facts, "context");
             yyjson_val *cache = yyjson_obj_get(facts, "cache");
             ok = yyjson_is_obj(context) && yyjson_is_obj(cache) &&
@@ -1174,21 +1200,24 @@ static bool make_status(CBMCompilerRun *run, const run_status_t status[2]) {
                     /* JSON order differences conservatively rebuild; cache observations do not. */
                     size_t length = 0;
                     char *json = value && yyjson_mut_obj_remove_key(value, "cache")
-                        ? yyjson_mut_write(verified, 0, &length) : NULL;
+                                     ? yyjson_mut_write_opts(
+                                           verified, 0, cbm_json_writer_allocator(), &length, NULL)
+                                     : NULL;
                     char digest[CBM_SHA256_HEX_LEN + 1];
                     if (json)
                         cbm_sha256_hex(json, length, digest);
-                    yyjson_mut_val *evidence = json
-                        ? yyjson_mut_obj_add_obj(doc, item, "evidence") : NULL;
+                    yyjson_mut_val *evidence =
+                        json ? yyjson_mut_obj_add_obj(doc, item, "evidence") : NULL;
                     ok = evidence && yyjson_mut_obj_add_uint(doc, evidence, "version", 1) &&
                          yyjson_mut_obj_add_strcpy(doc, evidence, "sha256", digest);
-                    free(json);
+                    cbm_free(CBM_MEM_CLASS_OTHER, json);
                     yyjson_mut_doc_free(verified);
                 }
             }
         }
     }
-    run->status = ok ? yyjson_mut_write(doc, 0, NULL) : NULL;
+    run->status =
+        ok ? yyjson_mut_write_opts(doc, 0, cbm_json_writer_allocator(), NULL, NULL) : NULL;
     yyjson_mut_doc_free(doc);
     return run->status != NULL;
 }
@@ -1199,7 +1228,7 @@ CBMCompilerRun *cbm_compiler_runner_prepare_with_workers(
     if (error && error_size) {
         error[0] = '\0';
     }
-    CBMCompilerRun *run = calloc(1, sizeof(*run));
+    CBMCompilerRun *run = cbm_calloc(CBM_MEM_CLASS_RESOLVE, sizeof(*run));
     if (!run) {
         if (error && error_size) {
             snprintf(error, error_size, "allocation_failed");
@@ -1259,15 +1288,15 @@ CBMCompilerRun *cbm_compiler_runner_prepare_with_workers(
         }
         cbm_normalize_path_sep(canonical);
         CBM_PROF_START(t_language);
-        run->facts[group] = run_language(canonical, files, file_count, group, helper[group], node,
-                                         typescript, gbuf, cancel, cgo_headers, &status[group],
-                                         &run->chunk_storage[group], workers);
+        run->facts[group] =
+            run_language(canonical, files, file_count, group, helper[group], node, typescript, gbuf,
+                         cancel, cgo_headers, &status[group], &run->chunk_storage[group], workers);
         CBM_PROF_END_N("compiler_facts", group == 0 ? "go" : "typescript", t_language,
                        status[group].files);
     }
     for (int group = 0; group < 2; group++) {
-        if (error && error_size && !error[0] &&
-            strcmp(status[group].status, "degraded") == 0 && status[group].reason[0]) {
+        if (error && error_size && !error[0] && strcmp(status[group].status, "degraded") == 0 &&
+            status[group].reason[0]) {
             snprintf(error, error_size, "%s: %s", group == 0 ? "go" : "typescript",
                      status[group].reason);
         }
@@ -1286,14 +1315,14 @@ CBMCompilerRun *cbm_compiler_runner_prepare(const char *root, const cbm_file_inf
                                             int file_count, const cbm_gbuf_t *gbuf,
                                             atomic_int *cancel, char *error, size_t error_size) {
     return cbm_compiler_runner_prepare_with_workers(root, files, file_count, gbuf, cancel, error,
-                                                     error_size, false, 1);
+                                                    error_size, false, 1);
 }
 
 CBMCompilerRun *cbm_compiler_runner_prepare_go(const char *root, const cbm_file_info_t *files,
                                                int file_count, const cbm_gbuf_t *gbuf,
                                                atomic_int *cancel, char *error, size_t error_size) {
     return cbm_compiler_runner_prepare_with_workers(root, files, file_count, gbuf, cancel, error,
-                                                     error_size, true, 1);
+                                                    error_size, true, 1);
 }
 
 CBMCompilerRun *cbm_compiler_runner_rebind(const CBMCompilerRun *previous, const char *root,
@@ -1309,7 +1338,7 @@ CBMCompilerRun *cbm_compiler_runner_rebind(const CBMCompilerRun *previous, const
         !cbm_canonical_path(root, canonical, sizeof(canonical)))
         goto failed;
     cbm_normalize_path_sep(canonical);
-    run = calloc(1, sizeof(*run));
+    run = cbm_calloc(CBM_MEM_CLASS_RESOLVE, sizeof(*run));
     if (!run) {
         reason = "allocation_failed";
         goto failed;
@@ -1331,11 +1360,11 @@ CBMCompilerRun *cbm_compiler_runner_rebind(const CBMCompilerRun *previous, const
             reason = "rebind_manifest_differs";
             goto failed;
         }
-        CBMCompilerInput *inputs = calloc(count, sizeof(*inputs));
-        char (*hashes)[65] = calloc(count, sizeof(*hashes));
+        CBMCompilerInput *inputs = cbm_calloc_array(CBM_MEM_CLASS_RESOLVE, count, sizeof(*inputs));
+        char (*hashes)[65] = cbm_calloc_array(CBM_MEM_CLASS_RESOLVE, count, sizeof(*hashes));
         if (!inputs || !hashes) {
-            free(inputs);
-            free(hashes);
+            cbm_free(CBM_MEM_CLASS_RESOLVE, inputs);
+            cbm_free(CBM_MEM_CLASS_RESOLVE, hashes);
             reason = "allocation_failed";
             goto failed;
         }
@@ -1357,10 +1386,10 @@ CBMCompilerRun *cbm_compiler_runner_rebind(const CBMCompilerRun *previous, const
             next++;
         }
         if (valid)
-            run->facts[group] = cbm_compiler_facts_rebind(previous->facts[group], canonical,
-                                                         inputs, count, gbuf, error, error_size);
-        free(inputs);
-        free(hashes);
+            run->facts[group] = cbm_compiler_facts_rebind(previous->facts[group], canonical, inputs,
+                                                          count, gbuf, error, error_size);
+        cbm_free(CBM_MEM_CLASS_RESOLVE, inputs);
+        cbm_free(CBM_MEM_CLASS_RESOLVE, hashes);
         if (!valid || !run->facts[group]) {
             reason = cancelled(cancel) ? "cancelled" : "rebind_source_or_manifest_changed";
             goto failed;
@@ -1384,8 +1413,8 @@ void cbm_compiler_runner_free(CBMCompilerRun *run) {
         cbm_compiler_facts_free(run->facts[1]);
         release_chunk_storage(run->chunk_storage[0]);
         release_chunk_storage(run->chunk_storage[1]);
-        free(run->status);
-        free(run);
+        cbm_free(CBM_MEM_CLASS_OTHER, run->status);
+        cbm_free(CBM_MEM_CLASS_RESOLVE, run);
     }
 }
 
@@ -1396,7 +1425,7 @@ const CBMCompilerFacts *cbm_compiler_runner_facts(const CBMCompilerRun *run, CBM
 }
 
 bool cbm_compiler_runner_go_file_unselected(const CBMCompilerRun *run, const char *path,
-                                           const char *sha256) {
+                                            const char *sha256) {
     return run && strcmp(run->languages[0].status, "complete") == 0 &&
            cbm_compiler_facts_go_file_unselected(run->facts[0], path, sha256);
 }
@@ -1421,24 +1450,24 @@ bool cbm_compiler_runner_has_chunk_index(const CBMCompilerRun *run) {
                    cbm_compiler_facts_is_chunk_index(run->facts[1]));
 }
 
-bool cbm_compiler_runner_language_has_chunk_index(const CBMCompilerRun *run,
-                                                  CBMLanguage language) {
+bool cbm_compiler_runner_language_has_chunk_index(const CBMCompilerRun *run, CBMLanguage language) {
     int group = language_group(language);
     return run && group >= 0 && cbm_compiler_facts_is_chunk_index(run->facts[group]);
 }
 
 bool cbm_compiler_runner_order_files(const CBMCompilerRun *run, const cbm_file_info_t *files,
-                                      int file_count, int **order) {
+                                     int file_count, int **order) {
     if (!order || file_count < 0 || (file_count && !files))
         return false;
     *order = NULL;
     if (!cbm_compiler_runner_has_chunk_index(run) || !file_count)
         return true;
-    run_file_order_t *ranked = calloc((size_t)file_count, sizeof(*ranked));
-    int *indices = calloc((size_t)file_count, sizeof(*indices));
+    run_file_order_t *ranked =
+        cbm_calloc_array(CBM_MEM_CLASS_RESOLVE, (size_t)file_count, sizeof(*ranked));
+    int *indices = cbm_calloc_array(CBM_MEM_CLASS_RESOLVE, (size_t)file_count, sizeof(*indices));
     if (!ranked || !indices) {
-        free(ranked);
-        free(indices);
+        cbm_free(CBM_MEM_CLASS_RESOLVE, ranked);
+        cbm_free(CBM_MEM_CLASS_RESOLVE, indices);
         return false;
     }
     for (int i = 0; i < file_count; i++) {
@@ -1455,14 +1484,13 @@ bool cbm_compiler_runner_order_files(const CBMCompilerRun *run, const cbm_file_i
     qsort(ranked, (size_t)file_count, sizeof(*ranked), compare_file_order);
     for (int i = 0; i < file_count; i++)
         indices[i] = ranked[i].index;
-    free(ranked);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, ranked);
     *order = indices;
     return true;
 }
 
-bool cbm_compiler_runner_acquire_file(CBMCompilerRun *run, CBMLanguage language,
-                                       const char *path, const char *source_sha256,
-                                       const CBMCompilerFacts **view) {
+bool cbm_compiler_runner_acquire_file(CBMCompilerRun *run, CBMLanguage language, const char *path,
+                                      const char *source_sha256, const CBMCompilerFacts **view) {
     if (!view)
         return false;
     int group = language_group(language);
@@ -1515,7 +1543,7 @@ void cbm_compiler_runner_registry_failed(CBMCompilerRun *run, CBMLanguage langua
     if (!run || group < 0 || !run->facts[group])
         return;
     reject(&run->languages[group], "registry_merge_failed");
-    free(run->status);
+    cbm_free(CBM_MEM_CLASS_OTHER, run->status);
     run->status = NULL;
     (void)make_status(run, run->languages);
 }

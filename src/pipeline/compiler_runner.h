@@ -44,19 +44,18 @@ void cbm_compiler_runner_free(CBMCompilerRun *run);
 
 const CBMCompilerFacts *cbm_compiler_runner_facts(const CBMCompilerRun *run, CBMLanguage language);
 bool cbm_compiler_runner_go_file_unselected(const CBMCompilerRun *run, const char *path,
-                                           const char *sha256);
+                                            const char *sha256);
 
 /* Chunk profiles have no global view. Resolve their files in returned order,
  * acquire/apply/release each file, then seal before publishing the generation.
- * A NULL order preserves the original schedule. All calls are single-threaded. */
+ * A NULL order preserves the original schedule. Free with CBM_MEM_CLASS_RESOLVE.
+ * All calls are single-threaded. */
 bool cbm_compiler_runner_order_files(const CBMCompilerRun *run, const cbm_file_info_t *files,
-                                      int file_count, int **order);
+                                     int file_count, int **order);
 bool cbm_compiler_runner_has_chunk_index(const CBMCompilerRun *run);
-bool cbm_compiler_runner_language_has_chunk_index(const CBMCompilerRun *run,
-                                                  CBMLanguage language);
-bool cbm_compiler_runner_acquire_file(CBMCompilerRun *run, CBMLanguage language,
-                                       const char *path, const char *source_sha256,
-                                       const CBMCompilerFacts **view);
+bool cbm_compiler_runner_language_has_chunk_index(const CBMCompilerRun *run, CBMLanguage language);
+bool cbm_compiler_runner_acquire_file(CBMCompilerRun *run, CBMLanguage language, const char *path,
+                                      const char *source_sha256, const CBMCompilerFacts **view);
 void cbm_compiler_runner_release_file(CBMCompilerRun *run, CBMLanguage language);
 bool cbm_compiler_runner_finish_files(CBMCompilerRun *run);
 

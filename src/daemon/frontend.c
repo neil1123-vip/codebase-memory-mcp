@@ -11,6 +11,7 @@
 #include "mcp/mcp.h"
 
 #include <errno.h>
+#include <inttypes.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdatomic.h>
@@ -49,8 +50,8 @@ enum {
     /* The owner thread may be draining a supervised process tree. Preserve the
      * supervisor's complete graceful + forced-settle window before the monitor
      * fail-stops the process, plus scheduling/teardown margin. */
-    FRONTEND_MAINTENANCE_GRACE_MS = CBM_SUBPROCESS_MAX_CANCEL_GRACE_MS +
-        CBM_SUBPROCESS_FORCE_SETTLE_MS + 1000,
+    FRONTEND_MAINTENANCE_GRACE_MS =
+        CBM_SUBPROCESS_MAX_CANCEL_GRACE_MS + CBM_SUBPROCESS_FORCE_SETTLE_MS + 1000,
     FRONTEND_PARTICIPANT_NAME_CAP = 64,
 };
 
@@ -523,7 +524,7 @@ static bool frontend_write_response(FILE *out, const uint8_t *response, uint32_t
                                     bool content_length_framed) {
     bool written = false;
     if (content_length_framed) {
-        written = fprintf(out, "Content-Length: %u\r\n\r\n", response_length) >= 0 &&
+        written = fprintf(out, "Content-Length: %" PRIu32 "\r\n\r\n", response_length) >= 0 &&
                   fwrite(response, 1, response_length, out) == response_length;
     } else {
         written =
@@ -601,8 +602,7 @@ static bool frontend_write_application_error(FILE *out, const frontend_item_t *i
     if (!encoded) {
         return false;
     }
-    bool written = frontend_write_response(out, (const uint8_t *)encoded,
-                                           (uint32_t)strlen(encoded),
+    bool written = frontend_write_response(out, (const uint8_t *)encoded, (uint32_t)strlen(encoded),
                                            item->content_length_framed);
     free(encoded);
     return written;

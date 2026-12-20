@@ -2739,7 +2739,8 @@ static void record_lexical_binding(CBMExtractCtx *ctx, WalkState *state, TSNode 
             if (occurrence_parent(reset_occurrence_cursor(state, node), node, &owner, &field) &&
                 field && strcmp(field, "name") == 0 &&
                 ((spec->field_node_types && cbm_kind_in_set(owner, spec->field_node_types)) ||
-                 (spec->function_node_types && cbm_kind_in_set(owner, spec->function_node_types)))) {
+                 (spec->function_node_types &&
+                  cbm_kind_in_set(owner, spec->function_node_types)))) {
                 /* A declared member names a property, not a bare lexical value. */
                 return;
             }
@@ -3969,12 +3970,14 @@ void handle_usages(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec, Wal
     while (ctx->c_guard_refs && ctx->c_guard_refs->end &&
            ctx->c_guard_refs->end <= ts_node_start_byte(node)) {
         const struct CBMCGuardRef *ref = ctx->c_guard_refs++;
-        const char *name = cbm_arena_strndup(ctx->arena, ctx->source + ref->start,
-                                            ref->end - ref->start);
+        const char *name =
+            cbm_arena_strndup(ctx->arena, ctx->source + ref->start, ref->end - ref->start);
         if (name && !cbm_is_keyword(name, ctx->language)) {
-            CBMUsage usage = {.ref_name = name, .enclosing_func_qn = state->enclosing_func_qn,
+            CBMUsage usage = {.ref_name = name,
+                              .enclosing_func_qn = state->enclosing_func_qn,
                               .lexical_scope_id = active_lexical_scope_id(state),
-                              .site_start_byte = ref->start, .site_end_byte = ref->end};
+                              .site_start_byte = ref->start,
+                              .site_end_byte = ref->end};
             cbm_usages_push(&ctx->result->usages, ctx->arena, usage);
         }
     }
@@ -3990,15 +3993,14 @@ void handle_usages(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec, Wal
     bool reference_node = is_reference_node(node, ctx->language);
     const CBMOccurrenceSpec *occurrence = &occurrence_specs[ctx->language];
     /* Track shorthand parameters without shadowing dynamic import destructuring. */
-    bool esm_shorthand_parameter = ctx->language == CBM_LANG_JAVASCRIPT &&
-        strcmp(ts_node_type(node), "shorthand_property_identifier_pattern") == 0 &&
-        ctx->rel_path && cbm_str_ends_with(ctx->rel_path, ".mjs") &&
-        binding_is_parameter(ctx, node, spec, NULL);
-    bool possible_binding_leaf =
-        ts_node_is_named(node) && ts_node_named_child_count(node) == 0 &&
-        (esm_shorthand_parameter || state->inside_import ||
-         is_exact_language_binding(ctx, node, state) ||
-         is_policy_binding(ctx, node, occurrence, state));
+    bool esm_shorthand_parameter =
+        ctx->language == CBM_LANG_JAVASCRIPT &&
+        strcmp(ts_node_type(node), "shorthand_property_identifier_pattern") == 0 && ctx->rel_path &&
+        cbm_str_ends_with(ctx->rel_path, ".mjs") && binding_is_parameter(ctx, node, spec, NULL);
+    bool possible_binding_leaf = ts_node_is_named(node) && ts_node_named_child_count(node) == 0 &&
+                                 (esm_shorthand_parameter || state->inside_import ||
+                                  is_exact_language_binding(ctx, node, state) ||
+                                  is_policy_binding(ctx, node, occurrence, state));
     if (!reference_node && !possible_binding_leaf) {
         return;
     }
@@ -4070,7 +4072,8 @@ void handle_usages(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec, Wal
         if (!ts_node_is_null(expression) && strcmp(ts_node_type(expression), "update_columns") == 0)
             return;
         TSNode qualifier = {0};
-        if (!ts_node_is_null(expression) && strcmp(ts_node_type(expression), "object_reference") == 0) {
+        if (!ts_node_is_null(expression) &&
+            strcmp(ts_node_type(expression), "object_reference") == 0) {
             qualifier = expression;
             expression = ts_node_parent(expression);
         }
@@ -4097,12 +4100,16 @@ void handle_usages(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec, Wal
             if (!ts_node_is_null(qualifier)) {
                 TSNode table = ts_node_child_by_field_name(qualifier, TS_FIELD("name"));
                 TSNode schema = ts_node_child_by_field_name(qualifier, TS_FIELD("schema"));
-                char table_quote = ts_node_is_null(table) ? '\0' : ctx->source[ts_node_start_byte(table)];
-                char schema_quote = ts_node_is_null(schema) ? '\0' : ctx->source[ts_node_start_byte(schema)];
-                if (table_quote == '\'' || table_quote == '[' || schema_quote == '\'' || schema_quote == '[')
+                char table_quote =
+                    ts_node_is_null(table) ? '\0' : ctx->source[ts_node_start_byte(table)];
+                char schema_quote =
+                    ts_node_is_null(schema) ? '\0' : ctx->source[ts_node_start_byte(schema)];
+                if (table_quote == '\'' || table_quote == '[' || schema_quote == '\'' ||
+                    schema_quote == '[')
                     return;
             }
-        } else if (!ts_node_is_null(expression) && strcmp(ts_node_type(expression), "all_fields") == 0) {
+        } else if (!ts_node_is_null(expression) &&
+                   strcmp(ts_node_type(expression), "all_fields") == 0) {
             char quote = ctx->source[ts_node_start_byte(node)];
             if (quote == '\'' || quote == '[')
                 return;
@@ -4128,8 +4135,8 @@ void handle_usages(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec, Wal
         /* Preserve the selector shape for Go field and Dart member binding.
          * JS uses one property token for member accesses and object keys. */
         const char *kind = ts_node_type(node);
-        bool js_property = ctx->language == CBM_LANG_JAVASCRIPT &&
-                           strcmp(kind, "property_identifier") == 0;
+        bool js_property =
+            ctx->language == CBM_LANG_JAVASCRIPT && strcmp(kind, "property_identifier") == 0;
         usage.is_member_access = strcmp(kind, "field_identifier") == 0 || js_property ||
                                  is_dart_member_half(ctx, state, node);
         if (js_property) {

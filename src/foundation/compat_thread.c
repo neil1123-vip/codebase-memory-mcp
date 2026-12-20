@@ -176,8 +176,8 @@ int cbm_thread_create(cbm_thread_t *t, size_t stack_size, void *(*fn)(void *), v
      * Small hints previously inherited the executable's 8 MiB reserve. Keep
      * that headroom for daemon callbacks and grow committed pages on demand. */
     size_t reserve = stack_size < CBM_DEFAULT_STACK_SIZE ? CBM_DEFAULT_STACK_SIZE : stack_size;
-    t->handle = CreateThread(NULL, reserve, win_thread_wrapper, a,
-                             STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    t->handle =
+        CreateThread(NULL, reserve, win_thread_wrapper, a, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
     if (!t->handle) {
         free(a);
         return CBM_NOT_FOUND;

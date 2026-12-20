@@ -2116,9 +2116,11 @@ static cbm_include_path_verdict_t ip_dart_package(const cbm_include_universe_t *
     *namesakes = 0;
     const char *name = uri + IP_PACKAGE_SCHEME_LEN;
     const char *slash = strchr(name, '/');
-    const char *path = slash ? slash + SKIP_ONE : NULL;
+    if (!slash)
+        return CBM_INCLUDE_PATH_NONE;
+    const char *path = slash + SKIP_ONE;
     char pname[IP_PATH_MAX];
-    size_t nl = slash ? (size_t)(slash - name) : 0;
+    size_t nl = (size_t)(slash - name);
     if (nl == 0 || nl >= sizeof(pname) || !path[0] || strpbrk(path, "\\%?#")) {
         return CBM_INCLUDE_PATH_NONE;
     }
@@ -2223,7 +2225,7 @@ static cbm_include_path_verdict_t ip_dart_relative(const cbm_include_universe_t 
     bool clamped = false;
     char sub[IP_PATH_MAX];
     int k = ip_uri_join(sub, sizeof(sub), dir, uri, in_lib, &clamped);
-    if (k == IP_URI_LEAVES || (clamped && !any_pubspec && (!own->read || !own->name))) {
+    if (k == IP_URI_LEAVES || (clamped && !any_pubspec && (!own || !own->read || !own->name))) {
         /* out of the repository; or out of lib/ in a package whose library
          * names are unknown (its pubspec is not read whole) */
         return CBM_INCLUDE_PATH_NONE;

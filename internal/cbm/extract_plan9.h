@@ -8,7 +8,7 @@
 /* The assembly grammar handles labels, but not Go's TEXT directives. Keep
  * this supplement limited to entry points and direct static-symbol calls. */
 static char *cbm_plan9_code_view(const char *source, int len, bool mask_directives) {
-    char *code = malloc((size_t)len + 1);
+    char *code = cbm_alloc(CBM_MEM_CLASS_EXTRACT, (size_t)len + 1);
     if (!code)
         return NULL;
     memcpy(code, source, (size_t)len);
@@ -66,6 +66,12 @@ static const char *cbm_plan9_skip_space(const char *p, const char *end) {
     return p;
 }
 
+static const char *cbm_plan9_skip_digits(const char *p, const char *end) {
+    while (p < end && isdigit((unsigned char)*p))
+        p++;
+    return p;
+}
+
 static bool cbm_plan9_opcode(const char **p, const char *end, const char *opcode) {
     size_t len = strlen(opcode);
     if ((size_t)(end - *p) <= len || memcmp(*p, opcode, len) != 0 ||
@@ -75,8 +81,7 @@ static bool cbm_plan9_opcode(const char **p, const char *end, const char *opcode
     return true;
 }
 
-static const char *cbm_plan9_symbol(const char *p, const char *end, size_t *len,
-                                   bool declaration) {
+static const char *cbm_plan9_symbol(const char *p, const char *end, size_t *len, bool declaration) {
     const char *symbol = p;
     if (p == end || *p == '*' || *p == '$')
         return NULL;
@@ -155,8 +160,7 @@ static bool cbm_plan9_expression(const char *p, const char *end) {
         } else if (strchr("+-*/%|&^", *p)) {
             atom = true;
             p++;
-        } else if (end - p >= 2 &&
-                   (memcmp(p, "<<", 2) == 0 || memcmp(p, ">>", 2) == 0)) {
+        } else if (end - p >= 2 && (memcmp(p, "<<", 2) == 0 || memcmp(p, ">>", 2) == 0)) {
             atom = true;
             p += 2;
         } else {
@@ -178,14 +182,12 @@ static bool cbm_plan9_vector(const char *p, const char *end) {
     const char *reg = p;
     if (*reg++ != 'V' || reg == word || !isdigit((unsigned char)*reg))
         return false;
-    while (reg < word && isdigit((unsigned char)*reg))
-        reg++;
+    reg = cbm_plan9_skip_digits(reg, word);
     if (word - reg != 2 || *reg++ != '.' || !strchr("BHSDQ", *reg))
         return false;
     if (*word++ != '[' || word == end || !isdigit((unsigned char)*word))
         return false;
-    while (word < end && isdigit((unsigned char)*word))
-        word++;
+    word = cbm_plan9_skip_digits(word, end);
     return end - word == 1 && *word == ']';
 }
 
@@ -208,15 +210,12 @@ static bool cbm_plan9_operand(const char *p, const char *end) {
             while (last > p && isspace((unsigned char)last[-1]))
                 last--;
             const char *reg = p;
-            if (reg == last || *reg++ != 'V' || reg == last ||
-                !isdigit((unsigned char)*reg))
+            if (reg == last || *reg++ != 'V' || reg == last || !isdigit((unsigned char)*reg))
                 return false;
-            while (reg < last && isdigit((unsigned char)*reg))
-                reg++;
+            reg = cbm_plan9_skip_digits(reg, last);
             if (last - reg < 3 || *reg++ != '.' || !strchr("BHSDQ", *reg++))
                 return false;
-            while (reg < last && isdigit((unsigned char)*reg))
-                reg++;
+            reg = cbm_plan9_skip_digits(reg, last);
             if (reg != last)
                 return false;
             if (!comma)
@@ -240,8 +239,7 @@ static bool cbm_plan9_operand(const char *p, const char *end) {
         if (!reg || isdigit((unsigned char)p[1]))
             return false;
         if (reg != close) {
-            if (*reg++ != '*' || reg == close ||
-                !(close - reg == 1 && strchr("1248", *reg)))
+            if (*reg++ != '*' || reg == close || !(close - reg == 1 && strchr("1248", *reg)))
                 return false;
         }
         p = close + 1;
@@ -250,11 +248,9 @@ static bool cbm_plan9_operand(const char *p, const char *end) {
     return p == end;
 }
 
-static void cbm_plan9_project_ident(char *out, const char *code,
-                                    const char *p, const char *end) {
+static void cbm_plan9_project_ident(char *out, const char *code, const char *p, const char *end) {
     for (const char *q = p; q < end; q++)
-        if (!(isalnum((unsigned char)*q) || *q == '_') ||
-            (q == p && isdigit((unsigned char)*q)))
+        if (!(isalnum((unsigned char)*q) || *q == '_') || (q == p && isdigit((unsigned char)*q)))
             out[q - code] = '_';
 }
 
@@ -270,7 +266,7 @@ typedef struct CBMPlan9Macro {
 static char *cbm_plan9_compat_source(const char *source, int len) {
     char *masked = cbm_plan9_code(source, len);
     char *code = cbm_plan9_code_view(source, len, false);
-    char *out = malloc((size_t)len + 1);
+    char *out = cbm_alloc(CBM_MEM_CLASS_EXTRACT, (size_t)len + 1);
     CBMPlan9Macro *macros = NULL;
     bool plan9 = false, continuation = false, ok = masked && code && out;
     if (!ok)
@@ -284,8 +280,7 @@ static char *cbm_plan9_compat_source(const char *source, int len) {
             end = masked + len;
         const char *p = cbm_plan9_skip_space(start, end);
         size_t symbol_len = 0;
-        if (cbm_plan9_opcode(&p, end, "TEXT") &&
-            cbm_plan9_symbol(p, end, &symbol_len, true))
+        if (cbm_plan9_opcode(&p, end, "TEXT") && cbm_plan9_symbol(p, end, &symbol_len, true))
             plan9 = true;
         start = end < masked + len ? end + 1 : masked + len;
     }
@@ -337,10 +332,9 @@ static char *cbm_plan9_compat_source(const char *source, int len) {
                     p++;
                 }
             }
-            if (p == last || *p++ != ')' ||
-                cbm_plan9_skip_space(p, last) != last || !continuation)
+            if (p == last || *p++ != ')' || cbm_plan9_skip_space(p, last) != last || !continuation)
                 goto invalid;
-            CBMPlan9Macro *macro = malloc(sizeof(*macro));
+            CBMPlan9Macro *macro = cbm_alloc(CBM_MEM_CLASS_EXTRACT, sizeof(*macro));
             if (!macro)
                 goto invalid;
             *macro = (CBMPlan9Macro){name, (size_t)(name_end - name), argc, macros};
@@ -375,8 +369,7 @@ static char *cbm_plan9_compat_source(const char *source, int len) {
         bool text = opcode_len == 4 && memcmp(opcode, "TEXT", 4) == 0;
         bool call = (opcode_len == 4 && memcmp(opcode, "CALL", 4) == 0) ||
                     (opcode_len == 2 && memcmp(opcode, "BL", 2) == 0);
-        if ((was_continuation && call) ||
-            (text && opcode != cbm_plan9_skip_space(start, end)))
+        if ((was_continuation && call) || (text && opcode != cbm_plan9_skip_space(start, end)))
             goto invalid;
         cbm_plan9_project_ident(out, code, opcode, opcode_end);
         p = cbm_plan9_skip_space(opcode_end, last);
@@ -385,8 +378,7 @@ static char *cbm_plan9_compat_source(const char *source, int len) {
             if (text || call)
                 goto invalid;
             for (CBMPlan9Macro *macro = macros; macro; macro = macro->next)
-                if (macro->len == opcode_len &&
-                    memcmp(macro->name, opcode, opcode_len) == 0)
+                if (macro->len == opcode_len && memcmp(macro->name, opcode, opcode_len) == 0)
                     expected = macro->argc;
             if (expected < 0 || last[-1] != ')')
                 goto invalid;
@@ -431,8 +423,7 @@ static char *cbm_plan9_compat_source(const char *source, int len) {
                     goto invalid;
                 }
             }
-            if (call && arg_end - arg >= 4 &&
-                memcmp(arg_end - 4, "(SB)", 4) == 0 &&
+            if (call && arg_end - arg >= 4 && memcmp(arg_end - 4, "(SB)", 4) == 0 &&
                 !cbm_plan9_symbol(arg, arg_end, &symbol_len, false))
                 goto invalid;
             cbm_plan9_project_ident(out, code, arg, arg_end);
@@ -446,7 +437,7 @@ static char *cbm_plan9_compat_source(const char *source, int len) {
         if ((expected >= 0 && argc != expected) || (call && argc != 1) ||
             (text && argc != 2 && argc != 3))
             goto invalid;
-next_line:
+    next_line:
         start = end < limit ? end + 1 : limit;
     }
     if (continuation)
@@ -457,13 +448,13 @@ invalid:
 done:
     while (macros) {
         CBMPlan9Macro *next = macros->next;
-        free(macros);
+        cbm_free(CBM_MEM_CLASS_EXTRACT, macros);
         macros = next;
     }
-    free(masked);
-    free(code);
+    cbm_free(CBM_MEM_CLASS_EXTRACT, masked);
+    cbm_free(CBM_MEM_CLASS_EXTRACT, code);
     if (!ok) {
-        free(out);
+        cbm_free(CBM_MEM_CLASS_EXTRACT, out);
         return NULL;
     }
     return out;
@@ -487,9 +478,8 @@ static bool cbm_extract_plan9_assembly(CBMExtractCtx *ctx) {
             end = limit;
         const char *p = cbm_plan9_skip_space(start, end);
         size_t len = 0;
-        const char *symbol = cbm_plan9_opcode(&p, end, "TEXT")
-                                 ? cbm_plan9_symbol(p, end, &len, true)
-                                 : NULL;
+        const char *symbol =
+            cbm_plan9_opcode(&p, end, "TEXT") ? cbm_plan9_symbol(p, end, &len, true) : NULL;
         if (symbol) {
             if (previous_def < 0) {
                 CBMDefinition module = {
@@ -526,7 +516,7 @@ static bool cbm_extract_plan9_assembly(CBMExtractCtx *ctx) {
         start = end < limit ? end + 1 : limit;
     }
     if (previous_def < 0) {
-        free(code);
+        cbm_free(CBM_MEM_CLASS_EXTRACT, code);
         return false;
     }
 
@@ -584,7 +574,7 @@ static bool cbm_extract_plan9_assembly(CBMExtractCtx *ctx) {
         }
         start = end < limit ? end + 1 : limit;
     }
-    free(code);
+    cbm_free(CBM_MEM_CLASS_EXTRACT, code);
     return true;
 }
 

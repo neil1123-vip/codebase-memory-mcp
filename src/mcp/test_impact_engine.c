@@ -48,6 +48,8 @@ static bool te_request_cancelled(const cbm_test_impact_request_t *request) {
     return request->cancelled && atomic_load_explicit(request->cancelled, memory_order_acquire);
 }
 
+/* The store and result builder cancellation callbacks take void *. */
+// cppcheck-suppress constParameterCallback
 bool te_cancelled(void *context) {
     const te_ctx_t *c = context;
     return te_request_cancelled(c->rq) || cbm_now_ms() >= c->rq->deadline_ms;
@@ -644,7 +646,7 @@ typedef struct {
 } te_job_t;
 
 static cbm_test_impact_status_t te_report_cancelled(const cbm_test_impact_request_t *request,
-                                                   char *diagnostic, size_t diagnostic_len) {
+                                                    char *diagnostic, size_t diagnostic_len) {
     if (diagnostic && diagnostic_len) {
         snprintf(diagnostic, diagnostic_len, "%s",
                  te_request_cancelled(request) ? "test impact request cancelled"

@@ -1386,10 +1386,11 @@ static FILE *capture_run(const char *cmd, int timeout_ms, size_t max_bytes, bool
     free(shell);
 #else
     (void)close(ends[1]);
-    if (rc != 0)
-        (void)close(ends[0]);
 #endif
     if (rc != 0) {
+#ifndef _WIN32
+        (void)close(ends[0]);
+#endif
         fclose(fp);
         return NULL;
     }

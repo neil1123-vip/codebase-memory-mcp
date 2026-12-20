@@ -1030,8 +1030,8 @@ static void cooccur_worker_int8(int worker_id, void *ctx_ptr) {
                 cooccur_int8_one_target(cc, tid, &pass2);
                 cbm_sem_normalize(&pass2);
                 for (int d = 0; d < CBM_SEM_DIM; d++) {
-                    enriched->v[d] = (CBM_SEM_RRI_BETA * enriched->v[d]) +
-                                     (CBM_SEM_RRI_ALPHA * pass2.v[d]);
+                    enriched->v[d] =
+                        (CBM_SEM_RRI_BETA * enriched->v[d]) + (CBM_SEM_RRI_ALPHA * pass2.v[d]);
                 }
                 cbm_sem_normalize(enriched);
             }

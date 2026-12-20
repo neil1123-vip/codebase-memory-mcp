@@ -3164,8 +3164,9 @@ static bool c_iterator_call(CBMExtractCtx *ctx, TSNode call) {
     } else {
         return false;
     }
-    uint32_t arity = !memcmp(name, "arr_foreach", 11) ? 4 :
-                     !memcmp(name, "obj_foreach", 11) ? 5 : 0;
+    uint32_t arity = !memcmp(name, "arr_foreach", 11)   ? 4
+                     : !memcmp(name, "obj_foreach", 11) ? 5
+                                                        : 0;
     if (!arity || ts_node_named_child_count(args) != arity ||
         ts_node_child_count(args) != arity * 2 + 1)
         return false;
@@ -3212,8 +3213,8 @@ static void c_enter_iterator(CBMExtractCtx *ctx, TSNode body, WalkState *state, 
         TSNode rhs = ts_node_child_by_field_name(body, TS_FIELD("right"));
         TSNode stmt = ts_node_parent(body);
         if (ts_node_is_error(error) && ts_node_child_count(error) == 1 &&
-            !strcmp(ts_node_type(ts_node_child(error, 0)), "identifier") &&
-            !ts_node_is_null(rhs) && !ts_node_has_error(rhs) && !ts_node_is_null(stmt) &&
+            !strcmp(ts_node_type(ts_node_child(error, 0)), "identifier") && !ts_node_is_null(rhs) &&
+            !ts_node_has_error(rhs) && !ts_node_is_null(stmt) &&
             !strcmp(ts_node_type(stmt), "expression_statement") && ts_node_child_count(stmt) == 2 &&
             !ts_node_is_missing(ts_node_child(stmt, 1))) {
             loops->pending_body = rhs;

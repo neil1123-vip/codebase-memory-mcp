@@ -976,7 +976,7 @@ static bool cv2_profile_compare(cv2_context_t *ctx, const cbm_coverage_profile_t
     return true;
 }
 
-static bool cv2_profile(cv2_context_t *ctx, cv2_span_t fields[4], int index) {
+static bool cv2_profile(cv2_context_t *ctx, const cv2_span_t fields[4], int index) {
     uint64_t id, counters;
     cbm_coverage_profile_t *row = &ctx->map->profiles[index];
     if (!cv2_decimal(ctx, fields[0], true, &id))
@@ -1029,7 +1029,8 @@ static bool cv2_test_name(cv2_context_t *ctx, cv2_span_t field, cbm_coverage_tes
     return row->suite && row->name;
 }
 
-static bool cv2_test_state(cv2_context_t *ctx, cv2_span_t fields[4], cbm_coverage_test_t *row) {
+static bool cv2_test_state(cv2_context_t *ctx, const cv2_span_t fields[4],
+                           cbm_coverage_test_t *row) {
     bool complete = cv2_literal(fields[1], "complete", 8);
     bool incomplete = cv2_literal(fields[1], "incomplete", 10);
     if ((!complete && !incomplete) || (complete && fields[2].length) ||

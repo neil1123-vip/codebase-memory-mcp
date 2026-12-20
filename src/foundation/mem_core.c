@@ -13,6 +13,7 @@ static void check_owned(const void *block, const char *op);
 
 #include <errno.h>
 #include <stdatomic.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -280,6 +281,14 @@ void *cbm_calloc(cbm_mem_class_t cls, size_t bytes) {
     }
     class_add(cls, charge_size(block, bytes), CBM_ALLOC_ONE);
     return block;
+}
+
+void *cbm_calloc_array(cbm_mem_class_t cls, size_t count, size_t size) {
+    if (size && count > SIZE_MAX / size) {
+        errno = ENOMEM;
+        return NULL;
+    }
+    return cbm_calloc(cls, count * size);
 }
 
 #if defined(CBM_MEM_TEST_API) && CBM_MEM_TEST_API

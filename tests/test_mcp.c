@@ -711,6 +711,17 @@ TEST(tree_cell_reversibly_encodes_invalid_utf8) {
     PASS();
 }
 
+TEST(output_buffer_rejects_wrapped_length) {
+    cbm_sb_t sb;
+    cbm_sb_init(&sb);
+    cbm_sb_append(&sb, "prefix");
+    cbm_sb_append_n(&sb, "x", SIZE_MAX);
+    ASSERT_TRUE(sb.oom);
+    ASSERT_STR_EQ(sb.buf, "prefix");
+    ASSERT_NULL(cbm_sb_finish(&sb));
+    PASS();
+}
+
 TEST(output_text_accepts_embedded_nul_as_valid_utf8) {
     const char raw[] = {'a', '\0', 'b'};
     char *encoded = NULL;
@@ -3001,6 +3012,14 @@ TEST(tool_get_graph_schema_empty) {
     free(resp);
 
     cbm_mcp_server_free(srv);
+    PASS();
+}
+
+TEST(tool_missing_server) {
+    char *resp = cbm_mcp_handle_tool(NULL, "get_code_snippet", "{\"qualified_name\":\"x\"}");
+    ASSERT_NOT_NULL(resp);
+    ASSERT_NOT_NULL(strstr(resp, "\"isError\":true"));
+    free(resp);
     PASS();
 }
 
@@ -5462,6 +5481,19 @@ TEST(tool_get_code_snippet_pages_outline_rows_to_exact_budget) {
               next + 1);
     ASSERT_EQ(yyjson_get_int(yyjson_obj_get(root, "next_member_offset")),
               next + (int)yyjson_arr_size(members));
+    yyjson_doc_free(doc);
+    free(inner);
+
+    inner = snippet_json_2791(srv, project, module.qualified_name,
+                             ",\"member_offset\":499,\"member_limit\":1", &doc);
+    ASSERT_NOT_NULL(doc);
+    root = yyjson_doc_get_root(doc);
+    members = yyjson_obj_get(root, "members");
+    ASSERT_EQ(yyjson_arr_size(members), 1U);
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(yyjson_arr_get_first(members), "start_line")), 500);
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(root, "members_total")), 500);
+    ASSERT_TRUE(yyjson_is_false(yyjson_obj_get(root, "members_has_more")));
+    ASSERT_NULL(yyjson_obj_get(root, "next_member_offset"));
     yyjson_doc_free(doc);
     free(inner);
     cbm_mcp_server_free(srv);
@@ -37055,6 +37087,7 @@ SUITE(mcp) {
     RUN_TEST(jsonrpc_parse_invalid);
     RUN_TEST(tree_cell_reversibly_encodes_invalid_utf8);
     RUN_TEST(output_text_accepts_embedded_nul_as_valid_utf8);
+    RUN_TEST(output_buffer_rejects_wrapped_length);
     RUN_TEST(json_to_tree_uses_header_once_rows_without_losing_metadata);
     RUN_TEST(json_to_tree_keeps_multiline_source_readable);
     RUN_TEST(json_to_tree_expands_nested_table_fields_under_their_row);
@@ -37160,6 +37193,7 @@ SUITE(mcp) {
     RUN_TEST(tool_list_projects_empty);
     RUN_TEST(tool_list_projects_empty_cache_returns_wellformed_empty_page);
     RUN_TEST(tool_get_graph_schema_empty);
+    RUN_TEST(tool_missing_server);
     RUN_TEST(tool_unknown_tool);
     RUN_TEST(tool_compare_graphs_registered_issue525);
     RUN_TEST(tool_compare_graphs_streams_stable_deltas_issue525);

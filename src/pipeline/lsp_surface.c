@@ -590,7 +590,7 @@ static bool surface_names_gone(const char *ty, const CBMHashTable *gone, char **
         if (work) {
             *work += (uint64_t)(len + (size_t)(eq - p) + 1);
         }
-        if (len + 1 > *cap) {
+        if (!*buf || len >= *cap) {
             size_t grown_cap = (len + 1) * 2;
             char *grown = cbm_realloc(CBM_MEM_CLASS_OTHER, *buf, grown_cap);
             if (!grown) {
@@ -1357,8 +1357,7 @@ static const char **arena_str_array(CBMArena *arena, yyjson_val *arr, bool null_
     return items;
 }
 
-static bool surface_go_type_fields_from_json(CBMArena *arena, yyjson_val *object,
-                                               CBMLSPDef *def) {
+static bool surface_go_type_fields_from_json(CBMArena *arena, yyjson_val *object, CBMLSPDef *def) {
     const char *underlying = NULL;
     const char *declaration = NULL;
     if (yyjson_obj_get(object, "gsp") || yyjson_obj_get(object, "gpk")) {
@@ -1375,8 +1374,8 @@ static bool surface_go_type_fields_from_json(CBMArena *arena, yyjson_val *object
     yyjson_val *names = surface_unique_field(object, "gin");
     yyjson_val *qns = surface_unique_field(object, "giq");
     if (!surface_py_string(surface_unique_field(object, "gu"), true, &underlying) ||
-        !surface_py_string(surface_unique_field(object, "gd"), true, &declaration) ||
-        !names || !qns)
+        !surface_py_string(surface_unique_field(object, "gd"), true, &declaration) || !names ||
+        !qns)
         return false;
     def->go_underlying_type = underlying ? cbm_arena_strdup(arena, underlying) : NULL;
     if (underlying && !def->go_underlying_type)
@@ -1385,8 +1384,7 @@ static bool surface_go_type_fields_from_json(CBMArena *arena, yyjson_val *object
     if (declaration && !def->go_generic_declaration)
         return false;
     if (yyjson_is_null(names) || yyjson_is_null(qns))
-        return yyjson_is_null(names) && yyjson_is_null(qns) &&
-               surface_go_type_imports_valid(def);
+        return yyjson_is_null(names) && yyjson_is_null(qns) && surface_go_type_imports_valid(def);
     if (!yyjson_is_arr(names) || !yyjson_is_arr(qns) ||
         yyjson_arr_size(names) != yyjson_arr_size(qns) || yyjson_arr_size(names) >= INT_MAX)
         return false;

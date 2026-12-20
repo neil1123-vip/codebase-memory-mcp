@@ -3831,7 +3831,7 @@ TEST(compiler_pipeline_go_ts_chunk_rebind_shares_both_storage_owners) {
          cbm_compiler_runner_order_files(original, files, 8, &order) && order;
     for (int i = 0; ok && i < 8; i++)
         ok = (i < 5) == (files[order[i]].language == CBM_LANG_GO);
-    free(order);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, order);
     CBMCompilerRun *bound = ok ? cbm_compiler_runner_rebind(
         original, fixture.root, files, 8, graph, NULL, error, sizeof(error)) : NULL;
     cbm_compiler_runner_free(original);

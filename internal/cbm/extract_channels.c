@@ -244,7 +244,8 @@ static void push_channel(CBMExtractCtx *ctx, const char *channel_name, const cha
                 for (int i = 0; i < ctx->result->defs.count; i++) {
                     const CBMDefinition *def = &ctx->result->defs.items[i];
                     if (def->name_source_origin == CBM_SOURCE_ORIGIN_RAW && def->label &&
-                        (strcmp(def->label, "Function") == 0 || strcmp(def->label, "Method") == 0) &&
+                        (strcmp(def->label, "Function") == 0 ||
+                         strcmp(def->label, "Method") == 0) &&
                         def->name_start_byte == ts_node_start_byte(name) &&
                         def->name_end_byte == ts_node_end_byte(name)) {
                         owner = def->qualified_name;

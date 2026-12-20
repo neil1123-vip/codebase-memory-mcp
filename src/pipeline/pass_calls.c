@@ -32,6 +32,7 @@ static const double PC_SWIFT_AMBIGUOUS_CONF = 0.55;
 #include "pipeline/site_bind.h"
 #include "graph_buffer/graph_buffer.h"
 #include "foundation/log.h"
+#include "foundation/mem_core.h"
 #include "foundation/compat.h"
 #include "foundation/compat_fs.h"
 #include "foundation/limits.h"
@@ -54,7 +55,7 @@ static bool pc_module_is_dir(CBMLanguage lang) {
     return lang == CBM_LANG_JAVA || lang == CBM_LANG_GO;
 }
 
-/* Read entire file into heap-allocated buffer. Caller must free(). */
+/* Read the file into an extract-class buffer. */
 static char *read_file(const char *path, int *out_len) {
     *out_len = -1; /* unknown/read failure; zero is a proven empty file */
     FILE *f = cbm_fopen(path, "rb");
@@ -74,7 +75,7 @@ static char *read_file(const char *path, int *out_len) {
 
     /* +pad: tree-sitter lexer lookahead reads past EOF; keep it in-bounds */
     enum { CBM_TS_LOOKAHEAD_PAD = 16 };
-    char *buf = malloc((size_t)size + CBM_TS_LOOKAHEAD_PAD);
+    char *buf = cbm_alloc(CBM_MEM_CLASS_EXTRACT, (size_t)size + CBM_TS_LOOKAHEAD_PAD);
     if (!buf) {
         (void)fclose(f);
         return NULL;
@@ -84,7 +85,7 @@ static char *read_file(const char *path, int *out_len) {
     bool complete = nread == (size_t)size && !ferror(f);
     (void)fclose(f);
     if (!complete) {
-        free(buf);
+        cbm_free(CBM_MEM_CLASS_EXTRACT, buf);
         return NULL;
     }
     memset(buf + nread, 0, CBM_TS_LOOKAHEAD_PAD);
@@ -625,10 +626,10 @@ static bool handle_route_registration(cbm_pipeline_ctx_t *ctx, const CBMCall *ca
                             .confidence = PC_SVC_PATTERN_CONF,
                             .strategy = "callee_suffix"};
     CBMCallEvidence evidence = {0};
-    return cbm_pipeline_emit_service_edge(
-        ctx->gbuf, source_node, source_node, call, &res, module_qn, ctx->project_name, result,
-        ctx->registry, ctx->gbuf, imp_keys, imp_vals, imp_count, true, route_mount, lang, NULL,
-        &evidence);
+    return cbm_pipeline_emit_service_edge(ctx->gbuf, source_node, source_node, call, &res,
+                                          module_qn, ctx->project_name, result, ctx->registry,
+                                          ctx->gbuf, imp_keys, imp_vals, imp_count, true,
+                                          route_mount, lang, NULL, &evidence);
 }
 
 /* Emit an HTTP/async route edge for a service call. */
@@ -843,10 +844,10 @@ static bool emit_classified_edge(cbm_pipeline_ctx_t *ctx, const CBMCall *call,
                                  const char **imp_vals, int imp_count, bool suppress_plain_calls,
                                  const char *route_mount, CBMLanguage lang, const char *rel,
                                  CBMCallEvidence *evidence) {
-    return cbm_pipeline_emit_service_edge(
-        ctx->gbuf, source, target, call, res, module_qn, ctx->project_name, result, ctx->registry,
-        ctx->gbuf, imp_keys, imp_vals, imp_count, suppress_plain_calls, route_mount, lang, rel,
-        evidence);
+    return cbm_pipeline_emit_service_edge(ctx->gbuf, source, target, call, res, module_qn,
+                                          ctx->project_name, result, ctx->registry, ctx->gbuf,
+                                          imp_keys, imp_vals, imp_count, suppress_plain_calls,
+                                          route_mount, lang, rel, evidence);
 }
 
 /* Find source node for a call: enclosing function or file node. */
@@ -859,8 +860,7 @@ static const cbm_gbuf_node_t *calls_find_source(cbm_pipeline_ctx_t *ctx, const c
          * DIRECTORY module QN, which hits the shared Folder/Project node —
          * attribute to this file's File node instead (#787). */
         if (cbm_pipeline_node_is_dir_container(src) ||
-            (lang == CBM_LANG_GO && src &&
-             (!src->file_path || strcmp(src->file_path, rel) != 0))) {
+            (lang == CBM_LANG_GO && src && (!src->file_path || strcmp(src->file_path, rel) != 0))) {
             src = NULL;
         }
     }
@@ -998,8 +998,7 @@ static bool calls_emit_lsp_target(cbm_pipeline_ctx_t *ctx, const CBMCall *call,
                                   const CBMImportArray *imports, const cbm_gbuf_node_t *source_node,
                                   const char *module_qn, const char **imp_keys,
                                   const char **imp_vals, int imp_count, const char *route_mount,
-                                  const char *rel,
-                                  CBMCallEvidence *evidence) {
+                                  const char *rel, CBMCallEvidence *evidence) {
     if (!lsp) {
         return false;
     }
@@ -1009,9 +1008,8 @@ static bool calls_emit_lsp_target(cbm_pipeline_ctx_t *ctx, const CBMCall *call,
     /* A Java call on a JDK/library type binds its exact QN only: no tail
      * match onto a same-named project method. MUST match pass_parallel.c. */
     const cbm_gbuf_node_t *target_node =
-        java_external || compiler_static
-                                ? cbm_pipeline_lsp_target_node_strict(ctx->gbuf, ctx->project_name,
-                                                                      lsp->callee_qn, false)
+        java_external || compiler_static ? cbm_pipeline_lsp_target_node_strict(
+                                               ctx->gbuf, ctx->project_name, lsp->callee_qn, false)
         : exact_external_target ? cbm_pipeline_lsp_target_node_strict(ctx->gbuf, ctx->project_name,
                                                                       lsp->callee_qn, allow_tail)
                                 : cbm_pipeline_lsp_target_node(ctx->gbuf, ctx->project_name,
@@ -1150,7 +1148,7 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
      * Unique-tail fallbacks are JVM-only (see cbm_pipeline_lsp_allow_tail_match). */
     bool allow_tail = cbm_pipeline_lsp_allow_tail_match(lang);
     const CBMResolvedCall *lsp = cbm_pipeline_lsp_index_find(lsp_index, lsp_calls, call, allow_tail,
-                                                            ctx->gbuf, ctx->project_name);
+                                                             ctx->gbuf, ctx->project_name);
     if (cbm_pipeline_lsp_is_js_self(lsp, call)) {
         if (source_node->qualified_name && strcmp(source_node->qualified_name, lsp->caller_qn) == 0)
             evidence->compiler_self_qn = source_node->qualified_name;
@@ -1188,9 +1186,9 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
      * project `operator+`, fabricating a CALLS edge. Proven external compiler
      * APIs may emit architecture edges without entering those fallbacks. */
     if (call->requires_lsp_resolution) {
-        if (cbm_pipeline_emit_compiler_external(
-                ctx->gbuf, source_node, call, lsp_calls, module_qn, ctx->registry, ctx->gbuf,
-                imp_keys, imp_vals, imp_count, route_mount, lang, evidence))
+        if (cbm_pipeline_emit_compiler_external(ctx->gbuf, source_node, call, lsp_calls, module_qn,
+                                                ctx->registry, ctx->gbuf, imp_keys, imp_vals,
+                                                imp_count, route_mount, lang, evidence))
             return SKIP_ONE;
         return 0;
     }
@@ -1228,9 +1226,8 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
                                     .confidence = PC_SVC_PATTERN_CONF,
                                     .strategy = "http_client_instance",
                                     .candidate_count = 0};
-        evidence->calls_emitted |=
-            emit_http_async_edge(ctx, &routed, source_node, NULL, &svc_res, CBM_SVC_HTTP, false,
-                                 evidence);
+        evidence->calls_emitted |= emit_http_async_edge(ctx, &routed, source_node, NULL, &svc_res,
+                                                        CBM_SVC_HTTP, false, evidence);
         return SKIP_ONE;
     }
     /* A PHP call on a proven vendor class (#1186) or a Rust call on a proven
@@ -1528,9 +1525,9 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
                                      imp_count, route_mount, lang, evidence);
     }
     evidence->candidate_qn = target_node->qualified_name;
-    evidence->calls_emitted |=
-        emit_classified_edge(ctx, call, source_node, target_node, &res, module_qn, result, imp_keys,
-                             imp_vals, imp_count, drop_plain_call, route_mount, lang, rel, evidence);
+    evidence->calls_emitted |= emit_classified_edge(
+        ctx, call, source_node, target_node, &res, module_qn, result, imp_keys, imp_vals, imp_count,
+        drop_plain_call, route_mount, lang, rel, evidence);
     return SKIP_ONE;
 }
 
@@ -1627,17 +1624,15 @@ static CBMFileResult *calls_get_or_extract(cbm_pipeline_ctx_t *ctx, int idx,
     }
     CBMIncludeScope include_scope = cbm_pipeline_include_scope(ctx);
     CBMFileResult *r =
-        cbm_pipeline_test_force_extract_null(ctx, fi->language)
-            ? NULL
-            : fi->language == CBM_LANG_OBJECTSCRIPT_EXPORT
-                ? cbm_pipeline_extract_objectscript_export(
-                      src, slen, ctx->project_name, fi->rel_path, ctx->macro_table,
-                      ctx->return_type_table)
-                : cbm_extract_file_ex_with_tests(
-                      src, slen, fi->language, ctx->project_name, fi->rel_path, CBM_EXTRACT_BUDGET,
-                      NULL, NULL, ctx->macro_table, ctx->return_type_table, ctx->test_declarations,
-                      &include_scope);
-    free(src);
+        cbm_pipeline_test_force_extract_null(ctx, fi->language) ? NULL
+        : fi->language == CBM_LANG_OBJECTSCRIPT_EXPORT
+            ? cbm_pipeline_extract_objectscript_export(src, slen, ctx->project_name, fi->rel_path,
+                                                       ctx->macro_table, ctx->return_type_table)
+            : cbm_extract_file_ex_with_tests(src, slen, fi->language, ctx->project_name,
+                                             fi->rel_path, CBM_EXTRACT_BUDGET, NULL, NULL,
+                                             ctx->macro_table, ctx->return_type_table,
+                                             ctx->test_declarations, &include_scope);
+    cbm_free(CBM_MEM_CLASS_EXTRACT, src);
     (void)cbm_pipeline_test_extraction_ok(ctx, fi->language, r);
     if (r) {
         *owned = true;
@@ -1677,7 +1672,7 @@ static int pass_calls(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files, int
         int i = file_order ? file_order[position] : position;
         if (cbm_pipeline_check_cancel(ctx)) {
             cbm_pipeline_site_memo_free(site_memo);
-            free(file_order);
+            cbm_free(CBM_MEM_CLASS_RESOLVE, file_order);
             return CBM_NOT_FOUND;
         }
 
@@ -1687,7 +1682,7 @@ static int pass_calls(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files, int
         if (!result) {
             if (atomic_load(&ctx->test_declarations_failed)) {
                 cbm_pipeline_site_memo_free(site_memo);
-                free(file_order);
+                cbm_free(CBM_MEM_CLASS_RESOLVE, file_order);
                 return CBM_PIPELINE_ABORT_PRESERVE_DB;
             }
             errors++;
@@ -1699,7 +1694,7 @@ static int pass_calls(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files, int
                 cbm_free_result(result);
             }
             cbm_pipeline_site_memo_free(site_memo);
-            free(file_order);
+            cbm_free(CBM_MEM_CLASS_RESOLVE, file_order);
             return CBM_PIPELINE_ABORT_PRESERVE_DB;
         }
 
@@ -1710,7 +1705,7 @@ static int pass_calls(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files, int
             if (result_owned)
                 cbm_free_result(result);
             cbm_pipeline_site_memo_free(site_memo);
-            free(file_order);
+            cbm_free(CBM_MEM_CLASS_RESOLVE, file_order);
             return CBM_PIPELINE_ABORT_PRESERVE_DB;
         }
         if (result->calls.count == 0) {
@@ -1807,8 +1802,7 @@ static int pass_calls(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files, int
         }
         if (result_owned) {
             cbm_free_result(result);
-        } else if (retire_calls &&
-                   (!python_import_map || !file_has_depends_call(result))) {
+        } else if (retire_calls && (!python_import_map || !file_has_depends_call(result))) {
             /* Only the late FastAPI scan still needs raw call records. */
             result->calls = (CBMCallArray){0};
             cbm_result_compact(result);
@@ -1823,9 +1817,8 @@ static int pass_calls(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files, int
     /* Additional pattern-based edge passes run after normal call resolution */
     cbm_pipeline_pass_fastapi_depends(ctx, files, file_count);
 
-    free(file_order);
-    return cbm_compiler_runner_finish_files(ctx->compiler_run) ? 0
-        : CBM_PIPELINE_ABORT_PRESERVE_DB;
+    cbm_free(CBM_MEM_CLASS_RESOLVE, file_order);
+    return cbm_compiler_runner_finish_files(ctx->compiler_run) ? 0 : CBM_PIPELINE_ABORT_PRESERVE_DB;
 }
 
 int cbm_pipeline_pass_calls(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files, int file_count) {
@@ -1869,7 +1862,7 @@ static char *extract_py_signature(const char *source, int start_line, int end_li
         }
     }
     size_t sig_len = (size_t)(p - sig_start);
-    char *sig = malloc(sig_len + SKIP_ONE);
+    char *sig = cbm_alloc(CBM_MEM_CLASS_EXTRACT, sig_len + SKIP_ONE);
     if (!sig) {
         return NULL;
     }
@@ -1985,12 +1978,12 @@ void cbm_pipeline_pass_fastapi_depends(cbm_pipeline_ctx_t *ctx, const cbm_file_i
 
             edge_count += scan_depends_in_sig(ctx, &depends_re, sig, def, module_qn, imp_keys,
                                               imp_vals, imp_count);
-            free(sig);
+            cbm_free(CBM_MEM_CLASS_EXTRACT, sig);
         }
 
         free(module_qn);
         free_import_map(imp_keys, imp_vals, imp_count);
-        free(source);
+        cbm_free(CBM_MEM_CLASS_EXTRACT, source);
         if (loaded_spill) {
             cbm_free_result(result);
         }

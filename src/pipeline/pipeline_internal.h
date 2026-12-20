@@ -334,11 +334,11 @@ cbm_resolution_t cbm_pipeline_resolve_bound_call(const cbm_registry_t *r, const 
  * resolvers ask it, so full and incremental indexes agree. */
 bool cbm_pipeline_caller_is_test(const cbm_gbuf_node_t *source, const char *rel, CBMLanguage lang);
 bool cbm_pipeline_suppress_esm_write(const CBMReadWrite *write, const cbm_gbuf_node_t *target,
-                                    const char *rel, CBMLanguage lang, const char *strategy);
+                                     const char *rel, CBMLanguage lang, const char *strategy);
 bool cbm_pipeline_suppress_esm_usage(const CBMUsage *usage, const cbm_gbuf_node_t *target,
-                                    const char *rel, CBMLanguage lang, const char *strategy,
-                                    const CBMImportArray *imports, const char **imp_keys,
-                                    const char **imp_vals, int imp_count);
+                                     const char *rel, CBMLanguage lang, const char *strategy,
+                                     const CBMImportArray *imports, const char **imp_keys,
+                                     const char **imp_vals, int imp_count);
 /* Python: the bare base `base` of the class `class_qn` nested in a class body
  * binds the sibling class of that body (`<enclosing class>.<base>`) when the
  * sibling is defined earlier in the same file (Python evaluates the bases in
@@ -432,7 +432,7 @@ static inline bool cbm_pipeline_node_is_dir_container(const cbm_gbuf_node_t *nod
 }
 
 bool cbm_pipeline_call_is_self(const cbm_gbuf_node_t *source, const cbm_gbuf_node_t *target,
-                                const CBMCall *call, CBMLanguage lang);
+                               const CBMCall *call, CBMLanguage lang);
 
 /* Time unit conversions */
 #define CBM_NS_PER_SEC 1000000000LL
@@ -762,29 +762,21 @@ enum {
 };
 void cbm_pipeline_test_set_fault_mask(cbm_pipeline_t *p, unsigned mask);
 unsigned cbm_pipeline_test_fault_mask(const cbm_pipeline_t *p);
-#endif
 
 static inline bool cbm_pipeline_test_force_extract_null(const cbm_pipeline_ctx_t *ctx,
                                                         CBMLanguage language) {
-#if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS
     return ctx && (ctx->test_fault_mask & CBM_PIPELINE_TEST_FAULT_EXTRACT_NULL) &&
            cbm_pipeline_test_definitions_apply(ctx, language);
-#else
-    (void)ctx;
-    (void)language;
-    return false;
-#endif
 }
 
 static inline bool cbm_pipeline_test_force_def_modules_null(const cbm_pipeline_ctx_t *ctx) {
-#if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS
     return ctx && (ctx->test_fault_mask & CBM_PIPELINE_TEST_FAULT_DEF_MODULES_NULL) &&
            atomic_load(&ctx->test_definition_owners_seen);
-#else
-    (void)ctx;
-    return false;
-#endif
 }
+#else
+#define cbm_pipeline_test_force_extract_null(ctx, language) false
+#define cbm_pipeline_test_force_def_modules_null(ctx) false
+#endif
 
 /* ── Result-cache access contract (spill mode) ────────────────────────
  * After extraction a slot of the result cache is either the in-memory result
@@ -1173,8 +1165,7 @@ static inline int cbm_pipeline_check_cancel(const cbm_pipeline_ctx_t *ctx) {
 /* IRIS literal class dispatch carries its whole identity, even when a resolver
  * supplies a typed or unique-name candidate. Graph QNs may add a project/file
  * prefix, but cannot replace any class or method segment. */
-static inline bool cbm_call_string_identity_matches(const CBMCall *call,
-                                                     const char *target_qn) {
+static inline bool cbm_call_string_identity_matches(const CBMCall *call, const char *target_qn) {
     if (!call->callee_has_string_identity)
         return true;
     if (!call->callee_name || !call->callee_name[0] || !target_qn)
@@ -1536,7 +1527,7 @@ static inline bool cbm_pipeline_is_grouped_sql_usage(const CBMUsage *usage) {
            usage->kind == CBM_USAGE_SQL_INDEX_DECLARATION;
 }
 int cbm_pipeline_emit_grouped_sql_usages(const cbm_gbuf_t *graph, cbm_gbuf_t *output,
-                                        const CBMFileResult *result, const char *rel);
+                                         const CBMFileResult *result, const char *rel);
 
 int cbm_pipeline_pass_semantic(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files,
                                int file_count);
@@ -1878,9 +1869,9 @@ extern _Atomic uint64_t g_sh_make_pairs;
 
 /* Incremental repair may write only the run's locked, private backup. */
 const char *cbm_pipeline_incremental_stage(const cbm_pipeline_t *p);
-int cbm_pipeline_run_incremental(cbm_pipeline_t *p, cbm_file_info_t *files,
-                                 int file_count, const cbm_file_hash_t *baseline_manifest,
-                                 int baseline_count, bool force_full_on_mismatch);
+int cbm_pipeline_run_incremental(cbm_pipeline_t *p, cbm_file_info_t *files, int file_count,
+                                 const cbm_file_hash_t *baseline_manifest, int baseline_count,
+                                 bool force_full_on_mismatch);
 
 /* The exact no-op test cbm_pipeline_run_incremental routes by, read-only on
  * an already opened generation: true when that generation is current for the
@@ -2294,33 +2285,33 @@ bool cbm_pipeline_emit_macro_call(cbm_gbuf_t *gbuf, const cbm_gbuf_t *main_gbuf,
 /* Shared classification after call-target resolution. Graph lookups use
  * main_gbuf; writes go to gbuf (the same graph in the sequential pass). */
 bool cbm_pipeline_emit_service_edge(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source,
-                                     const cbm_gbuf_node_t *target, const CBMCall *call,
-                                     const cbm_resolution_t *res, const char *module_qn,
-                                     const char *project_name, const CBMFileResult *result,
-                                     const cbm_registry_t *registry, const cbm_gbuf_t *main_gbuf,
-                                     const char **imp_keys, const char **imp_vals, int imp_count,
-                                     bool suppress_plain_calls, const char *route_mount,
-                                     CBMLanguage lang, const char *rel, CBMCallEvidence *evidence);
+                                    const cbm_gbuf_node_t *target, const CBMCall *call,
+                                    const cbm_resolution_t *res, const char *module_qn,
+                                    const char *project_name, const CBMFileResult *result,
+                                    const cbm_registry_t *registry, const cbm_gbuf_t *main_gbuf,
+                                    const char **imp_keys, const char **imp_vals, int imp_count,
+                                    bool suppress_plain_calls, const char *route_mount,
+                                    CBMLanguage lang, const char *rel, CBMCallEvidence *evidence);
 
 /* Exact native net/http calls can veto textual route heuristics. */
 bool cbm_pipeline_handle_native_go_http_call(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source,
-                                            const CBMCall *call, const CBMResolvedCall *lsp,
-                                            CBMLanguage lang);
+                                             const CBMCall *call, const CBMResolvedCall *lsp,
+                                             CBMLanguage lang);
 bool cbm_pipeline_handle_browser_fetch(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source,
                                        const CBMCall *call, const CBMResolvedCall *lsp);
 
 /* Compiler external identities can prove an architecture API without an
  * internal CALLS target. Both resolvers use this before their strict veto. */
-bool cbm_pipeline_emit_compiler_external(
-    cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source, const CBMCall *call,
-    const CBMResolvedCallArray *resolved, const char *module_qn,
-    const cbm_registry_t *registry, const cbm_gbuf_t *main_gbuf,
-    const char **imp_keys, const char **imp_vals, int imp_count,
-    const char *route_mount, CBMLanguage lang, CBMCallEvidence *evidence);
+bool cbm_pipeline_emit_compiler_external(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source,
+                                         const CBMCall *call, const CBMResolvedCallArray *resolved,
+                                         const char *module_qn, const cbm_registry_t *registry,
+                                         const cbm_gbuf_t *main_gbuf, const char **imp_keys,
+                                         const char **imp_vals, int imp_count,
+                                         const char *route_mount, CBMLanguage lang,
+                                         CBMCallEvidence *evidence);
 
 void cbm_pipeline_record_unresolved_calls(cbm_pipeline_t *p, const cbm_gbuf_t *active_gbuf,
-                                          const char *rel_path,
-                                          const CBMFileResult *result,
+                                          const char *rel_path, const CBMFileResult *result,
                                           const CBMCallEvidence *evidence,
                                           const CBMCompilerRun *compiler_run);
 void cbm_pipeline_mark_unresolved_capture_failed(cbm_pipeline_t *p);
@@ -2331,17 +2322,15 @@ void cbm_pipeline_get_call_summaries(cbm_pipeline_t *p, cbm_coverage_row_t **row
 cbm_call_site_spool_t *cbm_pipeline_get_call_site_spool(cbm_pipeline_t *p);
 
 #define CBM_COMPILER_FACTS_COVERAGE_PATH ".compiler-facts"
-bool cbm_pipeline_prepare_compiler(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files,
-                                    int file_count);
 int cbm_pipeline_prepare_declarations(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files,
                                       int file_count, CBMFileResult **cache);
 bool cbm_pipeline_mixed_declaration(const cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *node);
 bool cbm_pipeline_bind_js_calls(const cbm_pipeline_ctx_t *ctx, CBMFileResult *result,
                                 const cbm_file_info_t *file, const CBMCompilerFacts *facts);
 bool cbm_pipeline_bind_go_callers(const cbm_gbuf_t *gbuf, CBMFileResult *result,
-                                   const char *rel_path);
+                                  const char *rel_path);
 bool cbm_pipeline_bind_go_declaration_owners(const cbm_gbuf_t *gbuf, CBMFileResult *result,
-                                              const char *rel_path);
+                                             const char *rel_path);
 /* A merged declaration has no exact target variant for a function-value reference. */
 bool cbm_pipeline_go_reference_target_allowed(const cbm_gbuf_node_t *node);
 /* Transfer one live-noop preflight into the staged incremental planner. */

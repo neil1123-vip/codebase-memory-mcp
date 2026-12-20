@@ -31,7 +31,8 @@ static int sqlite_migrations_clear(cbm_store_t *store, const char *project) {
         "AND json_type(properties,'$.sql_migration_db') IS NOT NULL";
     return sqlite_migration_project_sql(db, delete_edges, project) == 0 &&
                    sqlite_migration_project_sql(db, strip_edges, project) == 0
-               ? 0 : -1;
+               ? 0
+               : -1;
 }
 
 static int sqlite_migrations_prune(cbm_store_t *store, const char *project, bool *nodes_changed) {
@@ -100,10 +101,10 @@ done:
     return id;
 }
 
-static int64_t sqlite_migration_bind_field(cbm_store_t *store, const char *project, const char *path,
-                                           const char *source, const char *hash,
-                                           CBMSQLiteMigrationSpan table, CBMSQLiteMigrationSpan column,
-                                           bool *nodes_changed) {
+static int64_t sqlite_migration_bind_field(cbm_store_t *store, const char *project,
+                                           const char *path, const char *source, const char *hash,
+                                           CBMSQLiteMigrationSpan table,
+                                           CBMSQLiteMigrationSpan column, bool *nodes_changed) {
     sqlite3 *db = cbm_store_get_db(store);
     char *owner = NULL;
     int64_t id = sqlite_migration_lookup_table(db, project, path, source, table, &owner);
@@ -115,17 +116,17 @@ static int64_t sqlite_migration_bind_field(cbm_store_t *store, const char *proje
     int length = (int)(column.end - column.start);
     int line = sqlite_migration_line(source, column.start);
     char *qn = sqlite3_mprintf("%s.%.*s", owner, length, name);
-    static const char lookup[] =
-        "SELECT id,label='Field' AND file_path=?3 AND name=?4 "
-        "AND json_extract(properties,'$.parent_class')=?5 "
-        "AND json_extract(properties,'$.source_sha256')=?6 "
-        "AND json_extract(properties,'$.name_start_byte')=?7 "
-        "AND json_extract(properties,'$.name_end_byte')=?8 "
-        "AND json_extract(properties,'$.name_source_origin')=?9 "
-        "AND coalesce(json_extract(properties,'$.decl_ambiguous'),0)=0 "
-        "FROM nodes WHERE project=?1 AND qualified_name=?2";
+    static const char lookup[] = "SELECT id,label='Field' AND file_path=?3 AND name=?4 "
+                                 "AND json_extract(properties,'$.parent_class')=?5 "
+                                 "AND json_extract(properties,'$.source_sha256')=?6 "
+                                 "AND json_extract(properties,'$.name_start_byte')=?7 "
+                                 "AND json_extract(properties,'$.name_end_byte')=?8 "
+                                 "AND json_extract(properties,'$.name_source_origin')=?9 "
+                                 "AND coalesce(json_extract(properties,'$.decl_ambiguous'),0)=0 "
+                                 "FROM nodes WHERE project=?1 AND qualified_name=?2";
     static const char insert[] =
-        "INSERT INTO nodes(project,qualified_name,file_path,name,label,start_line,end_line,properties) "
+        "INSERT INTO "
+        "nodes(project,qualified_name,file_path,name,label,start_line,end_line,properties) "
         "SELECT ?1,?2,?3,?4,'Field',?10,?10,json_object('parent_class',?5,'source_sha256',?6,"
         "'name_start_byte',?7,'name_end_byte',?8,'name_source_origin',?9,"
         "'sql_migration_field',json('true')) "
@@ -165,15 +166,14 @@ static int64_t sqlite_migration_bind_field(cbm_store_t *store, const char *proje
     if (!missing)
         return id;
 
-    static const char defines[] =
-        "INSERT INTO edges(project,source_id,target_id,type,properties) "
-        "SELECT ?1,id,?3,'DEFINES','{}' FROM nodes WHERE project=?1 AND file_path=?2 AND label='File'";
+    static const char defines[] = "INSERT INTO edges(project,source_id,target_id,type,properties) "
+                                  "SELECT ?1,id,?3,'DEFINES','{}' FROM nodes WHERE project=?1 AND "
+                                  "file_path=?2 AND label='File'";
     stmt = NULL;
     bool ok = sqlite3_prepare_v2(db, defines, -1, &stmt, NULL) == SQLITE_OK &&
               sqlite3_bind_text(stmt, 1, project, -1, SQLITE_STATIC) == SQLITE_OK &&
               sqlite3_bind_text(stmt, 2, path, -1, SQLITE_STATIC) == SQLITE_OK &&
-              sqlite3_bind_int64(stmt, 3, id) == SQLITE_OK &&
-              sqlite3_step(stmt) == SQLITE_DONE;
+              sqlite3_bind_int64(stmt, 3, id) == SQLITE_OK && sqlite3_step(stmt) == SQLITE_DONE;
     sqlite3_finalize(stmt);
     if (!ok)
         return -1;
@@ -209,8 +209,8 @@ static bool sqlite_migration_write_edge(sqlite3 *db, const char *project, const 
     for (uint32_t i = 0; i < count; i++) {
         if (i && sqlite_migration_order(&rows[i - 1], &rows[i]) == 0)
             continue;
-        sqlite3_str_appendf(sites, "%s[%u,%u,%s]", i ? "," : "",
-                           rows[i].start, rows[i].end, rows[i].implicit ? "true" : "false");
+        sqlite3_str_appendf(sites, "%s[%u,%u,%s]", i ? "," : "", rows[i].start, rows[i].end,
+                            rows[i].implicit ? "true" : "false");
     }
     sqlite3_str_appendchar(sites, 1, ']');
     char *json = sqlite3_str_finish(sites);
@@ -236,10 +236,11 @@ static bool sqlite_migration_write_edge(sqlite3 *db, const char *project, const 
 
 /* 1 rejects an unbound database, while -1 aborts the staged publication. */
 static int sqlite_migrations_publish(cbm_store_t *store, const char *project, const char *database,
-                                      const char *const *paths, const CBMSQLiteMigrationInput *files,
-                                      uint32_t file_count, const CBMSQLiteMigrationFK *proofs,
-                                      uint32_t proof_count, bool *nodes_changed) {
-    if (file_count > CBM_SQLITE_MIGRATION_MAX_FILES || proof_count > CBM_SQLITE_MIGRATION_MAX_PROOFS)
+                                     const char *const *paths, const CBMSQLiteMigrationInput *files,
+                                     uint32_t file_count, const CBMSQLiteMigrationFK *proofs,
+                                     uint32_t proof_count, bool *nodes_changed) {
+    if (file_count > CBM_SQLITE_MIGRATION_MAX_FILES ||
+        proof_count > CBM_SQLITE_MIGRATION_MAX_PROOFS)
         return -1;
     if (!proof_count)
         return 0;
@@ -265,34 +266,35 @@ static int sqlite_migrations_publish(cbm_store_t *store, const char *project, co
             !sqlite_migration_span_valid(files, file_count, proof->target_table) ||
             !sqlite_migration_span_valid(files, file_count, proof->target_column))
             goto done;
-        int64_t source = sqlite_migration_bind_field(store, project, paths[src], files[src].source,
-                                                     hashes[src], proof->source_table,
-                                                     proof->source_column, &inserted);
+        int64_t source =
+            sqlite_migration_bind_field(store, project, paths[src], files[src].source, hashes[src],
+                                        proof->source_table, proof->source_column, &inserted);
         if (source <= 0) {
             result = source == 0 ? 1 : -1;
             goto done;
         }
-        int64_t target = sqlite_migration_bind_field(store, project, paths[dst], files[dst].source,
-                                                     hashes[dst], proof->target_table,
-                                                     proof->target_column, &inserted);
+        int64_t target =
+            sqlite_migration_bind_field(store, project, paths[dst], files[dst].source, hashes[dst],
+                                        proof->target_table, proof->target_column, &inserted);
         if (target <= 0) {
             result = target == 0 ? 1 : -1;
             goto done;
         }
         rows[i] = (SQLiteMigrationBinding){source, target, proof->site.start, proof->site.end,
-                                          proof->implicit};
+                                           proof->implicit};
     }
     qsort(rows, proof_count, sizeof(*rows), sqlite_migration_order);
     for (uint32_t start = 0, end; start < proof_count; start = end) {
         for (end = start + 1; end < proof_count && rows[end].source == rows[start].source &&
-             rows[end].target == rows[start].target; end++) {
-        }
+                              rows[end].target == rows[start].target;
+             end++) {}
         if (!sqlite_migration_write_edge(db, project, database, rows + start, end - start))
             goto done;
     }
     result = 0;
 done:
-    if (result && sqlite3_exec(db, "ROLLBACK TO sqlite_migration_publish", NULL, NULL, NULL) != SQLITE_OK)
+    if (result &&
+        sqlite3_exec(db, "ROLLBACK TO sqlite_migration_publish", NULL, NULL, NULL) != SQLITE_OK)
         result = -1;
     if (sqlite3_exec(db, "RELEASE sqlite_migration_publish", NULL, NULL, NULL) != SQLITE_OK)
         return -1;

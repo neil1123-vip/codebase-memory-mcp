@@ -15,6 +15,8 @@ enum {
     BLOCK_NAMES = 24,
 };
 
+/* TSParseOptions.progress_callback requires a mutable state pointer. */
+// cppcheck-suppress constParameterCallback
 static bool block_timeout(TSParseState *state) {
     return cbm_now_ms() >= *(const uint64_t *)state->payload;
 }
@@ -51,22 +53,28 @@ static bool declaration(TSNode n) {
 }
 
 static bool statement(TSNode n) {
-    return declaration(n) || node_is(n, "return_statement") ||
-           node_is(n, "expression_statement") || node_is(n, "assignment_statement") ||
-           node_is(n, "throw_statement") || node_is(n, "raise_statement");
+    return declaration(n) || node_is(n, "return_statement") || node_is(n, "expression_statement") ||
+           node_is(n, "assignment_statement") || node_is(n, "throw_statement") ||
+           node_is(n, "raise_statement");
+}
+
+static bool ambiguous_binding(TSNode n) {
+    /* An unhandled declarator could shadow any older binding. */
+    uint32_t children = ts_node_child_count(n);
+    if (children > 32)
+        return true;
+    for (uint32_t i = 0; i < children; i++) {
+        if (node_is(ts_node_child(n, i), ","))
+            return true;
+    }
+    return false;
 }
 
 /* Restrict declaration hints to simple local bindings. Do not treat a
  * field, callee, initializer or a destructuring pattern as a declared name. */
 static TSNode binding(TSNode n) {
-    /* An unhandled declarator could shadow any older binding. */
-    uint32_t children = ts_node_child_count(n);
-    if (children > 32)
+    if (ambiguous_binding(n))
         return (TSNode){0};
-    for (uint32_t i = 0; i < children; i++) {
-        if (node_is(ts_node_child(n, i), ","))
-            return (TSNode){0};
-    }
     if (node_is(n, "expression_statement") && node_is(ts_node_named_child(n, 0), "assignment"))
         n = ts_node_named_child(n, 0);
     if (node_is(n, "assignment") || node_is(n, "short_var_declaration")) {
@@ -77,9 +85,10 @@ static TSNode binding(TSNode n) {
         n = ts_node_child_by_field_name(n, "pattern", 7);
     } else if (node_is(n, "declaration")) {
         n = ts_node_child_by_field_name(n, "declarator", 10);
-        for (int i = 0; i < 6 && (node_is(n, "init_declarator") ||
-                                  node_is(n, "pointer_declarator") ||
-                                  node_is(n, "array_declarator")); i++)
+        for (int i = 0;
+             i < 6 && (node_is(n, "init_declarator") || node_is(n, "pointer_declarator") ||
+                       node_is(n, "array_declarator"));
+             i++)
             n = ts_node_child_by_field_name(n, "declarator", 10);
     } else if (declaration(n)) {
         for (uint32_t i = 0; i < ts_node_named_child_count(n); i++) {
@@ -101,6 +110,13 @@ static bool same_name(const char *text, TSNode a, TSNode b) {
            memcmp(text + ts_node_start_byte(a), text + ts_node_start_byte(b), len) == 0;
 }
 
+static int name_index(const char *text, const TSNode *names, int count, TSNode name) {
+    int i = 0;
+    while (i < count && !same_name(text, names[i], name))
+        i++;
+    return i;
+}
+
 /* Find names in syntax nodes, never in the raw text of strings or comments.
  * The small limits affect only the optional declaration hints. */
 static int used_names(const char *text, TSNode source, TSNode names[BLOCK_NAMES]) {
@@ -108,13 +124,8 @@ static int used_names(const char *text, TSNode source, TSNode names[BLOCK_NAMES]
     int count = 0;
     for (int steps = 0; steps < 256 && count < BLOCK_NAMES; steps++) {
         TSNode n = ts_tree_cursor_current_node(&cursor);
-        if (node_is(n, "identifier")) {
-            int i = 0;
-            while (i < count && !same_name(text, names[i], n))
-                i++;
-            if (i == count)
-                names[count++] = n;
-        }
+        if (node_is(n, "identifier") && name_index(text, names, count, n) == count)
+            names[count++] = n;
         if (!callable(n) && ts_tree_cursor_goto_first_child(&cursor))
             continue;
         while (!ts_tree_cursor_goto_next_sibling(&cursor)) {
@@ -135,14 +146,14 @@ static cbm_snippet_span_t span(TSNode n, int first) {
 
 /* Hints only. Restrict name matching to the condition, never declarations
  * inside the branch. Do not cross a scope or ambiguous declaration. */
-static void add_declarations(const char *text, TSNode source, int first,
-                             int remaining, cbm_snippet_block_t *out) {
+static void add_declarations(const char *text, TSNode source, int first, int remaining,
+                             cbm_snippet_block_t *out) {
     TSNode condition = ts_node_child_by_field_name(source, "condition", 9);
     if (ts_node_is_null(condition) || remaining == 0 ||
         !ts_node_is_null(ts_node_child_by_field_name(source, "initializer", 11)) ||
         node_is(condition, "condition_clause") || node_is(condition, "let_condition"))
         return;
-    TSNode names[BLOCK_NAMES];
+    TSNode names[BLOCK_NAMES] = {0};
     int count = used_names(text, condition, names);
     int before = out->source.start;
     int left = BLOCK_LOOKBACK;
@@ -151,8 +162,7 @@ static void add_declarations(const char *text, TSNode source, int first,
         !node_is(parent, "block"))
         return;
     for (TSNode prev = ts_node_prev_named_sibling(source);
-         !ts_node_is_null(prev) && count && left-- > 0;
-         prev = ts_node_prev_named_sibling(prev)) {
+         !ts_node_is_null(prev) && count && left-- > 0; prev = ts_node_prev_named_sibling(prev)) {
         cbm_snippet_span_t lines = span(prev, first);
         if (out->source.start - lines.start > BLOCK_LOOKBACK)
             break;
@@ -163,9 +173,7 @@ static void add_declarations(const char *text, TSNode source, int first,
                 break;
             continue;
         }
-        int i = 0;
-        while (i < count && !same_name(text, names[i], id))
-            i++;
+        int i = name_index(text, names, count, id);
         if (i == count)
             continue;
         names[i] = names[--count];
@@ -223,43 +231,13 @@ static const char *select_block(TSNode root, CBMLanguage lang, const char *text,
     out->source = lines;
     out->context[0] = (cbm_snippet_span_t){signature_start, signature_end};
     out->count = 1;
-    add_declarations(text, source, first, remaining - (signature_end - signature_start + 1),
-                     out);
+    add_declarations(text, source, first, remaining - (signature_end - signature_start + 1), out);
     return NULL;
 }
 
-const char *cbm_snippet_block(const char *path, const char *bytes, size_t length,
-                              int first, int last, int focus, int max_lines,
-                              cbm_snippet_block_t *out) {
-    if (!bytes || !path || first < 1 || focus < first || focus > last || max_lines < 1)
-        return "invalid_span";
-    CBMLanguage lang = cbm_language_for_filename(path);
-    switch (lang) {
-    case CBM_LANG_C:
-    case CBM_LANG_CPP:
-    case CBM_LANG_GO:
-    case CBM_LANG_PYTHON:
-    case CBM_LANG_JAVASCRIPT:
-    case CBM_LANG_TYPESCRIPT:
-    case CBM_LANG_TSX:
-    case CBM_LANG_RUST:
-    case CBM_LANG_JAVA:
-    case CBM_LANG_CSHARP:
-        break;
-    default:
-        return "unsupported_language";
-    }
-    /* Keep physical line numbers, including CRLF and an unterminated last
-     * line. Only pass the indexed symbol to the parser. */
-    const char *end = bytes + length;
-    const char *text = bytes;
-    for (int line = 1; line < first; line++) {
-        const char *nl = memchr(text, '\n', (size_t)(end - text));
-        if (!nl)
-            return "invalid_span";
-        text = nl + 1;
-    }
-    out->byte_offset = (size_t)(text - bytes);
+/* Bound the parser input to the symbol's physical lines and byte budget. */
+static const char *symbol_text_range(const char *text, const char *end, int first, int last,
+                                     int focus, const char **symbol_end, const char **position) {
     const char *stop = text, *target = NULL;
     for (int line = first;; line++) {
         if (stop >= end)
@@ -281,6 +259,44 @@ const char *cbm_snippet_block(const char *path, const char *bytes, size_t length
         target++;
     if (target == stop || *target == '\r' || *target == '\n')
         return "blank_line";
+    *symbol_end = stop;
+    *position = target;
+    return NULL;
+}
+
+const char *cbm_snippet_block(const char *path, const char *bytes, size_t length, int first,
+                              int last, int focus, int max_lines, cbm_snippet_block_t *out) {
+    if (!bytes || !path || first < 1 || focus < first || focus > last || max_lines < 1)
+        return "invalid_span";
+    CBMLanguage lang = cbm_language_for_filename(path);
+    switch (lang) {
+    case CBM_LANG_C:
+    case CBM_LANG_CPP:
+    case CBM_LANG_GO:
+    case CBM_LANG_PYTHON:
+    case CBM_LANG_JAVASCRIPT:
+    case CBM_LANG_TYPESCRIPT:
+    case CBM_LANG_TSX:
+    case CBM_LANG_RUST:
+    case CBM_LANG_JAVA:
+    case CBM_LANG_CSHARP:
+        break;
+    default:
+        return "unsupported_language";
+    }
+    const char *end = bytes + length;
+    const char *text = bytes;
+    for (int line = 1; line < first; line++) {
+        const char *nl = memchr(text, '\n', (size_t)(end - text));
+        if (!nl)
+            return "invalid_span";
+        text = nl + 1;
+    }
+    out->byte_offset = (size_t)(text - bytes);
+    const char *stop = NULL, *target = NULL;
+    const char *reason = symbol_text_range(text, end, first, last, focus, &stop, &target);
+    if (reason)
+        return reason;
 
     TSParser *parser = ts_parser_new();
     const TSLanguage *grammar = cbm_ts_language(lang);
@@ -291,10 +307,10 @@ const char *cbm_snippet_block(const char *path, const char *bytes, size_t length
     uint64_t deadline = cbm_now_ms() + BLOCK_PARSE_MS;
     TSParseOptions opts = {.payload = &deadline, .progress_callback = block_timeout};
     TSTree *tree = cbm_parse_source(parser, text, (uint32_t)(stop - text), opts);
-    const char *reason = "parse_timeout";
+    reason = "parse_timeout";
     if (tree && cbm_now_ms() < deadline)
-        reason = select_block(ts_tree_root_node(tree), lang, text, (uint32_t)(target - text),
-                              first, last, focus, max_lines, out);
+        reason = select_block(ts_tree_root_node(tree), lang, text, (uint32_t)(target - text), first,
+                              last, focus, max_lines, out);
     ts_tree_delete(tree);
     ts_parser_delete(parser);
     return reason;

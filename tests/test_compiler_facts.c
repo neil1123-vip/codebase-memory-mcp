@@ -1180,8 +1180,10 @@ TEST(compiler_facts_exact_go_and_typescript) {
         ASSERT_TRUE(
             cf_node(&fixture, "fixture.Target", fixture.name_start, fixture.name_end, 0, false));
         char error[128];
+        size_t before = cbm_mem_class_live_blocks(CBM_MEM_CLASS_RESOLVE);
         CBMCompilerFacts *facts = cf_parse_fixture(&fixture, go != 0, fixture.json, error);
         ASSERT_NOT_NULL(facts);
+        ASSERT_GT(cbm_mem_class_live_blocks(CBM_MEM_CLASS_RESOLVE), before);
         ASSERT_EQ(cbm_compiler_facts_count(facts), 1);
         const CBMCompilerSite *site = cbm_compiler_facts_find(facts, fixture.path, fixture.sha256,
                                                               fixture.call_start, fixture.call_end);
@@ -1203,6 +1205,7 @@ TEST(compiler_facts_exact_go_and_typescript) {
         fixture.graph = NULL;
         ASSERT_STR_EQ(site->target_qn, "fixture.Target");
         cbm_compiler_facts_free(facts);
+        ASSERT_EQ(cbm_mem_class_live_blocks(CBM_MEM_CLASS_RESOLVE), before);
         cf_fixture_free(&fixture);
     }
     PASS();

@@ -46,8 +46,8 @@ typedef struct CBMPreprocessedSource {
     size_t macro_call_count;
     uint32_t *string_joins; // Whitespace between concatenated strings involving a macro call.
     size_t string_join_count;
-    uint32_t iterator_include; // Wrapper opening quote, 0 if absent, UINT32_MAX if unsafe.
-    int trusted_expansion; // Physical lines, no discarded run or computed include.
+    uint32_t iterator_include;       // Wrapper opening quote, 0 if absent, UINT32_MAX if unsafe.
+    int trusted_expansion;           // Physical lines, no discarded run or computed include.
     CBMEnumNameSpelling *enum_names; // Exact local spellings, in expanded byte order.
     size_t enum_name_count;
     uint32_t *test_heads; // Expanded offsets of the static keyword emitted by TEST.
@@ -55,7 +55,7 @@ typedef struct CBMPreprocessedSource {
 } CBMPreprocessedSource;
 
 const CBMEnumNameSpelling *cbm_preprocessed_enum_name(const CBMPreprocessedSource *pp,
-                                                     uint32_t expanded_offset);
+                                                      uint32_t expanded_offset);
 
 /* Supplies the files of the indexed repository to the #include lookup of the
  * preprocessed pass. rel_path is relative to the repository root, '/'-separated
@@ -103,8 +103,8 @@ CBMPreprocessedSource *cbm_preprocess_with_map(const char *source, int source_le
                                                const CBMIncludeReader *reader);
 /* Same C expansion, with additional evidence needed only for damaged RAW trees. */
 CBMPreprocessedSource *cbm_preprocess_c_recovery(const char *source, int source_len,
-                                                const char *filename, const char **extra_defines,
-                                                const CBMIncludeReader *reader);
+                                                 const char *filename, const char **extra_defines,
+                                                 const CBMIncludeReader *reader);
 
 // Free preprocessed source returned by cbm_preprocess.
 void cbm_preprocess_free(char *expanded);

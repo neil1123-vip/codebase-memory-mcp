@@ -2044,7 +2044,7 @@ static bool doc_heading_is_release(const char *lc) {
 
 /* Can this section be about code? (heading kind, body length, link share) */
 static bool doc_section_gated(const cbm_gbuf_node_t *sec, char *body) {
-    char lc[CBM_SZ_256];
+    char lc[CBM_SZ_256] = {0};
     size_t n = 0;
     for (const char *p = sec->name ? sec->name : ""; *p && n + SKIP_ONE < sizeof(lc); p++) {
         lc[n++] = (char)tolower((unsigned char)*p);

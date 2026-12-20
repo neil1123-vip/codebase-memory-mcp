@@ -159,7 +159,8 @@ static inline bool cbm_pipeline_reference_candidate_fallback_allowed(
         return false;
     }
     if (lang == CBM_LANG_JAVASCRIPT || lang == CBM_LANG_TYPESCRIPT || lang == CBM_LANG_TSX) {
-        const char *fence = usage->enclosing_func_qn ? strrchr(usage->enclosing_func_qn, '#') : NULL;
+        const char *fence =
+            usage->enclosing_func_qn ? strrchr(usage->enclosing_func_qn, '#') : NULL;
         if (fence && strncmp(fence, "#local:", sizeof("#local:") - 1) == 0)
             return false;
     }
@@ -400,8 +401,7 @@ static inline bool cbm_pipeline_invocation_reason_join_strategy(const char *stra
             strcmp(strategy, "lsp_dll_resolve") == 0 ||
             strcmp(strategy, "lsp_method_ref_ctor") == 0 ||
             strcmp(strategy, "lsp_method_ref_ctor_synth") == 0 ||
-            strcmp(strategy, "lsp_dict_dispatch") == 0 ||
-            strcmp(strategy, "lsp_ts_local") == 0 ||
+            strcmp(strategy, "lsp_dict_dispatch") == 0 || strcmp(strategy, "lsp_ts_local") == 0 ||
             strcmp(strategy, "lsp_ts_local_const") == 0 ||
             strcmp(strategy, "lsp_go_same_file") == 0 ||
             strcmp(strategy, "lsp_go_test_variant") == 0 ||
@@ -514,12 +514,13 @@ static inline bool cbm_pipeline_invocation_row(const CBMResolvedCall *rc) {
 
 /* An exact physical self target can be persisted without making a CALLS edge. */
 static inline bool cbm_pipeline_lsp_is_js_self(const CBMResolvedCall *row, const CBMCall *call) {
-    return row && call->requires_lsp_resolution && !call->is_method &&
-           call->enclosing_func_qn && call->callee_name && cbm_pipeline_invocation_row(row) &&
-           row->strategy && strcmp(row->strategy, "lsp_ts_local_const") == 0 &&
-           call->source_origin == CBM_SOURCE_ORIGIN_RAW && row->source_origin == CBM_SOURCE_ORIGIN_RAW &&
-           cbm_pipeline_invocation_site_rank(row, call) == 2 &&
-           row->reason && strcmp(row->reason, call->callee_name) == 0 &&
+    return row && call->requires_lsp_resolution && !call->is_method && call->enclosing_func_qn &&
+           call->callee_name && cbm_pipeline_invocation_row(row) && row->strategy &&
+           strcmp(row->strategy, "lsp_ts_local_const") == 0 &&
+           call->source_origin == CBM_SOURCE_ORIGIN_RAW &&
+           row->source_origin == CBM_SOURCE_ORIGIN_RAW &&
+           cbm_pipeline_invocation_site_rank(row, call) == 2 && row->reason &&
+           strcmp(row->reason, call->callee_name) == 0 &&
            strcmp(row->caller_qn, call->enclosing_func_qn) == 0 &&
            strcmp(row->caller_qn, row->callee_qn) == 0 && strstr(row->callee_qn, ".@js:");
 }

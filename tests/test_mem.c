@@ -20,6 +20,7 @@
 #include "lsp/type_registry.h"    /* cbm_registry_finalize_into */
 #include "foundation/constants.h" /* CBM_SZ_* */
 
+#include <errno.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <sys/stat.h>
@@ -31,7 +32,6 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
-#include <errno.h>
 #endif
 
 /* ASan detection — mimalloc MI_OVERRIDE=0 under ASan, mi_process_info
@@ -1637,6 +1637,19 @@ TEST(cursor_pool_hands_each_depth_its_own_cursor) {
  * process may allocate through the core concurrently, so a test that pinned an
  * absolute total would be measuring the rest of the suite. */
 
+TEST(mem_core_calloc_array_rejects_overflow) {
+    size_t blocks = cbm_mem_class_live_blocks(CBM_MEM_CLASS_DUMP);
+    ASSERT_NULL(cbm_calloc_array(CBM_MEM_CLASS_DUMP, SIZE_MAX / 2 + 1, 2));
+    ASSERT_EQ(errno, ENOMEM);
+    ASSERT_EQ(cbm_mem_class_live_blocks(CBM_MEM_CLASS_DUMP), blocks);
+    int *items = cbm_calloc_array(CBM_MEM_CLASS_DUMP, 3, sizeof(*items));
+    ASSERT_NOT_NULL(items);
+    ASSERT_EQ(items[2], 0);
+    cbm_free(CBM_MEM_CLASS_DUMP, items);
+    ASSERT_EQ(cbm_mem_class_live_blocks(CBM_MEM_CLASS_DUMP), blocks);
+    PASS();
+}
+
 TEST(mem_core_accounts_alloc_and_free) {
     size_t before = cbm_mem_class_live_bytes(CBM_MEM_CLASS_GBUF_NODE);
     size_t blocks_before = cbm_mem_class_live_blocks(CBM_MEM_CLASS_GBUF_NODE);
@@ -1937,6 +1950,7 @@ SUITE(mem) {
     RUN_TEST(registry_finalize_into_keeps_index_allocs_in_idx_arena);
     RUN_TEST(field_id_cache_answers_exactly_what_tree_sitter_answers);
     RUN_TEST(cursor_pool_hands_each_depth_its_own_cursor);
+    RUN_TEST(mem_core_calloc_array_rejects_overflow);
     RUN_TEST(mem_core_accounts_alloc_and_free);
     RUN_TEST(mem_core_classes_do_not_bleed);
     RUN_TEST(mem_core_realloc_replaces_the_old_charge);

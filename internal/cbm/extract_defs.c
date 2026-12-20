@@ -20,11 +20,11 @@
 #include "semantic/ast_profile.h"
 #include "tree_sitter/api.h" // TSNode, ts_node_*
 #include <yyjson/yyjson.h>
-#include <limits.h>          // INT_MAX
-#include <stdatomic.h>       // test-seam work counters
-#include <stdint.h>          // uint32_t, SIZE_MAX
-#include <stdio.h>           // snprintf (ObjectScript storage/trigger sidecars)
-#include <stdlib.h>          // malloc/free (child-collection scratch)
+#include <limits.h>    // INT_MAX
+#include <stdatomic.h> // test-seam work counters
+#include <stdint.h>    // uint32_t, SIZE_MAX
+#include <stdio.h>     // snprintf (ObjectScript storage/trigger sidecars)
+#include <stdlib.h>    // malloc/free (child-collection scratch)
 #include <string.h>
 #include <ctype.h>
 
@@ -983,8 +983,7 @@ TSNode cbm_resolve_func_name(TSNode node, CBMLanguage lang) {
             return name;
         }
 
-        if ((lang == CBM_LANG_JAVASCRIPT || lang == CBM_LANG_TYPESCRIPT ||
-             lang == CBM_LANG_TSX) &&
+        if ((lang == CBM_LANG_JAVASCRIPT || lang == CBM_LANG_TYPESCRIPT || lang == CBM_LANG_TSX) &&
             (strcmp(kind, "function_expression") == 0 || strcmp(kind, "arrow_function") == 0)) {
             TSNode assignment = ts_node_parent(node);
             TSNode statement = ts_node_parent(assignment);
@@ -5885,7 +5884,8 @@ static const char **extract_base_classes(CBMArena *a, TSNode node, const char *s
             const char *text = cbm_node_text(a, embedded, source);
             if (text && text[0]) {
                 bases[count++] = strcmp(ts_node_type(ts_node_child(field, 0)), "*") == 0
-                                     ? cbm_arena_sprintf(a, "*%s", text) : text;
+                                     ? cbm_arena_sprintf(a, "*%s", text)
+                                     : text;
             }
         }
         bases[count] = NULL;
@@ -9562,8 +9562,11 @@ static void extract_func_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec 
         TSNode anchor = cbm_go_local_literal_anchor(node);
         const char *qn = cbm_go_local_literal_qn(a, ctx->module_qn, ctx->rel_path, anchor);
         if (qn) {
-            CBMDefinition def = {.name = "func", .qualified_name = qn, .label = "Function",
-                                 .file_path = ctx->rel_path, .is_test = ctx->result->is_test_file,
+            CBMDefinition def = {.name = "func",
+                                 .qualified_name = qn,
+                                 .label = "Function",
+                                 .file_path = ctx->rel_path,
+                                 .is_test = ctx->result->is_test_file,
                                  .start_line = ts_node_start_point(node).row + 1,
                                  .end_line = ts_node_end_point(node).row + 1,
                                  .name_start_byte = ts_node_start_byte(anchor),
@@ -9796,8 +9799,8 @@ static void extract_func_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec 
         }
     }
     if (ctx->language == CBM_LANG_GO) {
-        bool generic = !ts_node_is_null(
-            ts_node_child_by_field_name(func_node, TS_FIELD("type_parameters")));
+        bool generic =
+            !ts_node_is_null(ts_node_child_by_field_name(func_node, TS_FIELD("type_parameters")));
         if (!generic && !ts_node_is_null(recv) && ts_node_named_child_count(recv)) {
             TSNode parameter = {0};
             int parameter_count = 0;
@@ -9815,19 +9818,18 @@ static void extract_func_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec 
                    (strcmp(ts_node_type(receiver_type), "pointer_type") == 0 ||
                     strcmp(ts_node_type(receiver_type), "parenthesized_type") == 0) &&
                    ts_node_named_child_count(receiver_type))
-                receiver_type = ts_node_named_child(
-                    receiver_type, ts_node_named_child_count(receiver_type) - 1);
+                receiver_type = ts_node_named_child(receiver_type,
+                                                    ts_node_named_child_count(receiver_type) - 1);
             generic = !ts_node_is_null(receiver_type) &&
                       strcmp(ts_node_type(receiver_type), "generic_type") == 0;
         }
         if (generic) {
             TSNode body = ts_node_child_by_field_name(func_node, TS_FIELD("body"));
             uint32_t start = ts_node_start_byte(func_node);
-            uint32_t end = ts_node_is_null(body) ? ts_node_end_byte(func_node)
-                                                : ts_node_start_byte(body);
+            uint32_t end =
+                ts_node_is_null(body) ? ts_node_end_byte(func_node) : ts_node_start_byte(body);
             if (end >= start && end <= (uint32_t)ctx->source_len)
-                def.go_generic_declaration =
-                    cbm_arena_strndup(a, ctx->source + start, end - start);
+                def.go_generic_declaration = cbm_arena_strndup(a, ctx->source + start, end - start);
         }
     }
 
@@ -10954,9 +10956,11 @@ static void emit_sql_relation_usage(CBMExtractCtx *ctx, TSNode name, const char 
         return;
     const char *text = cbm_node_text(ctx->arena, name, ctx->source);
     if (text && text[0]) {
-        CBMUsage usage = {.ref_name = text, .enclosing_func_qn = enclosing_qn,
+        CBMUsage usage = {.ref_name = text,
+                          .enclosing_func_qn = enclosing_qn,
                           .site_start_byte = ts_node_start_byte(name),
-                          .site_end_byte = ts_node_end_byte(name), .kind = kind};
+                          .site_end_byte = ts_node_end_byte(name),
+                          .kind = kind};
         cbm_usages_push(&ctx->result->usages, ctx->arena, usage);
     }
 }
@@ -10974,7 +10978,8 @@ static bool sql_node_kind(TSNode node, const char *kind) {
 
 static bool sql_statement_delimited(TSNode node) {
     TSNode delimiter = ts_node_next_sibling(node);
-    while (!ts_node_is_null(delimiter) && ts_node_is_extra(delimiter) && !ts_node_has_error(delimiter))
+    while (!ts_node_is_null(delimiter) && ts_node_is_extra(delimiter) &&
+           !ts_node_has_error(delimiter))
         delimiter = ts_node_next_sibling(delimiter);
     return ts_node_is_null(delimiter) ||
            (sql_node_kind(delimiter, ";") && !ts_node_is_missing(delimiter));
@@ -11106,11 +11111,12 @@ static bool sql_relation_is_cte(CBMExtractCtx *ctx, TSNode relation, TSNode name
 }
 
 bool cbm_sql_relation_is_cte(CBMExtractCtx *ctx, TSNode relation, TSNode name, TSNode owner) {
-    return sql_relation_is_cte(ctx, relation, name, owner, sql_single_quoted_name(ctx->source, name));
+    return sql_relation_is_cte(ctx, relation, name, owner,
+                               sql_single_quoted_name(ctx->source, name));
 }
 
 static void collect_sql_relation_usages(CBMExtractCtx *ctx, TSNode node, const char *enclosing_qn,
-                                       bool foreign_keys, TSNode owner, bool sqlite_owner) {
+                                        bool foreign_keys, TSNode owner, bool sqlite_owner) {
     const char *kind = ts_node_type(node);
     if (strcmp(kind, "relation") == 0 &&
         ts_node_is_null(cbm_sqlite_relation_blob_alias(node, ctx->source))) {
@@ -11142,7 +11148,8 @@ static void collect_sql_relation_usages(CBMExtractCtx *ctx, TSNode node, const c
             if (!sql_node_kind(keyword, "keyword_references"))
                 continue;
             TSNode target = sql_next_token(keyword);
-            if (sql_node_kind(target, "object_reference") && ts_node_named_child_count(target) == 1 &&
+            if (sql_node_kind(target, "object_reference") &&
+                ts_node_named_child_count(target) == 1 &&
                 ts_node_is_null(cbm_sql_foreign_key_error(keyword, ctx->source))) {
                 TSNode name = ts_node_child_by_field_name(target, TS_FIELD("name"));
                 emit_sql_relation_usage(ctx, name, enclosing_qn, CBM_USAGE_SQL_FOREIGN_TABLE);
@@ -11151,8 +11158,8 @@ static void collect_sql_relation_usages(CBMExtractCtx *ctx, TSNode node, const c
     }
     uint32_t n = ts_node_child_count(node);
     for (uint32_t i = 0; i < n; i++) {
-        collect_sql_relation_usages(ctx, ts_node_child(node, i), enclosing_qn, foreign_keys,
-                                    owner, sqlite_owner);
+        collect_sql_relation_usages(ctx, ts_node_child(node, i), enclosing_qn, foreign_keys, owner,
+                                    sqlite_owner);
     }
 }
 
@@ -11188,8 +11195,8 @@ char *cbm_sql_identifier_key(CBMArena *arena, const char *text, size_t length) {
         return NULL;
     for (size_t i = quoted ? 1 : 0; i < length - quoted; i++) {
         unsigned char c = (unsigned char)text[i];
-        if (quoted && c == close && (first == '[' || i + 2 >= length ||
-                                     (unsigned char)text[++i] != close))
+        if (quoted && c == close &&
+            (first == '[' || i + 2 >= length || (unsigned char)text[++i] != close))
             return NULL;
         if (!quoted && !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
                          (c >= '0' && c <= '9') || c == '_' || c == '$' || c >= 0x80))
@@ -11213,8 +11220,7 @@ static char *sql_node_key(CBMArena *arena, const char *source, TSNode name) {
     if (!sql_node_kind(name, "identifier") && !sql_node_kind(name, "literal"))
         return NULL;
     uint32_t start = ts_node_start_byte(name), end = ts_node_end_byte(name);
-    if (sql_node_kind(name, "literal") &&
-        (start >= end || !strchr("\"'`[", source[start])))
+    if (sql_node_kind(name, "literal") && (start >= end || !strchr("\"'`[", source[start])))
         return NULL;
     return cbm_sql_identifier_key(arena, source + start, end - start);
 }
@@ -11232,8 +11238,8 @@ static const char *sql_foreign_key_column_key(CBMArena *scratch, const char *sou
 
 static bool sql_foreign_key_implicit_name(const char *key) {
     static const char *const names[] = {
-        "_rowid_", "cmax", "cmin", "ctid", "my_row_id", "oid", "rowid", "rownum",
-        "tableoid", "xmax", "xmin",
+        "_rowid_", "cmax",   "cmin",     "ctid", "my_row_id", "oid",
+        "rowid",   "rownum", "tableoid", "xmax", "xmin",
     };
     for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
         if (strcmp(key, names[i]) == 0)
@@ -11248,7 +11254,8 @@ static TSNode sql_foreign_key_local_error(TSNode constraint, TSNode keys, const 
     TSNode definitions = ts_node_parent(constraints);
     TSNode table = ts_node_parent(definitions);
     TSNode statement = ts_node_parent(table);
-    if (!sql_node_kind(constraints, "constraints") || !sql_node_kind(definitions, "column_definitions") ||
+    if (!sql_node_kind(constraints, "constraints") ||
+        !sql_node_kind(definitions, "column_definitions") ||
         !sql_node_kind(table, "create_table") || !sql_node_kind(statement, "statement") ||
         !sql_node_kind(ts_node_parent(statement), "program") || ts_node_has_error(statement) ||
         ts_node_end_byte(definitions) != ts_node_end_byte(table) ||
@@ -11260,8 +11267,7 @@ static TSNode sql_foreign_key_local_error(TSNode constraint, TSNode keys, const 
     uint32_t end = ts_node_end_byte(definitions);
     for (uint32_t i = ts_node_start_byte(table); i + 2 < end; i++) {
         if (source[i] == '/' && source[i + 1] == '*' &&
-            (source[i + 2] == '!' ||
-             (i + 3 < end && source[i + 2] == 'M' && source[i + 3] == '!')))
+            (source[i + 2] == '!' || (i + 3 < end && source[i + 2] == 'M' && source[i + 3] == '!')))
             return none;
     }
 
@@ -11286,8 +11292,9 @@ static TSNode sql_foreign_key_local_error(TSNode constraint, TSNode keys, const 
             TSNode decl_name = ts_node_child_by_field_name(declaration, TS_FIELD("name"));
             const char *decl_key = sql_foreign_key_column_key(&scratch, source, decl_name);
             /* The shared grammar can represent a PostgreSQL LIKE clause as a typed column. */
-            if (!decl_key || (strcmp(decl_key, "like") == 0 &&
-                              sql_fold_char((unsigned char)source[ts_node_start_byte(decl_name)]) == 'l'))
+            if (!decl_key ||
+                (strcmp(decl_key, "like") == 0 &&
+                 sql_fold_char((unsigned char)source[ts_node_start_byte(decl_name)]) == 'l'))
                 goto done;
             matched |= strcmp(key, decl_key) == 0;
         }
@@ -11332,8 +11339,8 @@ static CBMSQLColumnAlter sql_table_column_alter(CBMExtractCtx *ctx, const SqlFor
     return (CBMSQLColumnAlter){0};
 }
 
-static const char *sql_final_column_key(CBMExtractCtx *ctx, const SqlForeignTable *table, TSNode ref,
-                                        bool local_constraint) {
+static const char *sql_final_column_key(CBMExtractCtx *ctx, const SqlForeignTable *table,
+                                        TSNode ref, bool local_constraint) {
     const char *key = sql_node_key(ctx->arena, ctx->source, ref);
     if (!key || ts_node_is_null(table->first_alter))
         return key;
@@ -11341,8 +11348,9 @@ static const char *sql_final_column_key(CBMExtractCtx *ctx, const SqlForeignTabl
     cbm_arena_init_lazy(&scratch, CBM_SZ_256);
     const uint32_t site = ts_node_end_byte(ref), limit = ts_node_start_byte(table->last_alter);
     /* SQLite rewrites FK names on rename. A drop leaves inbound references by name. */
-    for (TSNode stmt = table->first_alter; !ts_node_is_null(stmt) &&
-         ts_node_start_byte(stmt) <= limit; stmt = ts_node_next_named_sibling(stmt)) {
+    for (TSNode stmt = table->first_alter;
+         !ts_node_is_null(stmt) && ts_node_start_byte(stmt) <= limit;
+         stmt = ts_node_next_named_sibling(stmt)) {
         if (ts_node_start_byte(stmt) <= site)
             continue;
         CBMSQLColumnAlter change = sql_table_column_alter(ctx, table, stmt, &scratch);
@@ -11419,10 +11427,10 @@ static const char *sql_emit_column_def(CBMExtractCtx *ctx, const SqlForeignTable
     const char *owner = table->qn;
     if (!owner || !name)
         return NULL;
-    const char *qn = sql_node_kind(ts_node_parent(ts_node_parent(name_node)), "add_column")
-                         ? cbm_arena_sprintf(arena, "%s.%s@%u", owner, name,
-                                             ts_node_start_byte(name_node))
-                         : cbm_arena_sprintf(arena, "%s.%s", owner, name);
+    const char *qn =
+        sql_node_kind(ts_node_parent(ts_node_parent(name_node)), "add_column")
+            ? cbm_arena_sprintf(arena, "%s.%s@%u", owner, name, ts_node_start_byte(name_node))
+            : cbm_arena_sprintf(arena, "%s.%s", owner, name);
     if (!qn)
         return NULL;
     if (!cbm_ht_has(emitted, qn)) {
@@ -11430,9 +11438,14 @@ static const char *sql_emit_column_def(CBMExtractCtx *ctx, const SqlForeignTable
         if (!cbm_ht_has(emitted, qn))
             return NULL;
         uint32_t line = ts_node_start_point(name_node).row + TS_LINE_OFFSET;
-        CBMDefinition def = {.name = name, .qualified_name = qn, .label = "Field",
-                             .file_path = ctx->rel_path, .parent_class = owner, .start_line = line,
-                             .end_line = line, .name_start_byte = ts_node_start_byte(name_node),
+        CBMDefinition def = {.name = name,
+                             .qualified_name = qn,
+                             .label = "Field",
+                             .file_path = ctx->rel_path,
+                             .parent_class = owner,
+                             .start_line = line,
+                             .end_line = line,
+                             .name_start_byte = ts_node_start_byte(name_node),
                              .name_end_byte = ts_node_end_byte(name_node),
                              .name_source_origin = CBM_SOURCE_ORIGIN_RAW};
         cbm_defs_push(&ctx->result->defs, arena, def);
@@ -11514,7 +11527,7 @@ static void sql_bind_foreign_columns(CBMExtractCtx *ctx, const CBMUsage *usage,
     if (local->columns_changed || remote->columns_changed)
         return;
     TSNode name = ts_node_named_descendant_for_byte_range(ctx->root, usage->site_start_byte,
-                                                         usage->site_end_byte);
+                                                          usage->site_end_byte);
     TSNode object = ts_node_parent(name);
     TSNode fk = ts_node_parent(object);
     TSNode open = sql_next_token(object);
@@ -11551,20 +11564,20 @@ static void sql_bind_foreign_columns(CBMExtractCtx *ctx, const CBMUsage *usage,
         if (remote_inline && count != 1)
             return;
         remote_ref = remote_inline ? ts_node_child_by_field_name(key, TS_FIELD("name"))
-                                    : sql_next_token(ts_node_child(key, 0));
+                                   : sql_next_token(ts_node_child(key, 0));
     } else {
         remote_ref = sql_next_token(open);
     }
-    SqlForeignColumnPair *pairs = calloc(count, sizeof(*pairs));
+    SqlForeignColumnPair *pairs = cbm_calloc_array(CBM_MEM_CLASS_EXTRACT, count, sizeof(*pairs));
     if (!pairs)
         return;
     TSNode local_ref = in_column ? ts_node_child_by_field_name(fk, TS_FIELD("name"))
                                  : sql_next_token(ts_node_child(locals, 0));
     for (uint32_t i = 0; i < count; i++) {
-        TSNode local_name = in_column ? local_ref
-                                      : ts_node_child_by_field_name(local_ref, TS_FIELD("name"));
-        TSNode left = sql_find_column(ctx, local, sql_final_column_key(ctx, local, local_name, true),
-                                      UINT32_MAX);
+        TSNode local_name =
+            in_column ? local_ref : ts_node_child_by_field_name(local_ref, TS_FIELD("name"));
+        TSNode left = sql_find_column(
+            ctx, local, sql_final_column_key(ctx, local, local_name, true), UINT32_MAX);
         TSNode remote_name = remote_ref;
         if (implicit && !remote_inline) {
             if (!sql_node_kind(remote_ref, "column"))
@@ -11597,7 +11610,8 @@ static void sql_bind_foreign_columns(CBMExtractCtx *ctx, const CBMUsage *usage,
         const char *src = sql_emit_column_def(ctx, local, pairs[i].local_decl, emitted);
         const char *dst = sql_emit_column_def(ctx, remote, pairs[i].remote_decl, emitted);
         if (src && dst) {
-            CBMUsage column = {.ref_name = dst, .enclosing_func_qn = src,
+            CBMUsage column = {.ref_name = dst,
+                               .enclosing_func_qn = src,
                                .site_start_byte = ts_node_start_byte(pairs[i].remote_ref),
                                .site_end_byte = ts_node_end_byte(pairs[i].remote_ref),
                                .kind = implicit ? CBM_USAGE_SQL_FOREIGN_IMPLICIT_COLUMN
@@ -11607,14 +11621,15 @@ static void sql_bind_foreign_columns(CBMExtractCtx *ctx, const CBMUsage *usage,
         }
     }
 done:
-    free(pairs);
+    cbm_free(CBM_MEM_CLASS_EXTRACT, pairs);
 }
 
 /* Bind every SET target before publishing any site in that UPDATE. */
 static bool sql_trigger_set_bindable(CBMExtractCtx *ctx, const SqlForeignTable *table,
                                      const CBMUsage *sites, int count, uint32_t update_end) {
     for (int i = 0; i < count && sites[i].kind == CBM_USAGE_SQL_TRIGGER_SET_COLUMN &&
-                    sites[i].site_start_byte < update_end; i++) {
+                    sites[i].site_start_byte < update_end;
+         i++) {
         const CBMUsage *site = &sites[i];
         TSNode ref = ts_node_named_descendant_for_byte_range(ctx->root, site->site_start_byte,
                                                              site->site_end_byte);
@@ -11675,15 +11690,13 @@ static bool extract_sql_ddl_class_def(CBMExtractCtx *ctx, TSNode node, const cha
     // SQLite names require schema-aware binding before publishing lineage.
     bool plain_table = strcmp(label, "Table") == 0 && sql_plain_table(node);
     bool sqlite_owner = sql_single_quoted_create_target(ctx, node, object);
-    collect_sql_relation_usages(ctx, node, qn,
-                               qn && plain_table, node, sqlite_owner);
+    collect_sql_relation_usages(ctx, node, qn, qn && plain_table, node, sqlite_owner);
     return true;
 }
 
 /* A commit marker also occurs in dumps whose FK enforcement is disabled. */
 static bool sql_transaction_has_commit(TSNode node) {
-    if (ts_node_has_error(node) ||
-        ts_node_is_null(cbm_find_child_by_kind(node, "keyword_commit")))
+    if (ts_node_has_error(node) || ts_node_is_null(cbm_find_child_by_kind(node, "keyword_commit")))
         return false;
     // Parser recovery can put an invalid END suffix beside the transaction.
     return sql_statement_delimited(node);
@@ -11691,7 +11704,8 @@ static bool sql_transaction_has_commit(TSNode node) {
 
 static bool sql_schema_transaction(TSNode node, TSNode verified_transaction, bool require_replay) {
     return ts_node_eq(node, verified_transaction) ||
-           (!require_replay && sql_node_kind(node, "transaction") && sql_transaction_has_commit(node));
+           (!require_replay && sql_node_kind(node, "transaction") &&
+            sql_transaction_has_commit(node));
 }
 
 /* A single plain ADD preserves the columns and keys declared by CREATE TABLE. */
@@ -11733,21 +11747,21 @@ CBMSQLColumnAlter cbm_sql_column_alter(CBMExtractCtx *ctx, TSNode alter, TSNode 
     bool rename = sql_node_kind(operation, "rename_column");
     if (!rename && !sql_node_kind(operation, "drop_column"))
         return none;
-    TSNode old_name = ts_node_child_by_field_name(operation, rename ? "old_name" : "name",
-                                                 rename ? 8 : 4);
+    TSNode old_name =
+        ts_node_child_by_field_name(operation, rename ? "old_name" : "name", rename ? 8 : 4);
     TSNode start = sql_next_token(ts_node_child(operation, 0));
     if (sql_node_kind(start, "keyword_column"))
         start = sql_next_token(start);
     if (ts_node_is_null(old_name) || !ts_node_eq(start, old_name))
         return none;
     return (CBMSQLColumnAlter){.old_name = old_name,
-                              .new_name = ts_node_child_by_field_name(operation, "new_name", 8)};
+                               .new_name = ts_node_child_by_field_name(operation, "new_name", 8)};
 }
 
 static TSNode sql_next_schema_statement(TSNode root, TSNode previous, TSNode verified_transaction,
                                         bool require_replay) {
     TSNode node = ts_node_is_null(previous) ? ts_node_named_child(root, 0)
-                                           : ts_node_next_named_sibling(previous);
+                                            : ts_node_next_named_sibling(previous);
     if (!ts_node_is_null(previous)) {
         TSNode parent = ts_node_parent(previous);
         if (sql_node_kind(parent, "transaction") || ts_node_eq(parent, verified_transaction)) {
@@ -11783,8 +11797,8 @@ static bool sql_conflict_update_relation(TSNode relation) {
 
 static bool sql_in_conflict_update(TSNode node) {
     for (; !ts_node_is_null(node); node = ts_node_parent(node)) {
-        TSNode update = sql_node_kind(node, "statement") ? cbm_find_child_by_kind(node, "update")
-                                                        : node;
+        TSNode update =
+            sql_node_kind(node, "statement") ? cbm_find_child_by_kind(node, "update") : node;
         if (sql_node_kind(update, "update"))
             return sql_conflict_update_relation(cbm_find_child_by_kind(update, "relation"));
     }
@@ -11807,7 +11821,8 @@ static bool sql_conflict_update_local_name(CBMExtractCtx *ctx, TSNode name, TSNo
         return sql_in_conflict_update(parent);
     return sql_node_kind(parent, "relation") && !sql_conflict_update_relation(parent) &&
            ts_node_is_null(ts_node_child_by_field_name(object, TS_FIELD("schema"))) &&
-           sql_in_conflict_update(parent) && sql_relation_is_cte(ctx, parent, name, ctx->root, true);
+           sql_in_conflict_update(parent) &&
+           sql_relation_is_cte(ctx, parent, name, ctx->root, true);
 }
 
 static SqlTableTarget sql_table_target(CBMExtractCtx *ctx, const CBMUsage *usage,
@@ -11816,7 +11831,7 @@ static SqlTableTarget sql_table_target(CBMExtractCtx *ctx, const CBMUsage *usage
         usage->site_end_byte <= usage->site_start_byte)
         return SQL_TARGET_NONE;
     TSNode name = ts_node_named_descendant_for_byte_range(ctx->root, usage->site_start_byte,
-                                                         usage->site_end_byte);
+                                                          usage->site_end_byte);
     if (ts_node_is_null(name))
         return SQL_TARGET_NONE;
     TSNode object = ts_node_parent(name);
@@ -11825,7 +11840,8 @@ static SqlTableTarget sql_table_target(CBMExtractCtx *ctx, const CBMUsage *usage
     if (strcmp(usage->enclosing_func_qn, ctx->module_qn) != 0)
         return SQL_TARGET_NONE;
     if ((sql_node_kind(object, "relation") || sql_node_kind(object, "insert") ||
-         sql_node_kind(object, "from")) && sql_single_quoted_name(ctx->source, name) &&
+         sql_node_kind(object, "from")) &&
+        sql_single_quoted_name(ctx->source, name) &&
         ts_node_eq(ts_node_child_by_field_name(object, TS_FIELD("alias")), name))
         return SQL_TARGET_DISCARD;
     if (!sql_node_kind(object, "object_reference"))
@@ -11844,7 +11860,8 @@ static SqlTableTarget sql_table_target(CBMExtractCtx *ctx, const CBMUsage *usage
         return ts_node_eq(container, ctx->root) ||
                        (ts_node_eq(container, verified_transaction) &&
                         sql_schema_transaction(container, verified_transaction, require_replay))
-                   ? SQL_TARGET_LOCAL : SQL_TARGET_DISCARD;
+                   ? SQL_TARGET_LOCAL
+                   : SQL_TARGET_DISCARD;
     }
     bool insert = sql_node_kind(operation, "insert");
     bool quoted_write = sql_single_quoted_object(ctx->source, object) &&
@@ -11867,11 +11884,13 @@ static SqlTableTarget sql_table_target(CBMExtractCtx *ctx, const CBMUsage *usage
         return SQL_TARGET_NONE;
     if (!ts_node_eq(ts_node_child_by_field_name(object, TS_FIELD("name")), name))
         return quoted_write ? SQL_TARGET_DISCARD : SQL_TARGET_NONE;
-    TSNode marker = cbm_find_child_by_kind(operation, insert ? "keyword_into" :
-                                                     quoted_write ? "keyword_from" : "keyword_on");
+    TSNode marker = cbm_find_child_by_kind(operation, insert         ? "keyword_into"
+                                                      : quoted_write ? "keyword_from"
+                                                                     : "keyword_on");
     if (ts_node_is_null(marker) || !ts_node_eq(sql_next_token(marker), object))
         return SQL_TARGET_NONE;
-    if (insert && !quoted_write && !sql_node_kind(ts_node_named_child(operation, 0), "keyword_insert"))
+    if (insert && !quoted_write &&
+        !sql_node_kind(ts_node_named_child(operation, 0), "keyword_insert"))
         return SQL_TARGET_NONE;
     TSNode container = ts_node_parent(statement);
     if (!sql_node_kind(statement, "statement"))
@@ -11899,14 +11918,15 @@ static TSNode sql_quoted_view_site(CBMExtractCtx *ctx, const CBMUsage *usage, TS
         !strchr("\"`", ctx->source[usage->site_start_byte]))
         return none;
     TSNode name = ts_node_named_descendant_for_byte_range(ctx->root, usage->site_start_byte,
-                                                         usage->site_end_byte);
+                                                          usage->site_end_byte);
     TSNode object = ts_node_parent(name);
     TSNode relation = ts_node_parent(object);
     if (!sql_node_kind(object, "object_reference") || !sql_node_kind(relation, "relation") ||
         !ts_node_eq(ts_node_child_by_field_name(object, TS_FIELD("name")), name) ||
         !sql_main_object(ctx, object))
         return none;
-    for (TSNode node = ts_node_parent(relation); !ts_node_is_null(node); node = ts_node_parent(node)) {
+    for (TSNode node = ts_node_parent(relation); !ts_node_is_null(node);
+         node = ts_node_parent(node)) {
         if (sql_node_kind(node, "create_view")) {
             if (sql_main_create(ctx, node) &&
                 ts_node_eq(ts_node_parent(ts_node_parent(node)), ctx->root)) {
@@ -11920,7 +11940,7 @@ static TSNode sql_quoted_view_site(CBMExtractCtx *ctx, const CBMUsage *usage, TS
 }
 
 static bool sql_index_lifecycle_reliable(CBMExtractCtx *ctx, TSNode verified, bool require_replay,
-                                        CBMHashTable *names) {
+                                         CBMHashTable *names) {
     /* shortcut: limit index evidence to standalone DDL or a verified transaction. */
     for (uint32_t i = 0; i < ts_node_named_child_count(ctx->root); i++) {
         TSNode child = ts_node_named_child(ctx->root, i);
@@ -11928,7 +11948,8 @@ static bool sql_index_lifecycle_reliable(CBMExtractCtx *ctx, TSNode verified, bo
             !sql_node_kind(child, "statement"))
             return false;
     }
-    for (TSNode statement = sql_next_schema_statement(ctx->root, (TSNode){0}, verified, require_replay);
+    for (TSNode statement =
+             sql_next_schema_statement(ctx->root, (TSNode){0}, verified, require_replay);
          !ts_node_is_null(statement);
          statement = sql_next_schema_statement(ctx->root, statement, verified, require_replay)) {
         TSNode ddl = ts_node_named_child(statement, 0);
@@ -11936,7 +11957,8 @@ static bool sql_index_lifecycle_reliable(CBMExtractCtx *ctx, TSNode verified, bo
             return false;
         const char *kind = ts_node_type(ddl);
         static const char *const compatible[] = {"create_table", "create_view", "create_trigger",
-            "create_index", "insert", "update", "delete", "select", "alter_table"};
+                                                 "create_index", "insert",      "update",
+                                                 "delete",       "select",      "alter_table"};
         size_t j = 0;
         while (j < sizeof(compatible) / sizeof(compatible[0]) && strcmp(kind, compatible[j]) != 0)
             j++;
@@ -12002,8 +12024,8 @@ static bool sql_static_literal(CBMExtractCtx *ctx, TSNode node) {
 
 /* shortcut: simple comparisons joined by AND, until index expressions have a scope binder. */
 static bool sql_index_predicate(CBMExtractCtx *ctx, const SqlForeignTable *table, TSNode expr,
-                                yyjson_mut_doc *doc, yyjson_mut_val *list,
-                                SqlIndexColumns *sites, unsigned depth) {
+                                yyjson_mut_doc *doc, yyjson_mut_val *list, SqlIndexColumns *sites,
+                                unsigned depth) {
     if (depth > TEMPLATE_DEPTH_LIMIT || !sql_node_kind(expr, "binary_expression"))
         return false;
     TSNode op = ts_node_child_by_field_name(expr, TS_FIELD("operator"));
@@ -12146,11 +12168,11 @@ static const char *sql_index_fields_properties(CBMExtractCtx *ctx, const SqlFore
                                                const char *key, CBMHashTable *emitted);
 
 static const char *sql_index_declaration(CBMExtractCtx *ctx, const SqlForeignTable *table,
-                                        const CBMUsage *usage, CBMHashTable **names, bool *checked,
-                                        TSNode verified, bool require_replay, TSNode top_level_alter,
-                                        CBMHashTable *emitted) {
+                                         const CBMUsage *usage, CBMHashTable **names, bool *checked,
+                                         TSNode verified, bool require_replay,
+                                         TSNode top_level_alter, CBMHashTable *emitted) {
     TSNode ref = ts_node_named_descendant_for_byte_range(ctx->root, usage->site_start_byte,
-                                                        usage->site_end_byte);
+                                                         usage->site_end_byte);
     if (ts_node_is_null(ref))
         return NULL;
     TSNode relation = ts_node_parent(ref);
@@ -12188,7 +12210,8 @@ static const char *sql_index_declaration(CBMExtractCtx *ctx, const SqlForeignTab
     TSNode fields = sql_next_token(relation);
     TSNode where = ts_node_is_null(fields) ? fields : sql_next_token(fields);
     if (!sql_node_kind(fields, "index_fields") ||
-        (!ts_node_is_null(where) && (!sql_node_kind(where, "where") || !ts_node_is_null(sql_next_token(where)))))
+        (!ts_node_is_null(where) &&
+         (!sql_node_kind(where, "where") || !ts_node_is_null(sql_next_token(where)))))
         return NULL;
     SqlForeignTable history = *table;
     if (!ts_node_is_null(top_level_alter) && ts_node_is_null(verified))
@@ -12229,15 +12252,17 @@ static const char *sql_index_fields_properties(CBMExtractCtx *ctx, const SqlFore
     int key_count = sites.count;
     yyjson_mut_val *reads = valid && key_count ? yyjson_mut_obj_add_arr(doc, obj, "where") : NULL;
     valid = reads && (ts_node_is_null(where) ||
-                     sql_index_predicate(ctx, table, ts_node_child_by_field_name(where, TS_FIELD("predicate")),
-                                         doc, reads, &sites, 0));
+                      sql_index_predicate(ctx, table,
+                                          ts_node_child_by_field_name(where, TS_FIELD("predicate")),
+                                          doc, reads, &sites, 0));
     char *json = valid ? yyjson_mut_write(doc, 0, NULL) : NULL;
     const char *props = json ? cbm_arena_strdup(ctx->arena, json) : NULL;
     if (props && emitted) {
         sql_publish_table_columns(ctx, table, emitted, sites.items, (size_t)key_count,
                                   CBM_USAGE_SQL_INDEX_KEY_COLUMN);
         sql_publish_table_columns(ctx, table, emitted, sites.items + key_count,
-                                  (size_t)(sites.count - key_count), CBM_USAGE_SQL_INDEX_WHERE_COLUMN);
+                                  (size_t)(sites.count - key_count),
+                                  CBM_USAGE_SQL_INDEX_WHERE_COLUMN);
     }
     cbm_da_free(&sites);
     free(json);
@@ -12267,9 +12292,10 @@ void cbm_bind_sql_columns(CBMExtractCtx *ctx, TSNode verified_transaction, bool 
                 checked_sqlite_dialect = true;
             }
         }
-        SqlTableTarget target = complete || require_replay
-                                    ? sql_table_target(ctx, &usage, verified_transaction, require_replay)
-                                    : SQL_TARGET_NONE;
+        SqlTableTarget target =
+            complete || require_replay
+                ? sql_table_target(ctx, &usage, verified_transaction, require_replay)
+                : SQL_TARGET_NONE;
         if (target == SQL_TARGET_DISCARD)
             continue;
         if (complete && target == SQL_TARGET_LOCAL) {
@@ -12294,10 +12320,13 @@ void cbm_bind_sql_columns(CBMExtractCtx *ctx, TSNode verified_transaction, bool 
     /* shortcut: use stable top-level main DDL until transaction replay can prove it. */
     CBMHashTable *main_tables =
         has_view_targets && complete &&
-        ts_node_is_null(cbm_find_child_by_kind(ctx->root, "transaction")) ? cbm_ht_create(0) : NULL;
+                ts_node_is_null(cbm_find_child_by_kind(ctx->root, "transaction"))
+            ? cbm_ht_create(0)
+            : NULL;
     CBMArena *arena = ctx->arena;
     SqlForeignTable ambiguous = {0}, unbound = {0};
-    char view_name[] = "", ambiguous_name[] = "";
+    /* Empty-name sentinels distinguished by address. */
+    char view_name = '\0', ambiguous_name = '\0';
     bool has_alter = false;
     bool reliable = tables && qns;
     for (int i = 0; reliable && i < ctx->result->defs.count; i++) {
@@ -12319,10 +12348,10 @@ void cbm_bind_sql_columns(CBMExtractCtx *ctx, TSNode verified_transaction, bool 
         }
     }
     for (TSNode statement = sql_next_schema_statement(ctx->root, (TSNode){0}, verified_transaction,
-                                                     require_replay);
+                                                      require_replay);
          reliable && !ts_node_is_null(statement);
          statement = sql_next_schema_statement(ctx->root, statement, verified_transaction,
-                                                require_replay)) {
+                                               require_replay)) {
         TSNode node = cbm_find_child_by_kind(statement, "create_table");
         if (ts_node_is_null(node)) {
             if (main_tables && !ts_node_is_null(cbm_find_child_by_kind(statement, "drop_view"))) {
@@ -12332,7 +12361,7 @@ void cbm_bind_sql_columns(CBMExtractCtx *ctx, TSNode verified_transaction, bool 
             TSNode view = cbm_find_child_by_kind(statement, "create_view");
             if (main_tables && !ts_node_is_null(view) && sql_main_create(ctx, view)) {
                 const char *key = sql_node_key(arena, ctx->source, resolve_sql_func_name(view));
-                char *entry = key && cbm_ht_has(main_tables, key) ? ambiguous_name : view_name;
+                char *entry = key && cbm_ht_has(main_tables, key) ? &ambiguous_name : &view_name;
                 if (key)
                     cbm_ht_set(main_tables, key, entry);
                 if (!key || cbm_ht_get(main_tables, key) != entry) {
@@ -12354,10 +12383,12 @@ void cbm_bind_sql_columns(CBMExtractCtx *ctx, TSNode verified_transaction, bool 
             continue;
         }
         TSNode identifier = resolve_sql_func_name(node);
-        char *name = ts_node_is_null(identifier) ? NULL : cbm_node_text(arena, identifier, ctx->source);
+        char *name =
+            ts_node_is_null(identifier) ? NULL : cbm_node_text(arena, identifier, ctx->source);
         const char *key = sql_node_key(arena, ctx->source, identifier);
-        const char *qn = name ? cbm_fqn_compute(arena, ctx->project, ctx->rel_path,
-                                                qn_safe_segment(arena, name)) : NULL;
+        const char *qn =
+            name ? cbm_fqn_compute(arena, ctx->project, ctx->rel_path, qn_safe_segment(arena, name))
+                 : NULL;
         if (!key || !qn) {
             reliable = false;
             break;
@@ -12367,8 +12398,10 @@ void cbm_bind_sql_columns(CBMExtractCtx *ctx, TSNode verified_transaction, bool 
             const char *module_name = sql_node_key(arena, ctx->source, module);
             bool bindable = !ts_node_is_null(cbm_find_child_by_kind(node, "column_definitions")) ||
                             (module_name && strcmp(module_name, "fts5") == 0);
-            const char *entry = !cbm_ht_has(main_tables, key) && cbm_ht_get(qns, qn) == &unbound &&
-                                        bindable ? qn : ambiguous_name;
+            const char *entry =
+                !cbm_ht_has(main_tables, key) && cbm_ht_get(qns, qn) == &unbound && bindable
+                    ? qn
+                    : &ambiguous_name;
             cbm_ht_set(main_tables, key, (void *)entry);
             if (cbm_ht_get(main_tables, key) != entry) {
                 cbm_ht_free(main_tables);
@@ -12396,16 +12429,16 @@ void cbm_bind_sql_columns(CBMExtractCtx *ctx, TSNode verified_transaction, bool 
     bool columns_reliable = reliable;
     if (columns_reliable && has_alter) {
         for (TSNode stmt = sql_next_schema_statement(ctx->root, (TSNode){0}, verified_transaction,
-                                                    require_replay);
-             !ts_node_is_null(stmt);
-             stmt = sql_next_schema_statement(ctx->root, stmt, verified_transaction,
-                                              require_replay)) {
+                                                     require_replay);
+             !ts_node_is_null(stmt); stmt = sql_next_schema_statement(
+                                         ctx->root, stmt, verified_transaction, require_replay)) {
             TSNode alter = cbm_find_child_by_kind(stmt, "alter_table");
             if (ts_node_is_null(alter))
                 continue;
             TSNode object = cbm_find_child_by_kind(alter, "object_reference");
-            TSNode id = ts_node_is_null(object) ? object
-                                               : ts_node_child_by_field_name(object, TS_FIELD("name"));
+            TSNode id = ts_node_is_null(object)
+                            ? object
+                            : ts_node_child_by_field_name(object, TS_FIELD("name"));
             const char *key = sql_node_key(arena, ctx->source, id);
             if (!key) {
                 columns_reliable = false;
@@ -12425,14 +12458,16 @@ void cbm_bind_sql_columns(CBMExtractCtx *ctx, TSNode verified_transaction, bool 
         }
     }
     CBMHashTable *emitted = columns_reliable ? cbm_ht_create(0) : NULL;
-    CBMHashTable *owners = emitted && (has_trigger_columns || has_view_targets) ? cbm_ht_create(0) : NULL;
+    CBMHashTable *owners =
+        emitted && (has_trigger_columns || has_view_targets) ? cbm_ht_create(0) : NULL;
     if (owners) {
         for (int i = 0; i < ctx->result->defs.count; i++) {
             const CBMDefinition *def = &ctx->result->defs.items[i];
             if (!def->qualified_name || strcmp(def->label, "Function") != 0)
                 continue;
             bool seen = cbm_ht_has(owners, def->qualified_name);
-            cbm_ht_set(owners, def->qualified_name, seen ? (void *)"" : (void *)def->qualified_name);
+            cbm_ht_set(owners, def->qualified_name,
+                       seen ? (void *)"" : (void *)def->qualified_name);
         }
     }
     int kept = 0;
@@ -12453,9 +12488,10 @@ void cbm_bind_sql_columns(CBMExtractCtx *ctx, TSNode verified_transaction, bool 
                     continue;
                 const char *key = sql_node_key(arena, ctx->source, name);
                 const char *target = key ? cbm_ht_get(main_tables, key) : NULL;
-                const char *view_key = sql_node_key(arena, ctx->source, resolve_sql_func_name(owner));
-                if (target == ambiguous_name || !view_key ||
-                    cbm_ht_get(main_tables, view_key) != view_name)
+                const char *view_key =
+                    sql_node_key(arena, ctx->source, resolve_sql_func_name(owner));
+                if (target == &ambiguous_name || !view_key ||
+                    cbm_ht_get(main_tables, view_key) != &view_name)
                     continue;
                 if (target && target[0] && cbm_ht_get(qns, usage.enclosing_func_qn) == &unbound) {
                     usage.kind = CBM_USAGE_SQL_TABLE_TARGET;
@@ -12466,38 +12502,43 @@ void cbm_bind_sql_columns(CBMExtractCtx *ctx, TSNode verified_transaction, bool 
             }
         }
         if (usage.kind == CBM_USAGE_SQL_FOREIGN_TABLE) {
-            const char *key = reliable ? cbm_sql_identifier_key(arena, usage.ref_name,
-                                                            strlen(usage.ref_name)) : NULL;
+            const char *key =
+                reliable ? cbm_sql_identifier_key(arena, usage.ref_name, strlen(usage.ref_name))
+                         : NULL;
             const SqlForeignTable *table = key ? cbm_ht_get(tables, key) : NULL;
             const SqlForeignTable *owner = reliable && usage.enclosing_func_qn
-                                               ? cbm_ht_get(qns, usage.enclosing_func_qn) : NULL;
+                                               ? cbm_ht_get(qns, usage.enclosing_func_qn)
+                                               : NULL;
             if (!table || !table->qn || !owner || !owner->key ||
                 cbm_ht_get(tables, owner->key) != owner)
                 continue;
             if (!ts_node_is_null(owner->first_alter)) {
-                TSNode target = ts_node_named_descendant_for_byte_range(ctx->root, usage.site_start_byte,
-                                                                       usage.site_end_byte);
+                TSNode target = ts_node_named_descendant_for_byte_range(
+                    ctx->root, usage.site_start_byte, usage.site_end_byte);
                 TSNode object = ts_node_is_null(target) ? target : ts_node_parent(target);
                 TSNode clause = ts_node_is_null(object) ? object : ts_node_parent(object);
                 if (sql_node_kind(clause, "column_definition") &&
-                    !sql_final_column_key(ctx, owner,
-                                          ts_node_child_by_field_name(clause, TS_FIELD("name")), true))
+                    !sql_final_column_key(
+                        ctx, owner, ts_node_child_by_field_name(clause, TS_FIELD("name")), true))
                     continue;
             }
             usage.ref_name = table->qn;
         } else if (usage.kind == CBM_USAGE_SQL_TABLE_TARGET) {
-            const char *key = reliable ? cbm_sql_identifier_key(arena, usage.ref_name,
-                                                            strlen(usage.ref_name)) : NULL;
+            const char *key =
+                reliable ? cbm_sql_identifier_key(arena, usage.ref_name, strlen(usage.ref_name))
+                         : NULL;
             if (usage.enclosing_func_qn && strcmp(usage.enclosing_func_qn, ctx->module_qn) != 0) {
                 const char *trigger = owners ? cbm_ht_get(owners, usage.enclosing_func_qn) : NULL;
                 if (trigger && trigger[0]) {
                     const SqlForeignTable *table = key ? cbm_ht_get(tables, key) : NULL;
-                    if (!table || !table->qn || ts_node_end_byte(table->create) > usage.site_start_byte)
+                    if (!table || !table->qn ||
+                        ts_node_end_byte(table->create) > usage.site_start_byte)
                         continue;
                     usage.ref_name = table->qn;
                 } else {
                     const char *target = main_tables && key ? cbm_ht_get(main_tables, key) : NULL;
-                    if (!target || !target[0] || cbm_ht_get(qns, usage.enclosing_func_qn) != &unbound)
+                    if (!target || !target[0] ||
+                        cbm_ht_get(qns, usage.enclosing_func_qn) != &unbound)
                         continue;
                     usage.ref_name = target;
                 }
@@ -12507,10 +12548,10 @@ void cbm_bind_sql_columns(CBMExtractCtx *ctx, TSNode verified_transaction, bool 
                     ts_node_end_byte(table->create) <= usage.site_start_byte) {
                     usage.ref_name = table->qn;
                     if (complete && columns_reliable && !table->columns_changed) {
-                        const char *props = sql_index_declaration(ctx, table, &usage, &index_names,
-                                                                  &checked_index_names,
-                                                                  verified_transaction, require_replay,
-                                                                  verified_top_level_alter, emitted);
+                        const char *props = sql_index_declaration(
+                            ctx, table, &usage, &index_names, &checked_index_names,
+                            verified_transaction, require_replay, verified_top_level_alter,
+                            emitted);
                         if (props) {
                             CBMUsage index = usage;
                             index.kind = CBM_USAGE_SQL_INDEX_DECLARATION;
@@ -12525,7 +12566,8 @@ void cbm_bind_sql_columns(CBMExtractCtx *ctx, TSNode verified_transaction, bool 
         } else if (cbm_usage_is_sql_trigger_column(usage.kind)) {
             const char *owner = owners ? cbm_ht_get(owners, usage.enclosing_func_qn) : NULL;
             const char *key = owner && owner[0] ? cbm_sql_identifier_key(arena, usage.ref_name,
-                                                                     strlen(usage.ref_name)) : NULL;
+                                                                         strlen(usage.ref_name))
+                                                : NULL;
             const SqlForeignTable *table = key ? cbm_ht_get(tables, key) : NULL;
             if (!table || !table->qn || table->columns_changed ||
                 ts_node_end_byte(table->create) > usage.site_start_byte)
@@ -15272,6 +15314,8 @@ typedef struct {
 
 static bool enum_member_spelling(const CBMExtractCtx *ctx, TSNode name, TSNode expanded_enum) {
     const CBMPreprocessedSource *pp = ctx->preprocessed;
+    if (!pp)
+        return false;
     uint32_t start = ts_node_start_byte(name);
     uint32_t end = ts_node_end_byte(name);
     const CBMEnumNameSpelling *proof = cbm_preprocessed_enum_name(pp, start);
@@ -15293,7 +15337,8 @@ static bool enum_member_spelling(const CBMExtractCtx *ctx, TSNode name, TSNode e
            c_enum_is_scoped(raw) == c_enum_is_scoped(expanded_enum) &&
            last <= (uint32_t)pp->expanded_line_count && pp->belongs_to_main_file[first] &&
            pp->belongs_to_main_file[last] &&
-           pp->original_line_by_expanded_line[first] == ts_node_start_point(raw).row + TS_LINE_OFFSET &&
+           pp->original_line_by_expanded_line[first] ==
+               ts_node_start_point(raw).row + TS_LINE_OFFSET &&
            pp->original_line_by_expanded_line[last] == ts_node_end_point(raw).row + TS_LINE_OFFSET;
 }
 
@@ -15830,8 +15875,7 @@ static void go_grpc_const(CBMExtractCtx *ctx, TSNode spec, CBMDefinition *def) {
     if (ts_node_named_child_count(values) != 1)
         return;
     TSNode literal = ts_node_named_child(values, 0);
-    if (strcmp(ts_node_type(literal), "interpreted_string_literal") != 0 ||
-        ts_node_has_error(spec))
+    if (strcmp(ts_node_type(literal), "interpreted_string_literal") != 0 || ts_node_has_error(spec))
         return;
 
     uint32_t start = ts_node_start_byte(literal);
@@ -15840,7 +15884,8 @@ static void go_grpc_const(CBMExtractCtx *ctx, TSNode spec, CBMDefinition *def) {
         return;
     const char **props = cbm_arena_alloc(ctx->arena, CBM_SZ_3 * sizeof(*props));
     if (props) {
-        const char *method = cbm_arena_strndup(ctx->arena, ctx->source + start + 1, end - start - 2);
+        const char *method =
+            cbm_arena_strndup(ctx->arena, ctx->source + start + 1, end - start - 2);
         if (method) {
             props[0] = CBM_PROP_GRPC_FULL_METHOD;
             props[1] = method;
@@ -15943,9 +15988,9 @@ static void extract_vars_mainstream(CBMExtractCtx *ctx, TSNode node, CBMArena *a
     case CBM_LANG_CPP:
     case CBM_LANG_C: {
         /* Each declarator has its own shape, e.g. int x, *p, a[4], f(void). */
-        bool external = false;
         TSTreeCursor names = ts_tree_cursor_new(node);
         if (ts_tree_cursor_goto_first_child(&names)) {
+            bool external = false;
             do {
                 TSNode decl = ts_tree_cursor_current_node(&names);
                 if (!strcmp(ts_node_type(decl), "storage_class_specifier") &&
@@ -15961,7 +16006,8 @@ static void extract_vars_mainstream(CBMExtractCtx *ctx, TSNode node, CBMArena *a
                 if (!strcmp(ts_node_type(decl), "init_declarator"))
                     decl = ts_node_child_by_field_name(decl, TS_FIELD("declarator"));
                 else if (external)
-                    continue; /* An extern in an include guard must not steal the definition's uses. */
+                    continue; /* An extern in an include guard must not steal the definition's uses.
+                               */
                 TSNode name = c_data_declarator_name(decl);
                 if (!ts_node_is_null(name))
                     push_named_var_def(ctx, name, node);
@@ -17484,8 +17530,7 @@ static void extract_class_fields(CBMExtractCtx *ctx, TSNode class_node, const ch
         bool ts_field = ctx->language == CBM_LANG_TYPESCRIPT || ctx->language == CBM_LANG_TSX;
         if (ts_field) {
             TSNode value = ts_node_child_by_field_name(child, TS_FIELD("value"));
-            if (!ts_node_is_null(value) &&
-                cbm_kind_in_set(value, spec->function_node_types)) {
+            if (!ts_node_is_null(value) && cbm_kind_in_set(value, spec->function_node_types)) {
                 continue; /* already extracted as a Method */
             }
         }
@@ -17747,9 +17792,8 @@ static void extract_class_fields(CBMExtractCtx *ctx, TSNode class_node, const ch
          * walking named children for a variable_declaration. */
         TSNode type_node = ts_node_child_by_field_name(child, TS_FIELD("type"));
         TSNode empty_node = {0};
-        TSNode name_node = !ts_field && ts_node_is_null(type_node)
-                               ? empty_node
-                               : resolve_field_name_node(child);
+        TSNode name_node =
+            !ts_field && ts_node_is_null(type_node) ? empty_node : resolve_field_name_node(child);
 
         if (ts_node_is_null(type_node)) {
             uint32_t cnc = ts_node_named_child_count(child);
@@ -18015,14 +18059,14 @@ static void wd_push(wd_stack_t *s, TSNode node, const char *enclosing_qn) {
 enum { WD_CURSOR_MIN_CHILDREN = 64 };
 
 /* Collect all `cc` children of `node` linearly via a TSTreeCursor into a
- * malloc'd array (caller frees). Returns NULL for small nodes and on OOM —
+ * scratch array (caller uses wd_free_children). Returns NULL for small nodes and on OOM —
  * the caller then uses indexed ts_node_child access, which is fine (and
  * cheaper) at small child counts and merely quadratic-but-correct on OOM. */
 static TSNode *wd_collect_children(TSNode node, uint32_t cc) {
     if (cc < WD_CURSOR_MIN_CHILDREN) {
         return NULL;
     }
-    TSNode *buf = (TSNode *)malloc((size_t)cc * sizeof(TSNode));
+    TSNode *buf = cbm_alloc(CBM_MEM_CLASS_EXTRACT, (size_t)cc * sizeof(TSNode));
     if (!buf) {
         return NULL;
     }
@@ -18036,14 +18080,14 @@ static TSNode *wd_collect_children(TSNode node, uint32_t cc) {
     ts_tree_cursor_delete(&cur);
     if (got != cc) {
         /* Defensive: cursor and child_count disagree — fall back to indexed. */
-        free(buf);
+        cbm_free(CBM_MEM_CLASS_EXTRACT, buf);
         return NULL;
     }
     return buf;
 }
 
 static void wd_free_children(TSNode *kids) {
-    free(kids);
+    cbm_free(CBM_MEM_CLASS_EXTRACT, kids);
 }
 
 static void wd_push_children_reverse(wd_stack_t *s, TSNode node, const char *enclosing_qn) {
@@ -18288,7 +18332,7 @@ static void push_nested_class_nodes(TSNode body, const CBMLangSpec *spec, wd_sta
                 }
             }
         }
-        free(kids);
+        wd_free_children(kids);
     }
 }
 
@@ -18958,13 +19002,19 @@ static void recover_kotlin_error_classes(CBMExtractCtx *ctx, TSNode err_node) {
 
 /* Cheap gate only. The AST, not this byte scan, proves each definition. */
 static bool c_body_may_define_macro(const CBMExtractCtx *ctx, TSNode node) {
-    const char *p = ctx->source + ts_node_start_byte(node);
-    const char *end = ctx->source + ts_node_end_byte(node);
-    while (p < end && (p = memchr(p, '#', (size_t)(end - p))) != NULL) {
+    static const char keyword[] = "define";
+    const size_t keyword_length = sizeof(keyword) - 1;
+    uint32_t start = ts_node_start_byte(node);
+    uint32_t end = ts_node_end_byte(node);
+    if (end - start <= keyword_length)
+        return false;
+    const char *p = ctx->source + start;
+    const char *last_keyword_start = ctx->source + end - keyword_length;
+    while (p < last_keyword_start && (p = memchr(p, '#', (size_t)(last_keyword_start - p)))) {
         p++;
-        while (p < end && (*p == ' ' || *p == '\t'))
+        while (p < last_keyword_start && (*p == ' ' || *p == '\t'))
             p++;
-        if (end - p >= 6 && memcmp(p, "define", 6) == 0)
+        if (memcmp(p, keyword, keyword_length) == 0)
             return true;
     }
     return false;
@@ -19214,7 +19264,7 @@ static TSNode js_def_callable(CBMExtractCtx *ctx, const CBMDefinition *def) {
     if (strcmp(def->label, "Function") != 0 || def->name_start_byte >= def->name_end_byte)
         return (TSNode){0};
     TSNode name = ts_node_named_descendant_for_byte_range(ctx->root, def->name_start_byte,
-                                                         def->name_end_byte);
+                                                          def->name_end_byte);
     if (ts_node_is_null(name) || ts_node_start_byte(name) != def->name_start_byte ||
         ts_node_end_byte(name) != def->name_end_byte)
         return (TSNode){0};
@@ -19264,8 +19314,8 @@ static bool js_nested_hoisted_collision(CBMExtractCtx *ctx, TSNode function, TSN
     TSNode value = ts_node_child_by_field_name(declarator, TS_FIELD("value"));
     TSNode hoisted_body = ts_node_parent(function);
     TSNode local_body = ts_node_parent(declaration);
-    if (ts_node_is_null(declaration) || ts_node_is_null(value) ||
-        ts_node_is_null(hoisted_body) || ts_node_is_null(local_body) ||
+    if (ts_node_is_null(declaration) || ts_node_is_null(value) || ts_node_is_null(hoisted_body) ||
+        ts_node_is_null(local_body) ||
         strcmp(ts_node_type(declaration), "lexical_declaration") != 0 ||
         !js_node_text_is(ts_node_child(declaration, 0), ctx->source, "const") ||
         strcmp(ts_node_type(value), "arrow_function") != 0 || ts_node_eq(hoisted_body, local_body))
@@ -19333,7 +19383,7 @@ static void js_separate_object_collisions(CBMExtractCtx *ctx, int first) {
             if (!kind)
                 continue;
             const char *qn = cbm_arena_sprintf(ctx->arena, "%s#%s:%u", def->qualified_name, kind,
-                                             def->name_start_byte);
+                                               def->name_start_byte);
             if (qn) {
                 def->qualified_name = qn;
                 def->js_object_collision = true;

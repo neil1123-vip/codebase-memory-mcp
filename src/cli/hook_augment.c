@@ -21,6 +21,7 @@
 #include "foundation/compat_fs.h"
 #include "foundation/constants.h"
 #include "foundation/mem.h"
+#include "foundation/mem_core.h"
 #include "foundation/platform.h"
 #include "foundation/sha256.h"
 #include "git/git_context.h"
@@ -584,7 +585,7 @@ static char *ha_coverage_context(const char *envelope, const char *rel, bool *is
             yyjson_val *ranges = yyjson_obj_get(row, "ranges");
             size_t range_count = ranges && yyjson_is_arr(ranges) ? yyjson_arr_size(ranges) : 0;
             if ((!detail || !detail[0]) && range_count > 0 && range_count <= SIZE_MAX / 48U) {
-                range_detail = calloc(range_count * 48U + 1U, 1U);
+                range_detail = cbm_calloc(CBM_MEM_CLASS_OTHER, range_count * 48U + 1U);
                 if (range_detail) {
                     size_t used = 0;
                     size_t index;
@@ -605,7 +606,7 @@ static char *ha_coverage_context(const char *envelope, const char *rel, bool *is
                                 : snprintf(range_detail + used, range_count * 48U + 1U - used,
                                            "%s%lld-%lld", used ? "," : "", start, end);
                         if (written < 0 || (size_t)written >= range_count * 48U + 1U - used) {
-                            free(range_detail);
+                            cbm_free(CBM_MEM_CLASS_OTHER, range_detail);
                             range_detail = NULL;
                             break;
                         }
@@ -640,7 +641,7 @@ static char *ha_coverage_context(const char *envelope, const char *rel, bool *is
                          status, freshness ? freshness : "unavailable");
             }
         }
-        free(range_detail);
+        cbm_free(CBM_MEM_CLASS_OTHER, range_detail);
     }
     yyjson_doc_free(idoc);
     yyjson_doc_free(edoc);
@@ -1646,7 +1647,7 @@ static bool ha_is_env_assign(const char *t) {
     if (!isalpha((unsigned char)t[0]) && t[0] != '_')
         return false;
     const char *p = t + 1;
-    while (isalnum((unsigned char)*p) || *p == '_')
+    while (*p && (isalnum((unsigned char)*p) || *p == '_'))
         p++;
     return *p == '=';
 }
@@ -2308,8 +2309,8 @@ static size_t ha_lifecycle_cache_next;
 static atomic_flag ha_lifecycle_cache_lock = ATOMIC_FLAG_INIT;
 
 static bool ha_lifecycle_unchanged(yyjson_val *root, ha_lifecycle_dialect_t dialect,
-                                    const char *event, const char *cwd, const char *project,
-                                    const char *tier, bool worktree_ignored) {
+                                   const char *event, const char *cwd, const char *project,
+                                   const char *tier, bool worktree_ignored) {
     if (!cwd || strcmp(event, "SubagentStart") == 0) {
         return false;
     }
@@ -2326,8 +2327,7 @@ static bool ha_lifecycle_unchanged(yyjson_val *root, ha_lifecycle_dialect_t dial
     if (!session || !session[0]) {
         return false;
     }
-    bool ordinary = strcmp(event, "UserPromptSubmit") == 0 ||
-                    strcmp(event, "pre_llm_call") == 0;
+    bool ordinary = strcmp(event, "UserPromptSubmit") == 0 || strcmp(event, "pre_llm_call") == 0;
     const char *source = ha_obj_str(root, "source");
     if (source && (strcmp(source, "compact") == 0 || strcmp(source, "resume") == 0 ||
                    strcmp(source, "clear") == 0 || strcmp(source, "startup") == 0)) {
@@ -2357,11 +2357,10 @@ static bool ha_lifecycle_unchanged(yyjson_val *root, ha_lifecycle_dialect_t dial
             break;
         }
     }
-    bool unchanged = ordinary && ha_lifecycle_cache[slot].used &&
-                     memcmp(ha_lifecycle_cache[slot].session, session_hash,
-                            sizeof(session_hash)) == 0 &&
-                     memcmp(ha_lifecycle_cache[slot].context, context_hash,
-                            sizeof(context_hash)) == 0;
+    bool unchanged =
+        ordinary && ha_lifecycle_cache[slot].used &&
+        memcmp(ha_lifecycle_cache[slot].session, session_hash, sizeof(session_hash)) == 0 &&
+        memcmp(ha_lifecycle_cache[slot].context, context_hash, sizeof(context_hash)) == 0;
     if (!ha_lifecycle_cache[slot].used ||
         memcmp(ha_lifecycle_cache[slot].session, session_hash, sizeof(session_hash)) != 0) {
         ha_lifecycle_cache_next = (slot + 1) % 64;

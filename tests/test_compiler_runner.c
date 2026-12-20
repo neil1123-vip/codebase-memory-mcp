@@ -584,12 +584,18 @@ TEST(compiler_runner_disabled_has_no_side_effects) {
     runner_save_env(&fixture);
     bool enabled = cbm_compiler_runner_enabled();
     char error[128];
+    size_t before_status = cbm_mem_class_live_blocks(CBM_MEM_CLASS_OTHER);
+    size_t before_run = cbm_mem_class_live_blocks(CBM_MEM_CLASS_RESOLVE);
     CBMCompilerRun *run = cbm_compiler_runner_prepare("/nonexistent/compiler-runner-root", NULL, 0,
                                                       NULL, NULL, error, sizeof(error));
     bool ok = !enabled && run && !error[0] && runner_status_is(run, "go", "disabled") &&
               runner_status_is(run, "typescript", "disabled") &&
-              runner_status_context_is(run, false, false);
+              runner_status_context_is(run, false, false) &&
+              cbm_mem_class_live_blocks(CBM_MEM_CLASS_OTHER) > before_status &&
+              cbm_mem_class_live_blocks(CBM_MEM_CLASS_RESOLVE) > before_run;
     cbm_compiler_runner_free(run);
+    ok = ok && cbm_mem_class_live_blocks(CBM_MEM_CLASS_OTHER) == before_status &&
+         cbm_mem_class_live_blocks(CBM_MEM_CLASS_RESOLVE) == before_run;
     runner_fixture_free(&fixture);
     ASSERT_TRUE(ok);
     PASS();
@@ -811,7 +817,7 @@ TEST(compiler_runner_ts_file_index_rebind_retains_owner_and_orders_mixed_files) 
              yyjson_is_arr(yyjson_obj_get(item, "diagnostics"));
         yyjson_doc_free(metadata);
     }
-    free(order);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, order);
     CBMCompilerRun *bound = ok ? cbm_compiler_runner_rebind(
         original, fixture.root, files, 4, fixture.graph, NULL, error, sizeof(error)) : NULL;
     ok = ok && bound &&

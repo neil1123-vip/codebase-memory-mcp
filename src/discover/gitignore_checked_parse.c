@@ -20,14 +20,16 @@ static bool gi_line(gi_parse_t *parse, size_t *cursor, gi_view_t *view) {
         }
         char byte = parse->bytes[*cursor];
         if (!byte) {
-            return gi_fail(parse->guard, CBM_IGNORE_CHECKED_UNSUPPORTED, CBM_IGNORE_CAP_NONE);
+            gi_fail(parse->guard, CBM_IGNORE_CHECKED_UNSUPPORTED, CBM_IGNORE_CAP_NONE);
+            return false;
         }
         if (byte == '\n') {
             break;
         }
         (*cursor)++;
         if (*cursor - start > INT_MAX) {
-            return gi_fail(parse->guard, CBM_IGNORE_CHECKED_LIMIT, CBM_IGNORE_CAP_REPRESENTATION);
+            gi_fail(parse->guard, CBM_IGNORE_CHECKED_LIMIT, CBM_IGNORE_CAP_REPRESENTATION);
+            return false;
         }
     }
     size_t length = *cursor - start;

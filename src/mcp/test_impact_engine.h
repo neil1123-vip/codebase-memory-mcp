@@ -33,7 +33,7 @@ typedef struct {
     /* NULL: the test_impact section of the merge base's .codebase-memory.json
      * (a change cannot loosen its own selection). Otherwise that file. */
     const char *config_path;
-    uint64_t deadline_ms; /* absolute cbm_now_ms() deadline */
+    uint64_t deadline_ms;        /* absolute cbm_now_ms() deadline */
     const atomic_int *cancelled; /* optional caller flag, borrowed until run returns */
 
     /* Optional team artifact bundle (test_impact_artifact.h) of the merge

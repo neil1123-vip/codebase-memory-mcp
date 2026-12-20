@@ -7,6 +7,7 @@
 #include "pipeline/pipeline.h"
 #include "foundation/compat_fs.h"
 #include "foundation/constants.h"
+#include "foundation/mem_core.h"
 #include "foundation/platform.h"
 
 #include <stdbool.h>
@@ -470,10 +471,14 @@ char *cbm_project_name_from_path(const char *abs_path) {
     return cbm_project_name_sanitize(name_path);
 }
 
+void cbm_project_name_free(char *name) {
+    free(name);
+}
+
 char *cbm_project_name_sanitize(const char *name_path) {
     /* Work on mutable copy. NULL and "" map to "" and fall through to the
      * empty-after-trim "root" return below. */
-    char *path = strdup(name_path ? name_path : "");
+    char *path = cbm_mem_strdup(CBM_MEM_CLASS_OTHER, name_path ? name_path : "");
     if (!path) {
         return NULL;
     }
@@ -498,7 +503,7 @@ char *cbm_project_name_sanitize(const char *name_path) {
     static const char hex_digits[] = "0123456789abcdef";
     char *mapped = malloc(len * 2 + 1); /* worst case: every byte → 2 hex chars */
     if (!mapped) {
-        free(path);
+        cbm_free(CBM_MEM_CLASS_OTHER, path);
         return strdup("root");
     }
     size_t mlen = 0;
@@ -516,7 +521,7 @@ char *cbm_project_name_sanitize(const char *name_path) {
         }
     }
     mapped[mlen] = '\0';
-    free(path);
+    cbm_free(CBM_MEM_CLASS_OTHER, path);
     path = mapped;
     len = mlen;
 

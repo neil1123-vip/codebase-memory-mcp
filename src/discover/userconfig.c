@@ -17,6 +17,7 @@
 #include "foundation/compat_fs.h"
 #include "foundation/sha256.h"
 #include "foundation/arena.h"
+#include "foundation/mem_core.h"
 
 enum { MAX_CONFIG_SIZE = 65536, MAX_SQLITE_MIGRATION_PATHS = 256 };
 #include "foundation/log.h"
@@ -835,7 +836,7 @@ cbm_userconfig_snapshot_status_t cbm_userconfig_sqlite_migrations(
         return CBM_USERCONFIG_SNAPSHOT_LIMIT;
     }
     cbm_sqlite_migration_manifest_t *manifest =
-        calloc(1, sizeof(*manifest) + count * sizeof(*manifest->databases));
+        cbm_calloc(CBM_MEM_CLASS_OTHER, sizeof(*manifest) + count * sizeof(*manifest->databases));
     if (!manifest) {
         yyjson_doc_free(doc);
         return CBM_USERCONFIG_SNAPSHOT_OOM;
@@ -859,6 +860,6 @@ const cbm_sqlite_migration_database_t *cbm_sqlite_migration_databases(
 void cbm_sqlite_migration_manifest_free(cbm_sqlite_migration_manifest_t *manifest) {
     if (manifest) {
         yyjson_doc_free(manifest->document);
-        free(manifest);
+        cbm_free(CBM_MEM_CLASS_OTHER, manifest);
     }
 }

@@ -2229,7 +2229,7 @@ static void cs_collect_member(cs_scan_t *s, TSNode c, const char *k, int owner) 
                   strcmp(k, "event_field_declaration") == 0 ||
                   strcmp(k, "event_declaration") == 0 || strcmp(k, "enum_member_declaration") == 0;
     if (member && ts_node_has_error(c) && cs_header_broken(c, callable)) {
-        if (owner >= 0) {
+        if (s->items && owner >= 0 && owner < s->nitems) {
             s->items[owner].broken = true; /* a member of it is hidden */
         }
         return;
@@ -2310,7 +2310,7 @@ static bool cs_walk_push(cs_scan_t *s, cs_walk_stack_t *w, TSNode node, int owne
 static bool cs_collect_child(cs_scan_t *s, cs_walk_stack_t *w, TSNode c, int owner) {
     const char *k = ts_node_type(c);
     if (strcmp(k, "ERROR") == 0) {
-        if (owner >= 0) {
+        if (s->items && owner >= 0 && owner < s->nitems) {
             s->items[owner].broken = true;
         }
         return cs_walk_push(s, w, c, CS_OWNER_LEXICAL);

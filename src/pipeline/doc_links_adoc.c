@@ -214,7 +214,7 @@ static void *ra_build(const cbm_doclink_build_in_t *in) {
     int pattr_cap = 0;
     for (int i = 0; i < in->file_count; i++) {
         const cbm_doclink_file_t *f = &in->files[i];
-        if (f->run_file >= 0 && f->run_file < x->run_count) {
+        if (x->run_paths && f->run_file >= 0 && f->run_file < x->run_count) {
             x->run_paths[f->run_file] = f->rel_path; /* valid until destroy */
         }
         if (f->scope &&

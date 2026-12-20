@@ -196,7 +196,7 @@ cbm_inventory_status_t cbm_test_impact_classify(const cbm_test_impact_inventory_
                 ledger->rows = rows;
                 ledger->usage.arena_requested_bytes = need;
                 memcpy(ledger->manifest, view->manifest_sha256, sizeof(ledger->manifest));
-                if (cls_run(&c, view, tree, config, &budget, ledger)) {
+                if (survivors ? cls_run(&c, view, tree, config, &budget, ledger) : cni_poll(&c)) {
                     *out = ledger;
                     return CBM_INVENTORY_OK;
                 }

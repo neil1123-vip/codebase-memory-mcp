@@ -1,5 +1,6 @@
 #include "test_framework.h"
 #include "test_helpers.h"
+#include "foundation/mem_core.h"
 #include "pipeline/compiler_facts.h"
 #include "store/call_sites.h"
 
@@ -453,7 +454,7 @@ TEST(call_sites_store_matches_unique_raw_target) {
     ASSERT_EQ(cbm_store_call_site_target_match(store, project, path, digest, "Function", 1, 7, &qn),
               CBM_STORE_OK);
     ASSERT_STR_EQ(qn, "sites.target");
-    free(qn);
+    cbm_free(CBM_MEM_CLASS_STORE, qn);
     ASSERT_EQ(cbm_store_call_site_target_match(store, project, path, digest, "Class", 1, 7, &qn),
               CBM_STORE_NOT_FOUND);
     ASSERT_EQ(cbm_store_call_site_target_match(store, project, path, digest, "Function", 1, 6, &qn),
@@ -552,7 +553,7 @@ TEST(call_sites_store_matches_js_physical_target) {
     ASSERT_EQ(cbm_store_call_site_target_match(store, project, path, digest, node.label, 1, 7, &qn),
               CBM_STORE_OK);
     ASSERT_STR_EQ(qn, physical_qn);
-    free(qn);
+    cbm_free(CBM_MEM_CLASS_STORE, qn);
 
     snprintf(props, sizeof(props), "{%s}", raw);
     node.qualified_name = "sites.target_extra";

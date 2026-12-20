@@ -40,7 +40,7 @@ bool cbm_daemon_host_state_prepare_watch_count_for_test(
 struct cbm_daemon_application;
 struct cbm_config;
 bool cbm_daemon_host_register_repository_for_test(struct cbm_daemon_application *application,
-                                                 struct cbm_config *config, const char *root);
+                                                  struct cbm_config *config, const char *root);
 bool cbm_daemon_host_cache_db_candidate_for_test(const char *name);
 #endif
 

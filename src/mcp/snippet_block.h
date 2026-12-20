@@ -17,8 +17,7 @@ typedef struct {
 
 /* All ranges are inclusive physical file lines in the verified buffer. A
  * non-NULL reason asks the caller to use its normal focus_line page instead. */
-const char *cbm_snippet_block(const char *path, const char *bytes, size_t length,
-                              int first, int last, int focus, int max_lines,
-                              cbm_snippet_block_t *out);
+const char *cbm_snippet_block(const char *path, const char *bytes, size_t length, int first,
+                              int last, int focus, int max_lines, cbm_snippet_block_t *out);
 
 #endif

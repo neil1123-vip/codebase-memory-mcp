@@ -122,9 +122,9 @@ static const char *pxc_compiler_caller(const CBMCompilerSite *site, const char *
     size_t length = strlen(logical);
     if (strcmp(logical, physical) == 0)
         return logical;
-    return strncmp(logical, physical, length) == 0 &&
-                   strncmp(physical + length, ".@js:", 5) == 0
-               ? physical : NULL;
+    return strncmp(logical, physical, length) == 0 && strncmp(physical + length, ".@js:", 5) == 0
+               ? physical
+               : NULL;
 }
 
 /* Semantic walkers can observe invocations missing from the syntax inventory.
@@ -133,8 +133,8 @@ static bool pxc_preserve_compiler_carriers(const CBMCompilerFacts *facts, CBMFil
                                            const char *rel_path) {
     CBMArena keys;
     cbm_arena_init(&keys);
-    CBMHashTable *seen = cbm_ht_create(
-        (uint32_t)result->calls.count + (uint32_t)result->resolved_calls.count + 1);
+    CBMHashTable *seen =
+        cbm_ht_create((uint32_t)result->calls.count + (uint32_t)result->resolved_calls.count + 1);
     bool ok = seen != NULL;
     for (int i = 0; ok && i < result->calls.count; i++) {
         const CBMCall *call = &result->calls.items[i];
@@ -165,15 +165,17 @@ static bool pxc_preserve_compiler_carriers(const CBMCompilerFacts *facts, CBMFil
         }
         if (cbm_ht_has(seen, key))
             continue;
-        const char *spelling = cbm_pipeline_invocation_reason_join_strategy(row->strategy) &&
-                                       row->reason ? row->reason : row->callee_qn;
-        CBMCall call = {
-            .callee_name = cbm_arena_strdup(&result->arena, cbm_lsp_bare_segment(spelling)),
-            .enclosing_func_qn = row->caller_qn,
-            .site_start_byte = row->site_start_byte,
-            .site_end_byte = row->site_end_byte,
-            .source_origin = CBM_SOURCE_ORIGIN_RAW,
-            .requires_lsp_resolution = true};
+        const char *spelling =
+            cbm_pipeline_invocation_reason_join_strategy(row->strategy) && row->reason
+                ? row->reason
+                : row->callee_qn;
+        CBMCall call = {.callee_name =
+                            cbm_arena_strdup(&result->arena, cbm_lsp_bare_segment(spelling)),
+                        .enclosing_func_qn = row->caller_qn,
+                        .site_start_byte = row->site_start_byte,
+                        .site_end_byte = row->site_end_byte,
+                        .source_origin = CBM_SOURCE_ORIGIN_RAW,
+                        .requires_lsp_resolution = true};
         if (!call.callee_name) {
             ok = false;
             break;
@@ -189,11 +191,11 @@ static bool pxc_preserve_compiler_carriers(const CBMCompilerFacts *facts, CBMFil
 }
 
 bool cbm_pxc_apply_compiler_run(const cbm_pipeline_ctx_t *ctx, CBMFileResult *result,
-                                 const cbm_file_info_t *file) {
+                                const cbm_file_info_t *file) {
     CBMCompilerRun *run = ctx->compiler_run;
     const CBMCompilerFacts *view = NULL;
     if (!cbm_compiler_runner_acquire_file(run, file->language, file->rel_path,
-                                           result ? result->raw_source_sha256 : NULL, &view))
+                                          result ? result->raw_source_sha256 : NULL, &view))
         return false;
     bool ok = cbm_pipeline_bind_js_calls(ctx, result, file, view) &&
               cbm_pxc_apply_compiler_facts(view, result, file->rel_path);
@@ -229,25 +231,27 @@ bool cbm_pxc_apply_compiler_facts(const CBMCompilerFacts *facts, CBMFileResult *
         }
         if (site && (!site->proof_partial || site->target_authoritative)) {
             /* An unknown compiler target cannot erase exact native dispatch evidence. */
-            if (strcmp(site->dispatch, "unknown") == 0 && !site->reason &&
-                row.caller_qn && row.site_end_byte > row.site_start_byte &&
-                row.strategy && row.reason) {
-                bool unresolved = row.confidence == 0 && strcmp(row.strategy, "lsp_unresolved") == 0;
+            if (strcmp(site->dispatch, "unknown") == 0 && !site->reason && row.caller_qn &&
+                row.site_end_byte > row.site_start_byte && row.strategy && row.reason) {
+                bool unresolved =
+                    row.confidence == 0 && strcmp(row.strategy, "lsp_unresolved") == 0;
                 /* The physical JS binder promotes a dynamic row before compiler projection. */
-                bool promoted = row.confidence > 0 && strcmp(row.strategy, "lsp_ts_local_const") == 0 &&
-                                row.callee_qn && strstr(row.callee_qn, ".@js:");
-                bool dynamic = promoted ||
-                               (unresolved && (strcmp(row.reason, "lexical_value_not_exact_callable") == 0 ||
-                                               strcmp(row.reason, "dynamic_callable_target_unknown") == 0));
-                bool loader = unresolved && strcmp(row.reason, "external_symbol_not_indexed") == 0 &&
-                              row.callee_qn &&
-                              strcmp(row.callee_qn, "__cbm_lib.node.require") == 0;
+                bool promoted = row.confidence > 0 &&
+                                strcmp(row.strategy, "lsp_ts_local_const") == 0 && row.callee_qn &&
+                                strstr(row.callee_qn, ".@js:");
+                bool dynamic =
+                    promoted ||
+                    (unresolved && (strcmp(row.reason, "lexical_value_not_exact_callable") == 0 ||
+                                    strcmp(row.reason, "dynamic_callable_target_unknown") == 0));
+                bool loader = unresolved &&
+                              strcmp(row.reason, "external_symbol_not_indexed") == 0 &&
+                              row.callee_qn && strcmp(row.callee_qn, "__cbm_lib.node.require") == 0;
                 if (!dynamic && !loader)
                     continue;
                 if (!native_unknown_dispatch)
                     native_unknown_dispatch = cbm_ht_create(0);
                 char *key = cbm_arena_sprintf(&native_keys, "%u:%u:%s", row.site_start_byte,
-                                               row.site_end_byte, row.caller_qn);
+                                              row.site_end_byte, row.caller_qn);
                 if (!native_unknown_dispatch || !key)
                     goto done;
                 cbm_ht_set(native_unknown_dispatch, key,
@@ -294,12 +298,12 @@ bool cbm_pxc_apply_compiler_facts(const CBMCompilerFacts *facts, CBMFileResult *
         if (call->source_origin != CBM_SOURCE_ORIGIN_RAW || !call->callee_name)
             continue;
         const CBMCompilerSite *site = cbm_compiler_facts_find_occurrence(
-            facts, rel_path, result->raw_source_sha256,
-            call->site_start_byte, call->site_end_byte);
+            facts, rel_path, result->raw_source_sha256, call->site_start_byte, call->site_end_byte);
         if (!site || (site->proof_partial && !site->target_authoritative && !site->page_realm))
             continue;
-        if (site->page_realm && (!call->enclosing_func_qn || call->is_method ||
-                                !site->page_callee || strcmp(site->page_callee, call->callee_name) != 0))
+        if (site->page_realm &&
+            (!call->enclosing_func_qn || call->is_method || !site->page_callee ||
+             strcmp(site->page_callee, call->callee_name) != 0))
             continue;
         if (site->commonjs_caller_qn) {
             const char *caller = pxc_compiler_caller(site, call->enclosing_func_qn);
@@ -312,15 +316,14 @@ bool cbm_pxc_apply_compiler_facts(const CBMCompilerFacts *facts, CBMFileResult *
             }
         }
         call->requires_lsp_resolution = true;
-        if (strcmp(site->dispatch, "builtin") == 0 ||
-            strcmp(site->dispatch, "conversion") == 0)
+        if (strcmp(site->dispatch, "builtin") == 0 || strcmp(site->dispatch, "conversion") == 0)
             continue;
         if (!call->enclosing_func_qn)
             continue;
-        bool exact = site->target_qn && strcmp(site->dispatch, "static") == 0 &&
-                     !site->external_symbol;
-        bool interface = site->target_qn && strcmp(site->dispatch, "interface") == 0 &&
-                         !site->external_symbol;
+        bool exact =
+            site->target_qn && strcmp(site->dispatch, "static") == 0 && !site->external_symbol;
+        bool interface =
+            site->target_qn && strcmp(site->dispatch, "interface") == 0 && !site->external_symbol;
         bool dynamic = site->page_realm || strcmp(site->dispatch, "interface") == 0 ||
                        strcmp(site->dispatch, "function_value") == 0 ||
                        strcmp(site->dispatch, "dynamic") == 0;
@@ -332,13 +335,14 @@ bool cbm_pxc_apply_compiler_facts(const CBMCompilerFacts *facts, CBMFileResult *
             uintptr_t index = (uintptr_t)cbm_ht_get(page_native, key);
             if (index) {
                 if (index != UINTPTR_MAX)
-                    result->resolved_calls.items[index - 1].reason = "dynamic_callable_target_unknown";
+                    result->resolved_calls.items[index - 1].reason =
+                        "dynamic_callable_target_unknown";
                 continue;
             }
         }
         if (native_unknown_dispatch && strcmp(site->dispatch, "unknown") == 0 && !site->reason) {
             char *key = cbm_arena_sprintf(&native_keys, "%u:%u:%s", call->site_start_byte,
-                                           call->site_end_byte, call->enclosing_func_qn);
+                                          call->site_end_byte, call->enclosing_func_qn);
             if (!key)
                 goto done;
             uintptr_t native = (uintptr_t)cbm_ht_get(native_unknown_dispatch, key);
@@ -346,10 +350,10 @@ bool cbm_pxc_apply_compiler_facts(const CBMCompilerFacts *facts, CBMFileResult *
                 continue;
             dynamic = native == NATIVE_DYNAMIC;
         }
-        bool external = site->external_symbol &&
-                        (strcmp(site->dispatch, "static") == 0 ||
-                         strcmp(site->dispatch, "external") == 0) &&
-                        site->target_package && site->symbol_name;
+        bool external =
+            site->external_symbol &&
+            (strcmp(site->dispatch, "static") == 0 || strcmp(site->dispatch, "external") == 0) &&
+            site->target_package && site->symbol_name;
         if (external && site->route_handler_qn) {
             call->compiler_route_handler_qn =
                 cbm_arena_strdup(&result->arena, site->route_handler_qn);
@@ -364,22 +368,23 @@ bool cbm_pxc_apply_compiler_facts(const CBMCompilerFacts *facts, CBMFileResult *
         const char *callee = exact || interface ? cbm_arena_strdup(&result->arena, site->target_qn)
                                                 : call->callee_name;
         if (external) {
-            callee = cbm_arena_sprintf(&result->arena, "%s.%s",
-                                      site->target_package, site->symbol_name);
+            callee =
+                cbm_arena_sprintf(&result->arena, "%s.%s", site->target_package, site->symbol_name);
         }
-        CBMResolvedCall row = {
-            .caller_qn = call->enclosing_func_qn,
-            .callee_qn = callee,
-            .strategy = exact ? "lsp_compiler_static"
-                        : external ? "lsp_compiler_external"
-                        : interface ? "lsp_interface_dispatch" : "lsp_unresolved",
-            .confidence = exact ? 1.0f : 0.0f,
-            .reason = exact || external ? call->callee_name
-                                       : cbm_arena_strdup(&result->arena, reason),
-            .kind = CBM_RESOLVED_INVOCATION,
-            .site_start_byte = call->site_start_byte,
-            .site_end_byte = call->site_end_byte,
-            .source_origin = CBM_SOURCE_ORIGIN_RAW};
+        CBMResolvedCall row = {.caller_qn = call->enclosing_func_qn,
+                               .callee_qn = callee,
+                               .strategy = exact       ? "lsp_compiler_static"
+                                           : external  ? "lsp_compiler_external"
+                                           : interface ? "lsp_interface_dispatch"
+                                                       : "lsp_unresolved",
+                               .confidence = exact ? 1.0f : 0.0f,
+                               .reason = exact || external
+                                             ? call->callee_name
+                                             : cbm_arena_strdup(&result->arena, reason),
+                               .kind = CBM_RESOLVED_INVOCATION,
+                               .site_start_byte = call->site_start_byte,
+                               .site_end_byte = call->site_end_byte,
+                               .source_origin = CBM_SOURCE_ORIGIN_RAW};
         if (!row.callee_qn || !row.reason)
             goto done;
         int previous = result->resolved_calls.count;
@@ -2061,9 +2066,9 @@ static int pxc_build_lsp_def(CBMArena *arena, const CBMDefinition *src, const ch
      * bases resolved against the project registry; everyone else keeps the
      * raw source spelling their own registrar already knows how to handle. */
     bool raw_bases = !(bs && bs->reg && pxc_lang_resolves_base_qns(lang));
-    dst->embedded_types =
-        raw_bases ? pxc_join_pipe(arena, src->base_classes)
-                  : pxc_join_base_qns(arena, src->base_classes, bs, module_qn, src);
+    dst->embedded_types = raw_bases
+                              ? pxc_join_pipe(arena, src->base_classes)
+                              : pxc_join_base_qns(arena, src->base_classes, bs, module_qn, src);
     if (lang == CBM_LANG_GO && !dst->embedded_types && facts && facts->go_embedded) {
         /* Both records represent the same embedded declarations. */
         dst->embedded_types = cbm_arena_strdup(arena, facts->go_embedded);
@@ -2854,8 +2859,8 @@ static const char *pxc_go_source_package(CBMArena *arena, const CBMFileResult *r
             const char *name, *flags;
             size_t name_len, flags_len;
             if (cbm_doclinks_scope_field(line, len, 1, &name, &name_len) && name_len &&
-                cbm_doclinks_scope_field(line, len, 2, &flags, &flags_len) &&
-                flags_len == 1 && flags[0] == '-')
+                cbm_doclinks_scope_field(line, len, 2, &flags, &flags_len) && flags_len == 1 &&
+                flags[0] == '-')
                 return cbm_arena_strndup(arena, name, name_len);
             return NULL;
         }
@@ -2869,9 +2874,9 @@ static const char *pxc_go_source_package(CBMArena *arena, const CBMFileResult *r
  * has no graph import targets: missing project mappings conservatively change
  * its surface, rather than guessing a package from the consumer's aliases. */
 static bool pxc_go_bind_type_imports(const cbm_pipeline_ctx_t *ctx, CBMArena *arena,
-                                      const char *project, const char *rel,
-                                      const CBMFileResult *result, CBMLSPDef *defs,
-                                      int start, int end) {
+                                     const char *project, const char *rel,
+                                     const CBMFileResult *result, CBMLSPDef *defs, int start,
+                                     int end) {
     bool needs_imports = false;
     for (int i = start; i < end; i++) {
         if (pxc_go_def_uses_type_imports(&defs[i])) {
@@ -2884,8 +2889,8 @@ static bool pxc_go_bind_type_imports(const cbm_pipeline_ctx_t *ctx, CBMArena *ar
     const char **keys = NULL, **values = NULL;
     int count = 0;
     if (ctx && ctx->gbuf)
-        cbm_pxc_build_import_map_ex(ctx->gbuf, project, rel, CBM_LANG_GO, result, true,
-                                    &keys, &values, &count);
+        cbm_pxc_build_import_map_ex(ctx->gbuf, project, rel, CBM_LANG_GO, result, true, &keys,
+                                    &values, &count);
     size_t capacity = (size_t)count + (size_t)result->imports.count;
     if (!capacity) {
         cbm_pxc_free_import_map(keys, values, count);
@@ -2898,8 +2903,8 @@ static bool pxc_go_bind_type_imports(const cbm_pipeline_ctx_t *ctx, CBMArena *ar
     }
     int used = 0;
     for (int i = 0; i < count; i++) {
-        if (keys[i] && values[i] && keys[i][0] && values[i][0] &&
-            strcmp(keys[i], "_") != 0 && strcmp(keys[i], ".") != 0)
+        if (keys[i] && values[i] && keys[i][0] && values[i][0] && strcmp(keys[i], "_") != 0 &&
+            strcmp(keys[i], ".") != 0)
             imports[used++] = (pxc_go_type_import_t){keys[i], values[i]};
     }
     for (int i = 0; i < result->imports.count; i++) {
@@ -3105,7 +3110,8 @@ CBMLSPDef *cbm_pxc_collect_all_defs_ex(const cbm_pipeline_ctx_t *ctx, CBMArena *
             bs.py_ix = &py_ix;
         }
         const char *go_package = files[fi].language == CBM_LANG_GO
-                                     ? pxc_go_source_package(arena, fr, files[fi].rel_path) : NULL;
+                                     ? pxc_go_source_package(arena, fr, files[fi].rel_path)
+                                     : NULL;
         const char *go_path = go_package ? cbm_arena_strdup(arena, files[fi].rel_path) : NULL;
         bool prelude_result = files[fi].language == CBM_LANG_RUST && pxc_rust_prelude_result(fr);
         for (int di = 0; di < fr->defs.count; di++) {
@@ -3145,8 +3151,8 @@ CBMLSPDef *cbm_pxc_collect_all_defs_ex(const cbm_pipeline_ctx_t *ctx, CBMArena *
         /* Go generic types and Python class bodies (CBMDefTypeFacts). */
         pxc_apply_type_facts(arena, fr, defs, file_start, idx, files[fi].language);
         if (files[fi].language == CBM_LANG_GO) {
-            if (!pxc_go_bind_type_imports(ctx, arena, project_name, files[fi].rel_path,
-                                          fr, defs, file_start, idx)) {
+            if (!pxc_go_bind_type_imports(ctx, arena, project_name, files[fi].rel_path, fr, defs,
+                                          file_start, idx)) {
                 cbm_pxc_free_import_map(bs.imp_keys, bs.imp_vals, bs.imp_count);
                 if (fr_loaded)
                     cbm_free_result(fr);
@@ -3276,8 +3282,8 @@ static char *pxc_import_value_qn(CBMLanguage lang, const char *project_name,
     bool ts_family = lang == CBM_LANG_JAVASCRIPT || lang == CBM_LANG_TYPESCRIPT ||
                      lang == CBM_LANG_TSX || lang == CBM_LANG_ARKTS || lang == CBM_LANG_HTML ||
                      lang == CBM_LANG_VUE || lang == CBM_LANG_SVELTE || lang == CBM_LANG_ASTRO;
-    if (ts_family && target->label && strcmp(target->label, "Module") == 0 &&
-        target->file_path && target->file_path[0]) {
+    if (ts_family && target->label && strcmp(target->label, "Module") == 0 && target->file_path &&
+        target->file_path[0]) {
         /* index.ts keeps its Module QN but its declarations omit ".index". */
         char *module = cbm_pipeline_fqn_module(project_name, target->file_path);
         size_t scope_len = cbm_pipeline_fqn_symbol_prefix_len(project_name, target->file_path);
@@ -3371,8 +3377,7 @@ static char *pxc_python_import_from_metadata(const cbm_gbuf_t *gbuf, const char 
 
     /* The Python LSP recognizes these standard-library bindings by exact QN.
      * Check the package initializer too when no folder node was materialized. */
-    if (typing_guard &&
-        !cbm_pipeline_lsp_target_node(gbuf, project_name, "typing.__init__", false))
+    if (typing_guard && !cbm_pipeline_lsp_target_node(gbuf, project_name, "typing.__init__", false))
         return strdup(module_path);
 
     if (!project_name || !project_name[0])
@@ -3469,8 +3474,7 @@ int cbm_pxc_build_import_map_ex(const cbm_gbuf_t *gbuf, const char *project_name
         /* An annotation-only import (#1277) binds no CALLS name: it gets no value. */
         bool binds = include_type_only ||
                      cbm_imports_local_binds_runtime_name(result ? &result->imports : NULL, local);
-        char *value =
-            binds ? pxc_import_value_qn(lang, project_name, result, local, target) : NULL;
+        char *value = binds ? pxc_import_value_qn(lang, project_name, result, local, target) : NULL;
         if (!value) {
             free(local);
             continue;
@@ -3495,11 +3499,10 @@ int cbm_pxc_build_import_map_ex(const cbm_gbuf_t *gbuf, const char *project_name
         const char *path = pxc_unique_import_path(result, imp->local_name, &ambiguous);
         if (ambiguous || !path)
             continue;
-        char *value =
-            lang == CBM_LANG_KOTLIN
-                ? pxc_kotlin_import_from_metadata(result, imp->local_name)
-                : pxc_python_import_from_metadata(gbuf, project_name, imp->local_name, path,
-                                                  include_type_only);
+        char *value = lang == CBM_LANG_KOTLIN
+                          ? pxc_kotlin_import_from_metadata(result, imp->local_name)
+                          : pxc_python_import_from_metadata(gbuf, project_name, imp->local_name,
+                                                            path, include_type_only);
         if (!value)
             continue;
         char *local = strdup(imp->local_name);
@@ -3663,13 +3666,14 @@ static int pxc_find_replacement(const void *key, const void *entry) {
 /* Keep the first destination row at each replaced occurrence, in place in
  * the original ordering. The merge still considers every incoming row. */
 static void pxc_apply_replacements(CBMArena *dst_arena, CBMResolvedCallArray *dst_calls,
-                                    pxc_replacement_t *replacements, size_t count) {
+                                   pxc_replacement_t *replacements, size_t count) {
     int kept = 0;
     for (int i = 0; i < dst_calls->count; i++) {
         const CBMResolvedCall *cur = &dst_calls->items[i];
         pxc_replacement_t *match =
-            cur->caller_qn ? bsearch(cur, replacements, count, sizeof(*replacements),
-                                     pxc_find_replacement) : NULL;
+            cur->caller_qn
+                ? bsearch(cur, replacements, count, sizeof(*replacements), pxc_find_replacement)
+                : NULL;
         if (match && match->applied)
             continue;
         if (kept != i) {
@@ -6061,7 +6065,7 @@ CBMModuleDefIndex *cbm_pxc_build_module_def_index(CBMLSPDef *all_defs, int def_c
             i);
     }
 
-    CBMModuleDefIndex *idx = (CBMModuleDefIndex *)calloc(1, sizeof(*idx));
+    CBMModuleDefIndex *idx = cbm_calloc(CBM_MEM_CLASS_RESOLVE, sizeof(*idx));
     if (!idx) {
         cbm_ht_foreach(ht, pxc_module_entry_free_cb, NULL);
         cbm_ht_free(ht);
@@ -6118,7 +6122,7 @@ void cbm_pxc_free_module_def_index(CBMModuleDefIndex *idx) {
     cbm_mutex_destroy(&idx->kt_reach_lock);
     cbm_ht_free(idx->kt_top_values); /* NULL-safe */
     cbm_free(CBM_MEM_CLASS_RESOLVE, idx->kt_top_value_keys);
-    free(idx);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, idx);
 }
 
 /* A Python namespace record that points at another module (a re-export or a
@@ -6689,7 +6693,7 @@ static void pxc_kt_groups_build(CBMModuleDefIndex *idx, const CBMLSPDef *all_def
      * order: the highest first, then by the first entry held. */
     for (int g = 0; ok && g < groups; g++) {
         gh[g] = 0;
-        for (int e = goff[g]; e < goff[g + 1]; e++) {
+        for (int e = goff[g]; gsucc && e < goff[g + 1]; e++) {
             if (gh[gsucc[e]] + 1 > gh[g]) {
                 gh[g] = gh[gsucc[e]] + 1;
             }
@@ -6723,7 +6727,7 @@ static void pxc_kt_groups_build(CBMModuleDefIndex *idx, const CBMLSPDef *all_def
         gstart[r] = numbered;
         while (ok && cp > 0) {
             int v = gcall[cp - 1];
-            if (gpos[cp - 1] < goff[v + 1]) {
+            if (gsucc && gpos[cp - 1] < goff[v + 1]) {
                 int w = gsucc[gpos[cp - 1]++];
                 PXC_REACH_WORK(1);
                 if (gstart[w] < 0) {
@@ -6742,11 +6746,14 @@ static void pxc_kt_groups_build(CBMModuleDefIndex *idx, const CBMLSPDef *all_def
                 buf[nb++] = gstart[v];
                 buf[nb++] = num;
             }
-            for (int e = goff[v]; ok && e < goff[v + 1]; e++) {
+            for (int e = goff[v]; ok && gsucc && e < goff[v + 1]; e++) {
                 int hn = gnum[gsucc[e]];
-                ok = hn >= 0; /* the group graph has no cycle: numbered first */
-                const pxc_kt_group_t *hg = ok ? &idx->kt_groups[hn] : NULL;
-                ok = ok && pxc_kt_ints_reserve(&buf, &buf_cap, nb + 2 * hg->iv_count);
+                if (hn < 0) { /* successors must already be numbered */
+                    ok = false;
+                    break;
+                }
+                const pxc_kt_group_t *hg = &idx->kt_groups[hn];
+                ok = pxc_kt_ints_reserve(&buf, &buf_cap, nb + 2 * hg->iv_count);
                 for (int q = 0; ok && q < 2 * hg->iv_count; q++) {
                     buf[nb++] = idx->kt_iv[hg->iv_off + q];
                 }
