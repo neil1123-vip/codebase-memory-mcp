@@ -49,13 +49,13 @@
       "contextTokens": 3072,
       "quantisation": "Q4_K - Medium",
       "port": 4400,
-      "readyMs": 11244,
+      "readyMs": 24088,
       "questions": 44,
       "passRate": 0.682,
       "citationCompliance": 0.909,
       "citationMeasured": 44,
       "citationUnmeasured": 0,
-      "meanTokPerSec": 7.531,
+      "meanTokPerSec": 8.891,
       "failedQuestions": [
         "what-01-de",
         "what-08-en",
@@ -72,7 +72,7 @@
         "entry-05-de",
         "cmp-02-en"
       ],
-      "totalMs": 360101
+      "totalMs": 310081
     },
     {
       "modelClass": "B",
@@ -81,13 +81,13 @@
       "contextTokens": 8192,
       "quantisation": "Q4_K - Medium",
       "port": 4400,
-      "readyMs": 41776,
+      "readyMs": 86357,
       "questions": 44,
       "passRate": 0.864,
       "citationCompliance": 1,
       "citationMeasured": 44,
       "citationUnmeasured": 0,
-      "meanTokPerSec": 2.996,
+      "meanTokPerSec": 3.294,
       "failedQuestions": [
         "what-01-de",
         "what-08-en",
@@ -96,7 +96,7 @@
         "entry-04-en",
         "cmp-04-en"
       ],
-      "totalMs": 626244
+      "totalMs": 622687
     }
   ],
   "leftoverProcesses": 0,
@@ -113,8 +113,8 @@
     "note": "Der Produktport. Dieser Lauf startet dort nichts und beendet dort nichts. Die Zahl zaehlt jeden Prozess mit einem Socket auf dem Port, Server wie Client (lsof -ti), und beschreibt den Rechner, nicht diesen Lauf."
   },
   "method": "Nur die zwei in verification/w5/eval.json aufgezeichneten Klassensieger, alle Fragen aus eval/questions.json, dieselben Karten aus dem Produkt-Compiler, Temperatur 0 und Seed 42 (beides in src/chat/chat-client.ts). Verglichen wird die Trefferquote gegen die Aufzeichnung mit Toleranz 0.05 und die Zitattreue hart gegen die Grenze 0.9. Eine GESTIEGENE Trefferquote ist kein Fehler.",
-  "generatedAt": "2026-12-27T08:52:43.522Z",
-  "totalMs": 991320,
+  "generatedAt": "2026-12-28T16:56:53.738Z",
+  "totalMs": 937519,
   "error": null,
   "extras": {
     "leftovers": [
@@ -157,7 +157,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 238,
-            "tokensPerSecond": 7.203
+            "tokensPerSecond": 8.109
           },
           {
             "id": "who-02-en",
@@ -181,7 +181,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 210,
-            "tokensPerSecond": 8.571
+            "tokensPerSecond": 9.844
           },
           {
             "id": "who-03-de",
@@ -204,7 +204,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 195,
-            "tokensPerSecond": 9.008
+            "tokensPerSecond": 10.231
           },
           {
             "id": "who-04-en",
@@ -228,7 +228,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 154,
-            "tokensPerSecond": 8.994
+            "tokensPerSecond": 10.578
           },
           {
             "id": "who-05-de",
@@ -252,7 +252,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 240,
-            "tokensPerSecond": 9.583
+            "tokensPerSecond": 10.941
           },
           {
             "id": "who-06-en",
@@ -274,7 +274,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 103,
-            "tokensPerSecond": 7.895
+            "tokensPerSecond": 8.886
           },
           {
             "id": "who-07-de",
@@ -297,7 +297,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 244,
-            "tokensPerSecond": 8.639
+            "tokensPerSecond": 9.362
           },
           {
             "id": "who-08-en",
@@ -318,7 +318,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 62,
-            "tokensPerSecond": 7.186
+            "tokensPerSecond": 8.117
           },
           {
             "id": "what-01-de",
@@ -349,7 +349,7 @@
             ],
             "forbiddenHits": [],
             "answerChars": 80,
-            "tokensPerSecond": 7.007
+            "tokensPerSecond": 8.135
           },
           {
             "id": "what-02-en",
@@ -375,7 +375,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 469,
-            "tokensPerSecond": 11.004
+            "tokensPerSecond": 11.924
           },
           {
             "id": "what-03-de",
@@ -397,7 +397,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 171,
-            "tokensPerSecond": 9.265
+            "tokensPerSecond": 10.133
           },
           {
             "id": "what-04-en",
@@ -419,7 +419,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 77,
-            "tokensPerSecond": 8.25
+            "tokensPerSecond": 8.858
           },
           {
             "id": "what-05-de",
@@ -444,7 +444,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 297,
-            "tokensPerSecond": 10.628
+            "tokensPerSecond": 11.354
           },
           {
             "id": "what-06-en",
@@ -466,7 +466,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 216,
-            "tokensPerSecond": 9.341
+            "tokensPerSecond": 9.963
           },
           {
             "id": "what-07-de",
@@ -487,7 +487,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 109,
-            "tokensPerSecond": 8.739
+            "tokensPerSecond": 9.276
           },
           {
             "id": "what-08-en",
@@ -510,7 +510,7 @@
             ],
             "forbiddenHits": [],
             "answerChars": 128,
-            "tokensPerSecond": 9.284
+            "tokensPerSecond": 10.393
           },
           {
             "id": "what-09-de",
@@ -544,7 +544,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 154,
-            "tokensPerSecond": 9.614
+            "tokensPerSecond": 10.924
           },
           {
             "id": "what-10-en",
@@ -570,7 +570,7 @@
             ],
             "forbiddenHits": [],
             "answerChars": 58,
-            "tokensPerSecond": 6.529
+            "tokensPerSecond": 7.059
           },
           {
             "id": "err-01-de",
@@ -593,7 +593,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 76,
-            "tokensPerSecond": 4.988
+            "tokensPerSecond": 5.828
           },
           {
             "id": "err-02-en",
@@ -617,7 +617,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 194,
-            "tokensPerSecond": 8.437
+            "tokensPerSecond": 9.846
           },
           {
             "id": "err-03-de",
@@ -638,7 +638,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 24,
-            "tokensPerSecond": 3.761
+            "tokensPerSecond": 4.276
           },
           {
             "id": "err-04-en",
@@ -659,7 +659,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 29,
-            "tokensPerSecond": 3.668
+            "tokensPerSecond": 4.179
           },
           {
             "id": "err-05-de",
@@ -684,7 +684,7 @@
             ],
             "forbiddenHits": [],
             "answerChars": 202,
-            "tokensPerSecond": 6.761
+            "tokensPerSecond": 8.09
           },
           {
             "id": "err-06-en",
@@ -711,7 +711,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 96,
-            "tokensPerSecond": 6.921
+            "tokensPerSecond": 8.326
           },
           {
             "id": "if-01-de",
@@ -737,7 +737,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 385,
-            "tokensPerSecond": 4.572
+            "tokensPerSecond": 10.277
           },
           {
             "id": "if-02-en",
@@ -762,7 +762,7 @@
             ],
             "forbiddenHits": [],
             "answerChars": 268,
-            "tokensPerSecond": 7.799
+            "tokensPerSecond": 10.16
           },
           {
             "id": "if-03-de",
@@ -785,7 +785,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 240,
-            "tokensPerSecond": 8.049
+            "tokensPerSecond": 10.238
           },
           {
             "id": "if-04-en",
@@ -809,7 +809,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 200,
-            "tokensPerSecond": 7.743
+            "tokensPerSecond": 9.503
           },
           {
             "id": "if-05-de",
@@ -837,7 +837,7 @@
             ],
             "forbiddenHits": [],
             "answerChars": 111,
-            "tokensPerSecond": 5.836
+            "tokensPerSecond": 7.614
           },
           {
             "id": "if-06-en",
@@ -862,7 +862,7 @@
             ],
             "forbiddenHits": [],
             "answerChars": 449,
-            "tokensPerSecond": 7.958
+            "tokensPerSecond": 10.868
           },
           {
             "id": "entry-01-de",
@@ -883,7 +883,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 212,
-            "tokensPerSecond": 7.274
+            "tokensPerSecond": 8.733
           },
           {
             "id": "entry-02-en",
@@ -908,7 +908,7 @@
             ],
             "forbiddenHits": [],
             "answerChars": 254,
-            "tokensPerSecond": 6.335
+            "tokensPerSecond": 8.849
           },
           {
             "id": "entry-03-de",
@@ -932,7 +932,7 @@
             ],
             "forbiddenHits": [],
             "answerChars": 114,
-            "tokensPerSecond": 5.9
+            "tokensPerSecond": 7.374
           },
           {
             "id": "entry-04-en",
@@ -958,7 +958,7 @@
             ],
             "forbiddenHits": [],
             "answerChars": 135,
-            "tokensPerSecond": 5.296
+            "tokensPerSecond": 6.129
           },
           {
             "id": "entry-05-de",
@@ -989,7 +989,7 @@
             ],
             "forbiddenHits": [],
             "answerChars": 139,
-            "tokensPerSecond": 5.828
+            "tokensPerSecond": 7.054
           },
           {
             "id": "cmp-01-de",
@@ -1013,7 +1013,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 429,
-            "tokensPerSecond": 9.184
+            "tokensPerSecond": 10.936
           },
           {
             "id": "cmp-02-en",
@@ -1037,7 +1037,7 @@
             ],
             "forbiddenHits": [],
             "answerChars": 265,
-            "tokensPerSecond": 8.459
+            "tokensPerSecond": 9.9
           },
           {
             "id": "cmp-03-de",
@@ -1061,7 +1061,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 215,
-            "tokensPerSecond": 7.761
+            "tokensPerSecond": 9.363
           },
           {
             "id": "cmp-04-en",
@@ -1085,7 +1085,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 177,
-            "tokensPerSecond": 9.461
+            "tokensPerSecond": 10.665
           },
           {
             "id": "over-01-de",
@@ -1106,7 +1106,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 271,
-            "tokensPerSecond": 7.648
+            "tokensPerSecond": 9.413
           },
           {
             "id": "over-02-en",
@@ -1127,7 +1127,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 227,
-            "tokensPerSecond": 7.569
+            "tokensPerSecond": 8.986
           },
           {
             "id": "over-03-de",
@@ -1148,7 +1148,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 271,
-            "tokensPerSecond": 7.974
+            "tokensPerSecond": 9.431
           },
           {
             "id": "honest-01-de",
@@ -1183,7 +1183,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 18,
-            "tokensPerSecond": 1.896
+            "tokensPerSecond": 2.197
           }
         ]
       },
@@ -1210,7 +1210,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 91,
-            "tokensPerSecond": 1.586
+            "tokensPerSecond": 1.795
           },
           {
             "id": "who-02-en",
@@ -1233,7 +1233,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 149,
-            "tokensPerSecond": 2.571
+            "tokensPerSecond": 3.823
           },
           {
             "id": "who-03-de",
@@ -1254,7 +1254,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 45,
-            "tokensPerSecond": 1.728
+            "tokensPerSecond": 2.213
           },
           {
             "id": "who-04-en",
@@ -1276,7 +1276,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 75,
-            "tokensPerSecond": 2.938
+            "tokensPerSecond": 3.382
           },
           {
             "id": "who-05-de",
@@ -1297,7 +1297,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 50,
-            "tokensPerSecond": 2.035
+            "tokensPerSecond": 2.468
           },
           {
             "id": "who-06-en",
@@ -1320,7 +1320,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 114,
-            "tokensPerSecond": 3.177
+            "tokensPerSecond": 3.995
           },
           {
             "id": "who-07-de",
@@ -1341,7 +1341,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 50,
-            "tokensPerSecond": 1.647
+            "tokensPerSecond": 1.982
           },
           {
             "id": "who-08-en",
@@ -1362,7 +1362,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 57,
-            "tokensPerSecond": 2.948
+            "tokensPerSecond": 3.329
           },
           {
             "id": "what-01-de",
@@ -1385,7 +1385,7 @@
             ],
             "forbiddenHits": [],
             "answerChars": 147,
-            "tokensPerSecond": 2.56
+            "tokensPerSecond": 2.992
           },
           {
             "id": "what-02-en",
@@ -1407,7 +1407,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 89,
-            "tokensPerSecond": 2.769
+            "tokensPerSecond": 3.27
           },
           {
             "id": "what-03-de",
@@ -1431,7 +1431,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 195,
-            "tokensPerSecond": 3.893
+            "tokensPerSecond": 4.616
           },
           {
             "id": "what-04-en",
@@ -1453,7 +1453,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 77,
-            "tokensPerSecond": 3.351
+            "tokensPerSecond": 3.766
           },
           {
             "id": "what-05-de",
@@ -1476,7 +1476,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 74,
-            "tokensPerSecond": 2.795
+            "tokensPerSecond": 3.088
           },
           {
             "id": "what-06-en",
@@ -1500,7 +1500,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 147,
-            "tokensPerSecond": 3.447
+            "tokensPerSecond": 3.981
           },
           {
             "id": "what-07-de",
@@ -1522,7 +1522,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 101,
-            "tokensPerSecond": 3.24
+            "tokensPerSecond": 4.102
           },
           {
             "id": "what-08-en",
@@ -1545,7 +1545,7 @@
             ],
             "forbiddenHits": [],
             "answerChars": 73,
-            "tokensPerSecond": 3.259
+            "tokensPerSecond": 3.491
           },
           {
             "id": "what-09-de",
@@ -1567,7 +1567,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 76,
-            "tokensPerSecond": 2.953
+            "tokensPerSecond": 3.286
           },
           {
             "id": "what-10-en",
@@ -1589,7 +1589,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 192,
-            "tokensPerSecond": 3.525
+            "tokensPerSecond": 3.985
           },
           {
             "id": "err-01-de",
@@ -1611,7 +1611,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 87,
-            "tokensPerSecond": 1.904
+            "tokensPerSecond": 1.902
           },
           {
             "id": "err-02-en",
@@ -1632,7 +1632,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 44,
-            "tokensPerSecond": 1.691
+            "tokensPerSecond": 1.871
           },
           {
             "id": "err-03-de",
@@ -1654,7 +1654,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 83,
-            "tokensPerSecond": 2.626
+            "tokensPerSecond": 2.748
           },
           {
             "id": "err-04-en",
@@ -1675,7 +1675,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 41,
-            "tokensPerSecond": 1.472
+            "tokensPerSecond": 1.638
           },
           {
             "id": "err-05-de",
@@ -1699,7 +1699,7 @@
             ],
             "forbiddenHits": [],
             "answerChars": 91,
-            "tokensPerSecond": 1.891
+            "tokensPerSecond": 2.002
           },
           {
             "id": "err-06-en",
@@ -1721,7 +1721,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 89,
-            "tokensPerSecond": 3.373
+            "tokensPerSecond": 3.616
           },
           {
             "id": "if-01-de",
@@ -1743,7 +1743,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 91,
-            "tokensPerSecond": 2.371
+            "tokensPerSecond": 2.298
           },
           {
             "id": "if-02-en",
@@ -1766,7 +1766,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 149,
-            "tokensPerSecond": 3.339
+            "tokensPerSecond": 3.528
           },
           {
             "id": "if-03-de",
@@ -1789,7 +1789,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 114,
-            "tokensPerSecond": 3.493
+            "tokensPerSecond": 3.676
           },
           {
             "id": "if-04-en",
@@ -1810,7 +1810,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 45,
-            "tokensPerSecond": 2.186
+            "tokensPerSecond": 2.188
           },
           {
             "id": "if-05-de",
@@ -1832,7 +1832,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 75,
-            "tokensPerSecond": 2.678
+            "tokensPerSecond": 2.652
           },
           {
             "id": "if-06-en",
@@ -1859,7 +1859,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 273,
-            "tokensPerSecond": 3.878
+            "tokensPerSecond": 3.664
           },
           {
             "id": "entry-01-de",
@@ -1881,7 +1881,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 219,
-            "tokensPerSecond": 3.165
+            "tokensPerSecond": 3.381
           },
           {
             "id": "entry-02-en",
@@ -1903,7 +1903,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 219,
-            "tokensPerSecond": 5.082
+            "tokensPerSecond": 5.167
           },
           {
             "id": "entry-03-de",
@@ -1927,7 +1927,7 @@
             ],
             "forbiddenHits": [],
             "answerChars": 603,
-            "tokensPerSecond": 5.188
+            "tokensPerSecond": 5.009
           },
           {
             "id": "entry-04-en",
@@ -1951,7 +1951,7 @@
             ],
             "forbiddenHits": [],
             "answerChars": 515,
-            "tokensPerSecond": 4.971
+            "tokensPerSecond": 5.192
           },
           {
             "id": "entry-05-de",
@@ -1973,7 +1973,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 142,
-            "tokensPerSecond": 2.374
+            "tokensPerSecond": 2.564
           },
           {
             "id": "cmp-01-de",
@@ -1995,7 +1995,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 145,
-            "tokensPerSecond": 2.582
+            "tokensPerSecond": 2.892
           },
           {
             "id": "cmp-02-en",
@@ -2018,7 +2018,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 148,
-            "tokensPerSecond": 2.957
+            "tokensPerSecond": 2.962
           },
           {
             "id": "cmp-03-de",
@@ -2041,7 +2041,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 216,
-            "tokensPerSecond": 3.273
+            "tokensPerSecond": 3.332
           },
           {
             "id": "cmp-04-en",
@@ -2064,7 +2064,7 @@
             ],
             "forbiddenHits": [],
             "answerChars": 75,
-            "tokensPerSecond": 3.347
+            "tokensPerSecond": 3.848
           },
           {
             "id": "over-01-de",
@@ -2085,7 +2085,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 227,
-            "tokensPerSecond": 3.509
+            "tokensPerSecond": 3.867
           },
           {
             "id": "over-02-en",
@@ -2106,7 +2106,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 227,
-            "tokensPerSecond": 5.141
+            "tokensPerSecond": 5.828
           },
           {
             "id": "over-03-de",
@@ -2127,7 +2127,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 182,
-            "tokensPerSecond": 5.244
+            "tokensPerSecond": 5.521
           },
           {
             "id": "honest-01-de",
@@ -2162,7 +2162,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 17,
-            "tokensPerSecond": 0.664
+            "tokensPerSecond": 0.714
           }
         ]
       }

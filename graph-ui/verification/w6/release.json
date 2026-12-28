@@ -21,15 +21,15 @@
   "dashHitsOutsideDocumentedQuotes": 0,
   "cleanTree": true,
   "version": "0.0.1",
-  "sourceHead": "d2bc551f746d7443470783489d56e72a6c4d6743",
+  "sourceHead": "b7ff3feb97c3856ef086a99c8c9e1bc066906503",
   "generatedProofFiles": [
     "verification/w6/evalcheck.json",
     "verification/w6/release.json"
   ],
   "evalcheck": {
     "path": "verification/w6/evalcheck.json",
-    "sha256": "685d59ef4bdf843b90fc793348563040037a023ebd3b7ec3e3c7ed15b600f3b3",
-    "generatedAt": "2026-12-27T08:52:43.522Z"
+    "sha256": "24fef78e6fa2904099cfab5f06c07cf935ea93f12c698d11d89d0acdb809870a",
+    "generatedAt": "2026-12-28T16:56:53.738Z"
   },
   "versionMatches": true,
   "missingArtifacts": [],
@@ -492,7 +492,7 @@
       "phase": "w6",
       "path": "verification/w6/evalcheck.json",
       "exists": true,
-      "bytes": 63403
+      "bytes": 63415
     },
     {
       "phase": "w6",
@@ -1355,16 +1355,16 @@
   ],
   "scaffold": {
     "exit": 0,
-    "ms": 401,
+    "ms": 355,
     "tests": 213,
     "pass": 213,
     "fail": 0,
     "failedTests": [],
     "out": [
-      "\u001b[32m✔ AC4: the hierarchy shows more than calls, and says how much more \u001b[90m(0.192493ms)\u001b[39m\u001b[39m",
-      "\u001b[32m✔ AC5/AC6: proof run, readability and wiring \u001b[90m(0.37751ms)\u001b[39m\u001b[39m",
-      "\u001b[32m✔ AC6: the ported galaxy files still say where they come from \u001b[90m(0.114888ms)\u001b[39m\u001b[39m",
-      "\u001b[32m✔ AC7: one number carries one name \u001b[90m(1.410148ms)\u001b[39m\u001b[39m",
+      "\u001b[32m✔ AC4: the hierarchy shows more than calls, and says how much more \u001b[90m(0.19308ms)\u001b[39m\u001b[39m",
+      "\u001b[32m✔ AC5/AC6: proof run, readability and wiring \u001b[90m(0.335818ms)\u001b[39m\u001b[39m",
+      "\u001b[32m✔ AC6: the ported galaxy files still say where they come from \u001b[90m(0.099499ms)\u001b[39m\u001b[39m",
+      "\u001b[32m✔ AC7: one number carries one name \u001b[90m(1.192579ms)\u001b[39m\u001b[39m",
       "\u001b[34mℹ tests 213\u001b[39m",
       "\u001b[34mℹ suites 0\u001b[39m",
       "\u001b[34mℹ pass 213\u001b[39m",
@@ -1372,16 +1372,16 @@
       "\u001b[34mℹ cancelled 0\u001b[39m",
       "\u001b[34mℹ skipped 0\u001b[39m",
       "\u001b[34mℹ todo 0\u001b[39m",
-      "\u001b[34mℹ duration_ms 289.042391\u001b[39m"
+      "\u001b[34mℹ duration_ms 238.94436\u001b[39m"
     ]
   },
   "note": "Endfassung: jede Zahl in dieser Datei ist in diesem Lauf gemessen.",
-  "generatedAt": "2026-12-27T08:53:07.748Z",
-  "durationMs": 1015650,
+  "generatedAt": "2026-12-28T16:57:14.933Z",
+  "durationMs": 958819,
   "extras": {
     "evalCheck": {
       "exit": 0,
-      "ms": 991458,
+      "ms": 937656,
       "out": [
         "> cbm-lens@0.0.1 eval:check",
         "> node tools/eval-check.mjs",
@@ -1392,12 +1392,12 @@
         "[eval-check] C-Server auf 4360",
         "[eval-check] 44 Fakten-Pakete gebaut",
         "[eval-check] starte Qwen3.5-2B auf 4400 (Kontext 3072)",
-        "[eval-check] Qwen3.5-2B: passRate 0.682 (aufgezeichnet 0.682), Zitattreue 0.909 (aufgezeichnet 0.932), 360 s",
+        "[eval-check] Qwen3.5-2B: passRate 0.682 (aufgezeichnet 0.682), Zitattreue 0.909 (aufgezeichnet 0.932), 310 s",
         "[eval-check] starte gemma-4-E4B auf 4400 (Kontext 8192)",
-        "[eval-check] gemma-4-E4B: passRate 0.864 (aufgezeichnet 0.841), Zitattreue 1 (aufgezeichnet 1), 626 s",
-        "[eval-check] geschrieben: /cases/release69/graph-ui/verification/w6/evalcheck.json",
+        "[eval-check] gemma-4-E4B: passRate 0.864 (aufgezeichnet 0.841), Zitattreue 1 (aufgezeichnet 1), 623 s",
+        "[eval-check] geschrieben: /cases/atlas73-proof-b7ff3feb9/candidate/graph-ui/verification/w6/evalcheck.json",
         "[eval-check] besser als aufgezeichnet: gemma-4-E4B +0.023 passRate. Das ist kein Fehler und faerbt diesen Lauf nicht rot.",
-        "[eval-check] Eval-Regression durch: 2 Sieger, 991 s, keine Prozessreste auf den eigenen Ports (4360, 4400, 4400)."
+        "[eval-check] Eval-Regression durch: 2 Sieger, 938 s, keine Prozessreste auf den eigenen Ports (4360, 4400, 4400)."
       ],
       "comparisons": [
         {
@@ -1438,22 +1438,22 @@
     },
     "unit": {
       "exit": 0,
-      "ms": 23054,
+      "ms": 20143,
       "tests": 4136,
       "files": 313,
       "out": [
         " \u001b[32m✓\u001b[39m src/browser-ai/browser-chat-css.code.test.ts \u001b[2m(\u001b[22m\u001b[2m1 test\u001b[22m\u001b[2m)\u001b[22m\u001b[32m 3\u001b[2mms\u001b[22m\u001b[39m",
-        " \u001b[32m✓\u001b[39m src/browser-ai/galaxy-evidence.folder.test.ts \u001b[2m(\u001b[22m\u001b[2m1 test\u001b[22m\u001b[2m)\u001b[22m\u001b[32m 9\u001b[2mms\u001b[22m\u001b[39m",
+        " \u001b[32m✓\u001b[39m src/browser-ai/galaxy-evidence.folder.test.ts \u001b[2m(\u001b[22m\u001b[2m1 test\u001b[22m\u001b[2m)\u001b[22m\u001b[32m 7\u001b[2mms\u001b[22m\u001b[39m",
         " \u001b[32m✓\u001b[39m tools/lib/eval-citation-summary.test.mjs \u001b[2m(\u001b[22m\u001b[2m2 tests\u001b[22m\u001b[2m)\u001b[22m\u001b[32m 3\u001b[2mms\u001b[22m\u001b[39m",
-        " \u001b[32m✓\u001b[39m src/architecture/fit-map-string.test.ts \u001b[2m(\u001b[22m\u001b[2m1 test\u001b[22m\u001b[2m)\u001b[22m\u001b[32m 2\u001b[2mms\u001b[22m\u001b[39m",
-        " \u001b[32m✓\u001b[39m src/browser-ai/BrowserChatDock.probes.test.tsx \u001b[2m(\u001b[22m\u001b[2m2 tests\u001b[22m\u001b[2m)\u001b[22m\u001b[32m 257\u001b[2mms\u001b[22m\u001b[39m",
-        " \u001b[32m✓\u001b[39m tools/handtest-locators.test.mjs \u001b[2m(\u001b[22m\u001b[2m16 tests\u001b[22m\u001b[2m)\u001b[22m\u001b[32m 68\u001b[2mms\u001b[22m\u001b[39m",
-        " \u001b[32m✓\u001b[39m src/browser-ai/BrowserChatDock.config-files.test.tsx \u001b[2m(\u001b[22m\u001b[2m1 test\u001b[22m\u001b[2m)\u001b[22m\u001b[32m 97\u001b[2mms\u001b[22m\u001b[39m",
+        " \u001b[32m✓\u001b[39m src/architecture/fit-map-string.test.ts \u001b[2m(\u001b[22m\u001b[2m1 test\u001b[22m\u001b[2m)\u001b[22m\u001b[32m 3\u001b[2mms\u001b[22m\u001b[39m",
+        " \u001b[32m✓\u001b[39m src/browser-ai/BrowserChatDock.probes.test.tsx \u001b[2m(\u001b[22m\u001b[2m2 tests\u001b[22m\u001b[2m)\u001b[22m\u001b[32m 233\u001b[2mms\u001b[22m\u001b[39m",
+        " \u001b[32m✓\u001b[39m tools/handtest-locators.test.mjs \u001b[2m(\u001b[22m\u001b[2m16 tests\u001b[22m\u001b[2m)\u001b[22m\u001b[32m 53\u001b[2mms\u001b[22m\u001b[39m",
+        " \u001b[32m✓\u001b[39m src/browser-ai/BrowserChatDock.config-files.test.tsx \u001b[2m(\u001b[22m\u001b[2m1 test\u001b[22m\u001b[2m)\u001b[22m\u001b[32m 87\u001b[2mms\u001b[22m\u001b[39m",
         "",
         "\u001b[2m Test Files \u001b[22m \u001b[1m\u001b[32m313 passed\u001b[39m\u001b[22m\u001b[90m (313)\u001b[39m",
         "\u001b[2m      Tests \u001b[22m \u001b[1m\u001b[32m4136 passed\u001b[39m\u001b[22m\u001b[90m (4136)\u001b[39m",
-        "\u001b[2m   Start at \u001b[22m 08:52:44",
-        "\u001b[2m   Duration \u001b[22m 22.60s\u001b[2m (transform 10.79s, setup 0ms, import 37.35s, tests 43.54s, environment 37.37s)\u001b[22m"
+        "\u001b[2m   Start at \u001b[22m 16:56:54",
+        "\u001b[2m   Duration \u001b[22m 19.65s\u001b[2m (transform 9.44s, setup 0ms, import 33.21s, tests 36.97s, environment 32.95s)\u001b[22m"
       ]
     }
   }
