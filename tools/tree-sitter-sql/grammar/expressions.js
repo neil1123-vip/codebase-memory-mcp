@@ -1,5 +1,11 @@
 import { optional_parenthesis, paren_list, wrapped_in_parenthesis } from "./helpers.js";
 
+const objectReference = name => choice(
+  seq(field('database', name), '.', field('schema', name), '.', field('name', name)),
+  seq(field('schema', name), '.', field('name', name)),
+  field('name', name),
+);
+
 export default {
 
   _expression: $ => prec(1,
@@ -19,6 +25,8 @@ export default {
       $.exists,
       $.invocation,
       $.binary_expression,
+      $.collate_expression,
+      $.postfix_null_expression,
       $.subscript,
       $.unary_expression,
       $.array,
@@ -29,32 +37,64 @@ export default {
     )
   ),
 
-    object_reference: $ => choice(
-      seq(
-        field('database', $.identifier),
-        '.',
-        field('schema', $.identifier),
-        '.',
-        field('name', $.identifier),
-      ),
-      seq(
-        field('schema', $.identifier),
-        '.',
-        field('name', $.identifier),
-      ),
-      field('name', $.identifier),
+    object_reference: $ => objectReference($.identifier),
+
+    _schema_object_reference: $ => objectReference($._schema_identifier),
+
+    // SQLite accepts a single-quoted token as a name in these DDL positions.
+    _sqlite_ddl_object_reference: $ => choice(
+      $._schema_object_reference,
+      field('name', alias($._single_quoted_ddl_name, $.identifier)),
     ),
+
+    _single_quoted_ddl_name: _ => /'([^']|'')*'/,
+
+    // Brackets also start arrays and subscripts in expressions.
+    _schema_identifier: $ => choice($.identifier, alias($._bracket_name, $.identifier)),
+
+    _sqlite_collation_name: $ => choice(
+      $._schema_identifier,
+      alias($._single_quoted_ddl_name, $.identifier),
+    ),
+
+    _bracket_name: _ => /\[[^\]]*\]/,
 
     field: $ => field('name', $.identifier),
 
-    _qualified_field: $ => seq(
-      optional(
-        seq(
-          optional_parenthesis($.object_reference),
-          '.',
-        ),
-      ),
+    _qualified_field: $ => choice(
       field('name', $.identifier),
+      seq(
+        optional_parenthesis($.object_reference),
+        '.',
+        field('name', $._schema_identifier),
+      ),
+      seq(
+        alias($.sqlite_column_qualifier, $.object_reference),
+        '.',
+        field('name', alias($._single_quoted_ddl_name, $.identifier)),
+      ),
+      seq(
+        choice(
+          alias($.sqlite_quoted_table_qualifier, $.object_reference),
+          alias($.sqlite_quoted_schema_qualifier, $.object_reference),
+        ),
+        '.',
+        field('name', choice($._schema_identifier, alias($._single_quoted_ddl_name, $.identifier))),
+      ),
+    ),
+
+    sqlite_column_qualifier: $ => choice(
+      seq(field('schema', $.identifier), '.', field('name', $.identifier)),
+      field('name', $.identifier),
+    ),
+
+    sqlite_quoted_table_qualifier: $ => field('name', alias($._sqlite_quoted_qualifier, $.identifier)),
+
+    sqlite_quoted_schema_qualifier: $ => choice(
+      seq(field('schema', alias($._sqlite_quoted_qualifier, $.identifier)), '.',
+        field('name', choice($._schema_identifier, alias($._sqlite_quoted_qualifier, $.identifier)))),
+      seq(field('schema', $.identifier), '.',
+        field('name', alias($._sqlite_quoted_qualifier, $.identifier))),
     ),
 
   parameter: $ => /\?|(\$[0-9]+)/,
@@ -180,6 +220,21 @@ export default {
     wrapped_in_parenthesis($._expression)
   ),
 
+  collate_expression: $ => prec.left('postfix_collate',
+    seq(
+      field('operand', $._expression),
+      $.keyword_collate,
+      field('collation', $._sqlite_collation_name),
+    )
+  ),
+
+  postfix_null_expression: $ => prec.left('postfix_null',
+    seq(
+      field('operand', $._expression),
+      field('operator', choice($.keyword_isnull, $.keyword_notnull)),
+    )
+  ),
+
   subscript: $ => prec.left('binary_is',
     seq(
       field('expression', $._expression),
@@ -243,6 +298,13 @@ export default {
   ),
 
   binary_expression: $ => choice(
+    prec.left('pattern_matching', seq(
+      field('left', $._expression),
+      field('operator', choice($.keyword_like, $.not_like)),
+      field('right', $._expression),
+      $.keyword_escape,
+      field('escape', $._like_escape_operand),
+    )),
     ...[
       ['+', 'binary_plus'],
       ['-', 'binary_plus'],
@@ -264,6 +326,10 @@ export default {
       [$.not_like, 'pattern_matching'],
       [$.keyword_rlike, 'pattern_matching'],
       [$.not_rlike, 'pattern_matching'],
+      [$.keyword_glob, 'binary_in'],
+      [$.not_glob, 'binary_in'],
+      [$.keyword_match, 'binary_in'],
+      [$.not_match, 'binary_in'],
       [$.similar_to, 'pattern_matching'],
       [$.not_similar_to, 'pattern_matching'],
       // binary_is precedence disambiguates `(is not distinct from)` from an
@@ -299,6 +365,8 @@ export default {
     ),
   ),
 
+  _like_escape_operand: $ => prec.right('like_escape_operand', $._expression),
+
   op_unary_other: $ => token(
     choice(
       '|/',
@@ -315,6 +383,10 @@ export default {
   ),
 
   unary_expression: $ => choice(
+    prec.dynamic(-1, prec.right('unary_sign', seq(
+      field('operator', choice('+', '-')),
+      field('operand', $._expression),
+    ))),
     ...[
       [$.keyword_not, 'unary_not'],
       [$.bang, 'unary_not'],
@@ -374,8 +446,8 @@ export default {
       $.keyword_null,
     ),
   ),
-  _double_quote_string: _ => /"[^"]*"/,
-  _backtick_quoted_string: _ => /`[^`]*`/,
+  _double_quote_string: _ => /"([^"]|"")*"/,
+  _backtick_quoted_string: _ => /`([^`]|``)*`/,
   // The norm specify that between two consecutive string must be a return,
   // but this is good enough.
   _single_quote_string: _ => seq(/([uU]&|[nN])?'([^']|'')*'/, repeat(/'([^']|'')*'/)),
@@ -416,7 +488,7 @@ export default {
   ),
   _tsql_parameter: $ => seq('@', $._identifier),
   // support nordic chars and umlaue
-  _identifier: _ => /[A-Za-z_\u00C0-\u017F][0-9A-Za-z_\u00C0-\u017F]*/,
+  _identifier: _ => /[A-Za-z_\u00C0-\u017F][0-9A-Za-z_$\u00C0-\u017F]*/,
 
   object_id: $ => seq(
     $.keyword_object_id,

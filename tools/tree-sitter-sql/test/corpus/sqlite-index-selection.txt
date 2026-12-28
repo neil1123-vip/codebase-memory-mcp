@@ -1,0 +1,63 @@
+================================================================================
+SQLite INDEXED BY on a qualified table source
+================================================================================
+
+SELECT n FROM main.t INDEXED BY t_n WHERE n = 'one';
+
+--------------------------------------------------------------------------------
+
+(program
+  (statement
+    (select
+      (keyword_select)
+      (select_expression
+        (term value: (field name: (identifier)))))
+    (from
+      (keyword_from)
+      (relation
+        (object_reference schema: (identifier) name: (identifier))
+        (sqlite_index_selection (keyword_indexed) (keyword_by) index: (identifier)))
+      (where
+        (keyword_where)
+        predicate: (binary_expression left: (field name: (identifier)) right: (literal))))))
+
+================================================================================
+SQLite NOT INDEXED after a table alias
+================================================================================
+
+SELECT a.n FROM t a NOT INDEXED;
+
+--------------------------------------------------------------------------------
+
+(program
+  (statement
+    (select
+      (keyword_select)
+      (select_expression
+        (term value: (field (object_reference name: (identifier)) name: (identifier)))))
+    (from
+      (keyword_from)
+      (relation
+        (object_reference name: (identifier))
+        alias: (identifier)
+        (sqlite_index_selection (keyword_not) (keyword_indexed))))))
+
+================================================================================
+Generic SQL retains a bare indexed alias
+================================================================================
+
+SELECT indexed.n FROM t indexed;
+
+--------------------------------------------------------------------------------
+
+(program
+  (statement
+    (select
+      (keyword_select)
+      (select_expression
+        (term value: (field (object_reference name: (identifier)) name: (identifier)))))
+    (from
+      (keyword_from)
+      (relation
+        (object_reference name: (identifier))
+        alias: (identifier)))))

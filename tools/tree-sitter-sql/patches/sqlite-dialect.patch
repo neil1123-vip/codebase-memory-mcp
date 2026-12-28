@@ -1,46 +1,312 @@
 diff --git a/grammar/column-lists.js b/grammar/column-lists.js
-index 55d257d70e83c364d875494961944439118fd8b5..2b99c49354039a628fce8b92a7b00119eed80207 100644
+index 55d257d70e83c364d875494961944439118fd8b5..e83d1f2a7a6ae867ff522de28b1c051293615b3c 100644
 --- a/grammar/column-lists.js
 +++ b/grammar/column-lists.js
-@@ -23,7 +23,10 @@ export default {
+@@ -1,4 +1,4 @@
+-import { comma_list, optional_parenthesis, paren_list, wrapped_in_parenthesis } from "./helpers.js";
++import { comma_list, paren_list, wrapped_in_parenthesis } from "./helpers.js";
+
+ export default {
+
+@@ -6,6 +6,7 @@
+
+   _column: $ => choice(
+     $.identifier,
++    alias($._bracket_name, $.identifier),
+     alias($._literal_string, $.literal),
    ),
- 
+
+@@ -22,26 +23,76 @@
+     ')',
+   ),
+
++  _create_column_definitions: $ => seq(
++    '(',
++    comma_list(choice($.column_definition, alias($._typeless_column_definition, $.column_definition)), true),
++    optional($.constraints),
++    ')',
++  ),
++
++  _typeless_column_definition: $ => prec.left(seq(
++    field('name', choice($._column, alias($.keyword_key, $.identifier))),
++    repeat(choice(
++      $._common_column_constraint,
++      seq($._primary_key, optional($.direction), optional($.keyword_auto_increment)),
++    )),
++  )),
++
    column_definition: $ => prec.left(seq(
 -    field('name', $._column),
+-    field('type', $._type),
 +    // cbm fork (#2246): SQLite does not reserve `key`, so it is a common column
 +    // name, but after the first column it lexes as the keyword of MySQL's
 +    // `KEY name (cols)` index. Accept that keyword as a column name too.
 +    field('name', choice($._column, alias($.keyword_key, $.identifier))),
-     field('type', $._type),
++    choice(
++      field('type', $._type),
++      seq(
++        field('custom_type', alias($._keyword_column_type, $.object_reference)),
++        optional(field('type', $.array_size_definition)),
++      ),
++      // SQLite generated columns can omit the type.
++      $._generated_column,
++    ),
      repeat($._column_constraint),
    )),
-@@ -153,7 +156,20 @@ export default {
-       seq(optional($.keyword_foreign), $.keyword_key, optional($._if_not_exists)),
-       $.keyword_index,
++
++  // AS and GENERATED are also ordinary custom type names in this position.
++  _keyword_column_type: $ => prec.right(choice(
++    seq(
++      field('database', $._column_type_keyword),
++      '.',
++      field('schema', $.identifier),
++      '.',
++      field('name', $.identifier),
++    ),
++    seq(field('schema', $._column_type_keyword), '.', field('name', $.identifier)),
++    field('name', $._column_type_keyword),
++  )),
++
++  _column_type_keyword: $ => prec.right(choice(
++    alias($.keyword_as, $.identifier),
++    alias($.keyword_generated, $.identifier),
++  )),
++
++  _generated_column: $ => seq(
++    optional(seq($.keyword_generated, $.keyword_always)),
++    $.keyword_as,
++    $.parenthesized_expression,
++  ),
+
+   _column_comment: $ => seq(
+     $.keyword_comment,
+     alias($._literal_string, $.literal)
+   ),
+
+-  _column_constraint: $ => prec.left(choice(
++  _common_column_constraint: $ => prec.left(choice(
+     choice(
+       $.keyword_null,
+       $._not_null,
      ),
--    optional(field('name', $.identifier)),
-+    // cbm fork (#2246): with `key` also a column name (column_definition), a
-+    // type keyword after KEY now lexes as that type, so accept the types that
-+    // take no arguments as index names too (MySQL `KEY name (name)`). A type
-+    // that takes arguments (int, varchar, time, ...) is not in the list.
-+    optional(field('name', choice(
-+      $.identifier,
-+      ...[
-+        'boolean', 'image', 'smallserial', 'serial', 'bigserial', 'money',
-+        'smallmoney', 'string', 'text', 'uuid', 'json', 'jsonb', 'xml', 'bytea',
-+        'inet', 'date', 'datetime', 'datetime2', 'smalldatetime', 'timestamptz',
-+        'interval', 'geometry', 'geography', 'box2d', 'box3d', 'oid', 'name',
-+        'regclass', 'regnamespace', 'regproc', 'regtype',
-+      ].map((type) => alias($['keyword_' + type], $.identifier)),
-+    ))),
-     $.ordered_columns,
-     optional(
+     seq(
+       $.keyword_references,
+-      $.object_reference,
+-      paren_list($.identifier, true),
++      alias($._sqlite_ddl_object_reference, $.object_reference),
++      optional(paren_list($._schema_identifier, true)),
+       repeat(
+         seq(
+           $.keyword_on,
+@@ -60,11 +111,17 @@
+       ),
+     ),
+     $._default_expression,
++    $._check_constraint,
++    $.keyword_unique,
++    seq($.keyword_collate, field('collation', $._sqlite_collation_name)),
++  )),
++
++  _column_constraint: $ => prec.left(choice(
++    $._common_column_constraint,
+     $._primary_key,
+     $.keyword_auto_increment,
+     $.direction,
+     $._column_comment,
+-    $._check_constraint,
+     seq(
+       optional(seq($.keyword_generated, $.keyword_always)),
+       $.keyword_as,
+@@ -74,7 +131,6 @@
+       $.keyword_stored,
+       $.keyword_virtual,
+     ),
+-    $.keyword_unique
+   )),
+
+   _check_constraint: $ => seq(
+@@ -85,13 +141,19 @@
+       )
+     ),
+     $.keyword_check,
+-    wrapped_in_parenthesis($.binary_expression)
++    wrapped_in_parenthesis(choice($.binary_expression, $.postfix_null_expression, $.invocation))
+   ),
+
+   _default_expression: $ => seq(
+     $.keyword_default,
+-    optional_parenthesis($._inner_default_expression),
+-  ),
++    prec.right(choice(
++      $._inner_default_expression,
++      seq($.literal, $._default_not_null),
++      wrapped_in_parenthesis($._inner_default_expression),
++      seq(alias($.parenthesized_expression, $.list), $._default_not_null),
++    )),
++  ),
++  _default_not_null: $ => seq(alias($._column_constraint_not, $.keyword_not), $.keyword_null),
+   _inner_default_expression: $ => choice(
+       $.literal,
+       $.list,
+@@ -125,7 +187,18 @@
+     choice(
        seq(
+         $._primary_key,
++        alias($._collated_key_columns, $.ordered_columns),
++      ),
++      seq(
++        $.keyword_unique,
++        alias($._collated_key_columns, $.ordered_columns),
++      ),
++      seq(
++        $.keyword_foreign,
++        $.keyword_key,
++        optional($._key_name),
+         $.ordered_columns,
++        $._key_references,
+       ),
+       seq(
+         $._check_constraint
+@@ -135,52 +208,76 @@
+
+   _primary_key_constraint: $ => seq(
+     $._primary_key,
+-    $.ordered_columns,
++    alias($._collated_key_columns, $.ordered_columns),
+   ),
+
+   _key_constraint: $ => seq(
+     choice(
+       seq(
+         $.keyword_unique,
+-        optional(
+-          choice(
+-            $.keyword_index,
+-            $.keyword_key,
+-            seq($.keyword_nulls, optional($.keyword_not), $.keyword_distinct),
++        optional(seq($.keyword_nulls, optional($.keyword_not), $.keyword_distinct)),
++        optional($._key_name),
++        alias($._collated_key_columns, $.ordered_columns),
++      ),
++      seq(
++        choice(
++          seq($.keyword_unique, choice($.keyword_index, $.keyword_key)),
++          seq(optional($.keyword_foreign), $.keyword_key, optional($._if_not_exists)),
++          $.keyword_index,
++        ),
++        optional($._key_name),
++        $.ordered_columns,
++      ),
++    ),
++    optional($._key_references),
++  ),
++
++  _key_references: $ => prec.right(seq(
++    $.keyword_references,
++    alias($._sqlite_ddl_object_reference, $.object_reference),
++    optional(paren_list($._schema_identifier, true)),
++    repeat(
++      seq(
++        $.keyword_on,
++        choice($.keyword_delete, $.keyword_update),
++        choice(
++          seq($.keyword_no, $.keyword_action),
++          $.keyword_restrict,
++          $.keyword_cascade,
++          seq(
++            $.keyword_set,
++            choice($.keyword_null, $.keyword_default),
++            optional(paren_list($.identifier, true)),
+           ),
+         ),
+       ),
+-      seq(optional($.keyword_foreign), $.keyword_key, optional($._if_not_exists)),
+-      $.keyword_index,
+-    ),
+-    optional(field('name', $.identifier)),
+-    $.ordered_columns,
+-    optional(
+-      seq(
+-        $.keyword_references,
+-        $.object_reference,
+-        paren_list($.identifier, true),
+-        repeat(
+-          seq(
+-            $.keyword_on,
+-            choice($.keyword_delete, $.keyword_update),
+-            choice(
+-              seq($.keyword_no, $.keyword_action),
+-              $.keyword_restrict,
+-              $.keyword_cascade,
+-              seq(
+-                $.keyword_set,
+-                choice($.keyword_null, $.keyword_default),
+-                  optional(paren_list($.identifier, true))
+-              ),
+-            ),
+-          ),
+-        ),
+-      ),
+-    ),
+-  ),
++    ),
++  )),
++
++  // cbm fork (#2246): with `key` also a column name (column_definition), a
++  // type keyword after KEY now lexes as that type, so accept the types that
++  // take no arguments as index names too (MySQL `KEY name (name)`). A type
++  // that takes arguments (int, varchar, time, ...) is not in the list.
++  _key_name: $ => field('name', choice(
++    $.identifier,
++    ...[
++      'boolean', 'image', 'smallserial', 'serial', 'bigserial', 'money',
++      'smallmoney', 'string', 'text', 'uuid', 'json', 'jsonb', 'xml', 'bytea',
++      'inet', 'date', 'datetime', 'datetime2', 'smalldatetime', 'timestamptz',
++      'interval', 'geometry', 'geography', 'box2d', 'box3d', 'oid', 'name',
++      'regclass', 'regnamespace', 'regproc', 'regtype',
++    ].map((type) => alias($['keyword_' + type], $.identifier)),
++  )),
+
+   ordered_columns: $ => paren_list(alias($.ordered_column, $.column), true),
++
++  _collated_key_columns: $ => paren_list(alias($._collated_key_column, $.column), true),
++
++  _collated_key_column: $ => seq(
++    field('name', $._column),
++    optional(seq($.keyword_collate, field('collation', $._sqlite_collation_name))),
++    optional($.direction),
++  ),
+
+   ordered_column: $ => seq(
+     field('name', $._column),
 diff --git a/grammar/keywords.js b/grammar/keywords.js
-index 6be9e8940972d69a3c5804cce56666e59be23fd2..a88aef4e2b85037c56f9eb4d2f27b57846b7fdb4 100644
+index 6be9e8940972d69a3c5804cce56666e59be23fd2..18760e4d8a0840abb7ea1fdd5195794a0d230420 100644
 --- a/grammar/keywords.js
 +++ b/grammar/keywords.js
-@@ -96,7 +96,9 @@ export default {
+@@ -45,6 +45,8 @@
+   keyword_change: _ => make_keyword("change"),
+   keyword_analyze: _ => make_keyword("analyze"),
+   keyword_explain: _ => make_keyword("explain"),
++  keyword_query: _ => make_keyword("query"),
++  keyword_plan: _ => make_keyword("plan"),
+   keyword_verbose: _ => make_keyword("verbose"),
+   keyword_modify: _ => make_keyword("modify"),
+   keyword_drop: _ => make_keyword("drop"),
+@@ -84,6 +86,8 @@
+   keyword_and: _ => make_keyword("and"),
+   keyword_or: _ => make_keyword("or"),
+   keyword_is: _ => make_keyword("is"),
++  keyword_isnull: _ => make_keyword("isnull"),
++  keyword_notnull: _ => make_keyword("notnull"),
+   keyword_not: _ => make_keyword("not"),
+   keyword_enable: _ => make_keyword("enable"),
+   keyword_disable: _ => make_keyword("disable"),
+@@ -92,11 +96,14 @@
+   keyword_using: _ => make_keyword("using"),
+   keyword_use: _ => make_keyword("use"),
+   keyword_index: _ => make_keyword("index"),
++  keyword_indexed: _ => make_keyword("indexed"),
+   keyword_include: _ => make_keyword("include"),
    keyword_for: _ => make_keyword("for"),
    keyword_if: _ => make_keyword("if"),
    keyword_exists: _ => make_keyword("exists"),
@@ -51,7 +317,23 @@ index 6be9e8940972d69a3c5804cce56666e59be23fd2..a88aef4e2b85037c56f9eb4d2f27b578
    keyword_generated: _ => make_keyword("generated"),
    keyword_always: _ => make_keyword("always"),
    keyword_collate: _ => make_keyword("collate"),
-@@ -282,6 +284,11 @@ export default {
+@@ -179,6 +186,7 @@
+   keyword_brin: _ => make_keyword("brin"),
+   keyword_like: _ => choice(make_keyword("like"),make_keyword("ilike")),
+   keyword_rlike: _ => choice(make_keyword("rlike"),make_keyword("regexp")),
++  keyword_glob: _ => make_keyword("glob"),
+   keyword_similar: _ => make_keyword("similar"),
+   keyword_unsigned: _ => make_keyword("unsigned"),
+   keyword_zerofill: _ => make_keyword("zerofill"),
+@@ -266,6 +274,7 @@
+   keyword_zone: _ => make_keyword("zone"),
+   keyword_immediate: _ => make_keyword("immediate"),
+   keyword_deferred: _ => make_keyword("deferred"),
++  keyword_exclusive: _ => make_keyword("exclusive"),
+   keyword_constraints    : _ => make_keyword("constraints"),
+   keyword_snapshot: _ => make_keyword("snapshot"),
+   keyword_characteristics: _ => make_keyword("characteristics"),
+@@ -282,6 +291,11 @@
    keyword_execute: _ => make_keyword("execute"),
    keyword_procedure: _ => make_keyword("procedure"),
    keyword_object_id: _ => make_keyword("object_id"),
@@ -60,14 +342,23 @@ index 6be9e8940972d69a3c5804cce56666e59be23fd2..a88aef4e2b85037c56f9eb4d2f27b578
 +  keyword_rowid: _ => make_keyword("rowid"),
 +  keyword_abort: _ => make_keyword("abort"),
 +  keyword_fail: _ => make_keyword("fail"),
- 
+
    // Hive Keywords
    keyword_external: _ => make_keyword("external"),
+@@ -327,6 +341,8 @@
+   // Operators
+   is_not: $ => prec.left(seq($.keyword_is, $.keyword_not)),
+   not_like: $ => seq($.keyword_not, $.keyword_like),
++  not_glob: $ => seq($.keyword_not, $.keyword_glob),
++  not_match: $ => seq($.keyword_not, $.keyword_match),
+   not_rlike: $ => seq($.keyword_not, $.keyword_rlike),
+   similar_to: $ => seq($.keyword_similar, $.keyword_to),
+   not_similar_to: $ => seq($.keyword_not, $.keyword_similar, $.keyword_to),
 diff --git a/grammar/statements/create.js b/grammar/statements/create.js
-index 41f54a244e283c38b7fec7b1f1d6e5e8f595e8a8..388c2e8838fc95e1b34877a3eff47ceb2d0d84ee 100644
+index 41f54a244e283c38b7fec7b1f1d6e5e8f595e8a8..b093cf7da8d146c02af36fa83a31dc9014a31fbb 100644
 --- a/grammar/statements/create.js
 +++ b/grammar/statements/create.js
-@@ -8,6 +8,7 @@ export default {
+@@ -8,6 +8,7 @@
    _create_statement: $ => seq(
      choice(
        $.create_table,
@@ -75,15 +366,45 @@ index 41f54a244e283c38b7fec7b1f1d6e5e8f595e8a8..388c2e8838fc95e1b34877a3eff47ceb
        $.create_view,
        $.create_materialized_view,
        $.create_index,
-@@ -77,10 +78,32 @@ export default {
+@@ -43,10 +44,10 @@
+       ),
+       $.keyword_table,
+       optional($._if_not_exists),
+-      $.object_reference,
+-      choice(
+-        seq(
+-          $.column_definitions,
++      alias($._sqlite_create_table_reference, $.object_reference),
++      choice(
++        seq(
++          alias($._create_column_definitions, $.column_definitions),
+           repeat($._table_settings),
+           optional(
+             seq(
+@@ -66,6 +67,14 @@
+     ),
+   ),
+
++  _sqlite_create_table_reference: $ => choice(
++    $._sqlite_ddl_object_reference,
++    seq(field('schema', $._schema_identifier), '.',
++      field('name', alias($._single_quoted_ddl_name, $.identifier))),
++    seq(field('schema', alias($._single_quoted_ddl_name, $.identifier)), '.',
++      field('name', choice($._schema_identifier, alias($._single_quoted_ddl_name, $.identifier)))),
++  ),
++
+   _table_settings: $ => choice(
+     $.table_partition,
+     $.stored_as,
+@@ -77,8 +86,30 @@
        paren_list($.table_option, true),
      ),
      seq($.keyword_without, $.keyword_oids),
 +    seq($.keyword_without, $.keyword_rowid), // cbm fork (#2246): SQLite
      $.storage_parameters,
      $.table_option,
-   ),
- 
++  ),
++
 +  // cbm fork (#2246): SQLite CREATE VIRTUAL TABLE [IF NOT EXISTS] name
 +  // USING module[(arguments)], e.g. an fts5 full-text index. It is a table,
 +  // so it is aliased to create_table and extracted like any other.
@@ -103,12 +424,46 @@ index 41f54a244e283c38b7fec7b1f1d6e5e8f595e8a8..388c2e8838fc95e1b34877a3eff47ceb
 +  module_argument: $ => choice(
 +    seq(field('name', $.identifier), repeat($.identifier)),
 +    seq(field('name', $.identifier), '=', field('value', choice($.literal, $.identifier))),
-+  ),
-+
+   ),
+
    stored_as: $ => seq(
-       $.keyword_stored,
+@@ -211,7 +242,7 @@
+       optional($.keyword_recursive),
+       $.keyword_view,
+       optional($._if_not_exists),
+-      $.object_reference,
++      choice($.object_reference, alias($._sqlite_single_quoted_relation, $.object_reference)),
+       optional(paren_list($.identifier)),
        $.keyword_as,
-@@ -512,10 +535,20 @@ export default {
+       $.create_query,
+@@ -279,7 +310,7 @@
+       field("function", $.invocation),
+       field("column", $._column),
+     ),
+-    optional(seq($.keyword_collate, $.identifier)),
++    optional(seq($.keyword_collate, $._sqlite_collation_name)),
+     optional($._operator_class),
+     optional(choice($.keyword_hash, $.direction)),
+     optional(
+@@ -324,7 +355,7 @@
+     $.keyword_on,
+     optional($.keyword_only),
+     seq(
+-      $.object_reference,
++      choice($.object_reference, alias($._sqlite_index_target, $.object_reference)),
+       optional(
+         seq(
+           $.keyword_using,
+@@ -347,6 +378,8 @@
+       $.where,
+     ),
+   ),
++
++  _sqlite_index_target: $ => field('name', alias($._bracket_name, $.identifier)),
+
+   ...create_function_rules,
+   ...create_procedure_rules,
+@@ -512,10 +545,20 @@
          seq($.keyword_when, wrapped_in_parenthesis($._expression)),
        ),
      ),
@@ -131,19 +486,112 @@ index 41f54a244e283c38b7fec7b1f1d6e5e8f595e8a8..388c2e8838fc95e1b34877a3eff47ceb
 +      ),
 +    ),
    ),
- 
+
    _create_trigger_event: $ => choice(
 diff --git a/grammar/statements/index.js b/grammar/statements/index.js
-index 94f0ec628add92d8a258f3441dbc85e551290dec..8f15fbd249086005255a4aee01acbf6f007f4ba4 100644
+index 94f0ec628add92d8a258f3441dbc85e551290dec..1be2b65dfe8fb394a92e28b16b8bfb360b7cb48d 100644
 --- a/grammar/statements/index.js
 +++ b/grammar/statements/index.js
-@@ -84,8 +84,23 @@ export default {
+@@ -16,32 +16,67 @@
+ import set_rules from "./set.js";
+ import refresh_rules from "./refresh.js";
+
++const block = ($, statement) => seq(
++  $.keyword_begin,
++  optional(';'),
++  repeat(seq(statement, ';')),
++  $.keyword_end,
++);
++
++const explainPrefix = $ => optional(seq(
++  $.keyword_explain,
++  choice(
++    seq($.keyword_query, $.keyword_plan), // SQLite
++    seq(optional($.keyword_analyze), optional($.keyword_verbose)),
++  ),
++));
++
++const statementBody = $ => choice(
++  $._ddl_statement,
++  $._dml_write,
++  optional_parenthesis($._dml_read),
++  $.while_statement,
++);
++
+ export default {
+
+-  block: $ => seq(
+-    $.keyword_begin,
+-    optional(';'),
+-    repeat(
+-      seq(
+-        $.statement,
+-        ';'
+-      ),
+-    ),
+-    $.keyword_end,
+-  ),
+-
+-  statement: $ => seq(
+-    optional(seq(
+-      $.keyword_explain,
+-      optional($.keyword_analyze),
+-      optional($.keyword_verbose),
+-    )),
+-    choice(
+-      $._ddl_statement,
+-      $._dml_write,
+-      optional_parenthesis($._dml_read),
+-      $.while_statement,
+-    ),
++  block: $ => block($, $.statement),
++
++  _program_block: $ => block($, alias($._program_statement, $.statement)),
++
++  statement: $ => seq(explainPrefix($), statementBody($)),
++
++  _program_statement: $ => seq(
++    explainPrefix($),
++    choice(
++      statementBody($),
++      seq(
++        optional($._cte),
++        choice($._sqlite_indexed_delete_statement, $._sqlite_indexed_update_statement),
++      ),
++    ),
++  ),
++
++  _sqlite_table_target: $ => choice(
++    alias($._sqlite_dml_table, $.object_reference),
++    alias($._bracket_relation, $.object_reference),
++    alias($._sqlite_single_quoted_relation, $.object_reference),
++  ),
++
++  _sqlite_indexed_target: $ => seq(
++    $._sqlite_table_target,
++    optional($._sqlite_dml_alias),
++    $.sqlite_index_selection,
++  ),
++
++  _sqlite_dml_alias: $ => seq(
++    $.keyword_as,
++    field('alias', choice($._schema_identifier, alias($._single_quoted_ddl_name, $.identifier))),
++  ),
++
++  _sqlite_dml_table: $ => choice(
++    seq(field('schema', $.identifier), '.', field('name', $.identifier)),
++    field('name', $.identifier),
+   ),
+
+   while_statement: $ => prec.left(seq(
+@@ -84,7 +119,22 @@
      $.comment_statement,
      $.set_statement,
      $.reset_statement,
+-  ),
 +    $.pragma_statement, // cbm fork (#2246)
-   ),
- 
++  ),
++
 +  // cbm fork (#2246): SQLite PRAGMA [schema.]name [= value | (value)]
 +  pragma_statement: $ => prec.right(seq(
 +    $.keyword_pragma,
@@ -157,15 +605,14 @@ index 94f0ec628add92d8a258f3441dbc85e551290dec..8f15fbd249086005255a4aee01acbf6f
 +  )),
 +
 +  _pragma_value: $ => choice($.literal, $.identifier),
-+
+
    ...create_rules,
    ...alter_rules,
-   ...drop_rules,
 diff --git a/grammar/statements/insert.js b/grammar/statements/insert.js
-index f241d126b4a5bfcccaad193ca956ccbefa2ae1a6..d78c104c4aae51a467b63ad6aaeb82d95051b827 100644
+index f241d126b4a5bfcccaad193ca956ccbefa2ae1a6..a5db5b9b0e87629eea577f00e2f7374c1821f6fc 100644
 --- a/grammar/statements/insert.js
 +++ b/grammar/statements/insert.js
-@@ -12,6 +12,19 @@ export default {
+@@ -12,6 +12,19 @@
        $.keyword_insert,
        $.keyword_replace
      ),
@@ -185,3 +632,1157 @@ index f241d126b4a5bfcccaad193ca956ccbefa2ae1a6..d78c104c4aae51a467b63ad6aaeb82d9
      optional(
        choice(
          $.keyword_low_priority,
+@@ -20,43 +33,46 @@
+       ),
+     ),
+     optional($.keyword_ignore),
+-    optional(
+-      choice(
+-        $.keyword_into,
+-        $.keyword_overwrite, // Spark SQL
+-      ),
+-    ),
+-    $.object_reference,
++    $._insert_target,
+     optional($.table_partition), // Spark SQL
+     optional(
+       seq(
+         $.keyword_as,
+-        field('alias', $.identifier)
++        field('alias', choice($.identifier, alias($._single_quoted_ddl_name, $.identifier)))
+       ),
+     ),
+     // TODO we need a test for `insert...set`
+     choice(
+-      $._insert_values,
+-      $._set_values,
++      seq(
++        choice($._insert_values, $._set_values),
++        optional(choice($._on_conflict, $._on_duplicate_key_update)),
++      ),
++      seq($.keyword_default, $.keyword_values, optional($._on_conflict)),
+     ),
+-    optional(
+-      choice(
+-        $._on_conflict,
+-        $._on_duplicate_key_update,
+-      ),
++  ),
++
++  _insert_target: $ => choice(
++    seq(
++      optional(choice($.keyword_into, $.keyword_overwrite)), // Spark SQL accepts OVERWRITE
++      choice($.object_reference, alias($._bracket_relation, $.object_reference)),
+     ),
++    seq($.keyword_into, alias($._sqlite_single_quoted_relation, $.object_reference)),
+   ),
+
+   _on_conflict: $ => seq(
+     $.keyword_on,
+     $.keyword_conflict,
++    optional(seq(
++      alias($._collated_key_columns, $.ordered_columns),
++      optional($.where),
++    )),
+     seq(
+       $.keyword_do,
+       choice(
+         $.keyword_nothing,
+         seq(
+           $.keyword_update,
+-          $._set_values,
++          $._update_set_values,
+           optional($.where),
+         ),
+       ),
+diff --git a/grammar.js b/grammar.js
+index eea8deca823c6e937b2204cc42405c350499aa48..5293814c5ca2f34ddad1b879bef64b0fa4d5ef38 100644
+--- a/grammar.js
++++ b/grammar.js
+@@ -1,3 +1,42 @@
++/*
++ * cbm self-maintained fork of tree-sitter-sql (SQLite migration syntax, #2246)
++ *
++ * Copyright (c) 2021 Derek Stride              (tree-sitter-sql, MIT)
++ * Copyright (c) 2026 DeusData                  (the "cbm fork (#2246)" hunks in grammar/)
++ *
++ * The VENDORED parser ships upstream's MIT LICENSE byte-identical; our copyright
++ * for the patch lives here, with the source, and in THIRD_PARTY.md.
++ *
++ * Fork provenance (pinned; the commit this repo vendored before the fork):
++ *   DerekStride/tree-sitter-sql @ 851e9cb257ba7c66cc8c14214a31c44d2f1e954e
++ *   (v0.3.11; upstream's gh-pages "deploy: 3c99273f9b32" commit, whose grammar
++ *   sources are byte-identical to main @ 3c99273f9b32a00e38a737e8a0dd37397f931916)
++ *     grammar.js     -> upstream + patches/sqlite-dialect.patch
++ *     grammar/*.js   -> upstream + patches/sqlite-dialect.patch
++ *     src/scanner.c  -> upstream + patches/sqlite-dialect.patch, including the
++ *                       start_tag leak fix and SQLite expression qualifiers
++ *
++ * The patch (and nothing else) differs from upstream. Upstream rejected forms
++ * that valid SQLite migrations use, so those files became ERROR nodes and were
++ * flagged parse_partial: PRAGMA; AUTOINCREMENT (upstream's own c042cde1e2a6,
++ * after our pin); a column named `key` after the first column; WITHOUT ROWID;
++ * a trigger's BEGIN ... END body and its unparenthesized WHEN; INSERT OR
++ * <conflict>; CREATE VIRTUAL TABLE ... USING module(...), aliased to
++ * create_table. Every upstream node keeps its type and shape; the new nodes
++ * are pragma_statement and module_argument.
++ * On an upstream bump: re-fetch the pinned grammar.js, grammar/ and src/scanner.c,
++ * re-apply the patch, regenerate, re-run test/corpus plus upstream's corpus --
++ * and drop each hunk upstream has absorbed.
++ *
++ * Regenerate with exactly this CLI version (ABI 15, the runtime ceiling; the
++ * output is pinned by SHA-256 in scripts/vendored-checksums.txt):
++ *   cd tools/tree-sitter-sql
++ *   npx tree-sitter-cli@0.25.10 generate
++ *   npx tree-sitter-cli@0.25.10 test
++ *   python3 ../../scripts/compact-sql-parser.py src/parser.c
++ *   cp src/scanner.c ../../internal/cbm/vendored/grammars/sql/scanner.c
++ */
++
+ import keyword_rules from "./grammar/keywords.js";
+ import type_rules from "./grammar/types.js";
+ import column_list_rules from "./grammar/column-lists.js";
+@@ -20,20 +59,42 @@
+     $._dollar_quoted_string_start_tag,
+     $._dollar_quoted_string_end_tag,
+     $._dollar_quoted_string,
++    $._sqlite_quoted_qualifier,
++    $._column_constraint_not,
++    $._default_error_sentinel,
+   ],
+
+   conflicts: $ => [
++    // ALTER TABLE ADD name CHECK(...) can introduce a column or a constraint.
++    [$._column, $.add_constraint],
+     [$.object_reference, $._qualified_field],
++    [$.object_reference, $.sqlite_column_qualifier],
++    [$.sqlite_quoted_table_qualifier, $.sqlite_quoted_schema_qualifier],
++    [$.object_reference, $.sqlite_column_qualifier, $.sqlite_quoted_schema_qualifier],
+     [$.field, $._qualified_field],
+     [$._column, $._qualified_field],
+     [$.object_reference],
++    [$.object_reference, $._sqlite_dml_table],
++    [$._table_relation, $._sqlite_table_target],
++    [$.delete, $._sqlite_indexed_delete],
++    [$.join, $._join_without_constraint],
++    [$.relation, $._join_without_constraint],
++    [$._relation_source, $._join_without_constraint],
++    // ON may belong to the CROSS JOIN or the surrounding INSERT.
++    [$.cross_join],
+     [$.between_expression, $.binary_expression],
++    [$.binary_expression, $._alias],
++    [$._integer],
++    [$._decimal_number],
++    [$.object_reference, $.update_columns],
+     [$.time],
+     [$.timestamp],
+   ],
+
+   precedences: $ => [
+     [
++      'unary_sign',
++      'postfix_collate',
+       'binary_is',
+       'unary_not',
+       'binary_exp',
+@@ -41,11 +102,13 @@
+       'binary_plus',
+       'unary_other',
+       'binary_other',
++      'like_escape_operand',
+       'binary_in',
+       'binary_compare',
+       'binary_relation',
+       'pattern_matching',
+       'between',
++      'postfix_null',
+       'clause_connective',
+       'clause_disjunctive',
+     ],
+@@ -54,22 +117,31 @@
+   word: $ => $._identifier,
+
+   rules: {
+-    program: $ => seq(
+-      // any number of transactions, statements, or blocks with a terminating ;
+-      repeat(
+-        seq(
+-          choice(
+-            $.transaction,
+-            $.statement,
+-            $.block,
++    program: $ => choice(
++      seq(
++        // any number of transactions, statements, or blocks with a terminating ;
++        repeat(
++          seq(
++            choice(
++              $.transaction,
++              alias($._end_transaction, $.transaction),
++              alias($._sqlite_mode_transaction, $.transaction),
++              alias($._program_statement, $.statement),
++              alias($._program_block, $.block),
++            ),
++            ';',
+           ),
+-          ';',
++        ),
++        // A SQLite transaction command may be sent on its own at EOF.
++        optional(
++          choice(alias($._program_statement, $.statement), alias($._program_block, $.block),
++                 alias($._end_transaction, $.transaction),
++                 alias($._sqlite_mode_transaction, $.transaction),
++                 seq(alias($._sqlite_mode_begin, $.begin_transaction), optional(';'))),
+         ),
+       ),
+-      // optionally, a single statement without a terminating ;
+-      optional(
+-        $.statement,
+-      ),
++      seq(choice(alias($._commit, $.commit_transaction),
++                 alias($._rollback, $.rollback_transaction)), optional(';')),
+     ),
+
+     comment: _ => /--.*/,
+diff --git a/grammar/statements/alter.js b/grammar/statements/alter.js
+index 7646598a4b8db56ff8f0dd42812a4226120e8d5b..8a1511a8cd5b15a658b86e08ea43e9cae3551a8d 100644
+--- a/grammar/statements/alter.js
++++ b/grammar/statements/alter.js
+@@ -22,7 +22,7 @@
+     $.keyword_table,
+     optional($._if_exists),
+     optional($.keyword_only),
+-    $.object_reference,
++    alias($._schema_object_reference, $.object_reference),
+     choice(
+       seq(
+         $._alter_specifications,
+@@ -63,13 +63,17 @@
+   // TODO: optional `keyword_add` is necessary to allow for chained alter statements in t-sql
+   // maybe needs refactoring
+   add_column: $ => seq(
+-    optional($.keyword_add),
+-    optional(
+-      $.keyword_column,
+-    ),
+-    optional($._if_not_exists),
+-    $.column_definition,
+-    optional($.column_position),
++    choice(
++      seq(
++        optional($.keyword_add),
++        optional($.keyword_column),
++        optional($._if_not_exists),
++        $.column_definition,
++        optional($.column_position),
++      ),
++      seq($.keyword_add, optional($.keyword_column),
++        alias($._typeless_column_definition, $.column_definition)),
++    ),
+   ),
+
+   add_constraint: $ => seq(
+@@ -185,5 +189,5 @@ export default {
+       $.keyword_column,
+     ),
+     optional($._if_exists),
+-    field('name', $.identifier),
++    field('name', $._schema_identifier),
+   ),
+@@ -193,7 +197,7 @@ export default {
+     optional(
+       $.keyword_column,
+     ),
+-    field('old_name', $.identifier),
++    field('old_name', $._schema_identifier),
+     $.keyword_to,
+-    field('new_name', $.identifier),
++    field('new_name', $._schema_identifier),
+   ),
+diff --git a/grammar/expressions.js b/grammar/expressions.js
+index 5d49ccb50c83ba182566a8100709936d05ec36ed..f1db09dcc3f489b215fbb3a088e8ed9b221b0b47 100644
+--- a/grammar/expressions.js
++++ b/grammar/expressions.js
+@@ -1,4 +1,10 @@
+ import { optional_parenthesis, paren_list, wrapped_in_parenthesis } from "./helpers.js";
++
++const objectReference = name => choice(
++  seq(field('database', name), '.', field('schema', name), '.', field('name', name)),
++  seq(field('schema', name), '.', field('name', name)),
++  field('name', name),
++);
+
+ export default {
+
+@@ -19,6 +25,8 @@
+       $.exists,
+       $.invocation,
+       $.binary_expression,
++      $.collate_expression,
++      $.postfix_null_expression,
+       $.subscript,
+       $.unary_expression,
+       $.array,
+@@ -29,32 +37,64 @@
+     )
+   ),
+
+-    object_reference: $ => choice(
+-      seq(
+-        field('database', $.identifier),
++    object_reference: $ => objectReference($.identifier),
++
++    _schema_object_reference: $ => objectReference($._schema_identifier),
++
++    // SQLite accepts a single-quoted token as a name in these DDL positions.
++    _sqlite_ddl_object_reference: $ => choice(
++      $._schema_object_reference,
++      field('name', alias($._single_quoted_ddl_name, $.identifier)),
++    ),
++
++    _single_quoted_ddl_name: _ => /'([^']|'')*'/,
++
++    // Brackets also start arrays and subscripts in expressions.
++    _schema_identifier: $ => choice($.identifier, alias($._bracket_name, $.identifier)),
++
++    _sqlite_collation_name: $ => choice(
++      $._schema_identifier,
++      alias($._single_quoted_ddl_name, $.identifier),
++    ),
++
++    _bracket_name: _ => /\[[^\]]*\]/,
++
++    field: $ => field('name', $.identifier),
++
++    _qualified_field: $ => choice(
++      field('name', $.identifier),
++      seq(
++        optional_parenthesis($.object_reference),
+         '.',
+-        field('schema', $.identifier),
++        field('name', $._schema_identifier),
++      ),
++      seq(
++        alias($.sqlite_column_qualifier, $.object_reference),
+         '.',
+-        field('name', $.identifier),
+-      ),
+-      seq(
+-        field('schema', $.identifier),
++        field('name', alias($._single_quoted_ddl_name, $.identifier)),
++      ),
++      seq(
++        choice(
++          alias($.sqlite_quoted_table_qualifier, $.object_reference),
++          alias($.sqlite_quoted_schema_qualifier, $.object_reference),
++        ),
+         '.',
+-        field('name', $.identifier),
+-      ),
++        field('name', choice($._schema_identifier, alias($._single_quoted_ddl_name, $.identifier))),
++      ),
++    ),
++
++    sqlite_column_qualifier: $ => choice(
++      seq(field('schema', $.identifier), '.', field('name', $.identifier)),
+       field('name', $.identifier),
+     ),
+
+-    field: $ => field('name', $.identifier),
+-
+-    _qualified_field: $ => seq(
+-      optional(
+-        seq(
+-          optional_parenthesis($.object_reference),
+-          '.',
+-        ),
+-      ),
+-      field('name', $.identifier),
++    sqlite_quoted_table_qualifier: $ => field('name', alias($._sqlite_quoted_qualifier, $.identifier)),
++
++    sqlite_quoted_schema_qualifier: $ => choice(
++      seq(field('schema', alias($._sqlite_quoted_qualifier, $.identifier)), '.',
++        field('name', choice($._schema_identifier, alias($._sqlite_quoted_qualifier, $.identifier)))),
++      seq(field('schema', $.identifier), '.',
++        field('name', alias($._sqlite_quoted_qualifier, $.identifier))),
+     ),
+
+   parameter: $ => /\?|(\$[0-9]+)/,
+@@ -178,6 +218,21 @@
+
+   parenthesized_expression: $ => prec(2,
+     wrapped_in_parenthesis($._expression)
++  ),
++
++  collate_expression: $ => prec.left('postfix_collate',
++    seq(
++      field('operand', $._expression),
++      $.keyword_collate,
++      field('collation', $._sqlite_collation_name),
++    )
++  ),
++
++  postfix_null_expression: $ => prec.left('postfix_null',
++    seq(
++      field('operand', $._expression),
++      field('operator', choice($.keyword_isnull, $.keyword_notnull)),
++    )
+   ),
+
+   subscript: $ => prec.left('binary_is',
+@@ -243,6 +298,13 @@
+   ),
+
+   binary_expression: $ => choice(
++    prec.left('pattern_matching', seq(
++      field('left', $._expression),
++      field('operator', choice($.keyword_like, $.not_like)),
++      field('right', $._expression),
++      $.keyword_escape,
++      field('escape', $._like_escape_operand),
++    )),
+     ...[
+       ['+', 'binary_plus'],
+       ['-', 'binary_plus'],
+@@ -264,6 +326,10 @@
+       [$.not_like, 'pattern_matching'],
+       [$.keyword_rlike, 'pattern_matching'],
+       [$.not_rlike, 'pattern_matching'],
++      [$.keyword_glob, 'binary_in'],
++      [$.not_glob, 'binary_in'],
++      [$.keyword_match, 'binary_in'],
++      [$.not_match, 'binary_in'],
+       [$.similar_to, 'pattern_matching'],
+       [$.not_similar_to, 'pattern_matching'],
+       // binary_is precedence disambiguates `(is not distinct from)` from an
+@@ -299,6 +365,8 @@
+     ),
+   ),
+
++  _like_escape_operand: $ => prec.right('like_escape_operand', $._expression),
++
+   op_unary_other: $ => token(
+     choice(
+       '|/',
+@@ -315,6 +383,10 @@
+   ),
+
+   unary_expression: $ => choice(
++    prec.dynamic(-1, prec.right('unary_sign', seq(
++      field('operator', choice('+', '-')),
++      field('operand', $._expression),
++    ))),
+     ...[
+       [$.keyword_not, 'unary_not'],
+       [$.bang, 'unary_not'],
+@@ -374,8 +446,8 @@
+       $.keyword_null,
+     ),
+   ),
+-  _double_quote_string: _ => /"[^"]*"/,
+-  _backtick_quoted_string: _ => /`[^`]*`/,
++  _double_quote_string: _ => /"([^"]|"")*"/,
++  _backtick_quoted_string: _ => /`([^`]|``)*`/,
+   // The norm specify that between two consecutive string must be a return,
+   // but this is good enough.
+   _single_quote_string: _ => seq(/([uU]&|[nN])?'([^']|'')*'/, repeat(/'([^']|'')*'/)),
+@@ -416,7 +488,7 @@
+   ),
+   _tsql_parameter: $ => seq('@', $._identifier),
+   // support nordic chars and umlaue
+-  _identifier: _ => /[A-Za-z_\u00C0-\u017F][0-9A-Za-z_\u00C0-\u017F]*/,
++  _identifier: _ => /[A-Za-z_\u00C0-\u017F][0-9A-Za-z_$\u00C0-\u017F]*/,
+
+   object_id: $ => seq(
+     $.keyword_object_id,
+diff --git a/grammar/transactions.js b/grammar/transactions.js
+index a8e66d080ff4e501252fda31fd99b1b2dcf3320e..8d8f4da1e46601c20a1f14b6e9ba0228b107e0b1 100644
+--- a/grammar/transactions.js
++++ b/grammar/transactions.js
+@@ -1,20 +1,45 @@
++const transactionBody = $ => seq(
++  optional(';'),
++  repeat(seq(alias($._program_statement, $.statement), ';')),
++);
++
+ export default {
+
+   transaction: $ => seq(
+     $.keyword_begin,
+-    optional(
++    optional($.keyword_transaction),
++    transactionBody($),
++    choice($._commit, $._rollback),
++  ),
++
++  _sqlite_mode_begin: $ => seq(
++    $.keyword_begin,
++    choice($.keyword_deferred, $.keyword_immediate, $.keyword_exclusive),
++    optional($.keyword_transaction),
++  ),
++
++  _sqlite_mode_transaction: $ => seq(
++    $._sqlite_mode_begin,
++    ';',
++    repeat(seq(alias($._program_statement, $.statement), ';')),
++    choice($._commit, $._rollback, seq(alias($.keyword_end, $.keyword_commit),
++                                     optional($.keyword_transaction))),
++  ),
++
++  // Bare BEGIN ... END also forms a procedural block.
++  _end_transaction: $ => choice(
++    seq(
++      $.keyword_begin,
+       $.keyword_transaction,
++      transactionBody($),
++      alias($.keyword_end, $.keyword_commit),
++      optional($.keyword_transaction),
+     ),
+-    optional(';'),
+-    repeat(
+-      seq(
+-        $.statement,
+-        ';'
+-      ),
+-    ),
+-    choice(
+-      $._commit,
+-      $._rollback,
++    seq(
++      $.keyword_begin,
++      transactionBody($),
++      alias($.keyword_end, $.keyword_commit),
++      $.keyword_transaction,
+     ),
+   ),
+
+diff --git a/grammar/statements/select.js b/grammar/statements/select.js
+index 69629c82346551a41689f2c3f5f4301875a84e17..3c108b8b440770c3d9478c472344029e4127bfe0 100644
+--- a/grammar/statements/select.js
++++ b/grammar/statements/select.js
+@@ -1,4 +1,22 @@
+ import { comma_list, optional_parenthesis, paren_list, wrapped_in_parenthesis } from "../helpers.js";
++
++const outer_join_type = $ => choice(
++  $.keyword_left,
++  seq($.keyword_full, $.keyword_outer),
++  seq($.keyword_left, $.keyword_outer),
++  $.keyword_right,
++  seq($.keyword_right, $.keyword_outer),
++  $.keyword_full,
++);
++
++const join_type = $ => choice(outer_join_type($), $.keyword_inner);
++
++const join_target = $ => seq(
++  optional(join_type($)),
++  $.keyword_join,
++  $._relation_source,
++  optional($.index_hint),
++);
+
+ export default {
+
+@@ -15,7 +33,7 @@
+   ),
+
+   cte: $ => seq(
+-    $.identifier,
++    $._schema_identifier,
+     optional(paren_list(field("argument", $.identifier))),
+     $.keyword_as,
+     optional(
+@@ -49,17 +67,12 @@
+     ),
+   ),
+
+-  _select_statement: $ => optional_parenthesis(
+-    seq(
+-      $.select,
+-      optional(
+-        seq(
+-          $.keyword_into,
+-          $.select_expression,
+-        ),
+-      ),
+-      optional($.from),
+-    ),
++  _select_statement: $ => optional_parenthesis($._bare_select_statement),
++
++  _bare_select_statement: $ => seq(
++    $.select,
++    optional(seq($.keyword_into, $.select_expression)),
++    optional($.from),
+   ),
+
+   select: $ => seq(
+@@ -71,14 +84,32 @@
+   ),
+
+   select_expression: $ => seq(
+-    $.term,
++    $._select_term,
+     repeat(
+       seq(
+         ',',
+-        $.term,
+-      ),
+-    ),
+-  ),
++        $._select_term,
++      ),
++    ),
++  ),
++
++  _select_term: $ => choice($.term, alias($._quoted_projection_term, $.term)),
++
++  _quoted_projection_term: $ => choice(
++    seq(field('value', $._expression), $.keyword_as, $._quoted_projection_alias),
++    seq(field('value', choice(
++      alias($._number_or_boolean_literal, $.literal),
++      $.case,
++      $.cast,
++      $.parenthesized_expression,
++    )), $._quoted_projection_alias),
++  ),
++
++  _number_or_boolean_literal: $ => choice(
++    $._integer, $._decimal_number, $.keyword_true, $.keyword_false, $.keyword_null,
++  ),
++
++  _quoted_projection_alias: $ => field('alias', alias($._single_quoted_ddl_name, $.identifier)),
+
+   term: $ => seq(
+     field(
+@@ -94,7 +125,7 @@
+   all_fields: $ => seq(
+     optional(
+       seq(
+-        $.object_reference,
++        choice($.object_reference, alias($.sqlite_quoted_table_qualifier, $.object_reference)),
+         '.',
+       ),
+     ),
+@@ -201,19 +232,38 @@
+
+   _alias: $ => seq(
+     optional($.keyword_as),
+-    field('alias', $.identifier),
+-  ),
+-
+-  from: $ => seq(
++    field('alias', choice(
++      $.identifier,
++      prec.dynamic(1, alias($.keyword_glob, $.identifier)),
++      prec.dynamic(1, alias($.keyword_match, $.identifier)),
++      prec.dynamic(1, alias($.keyword_collate, $.identifier)),
++    )),
++  ),
++
++  _relation_alias: $ => choice(
++    $._relation_alias_with_columns,
++    $._implicit_string_relation_alias,
++  ),
++
++  _relation_alias_with_columns: $ => choice(
++    seq(optional($.keyword_as), field('alias', $._schema_identifier)),
++    seq($.keyword_as, field('alias', alias($._single_quoted_ddl_name, $.identifier))),
++  ),
++
++  _implicit_string_relation_alias: $ =>
++    field('alias', alias($._single_quoted_ddl_name, $.identifier)),
++
++  from: $ => prec.right(seq(
+     $.keyword_from,
+     optional(
+       $.keyword_only,
+     ),
+-    comma_list($.relation, true),
++    comma_list($._relation_source, true),
+     optional($.index_hint),
+     repeat(
+       choice(
+         $.join,
++        alias($._join_without_constraint, $.join),
+         $.cross_join,
+         $.lateral_join,
+         $.lateral_cross_join,
+@@ -225,23 +275,95 @@
+     optional($.window_clause),
+     optional($.order_by),
+     optional($.limit),
+-  ),
+-
+-  relation: $ => prec.right(
++  )),
++
++  _relation_source: $ => choice($.relation, alias($._sqlite_grouped_relation, $.relation)),
++
++  _sqlite_grouped_relation: $ => seq($.sqlite_relation_group, optional($._relation_alias)),
++
++  sqlite_relation_group: $ => wrapped_in_parenthesis(choice(
++    seq($._relation_source, repeat($._sqlite_group_tail)),
++    seq(alias($._sqlite_group_subquery_relation, $.relation), repeat1($._sqlite_group_tail)),
++    seq(alias($._sqlite_group_aliased_subquery, $.relation), repeat($._sqlite_group_tail)),
++  )),
++
++  _sqlite_group_tail: $ => choice(
++    seq(',', $._relation_source, optional($._join_constraint)),
++    alias($._sqlite_group_join, $.join),
++    alias($._sqlite_group_cross_join, $.cross_join),
++  ),
++
++  // The alias or join distinguishes a grouped SELECT from a doubly parenthesized subquery.
++  _sqlite_group_subquery: $ => wrapped_in_parenthesis(
++    choice($._bare_select_statement, $.set_operation),
++  ),
++
++  _sqlite_group_subquery_relation: $ => alias($._sqlite_group_subquery, $.subquery),
++
++  _sqlite_group_aliased_subquery: $ => seq(
++    alias($._sqlite_group_subquery, $.subquery), $._relation_alias,
++  ),
++
++  _sqlite_group_join: $ => choice(
++    seq($.keyword_natural, optional(choice(join_type($), $.keyword_cross)), $.keyword_join,
++      $._relation_source),
++    seq(optional(join_type($)), $.keyword_join, $._relation_source, optional($._join_constraint)),
++  ),
++
++  _sqlite_group_cross_join: $ => seq(
++    $.keyword_cross, $.keyword_join, $._relation_source, optional($._join_constraint),
++  ),
++
++  relation: $ => prec.right(choice($._unindexed_relation, $._sqlite_indexed_relation)),
++
++  _sqlite_indexed_relation: $ => seq(
++    $._table_relation,
++    optional($._relation_alias),
++    $.sqlite_index_selection,
++  ),
++
++  _unindexed_relation: $ => prec.right(seq(
++    choice($.subquery, $.invocation, $._table_relation, wrapped_in_parenthesis($.values)),
++    optional(choice(
++      seq(
++        choice($._relation_alias_with_columns, field('alias', alias($.keyword_indexed, $.identifier))),
++        optional(alias($._column_list, $.list)),
++      ),
++      $._implicit_string_relation_alias,
++    )),
++  )),
++
++  _table_relation: $ => choice(
++    $.object_reference, alias($._bracket_relation, $.object_reference),
++    alias($._sqlite_single_quoted_relation, $.object_reference),
++  ),
++
++  _sqlite_single_quoted_relation: $ => choice(
++    field('name', alias($._single_quoted_ddl_name, $.identifier)),
++    seq(field('schema', choice($.identifier, alias($._bracket_name, $.identifier))), '.',
++      field('name', alias($._single_quoted_ddl_name, $.identifier))),
++    seq(field('schema', alias($._single_quoted_ddl_name, $.identifier)), '.',
++      field('name', choice($._schema_identifier, alias($._single_quoted_ddl_name, $.identifier)))),
++  ),
++
++  sqlite_index_selection: $ => choice(
++    seq($.keyword_indexed, $.keyword_by,
++      field('index', choice($._schema_identifier, alias($._single_quoted_ddl_name, $.identifier)))),
++    seq($.keyword_not, $.keyword_indexed),
++  ),
++
++  _bracket_relation: $ => choice(
+     seq(
+-      choice(
+-        $.subquery,
+-        $.invocation,
+-        $.object_reference,
+-        wrapped_in_parenthesis($.values),
+-      ),
+-      optional(
+-        seq(
+-          $._alias,
+-          optional(alias($._column_list, $.list)),
+-        ),
+-      ),
+-    ),
++      field('schema', alias($._bracket_name, $.identifier)),
++      '.',
++      field('name', $._schema_identifier),
++    ),
++    seq(
++      field('schema', $.identifier),
++      '.',
++      field('name', alias($._bracket_name, $.identifier)),
++    ),
++    field('name', alias($._bracket_name, $.identifier)),
+   ),
+
+   values: $ => seq(
+@@ -275,54 +397,51 @@
+     ),
+   ),
+
+-  join: $ => seq(
+-    optional($.keyword_natural),
+-    optional(
+-      choice(
+-        $.keyword_left,
+-        seq($.keyword_full, $.keyword_outer),
+-        seq($.keyword_left, $.keyword_outer),
+-        $.keyword_right,
+-        seq($.keyword_right, $.keyword_outer),
+-        $.keyword_inner,
+-        $.keyword_full,
+-      ),
+-    ),
++  join: $ => choice(
++    // Prefer the JOIN constraint over an INSERT SELECT ON CONFLICT clause.
++    prec(1, seq(join_target($), $._join_constraint)),
++    seq($.keyword_natural, join_target($), $._join_constraint),
++    seq(optional($.keyword_natural), join_target($), $.join, $._join_constraint),
++  ),
++
++  _join_without_constraint: $ => choice(
++    seq(
++      choice(
++        seq($.keyword_natural, optional(choice(join_type($), $.keyword_cross)), $.keyword_join),
++        seq(optional($.keyword_inner), $.keyword_join),
++      ),
++      $._relation_source,
++      optional($.index_hint),
++    ),
++    prec.right(seq(outer_join_type($), $.keyword_join,
++      alias($._sqlite_indexed_relation, $.relation), optional($._join_constraint))),
++    seq(outer_join_type($), $.keyword_join, choice(
++      alias($._unindexed_relation, $.relation),
++      alias($._sqlite_grouped_relation, $.relation),
++    )),
++  ),
++
++  _join_constraint: $ => choice(
++    seq($.keyword_on, field("predicate", $._expression)),
++    seq($.keyword_using, alias($._column_list, $.list)),
++  ),
++
++  cross_join: $ => seq(
++    $.keyword_cross,
+     $.keyword_join,
+-    $.relation,
+-    optional($.index_hint),
+-    optional($.join),
+-    choice(
+-      seq(
+-        $.keyword_on,
+-        field("predicate", $._expression),
+-      ),
+-      seq(
+-        $.keyword_using,
+-        alias($._column_list, $.list),
+-      )
+-    )
+-  ),
+-
+-  cross_join: $ => prec.right(
+-    seq(
+-      $.keyword_cross,
+-      $.keyword_join,
+-      $.relation,
+-      optional(
+-        seq(
+-          $.keyword_with,
+-          $.keyword_ordinality,
+-          optional(
+-            seq(
+-              $.keyword_as,
+-              field("alias", $.identifier),
+-              paren_list($.identifier),
+-            )
+-          )
+-        )
+-      )
+-    )
++    $._relation_source,
++    optional(choice(
++      $._join_constraint,
++      prec.right(seq(
++        $.keyword_with,
++        $.keyword_ordinality,
++        optional(seq(
++          $.keyword_as,
++          field("alias", $.identifier),
++          paren_list($.identifier),
++        )),
++      )),
++    )),
+   ),
+
+   lateral_join: $ => seq(
+diff --git a/grammar/statements/update.js b/grammar/statements/update.js
+index 4f30d86b06b9778f6ae051b7635b4a6879632f2a..729ae037e57ac32f3716c87e1c1575e1d4f8adba 100644
+--- a/grammar/statements/update.js
++++ b/grammar/statements/update.js
+@@ -1,4 +1,4 @@
+-import { comma_list } from "../helpers.js";
++import { comma_list, paren_list, wrapped_in_parenthesis } from "../helpers.js";
+
+ export default {
+
+@@ -16,21 +16,64 @@
+     ),
+   ),
+
++  _sqlite_update_conflict: $ => seq($.keyword_or, choice($.keyword_abort, $.keyword_fail,
++    $.keyword_ignore, $.keyword_replace, $.keyword_rollback)),
++
++  _sqlite_conflict_update_target: $ => seq(
++    $._sqlite_table_target,
++    optional($._sqlite_dml_alias),
++    optional($.sqlite_index_selection),
++  ),
++
++  update_columns: $ => paren_list(choice(
++    $.identifier,
++    alias($._bracket_name, $.identifier),
++    alias($._single_quoted_ddl_name, $.identifier),
++  ), true),
++
++  _tuple_assignment: $ => seq(
++    field('left', $.update_columns),
++    '=',
++    field('right', choice($._expression, prec.dynamic(1, alias($._tuple_values, $.subquery)))),
++  ),
++
++  _tuple_values: $ => wrapped_in_parenthesis($.values),
++
++  _update_set_values: $ => seq(
++    $.keyword_set,
++    comma_list(choice($.assignment, alias($._tuple_assignment, $.assignment)), true),
++  ),
++
+   _mysql_update_statement: $ => prec(0,
+     seq(
+-      comma_list($.relation, true),
++      comma_list(alias($._unindexed_relation, $.relation), true),
+       repeat($.join),
+-      $._set_values,
++      $._update_set_values,
+       optional($.where),
+     ),
+   ),
+
+   _postgres_update_statement: $ => prec(1,
+     seq(
+-      $.relation,
+-      $._set_values,
++      alias($._unindexed_relation, $.relation),
++      $._update_set_values,
+       optional($.from),
+     ),
+   ),
+
++  _sqlite_indexed_update_statement: $ => seq(
++    alias($._sqlite_indexed_update, $.update),
++    optional($.returning),
++  ),
++
++  _sqlite_indexed_update: $ => seq(
++    $.keyword_update,
++    choice(
++      alias($._sqlite_indexed_target, $.relation),
++      seq($._sqlite_update_conflict, alias($._sqlite_conflict_update_target, $.relation)),
++    ),
++    $._update_set_values,
++    optional(choice($.from, $.where)),
++  ),
++
+ };
+diff --git a/grammar/statements/delete.js b/grammar/statements/delete.js
+index 97bad160d9445e299978bb2a95b8b7116343d74f..483538410a94dc7726d96f5f842df0762e884f0b 100644
+--- a/grammar/statements/delete.js
++++ b/grammar/statements/delete.js
+@@ -8,10 +8,11 @@
+
+   _delete_from: $ => seq(
+     $.keyword_from,
+-    optional(
+-      $.keyword_only,
++    choice(
++      seq($.keyword_only, $.object_reference),
++      $._table_relation,
+     ),
+-    $.object_reference,
++    optional($._sqlite_dml_alias),
+     optional($.where),
+     optional($.order_by),
+     optional($.limit),
+@@ -22,4 +23,18 @@
+     optional($.index_hint),
+   ),
+
++  _sqlite_indexed_delete_statement: $ => seq(
++    alias($._sqlite_indexed_delete, $.delete),
++    alias($._sqlite_indexed_delete_from, $.from),
++    optional($.returning),
++  ),
++
++  _sqlite_indexed_delete: $ => seq($.keyword_delete),
++
++  _sqlite_indexed_delete_from: $ => seq(
++    $.keyword_from,
++    $._sqlite_indexed_target,
++    optional($.where),
++  ),
++
+ };
+diff --git a/src/scanner.c b/src/scanner.c
+index d110c15cac288780bf5dbb98d557224a9088ae17..7a59ed0c3a05e35ce616c21c6ae71bb0e1e24e1d 100644
+--- a/src/scanner.c
++++ b/src/scanner.c
+@@ -6,7 +6,10 @@
+ enum TokenType {
+   DOLLAR_QUOTED_STRING_START_TAG,
+   DOLLAR_QUOTED_STRING_END_TAG,
+-  DOLLAR_QUOTED_STRING
++  DOLLAR_QUOTED_STRING,
++  SQLITE_QUOTED_QUALIFIER,
++  COLUMN_CONSTRAINT_NOT,
++  DEFAULT_ERROR_SENTINEL
+ };
+
+ #define MALLOC_STRING_SIZE 1024
+@@ -80,8 +83,89 @@
+   }
+ }
+
++static bool skip_sql_trivia(TSLexer *lexer) {
++  for (;;) {
++    while (iswspace(lexer->lookahead)) lexer->advance(lexer, false);
++    if (lexer->lookahead == '-') {
++      lexer->advance(lexer, false);
++      if (lexer->lookahead != '-') return false;
++      while (lexer->lookahead != '\n' && !lexer->eof(lexer)) lexer->advance(lexer, false);
++    } else if (lexer->lookahead == '/') {
++      lexer->advance(lexer, false);
++      if (lexer->lookahead != '*') return false;
++      lexer->advance(lexer, false);
++      for (;;) {
++        if (lexer->eof(lexer)) return false;
++        bool star = lexer->lookahead == '*';
++        lexer->advance(lexer, false);
++        if (star && lexer->lookahead == '/') break;
++      }
++      lexer->advance(lexer, false);
++    } else {
++      return true;
++    }
++  }
++}
++
++static bool scan_sqlite_quoted_qualifier(TSLexer *lexer) {
++  int32_t delimiter = lexer->lookahead == '[' ? ']' : '\'';
++  // A qualifier may contain up to 15 additional '[' characters. Stop at the
++  // 16th so failed scans at nested array or subscript starts cannot repeatedly
++  // traverse the same long suffix.
++  unsigned bracket_lookahead = 16;
++  lexer->advance(lexer, false);
++  for (;;) {
++    if (lexer->eof(lexer)) return false;
++    if (lexer->lookahead != delimiter) {
++      if (delimiter == ']' && lexer->lookahead == '[' && --bracket_lookahead == 0) return false;
++      lexer->advance(lexer, false);
++      continue;
++    }
++    lexer->advance(lexer, false);
++    if (delimiter != '\'' || lexer->lookahead != delimiter) break;
++    lexer->advance(lexer, false);
++  }
++
++  // Keep the identifier byte range even when whitespace or comments precede the dot.
++  lexer->mark_end(lexer);
++  if (!skip_sql_trivia(lexer) || lexer->lookahead != '.') return false;
++  lexer->result_symbol = SQLITE_QUOTED_QUALIFIER;
++  return true;
++}
++
++static bool scan_keyword(TSLexer *lexer, const char *keyword) {
++  while (*keyword) {
++    int32_t c = lexer->lookahead;
++    if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
++    if (c != *keyword++) return false;
++    lexer->advance(lexer, false);
++  }
++  int32_t c = lexer->lookahead;
++  return !iswalnum(c) && c != '_' && c != '$' && c < 0x80;
++}
++
++static bool scan_column_constraint_not(TSLexer *lexer) {
++  if (!scan_keyword(lexer, "not")) return false;
++  // Leave the NULL and any intervening comments to the regular lexer.
++  lexer->mark_end(lexer);
++  if (!skip_sql_trivia(lexer) || !scan_keyword(lexer, "null")) return false;
++  // Preserve recovery when the input ends inside a CREATE TABLE column list.
++  if (!skip_sql_trivia(lexer) || lexer->eof(lexer)) return false;
++  lexer->result_symbol = COLUMN_CONSTRAINT_NOT;
++  return true;
++}
++
+ bool tree_sitter_sql_external_scanner_scan(void *payload, TSLexer *lexer, const bool *valid_symbols) {
+   LexerState *state = (LexerState*)payload;
++  if (valid_symbols[COLUMN_CONSTRAINT_NOT] && !valid_symbols[DEFAULT_ERROR_SENTINEL]) {
++    while (iswspace(lexer->lookahead)) lexer->advance(lexer, true);
++    if (lexer->lookahead == 'N' || lexer->lookahead == 'n')
++      return scan_column_constraint_not(lexer);
++  }
++  if (valid_symbols[SQLITE_QUOTED_QUALIFIER]) {
++    while (iswspace(lexer->lookahead)) lexer->advance(lexer, true);
++    if (lexer->lookahead == '\'' || lexer->lookahead == '[') return scan_sqlite_quoted_qualifier(lexer);
++  }
+   if (valid_symbols[DOLLAR_QUOTED_STRING_START_TAG] && state->start_tag == NULL) {
+     while (iswspace(lexer->lookahead)) lexer->advance(lexer, true);
+
+@@ -179,6 +263,7 @@
+
+ void tree_sitter_sql_external_scanner_deserialize(void *payload, const char *buffer, unsigned length) {
+   LexerState *state = (LexerState *)payload;
++  free(state->start_tag); /* deserialize is called repeatedly; free the prior tag first */
+   state->start_tag = NULL;
+   // A length of 1 can't exists.
+   if (length > 1) {
+diff --git a/test/corpus/errors.txt b/test/corpus/errors.txt
+index 39b94aece14be2113ccb9f9e74e2b317a4bbdb98..20aec4d61ca5dc9a2e2aea01d662c0da89b468b6 100644
+--- a/test/corpus/errors.txt
++++ b/test/corpus/errors.txt
+@@ -93,10 +93,9 @@
+       (dollar_quote)
+       (keyword_begin)
+       (keyword_return)
+-      (dollar_quote)
+-      (keyword_text))
+-    (dollar_quote)
+-    (keyword_end)
++      (ERROR (dollar_quote))
++      (field (identifier))
++      (keyword_end))
+     (dollar_quote)))
+
+ ================================================================================
+@@ -138,8 +137,7 @@
+         (literal)
+         (keyword_end)
+         (ERROR
+-          (UNEXPECTED 'c')
+-          (UNEXPECTED ';'))
++          (UNEXPECTED 'c'))
+         (MISSING dollar_quote)))))
+
+ ================================================================================
+@@ -184,8 +182,6 @@
+           (identifier))
+         (ERROR
+           (UNEXPECTED 't')
+-          (keyword_text)
+-          (UNEXPECTED 'b')
+           (UNEXPECTED ';'))
+         (keyword_end)
+         (dollar_quote)))))

@@ -8054,6 +8054,7 @@ static bool ts_lex_keywords(TSLexer *lexer, TSStateId state) {
       if (lookahead == 'A') ADVANCE(29);
       if (lookahead == 'G') ADVANCE(30);
       if (lookahead == 'N') ADVANCE(31);
+      if (lookahead == 'T') ADVANCE(512);
       if (lookahead == '_') ADVANCE(32);
       if (lookahead == 'a') ADVANCE(33);
       if (lookahead == 'u') ADVANCE(34);
@@ -9655,6 +9656,10 @@ static bool ts_lex_keywords(TSLexer *lexer, TSStateId state) {
       END_STATE();
     case 511:
       ACCEPT_TOKEN(anon_sym___forceinline);
+      END_STATE();
+    case 512:
+      // C11 _Thread_local shares the thread_local suffix after "th".
+      if (lookahead == 'h') ADVANCE(66);
       END_STATE();
     default:
       return false;

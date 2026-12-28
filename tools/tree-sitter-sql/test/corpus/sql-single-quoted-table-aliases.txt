@@ -1,0 +1,144 @@
+================================================================================
+Single-quoted FROM alias
+================================================================================
+
+SELECT a.n FROM t AS 'a';
+
+--------------------------------------------------------------------------------
+
+(program
+  (statement
+    (select
+      (keyword_select)
+      (select_expression
+        (term
+          value: (field
+            (object_reference
+              name: (identifier))
+            name: (identifier)))))
+    (from
+      (keyword_from)
+      (relation
+        (object_reference
+          name: (identifier))
+        (keyword_as)
+        alias: (identifier)))))
+
+================================================================================
+Single-quoted alias for a parenthesized source
+================================================================================
+
+SELECT a.n FROM (t) AS 'a';
+
+--------------------------------------------------------------------------------
+
+(program
+  (statement
+    (select
+      (keyword_select)
+      (select_expression
+        (term
+          value: (field
+            (object_reference
+              name: (identifier))
+            name: (identifier)))))
+    (from
+      (keyword_from)
+      (relation
+        (sqlite_relation_group
+          (relation
+            (object_reference
+              name: (identifier))))
+        (keyword_as)
+        alias: (identifier)))))
+
+================================================================================
+Escaped apostrophe in a single-quoted table alias
+================================================================================
+
+SELECT "a'b".n FROM t AS 'a''b';
+
+--------------------------------------------------------------------------------
+
+(program
+  (statement
+    (select
+      (keyword_select)
+      (select_expression
+        (term
+          value: (field
+            (object_reference
+              name: (identifier))
+            name: (identifier)))))
+    (from
+      (keyword_from)
+      (relation
+        (object_reference
+          name: (identifier))
+        (keyword_as)
+        alias: (identifier)))))
+
+================================================================================
+Implicit single-quoted alias with SQLite INDEXED BY
+================================================================================
+
+SELECT a.n FROM t 'a' INDEXED BY t_n;
+
+--------------------------------------------------------------------------------
+
+(program
+  (statement
+    (select
+      (keyword_select)
+      (select_expression
+        (term
+          value: (field
+            (object_reference
+              name: (identifier))
+            name: (identifier)))))
+    (from
+      (keyword_from)
+      (relation
+        (object_reference
+          name: (identifier))
+        alias: (identifier)
+        (sqlite_index_selection
+          (keyword_indexed)
+          (keyword_by)
+          index: (identifier))))))
+
+================================================================================
+Single-quoted alias for a subquery
+================================================================================
+
+SELECT a.n FROM (SELECT n FROM t) AS 'a';
+
+--------------------------------------------------------------------------------
+
+(program
+  (statement
+    (select
+      (keyword_select)
+      (select_expression
+        (term
+          value: (field
+            (object_reference
+              name: (identifier))
+            name: (identifier)))))
+    (from
+      (keyword_from)
+      (relation
+        (subquery
+          (select
+            (keyword_select)
+            (select_expression
+              (term
+                value: (field
+                  name: (identifier)))))
+          (from
+            (keyword_from)
+            (relation
+              (object_reference
+                name: (identifier)))))
+        (keyword_as)
+        alias: (identifier)))))

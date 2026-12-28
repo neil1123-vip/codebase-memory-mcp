@@ -159,7 +159,7 @@ namespace simplecpp {
         }
 
         Token(const Token &tok) :
-            macro(tok.macro), op(tok.op), comment(tok.comment), name(tok.name), number(tok.number), whitespaceahead(tok.whitespaceahead), location(tok.location), string(tok.string), mExpandedFrom(tok.mExpandedFrom) {}
+            macro(tok.macro), op(tok.op), comment(tok.comment), name(tok.name), number(tok.number), whitespaceahead(tok.whitespaceahead), location(tok.location), spellingOffset(tok.spellingOffset), string(tok.string), mExpandedFrom(tok.mExpandedFrom) {}
 
         Token &operator=(const Token &tok) = delete;
 
@@ -168,6 +168,7 @@ namespace simplecpp {
         }
         void setstr(const std::string &s) {
             string = s;
+            spellingOffset = UINT32_MAX;
             flags();
         }
 
@@ -185,7 +186,20 @@ namespace simplecpp {
         bool name;
         bool number;
         bool whitespaceahead;
+        // Physical boundaries proved by this run, never inherited by copies.
+        mutable bool beginsStringExpansion{};
+        mutable bool endsStringExpansion{};
+        bool trackStrings{};
         Location location;
+        // Physical input identity, independent of #line and line splicing.
+        // Synthesized and copied tokens have no source span.
+        std::uint32_t sourceFile{UINT32_MAX};
+        std::uint32_t sourceOffset{UINT32_MAX};
+        // Spelling from a local replacement list. Unlike a physical invocation
+        // site, this can survive unmodified passage through macro arguments.
+        std::uint32_t spellingOffset{UINT32_MAX};
+        std::uint32_t spellingInvocation{UINT32_MAX};
+        bool uniqueLocalDefinition{};
         Token *previous{};
         Token *next{};
         mutable const Token *nextcond{};
@@ -337,9 +351,12 @@ namespace simplecpp {
             return backToken;
         }
 
+        unsigned int deletions{};
+        bool hasLocationDirectives{};
         void deleteToken(Token *tok) {
             if (!tok)
                 return;
+            ++deletions;
             Token * const prev = tok->previous;
             Token * const next = tok->next;
             if (prev)
@@ -408,6 +425,13 @@ namespace simplecpp {
         std::vector<std::string> &files;
     };
 
+    /** Direct function-like invocations, including empty expansions and
+     * uses before #undef. Offsets refer to the original input buffer. */
+    struct MacroCall {
+        std::uint32_t start, end, definitionFile;
+        bool uniqueLocalDefinition;
+    };
+
     /** Tracking how macros are used */
     struct SIMPLECPP_LIB MacroUsage {
         explicit MacroUsage(bool macroValueKnown_) : macroValueKnown(macroValueKnown_) {}
@@ -437,6 +461,7 @@ namespace simplecpp {
         std::list<std::string> includes;
         std::string std;
         bool clearIncludeCache{};
+        bool trackStrings{};
         bool removeComments{}; /** remove comment tokens from included files */
     };
 
@@ -594,7 +619,7 @@ namespace simplecpp {
      * @param macroUsage output: macro usage
      * @param ifCond output: #if/#elif expressions
      */
-    SIMPLECPP_LIB void preprocess(TokenList &output, const TokenList &rawtokens, std::vector<std::string> &files, FileDataCache &cache, const DUI &dui, OutputList *outputList = nullptr, std::list<MacroUsage> *macroUsage = nullptr, std::list<IfCond> *ifCond = nullptr);
+    SIMPLECPP_LIB void preprocess(TokenList &output, const TokenList &rawtokens, std::vector<std::string> &files, FileDataCache &cache, const DUI &dui, OutputList *outputList = nullptr, std::list<MacroUsage> *macroUsage = nullptr, std::list<IfCond> *ifCond = nullptr, std::vector<MacroCall> *macroCalls = nullptr);
 
     /**
      * Deallocate data

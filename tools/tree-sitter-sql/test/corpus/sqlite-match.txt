@@ -1,0 +1,65 @@
+============================
+SQLite infix MATCH and commented NOT MATCH
+============================
+
+SELECT a MATCH b GLOB c, a NOT /* keep */ MATCH b FROM t;
+
+---
+
+(program
+  (statement
+    (select
+      (keyword_select)
+      (select_expression
+        (term
+          (binary_expression
+            (binary_expression
+              (field (identifier))
+              (keyword_match)
+              (field (identifier)))
+            (keyword_glob)
+            (field (identifier))))
+        (term
+          (binary_expression
+            (field (identifier))
+            (not_match
+              (keyword_not)
+              (marginalia)
+              (keyword_match))
+            (field (identifier))))))
+    (from
+      (keyword_from)
+      (relation (object_reference (identifier))))))
+
+============================
+MATCH as shared alias, name and invocation
+============================
+
+SELECT a MATCH, a AS MATCH, match(a,b), t.match FROM t;
+
+---
+
+(program
+  (statement
+    (select
+      (keyword_select)
+      (select_expression
+        (term
+          (field (identifier))
+          (identifier))
+        (term
+          (field (identifier))
+          (keyword_as)
+          (identifier))
+        (term
+          (invocation
+            (object_reference (identifier))
+            (term (field (identifier)))
+            (term (field (identifier)))))
+        (term
+          (field
+            (object_reference (identifier))
+            (identifier)))))
+    (from
+      (keyword_from)
+      (relation (object_reference (identifier))))))

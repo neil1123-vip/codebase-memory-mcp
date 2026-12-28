@@ -204,7 +204,7 @@ def main():
         return 2
     used, bad = set(), 0
     for path in files:
-        rel = os.path.relpath(path, root)
+        rel = os.path.relpath(path, root).replace(os.sep, "/")
         try:
             hits = findings(path)
         except OSError as err:

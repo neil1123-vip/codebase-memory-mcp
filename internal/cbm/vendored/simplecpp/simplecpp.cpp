@@ -246,6 +246,7 @@ public:
     virtual int peek() = 0;
     virtual void unget() = 0;
     virtual bool good() = 0;
+    virtual std::uint32_t sourceOffset() const { return UINT32_MAX; }
 
     unsigned char readChar() {
         auto ch = static_cast<unsigned char>(get());
@@ -401,6 +402,9 @@ namespace {
         }
         bool good() override {
             return lastStatus != EOF;
+        }
+        std::uint32_t sourceOffset() const override {
+            return !isUtf16 && pos < UINT32_MAX ? static_cast<std::uint32_t>(pos) : UINT32_MAX;
         }
 
     private:
@@ -637,6 +641,7 @@ static bool isStringLiteralPrefix(const std::string &str)
 
 void simplecpp::TokenList::lineDirective(unsigned int fileIndex, unsigned int line, Location &location)
 {
+    hasLocationDirectives = true;
     if (fileIndex != location.fileIndex || line >= location.line) {
         location.fileIndex = fileIndex;
         location.line = line;
@@ -662,8 +667,10 @@ void simplecpp::TokenList::readfile(Stream &stream, const std::string &filename,
 
     const Token *oldLastToken = nullptr;
 
-    Location location(fileIndex(filename), 1, 1);
+    const unsigned int sourceFile = fileIndex(filename);
+    Location location(sourceFile, 1, 1);
     while (stream.good()) {
+        const std::uint32_t sourceOffset = stream.sourceOffset();
         unsigned char ch = stream.readChar();
         if (!stream.good())
             break;
@@ -707,6 +714,7 @@ void simplecpp::TokenList::readfile(Stream &stream, const std::string &filename,
                     if (llNextToken->str() == "file" &&
                         llNextToken->next->str()[0] == '\"')
                     {
+                        hasLocationDirectives = true;
                         const Token *strtok = cback();
                         while (strtok->comment)
                             strtok = strtok->previous;
@@ -921,9 +929,11 @@ void simplecpp::TokenList::readfile(Stream &stream, const std::string &filename,
                 newlines++;
             }
 
-            if (prefix.empty())
+            if (prefix.empty()) {
                 push_back(new Token(s, location, !!std::isspace(stream.peekChar()))); // push string without newlines
-            else
+                back()->sourceFile = sourceFile;
+                back()->sourceOffset = sourceOffset;
+            } else
                 back()->setstr(prefix + s);
 
             if (newlines > 0) {
@@ -953,6 +963,8 @@ void simplecpp::TokenList::readfile(Stream &stream, const std::string &filename,
         }
 
         push_back(new Token(currentToken, location, !!std::isspace(stream.peekChar())));
+        back()->sourceFile = sourceFile;
+        back()->sourceOffset = sourceOffset;
 
         if (multiline)
             location.col += currentToken.size();
@@ -1496,6 +1508,18 @@ namespace simplecpp {
     class Macro;
     using MacroMap = std::unordered_map<TokenString,Macro>;
 
+    // Observe the tokens actually emitted, including expansions inside an
+    // argument. Re-expanding to inspect them would advance __COUNTER__.
+    static void markStringExpansion(const Token *first, const Token *last, const Token *value) {
+        if (!value || !last)
+            return;
+        for (; value; value = value->next) {
+            if (!isStringLiteral(value->str()))
+                return;
+        }
+        first->beginsStringExpansion = last->endsStringExpansion = true;
+    }
+
     class Macro {
     public:
         explicit Macro(std::vector<std::string> &f) : nameTokDef(nullptr), valueToken(nullptr), endToken(nullptr), files(f), tokenListDefine(f), variadic(false), variadicOpt(false), valueDefinedInCode_(false) {}
@@ -1578,7 +1602,8 @@ namespace simplecpp {
         const Token * expand(TokenList & output,
                              const Token * rawtok,
                              const MacroMap &macros,
-                             std::vector<std::string> &inputFiles) const {
+                             std::vector<std::string> &inputFiles,
+                             std::vector<MacroCall> *macroCalls = nullptr) const {
             std::set<TokenString> expandedmacros;
 
 #ifdef SIMPLECPP_DEBUG_MACRO_EXPANSION
@@ -1586,6 +1611,8 @@ namespace simplecpp {
 #endif
 
             TokenList output2(inputFiles);
+            const Token *const invocation = rawtok;
+            bool direct = false;
 
             if (functionLike() && rawtok->next && rawtok->next->op == '(') {
                 // Copy macro call to a new tokenlist with no linebreaks
@@ -1596,6 +1623,7 @@ namespace simplecpp {
                 rawtokens2.push_back(new Token(rawtok->str(), rawtok1->location, rawtok->whitespaceahead));
                 rawtok = rawtok->next;
                 int par = 1;
+                const Token *close = nullptr;
                 while (rawtok && par > 0) {
                     if (rawtok->op == '(')
                         ++par;
@@ -1603,13 +1631,35 @@ namespace simplecpp {
                         --par;
                     else if (rawtok->op == '#' && !sameline(rawtok->previous, rawtok))
                         throw Error(rawtok->location, "it is invalid to use a preprocessor directive as macro parameter");
+                    close = rawtok;
                     rawtokens2.push_back(new Token(rawtok->str(), rawtok1->location, rawtok->whitespaceahead));
+                    rawtokens2.back()->trackStrings = rawtok1->trackStrings;
                     rawtok = rawtok->next;
                 }
                 if (expand(output2, rawtok1->location, rawtokens2.cfront(), macros, expandedmacros))
                     rawtok = rawtok1->next;
+                else if (macroCalls && close && par == 0 && valueDefinedInCode_ &&
+                         rawtok1->sourceFile == 0 && rawtok1->sourceOffset != UINT32_MAX &&
+                         close->sourceOffset != UINT32_MAX) {
+                    macroCalls->push_back({rawtok1->sourceOffset, close->sourceOffset + 1,
+                                          nameTokDef->sourceFile, nameTokDef->uniqueLocalDefinition});
+                    direct = nameTokDef->uniqueLocalDefinition && valueToken &&
+                             valueToken != endToken && valueToken->spellingOffset != UINT32_MAX;
+                    if (rawtok1->trackStrings) {
+                        markStringExpansion(rawtok1, close, output2.cfront());
+                        // The line-normalized argument list is a one-to-one copy.
+                        const Token *arg = rawtokens2.cfront()->next->next;
+                        for (const Token *p = rawtok1->next->next; p != close && arg; p = p->next, arg = arg->next) {
+                            p->beginsStringExpansion = arg->beginsStringExpansion;
+                            p->endsStringExpansion = arg->endsStringExpansion;
+                        }
+                    }
+                }
             } else {
+                const Token *first = rawtok;
                 rawtok = expand(output2, rawtok->location, rawtok, macros, expandedmacros);
+                if (first->trackStrings && macroCalls && !functionLike() && valueDefinedInCode_)
+                    markStringExpansion(first, first, output2.cfront());
             }
             while (output2.cback() && rawtok) {
                 unsigned int par = 0;
@@ -1663,6 +1713,22 @@ namespace simplecpp {
                 if (macro->second.expand(output2, rawtok->location, rawtokens2.cfront(), macros, expandedmacros) != nullptr)
                     break;
                 rawtok = rawtok2->next;
+            }
+            if (direct && valueToken->sourceOffset != UINT32_MAX) {
+                // A replacement that changes braces can introduce a different enum.
+                for (const Token *tok = output2.cfront(); tok; tok = tok->next)
+                    if (tok->op == '{' || tok->op == '}') {
+                        direct = false;
+                        break;
+                    }
+            }
+            if (direct) {
+                for (Token *tok = output2.front(); tok; tok = tok->next) {
+                    if (tok->spellingOffset >= valueToken->sourceOffset &&
+                        tok->spellingOffset < invocation->sourceOffset &&
+                        (!endToken || tok->spellingOffset < endToken->sourceOffset))
+                        tok->spellingInvocation = invocation->sourceOffset;
+                }
             }
             output.takeTokens(output2);
             return rawtok;
@@ -1734,8 +1800,12 @@ namespace simplecpp {
             auto *tok = new Token(str,loc);
             if (replaced)
                 tok->macro = nameTokDef->str();
-            if (expandedFromToken)
+            if (expandedFromToken) {
                 tok->setExpandedFrom(expandedFromToken, this);
+                if (expandedFromToken->spellingOffset != UINT32_MAX && valueDefinedInCode_ &&
+                    nameTokDef->uniqueLocalDefinition && str == expandedFromToken->str())
+                    tok->spellingOffset = expandedFromToken->spellingOffset;
+            }
             return tok;
         }
 
@@ -2235,7 +2305,12 @@ namespace simplecpp {
                 if (it != macros.end() && !partok->isExpandedFrom(&it->second) && (partok->str() == name() || expandedmacros.find(partok->str()) == expandedmacros.end())) {
                     std::set<TokenString> expandedmacros2(expandedmacros); // temporary amnesia to allow reexpansion of currently expanding macros during argument evaluation
                     expandedmacros2.erase(name());
+                    const Token *first = partok, *before = output.cback();
+                    const auto deletions = output.deletions;
                     partok = it->second.expand(output, loc, partok, macros, std::move(expandedmacros2));
+                    // Empty variadic arguments can delete the preceding comma.
+                    if (first->trackStrings && partok && output.deletions == deletions && it->second.valueDefinedInCode_)
+                        markStringExpansion(first, partok->previous, before ? before->next : output.cfront());
                 } else {
                     output.push_back(newMacroToken(partok->str(), loc, isReplaced(expandedmacros), partok));
                     output.back()->macro = partok->macro;
@@ -3265,14 +3340,14 @@ simplecpp::FileDataCache simplecpp::load(const simplecpp::TokenList &rawtokens, 
     return cache;
 }
 
-static bool preprocessToken(simplecpp::TokenList &output, const simplecpp::Token *&tok1, simplecpp::MacroMap &macros, std::vector<std::string> &files, simplecpp::OutputList *outputList)
+static bool preprocessToken(simplecpp::TokenList &output, const simplecpp::Token *&tok1, simplecpp::MacroMap &macros, std::vector<std::string> &files, simplecpp::OutputList *outputList, std::vector<simplecpp::MacroCall> *macroCalls = nullptr)
 {
     const simplecpp::Token * const tok = tok1;
     const simplecpp::MacroMap::const_iterator it = tok->name ? macros.find(tok->str()) : macros.end();
     if (it != macros.end()) {
         simplecpp::TokenList value(files);
         try {
-            tok1 = it->second.expand(value, tok, macros, files);
+            tok1 = it->second.expand(value, tok, macros, files, macroCalls);
         } catch (const simplecpp::Macro::Error &err) {
             if (outputList) {
                 simplecpp::Output out{
@@ -3319,7 +3394,7 @@ static std::string getTimeDefine(const struct tm *timep)
     return std::string("\"").append(buf).append("\"");
 }
 
-void simplecpp::preprocess(simplecpp::TokenList &output, const simplecpp::TokenList &rawtokens, std::vector<std::string> &files, simplecpp::FileDataCache &cache, const simplecpp::DUI &dui, simplecpp::OutputList *outputList, std::list<simplecpp::MacroUsage> *macroUsage, std::list<simplecpp::IfCond> *ifCond)
+void simplecpp::preprocess(simplecpp::TokenList &output, const simplecpp::TokenList &rawtokens, std::vector<std::string> &files, simplecpp::FileDataCache &cache, const simplecpp::DUI &dui, simplecpp::OutputList *outputList, std::list<simplecpp::MacroUsage> *macroUsage, std::list<simplecpp::IfCond> *ifCond, std::vector<simplecpp::MacroCall> *macroCalls)
 {
 #ifdef SIMPLECPP_WINDOWS
     if (dui.clearIncludeCache)
@@ -3807,7 +3882,7 @@ void simplecpp::preprocess(simplecpp::TokenList &output, const simplecpp::TokenL
         const Location loc(rawtok->location);
         TokenList tokens(files);
 
-        if (!preprocessToken(tokens, rawtok, macros, files, outputList)) {
+        if (!preprocessToken(tokens, rawtok, macros, files, outputList, macroCalls)) {
             output.clear();
             return;
         }

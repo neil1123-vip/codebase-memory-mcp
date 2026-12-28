@@ -1,0 +1,102 @@
+================================================================================
+SQLite parenthesized DEFAULT keeps NOT LIKE ESCAPE inside the expression
+================================================================================
+
+CREATE TABLE t (
+  a INT DEFAULT ('x%' NOT LIKE 'x!%' ESCAPE '!') NOT NULL
+);
+
+--------------------------------------------------------------------------------
+
+(program
+  (statement
+    (create_table
+      (keyword_create)
+      (keyword_table)
+      (object_reference
+        (identifier))
+      (column_definitions
+        (column_definition
+          (identifier)
+          (int
+            (keyword_int))
+          (keyword_default)
+          (list
+            (binary_expression
+              (literal)
+              (not_like
+                (keyword_not)
+                (keyword_like))
+              (literal)
+              (keyword_escape)
+              (literal)))
+          (keyword_not)
+          (keyword_null))))))
+
+================================================================================
+SQLite parenthesized DEFAULT preserves comments at the NOT NULL boundary
+================================================================================
+
+CREATE TABLE t (
+  a INT DEFAULT (1) /* before */ NOT /* between */ NULL,
+  b INT
+);
+
+--------------------------------------------------------------------------------
+
+(program
+  (statement
+    (create_table
+      (keyword_create)
+      (keyword_table)
+      (object_reference
+        (identifier))
+      (column_definitions
+        (column_definition
+          (identifier)
+          (int
+            (keyword_int))
+          (keyword_default)
+          (list
+            (literal))
+          (marginalia)
+          (keyword_not)
+          (marginalia)
+          (keyword_null))
+        (column_definition
+          (identifier)
+          (int
+            (keyword_int)))))))
+
+================================================================================
+SQLite truncated parenthesized DEFAULT preserves recovery at EOF
+================================================================================
+
+CREATE TABLE t (a INT DEFAULT (1) NOT NULL /* end */
+
+--------------------------------------------------------------------------------
+
+(program
+  (statement
+    (create_table
+      (keyword_create)
+      (keyword_table)
+      (object_reference
+        (identifier))
+      (column_definitions
+        (column_definition
+          (identifier)
+          (int
+            (keyword_int))
+          (keyword_default)
+          (binary_expression
+            (parenthesized_expression
+              (literal))
+            (not_like
+              (keyword_not)
+              (keyword_like
+                (MISSING "keyword_like_token1")))
+            (literal
+              (keyword_null))))
+        (marginalia)
+        (MISSING ")")))))

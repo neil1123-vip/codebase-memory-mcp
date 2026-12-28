@@ -1,0 +1,59 @@
+==========================
+SQLite postfix null tests and explicit grouping
+==========================
+
+SELECT a GLOB b ISNULL, a GLOB (b NOTNULL) FROM t;
+
+---
+
+(program
+  (statement
+    (select
+      (keyword_select)
+      (select_expression
+        (term
+          (postfix_null_expression
+            (binary_expression
+              (field (identifier))
+              (keyword_glob)
+              (field (identifier)))
+            (keyword_isnull)))
+        (term
+          (binary_expression
+            (field (identifier))
+            (keyword_glob)
+            (parenthesized_expression
+              (postfix_null_expression
+                (field (identifier))
+                (keyword_notnull)))))))
+    (from
+      (keyword_from)
+      (relation (object_reference (identifier))))))
+
+==========================
+Postfix null spellings as explicit result aliases and function names
+==========================
+
+SELECT a AS ISNULL, isnull(a,b) AS NOTNULL FROM t;
+
+---
+
+(program
+  (statement
+    (select
+      (keyword_select)
+      (select_expression
+        (term
+          (field (identifier))
+          (keyword_as)
+          (identifier))
+        (term
+          (invocation
+            (object_reference (identifier))
+            (term (field (identifier)))
+            (term (field (identifier))))
+          (keyword_as)
+          (identifier))))
+    (from
+      (keyword_from)
+      (relation (object_reference (identifier))))))

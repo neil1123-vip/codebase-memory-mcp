@@ -1,0 +1,36 @@
+==================
+Dollar signs continue unquoted foreign key column identifiers
+==================
+
+CREATE TABLE parent(p$key INT PRIMARY KEY);
+CREATE TABLE child(c$key INT, FOREIGN KEY(C$KEY) REFERENCES parent(P$KEY));
+
+---
+
+(program
+  (statement
+    (create_table
+      (keyword_create)
+      (keyword_table)
+      (object_reference name: (identifier))
+      (column_definitions
+        (column_definition
+          name: (identifier)
+          type: (int (keyword_int))
+          (keyword_primary)
+          (keyword_key)))))
+  (statement
+    (create_table
+      (keyword_create)
+      (keyword_table)
+      (object_reference name: (identifier))
+      (column_definitions
+        (column_definition name: (identifier) type: (int (keyword_int)))
+        (constraints
+          (constraint
+            (keyword_foreign)
+            (keyword_key)
+            (ordered_columns (column name: (identifier)))
+            (keyword_references)
+            (object_reference name: (identifier))
+            (identifier)))))))

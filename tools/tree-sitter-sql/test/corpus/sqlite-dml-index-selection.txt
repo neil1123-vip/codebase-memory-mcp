@@ -1,0 +1,73 @@
+================================================================================
+SQLite INDEXED BY on the UPDATE target
+================================================================================
+
+UPDATE main.t INDEXED BY t_n SET n = length(n) WHERE id = 1;
+
+--------------------------------------------------------------------------------
+
+(program
+  (statement
+    (update
+      (keyword_update)
+      (relation
+        (object_reference schema: (identifier) name: (identifier))
+        (sqlite_index_selection (keyword_indexed) (keyword_by) index: (identifier)))
+      (keyword_set)
+      (assignment
+        left: (field name: (identifier))
+        right: (invocation
+          (object_reference name: (identifier))
+          parameter: (term value: (field name: (identifier)))))
+      (where
+        (keyword_where)
+        predicate: (binary_expression left: (field name: (identifier)) right: (literal))))))
+
+================================================================================
+SQLite NOT INDEXED on the DELETE target after AS
+================================================================================
+
+DELETE FROM t AS a NOT INDEXED WHERE a.id = 1;
+
+--------------------------------------------------------------------------------
+
+(program
+  (statement
+    (delete (keyword_delete))
+    (from
+      (keyword_from)
+      (object_reference name: (identifier))
+      (keyword_as)
+      alias: (identifier)
+      (sqlite_index_selection (keyword_not) (keyword_indexed))
+      (where
+        (keyword_where)
+        predicate: (binary_expression
+          left: (field (object_reference name: (identifier)) name: (identifier))
+          right: (literal))))))
+
+================================================================================
+SQLite rejects NOT INDEXED on the DELETE target within a trigger
+================================================================================
+
+CREATE TRIGGER tr AFTER INSERT ON u BEGIN DELETE FROM t NOT INDEXED; END;
+
+--------------------------------------------------------------------------------
+
+(program
+  (statement
+    (create_trigger
+      (keyword_create)
+      (keyword_trigger)
+      (object_reference name: (identifier))
+      (keyword_after)
+      (keyword_insert)
+      (keyword_on)
+      (object_reference name: (identifier))
+      (block
+        (keyword_begin)
+        (statement
+          (delete (keyword_delete))
+          (from (keyword_from) (object_reference name: (identifier))))
+        (ERROR (keyword_not) (keyword_indexed))
+        (keyword_end)))))

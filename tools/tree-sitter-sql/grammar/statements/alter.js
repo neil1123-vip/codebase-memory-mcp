@@ -22,7 +22,7 @@ export default {
     $.keyword_table,
     optional($._if_exists),
     optional($.keyword_only),
-    $.object_reference,
+    alias($._schema_object_reference, $.object_reference),
     choice(
       seq(
         $._alter_specifications,
@@ -63,13 +63,17 @@ export default {
   // TODO: optional `keyword_add` is necessary to allow for chained alter statements in t-sql
   // maybe needs refactoring
   add_column: $ => seq(
-    optional($.keyword_add),
-    optional(
-      $.keyword_column,
+    choice(
+      seq(
+        optional($.keyword_add),
+        optional($.keyword_column),
+        optional($._if_not_exists),
+        $.column_definition,
+        optional($.column_position),
+      ),
+      seq($.keyword_add, optional($.keyword_column),
+        alias($._typeless_column_definition, $.column_definition)),
     ),
-    optional($._if_not_exists),
-    $.column_definition,
-    optional($.column_position),
   ),
 
   add_constraint: $ => seq(
@@ -185,7 +189,7 @@ export default {
       $.keyword_column,
     ),
     optional($._if_exists),
-    field('name', $.identifier),
+    field('name', $._schema_identifier),
   ),
 
   rename_column: $ => seq(
@@ -193,9 +197,9 @@ export default {
     optional(
       $.keyword_column,
     ),
-    field('old_name', $.identifier),
+    field('old_name', $._schema_identifier),
     $.keyword_to,
-    field('new_name', $.identifier),
+    field('new_name', $._schema_identifier),
   ),
 
   alter_view: $ => seq(

@@ -2,8 +2,16 @@
 # they check out as CRLF and bash inside the build containers rejects them.
 *.sh text eol=lf
 
+# Declaration generators verify the snapshot's exact LF bytes.
+internal/cbm/lsp/generated/go_stdlib_data.c text eol=lf
+internal/cbm/lsp/generated/ts_library_data.h text eol=lf
+
+# SQL corpus tests assert the source's exact byte spans and LF contexts.
+tests/fixtures/sqlite/*.sql text eol=lf
+
 # Vendored tree-sitter grammars — machine-generated, hide from stats and diffs
 internal/cbm/vendored/grammars/**/parser.c  linguist-generated=true diff=false
+internal/cbm/vendored/grammars/sql/parser.c text eol=lf
 internal/cbm/vendored/grammars/**/scanner.c linguist-generated=true diff=false
 
 # Shell entrypoints must check out LF everywhere: a CRLF shebang line breaks
@@ -11,6 +19,10 @@ internal/cbm/vendored/grammars/**/scanner.c linguist-generated=true diff=false
 # the git hooks are extensionless and need explicit entries. (#1272)
 scripts/git-hooks/commit-msg   text eol=lf
 scripts/hooks/pre-commit       text eol=lf
+
+# Vitest imports both shebang entry points and requires LF on Windows.
+graph-ui/tools/agent-bridge.mjs text eol=lf
+graph-ui/tools/net-deny-gate.mjs text eol=lf
 
 # Chialisp grammar corpus: one case asserts CRLF comment termination, so this
 # file must keep its exact bytes on every platform (no eol conversion). (#919)
@@ -22,3 +34,7 @@ tests/fixtures/profile_text/*.proftext -text
 # Golden profile-map outputs: tests/test_profile_map_v2.py compares the
 # producer's LF bytes against them, so they keep their exact bytes too.
 tests/fixtures/profile_map_v2/*.tsv -text
+
+# The release report binds the evaluation output by its exact on-disk hash.
+graph-ui/verification/w6/evalcheck.json text eol=lf
+graph-ui/verification/w6/release.json text eol=lf

@@ -1,0 +1,220 @@
+================================================================================
+SQLite CROSS JOIN with ON
+================================================================================
+
+SELECT t.n FROM t CROSS JOIN u ON t.id=u.id;
+
+--------------------------------------------------------------------------------
+
+(program
+  (statement
+    (select
+      (keyword_select)
+      (select_expression
+        (term
+          value: (field
+            (object_reference
+              name: (identifier))
+            name: (identifier)))))
+    (from
+      (keyword_from)
+      (relation
+        (object_reference
+          name: (identifier)))
+      (cross_join
+        (keyword_cross)
+        (keyword_join)
+        (relation
+          (object_reference
+            name: (identifier)))
+        (keyword_on)
+        predicate: (binary_expression
+          left: (field
+            (object_reference
+              name: (identifier))
+            name: (identifier))
+          right: (field
+            (object_reference
+              name: (identifier))
+            name: (identifier)))))))
+
+================================================================================
+SQLite CROSS JOIN with USING
+================================================================================
+
+SELECT t.n FROM t CROSS JOIN u USING (id);
+
+--------------------------------------------------------------------------------
+
+(program
+  (statement
+    (select
+      (keyword_select)
+      (select_expression
+        (term
+          value: (field
+            (object_reference
+              name: (identifier))
+            name: (identifier)))))
+    (from
+      (keyword_from)
+      (relation
+        (object_reference
+          name: (identifier)))
+      (cross_join
+        (keyword_cross)
+        (keyword_join)
+        (relation
+          (object_reference
+            name: (identifier)))
+        (keyword_using)
+        (list
+          (column
+            (identifier)))))))
+
+================================================================================
+SQLite CROSS JOIN using a column followed by UPSERT
+================================================================================
+
+INSERT INTO t SELECT u.id, u.m FROM u CROSS JOIN v USING (id) ON CONFLICT(id) DO NOTHING;
+
+--------------------------------------------------------------------------------
+
+(program
+  (statement
+    (insert
+      (keyword_insert)
+      (keyword_into)
+      (object_reference
+        name: (identifier))
+      (select
+        (keyword_select)
+        (select_expression
+          (term
+            value: (field
+              (object_reference
+                name: (identifier))
+              name: (identifier)))
+          (term
+            value: (field
+              (object_reference
+                name: (identifier))
+              name: (identifier)))))
+      (from
+        (keyword_from)
+        (relation
+          (object_reference
+            name: (identifier)))
+        (cross_join
+          (keyword_cross)
+          (keyword_join)
+          (relation
+            (object_reference
+              name: (identifier)))
+          (keyword_using)
+          (list
+            (column
+              (identifier)))))
+      (keyword_on)
+      (keyword_conflict)
+      (ordered_columns
+        (column
+          name: (identifier)))
+      (keyword_do)
+      (keyword_nothing))))
+
+================================================================================
+SQLite CROSS JOIN predicate followed by UPSERT
+================================================================================
+
+INSERT INTO t SELECT u.id, u.m FROM u CROSS JOIN v ON u.id=v.id ON CONFLICT(id) DO NOTHING;
+
+--------------------------------------------------------------------------------
+
+(program
+  (statement
+    (insert
+      (keyword_insert)
+      (keyword_into)
+      (object_reference
+        name: (identifier))
+      (select
+        (keyword_select)
+        (select_expression
+          (term
+            value: (field
+              (object_reference
+                name: (identifier))
+              name: (identifier)))
+          (term
+            value: (field
+              (object_reference
+                name: (identifier))
+              name: (identifier)))))
+      (from
+        (keyword_from)
+        (relation
+          (object_reference
+            name: (identifier)))
+        (cross_join
+          (keyword_cross)
+          (keyword_join)
+          (relation
+            (object_reference
+              name: (identifier)))
+          (keyword_on)
+          predicate: (binary_expression
+            left: (field
+              (object_reference
+                name: (identifier))
+              name: (identifier))
+            right: (field
+              (object_reference
+                name: (identifier))
+              name: (identifier)))))
+      (keyword_on)
+      (keyword_conflict)
+      (ordered_columns
+        (column
+          name: (identifier)))
+      (keyword_do)
+      (keyword_nothing))))
+
+================================================================================
+CROSS JOIN ON with a conflict named invocation
+================================================================================
+
+SELECT u.id FROM u CROSS JOIN v ON conflict(u.id);
+
+--------------------------------------------------------------------------------
+
+(program
+  (statement
+    (select
+      (keyword_select)
+      (select_expression
+        (term
+          value: (field
+            (object_reference
+              name: (identifier))
+            name: (identifier)))))
+    (from
+      (keyword_from)
+      (relation
+        (object_reference
+          name: (identifier)))
+      (cross_join
+        (keyword_cross)
+        (keyword_join)
+        (relation
+          (object_reference
+            name: (identifier)))
+        (keyword_on)
+        predicate: (invocation
+          (object_reference
+            name: (identifier))
+          parameter: (term
+            value: (field
+              (object_reference
+                name: (identifier))
+              name: (identifier))))))))

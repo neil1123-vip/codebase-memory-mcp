@@ -505,3 +505,853 @@ INSERT OR ROLLBACK INTO t (a) VALUES (2);
       (keyword_values)
       (list
         (literal)))))
+
+================================================================================
+SQLite: typeless generated columns
+================================================================================
+
+CREATE TABLE t (x INT, y AS(abs(x)), z GENERATED ALWAYS AS (abs(x)) STORED);
+
+--------------------------------------------------------------------------------
+
+(program
+  (statement
+    (create_table
+      (keyword_create)
+      (keyword_table)
+      (object_reference
+        (identifier))
+      (column_definitions
+        (column_definition
+          (identifier)
+          (int
+            (keyword_int)))
+        (column_definition
+          (identifier)
+          (keyword_as)
+          (parenthesized_expression
+            (invocation
+              (object_reference
+                (identifier))
+              (term
+                (field
+                  (identifier))))))
+        (column_definition
+          (identifier)
+          (keyword_generated)
+          (keyword_always)
+          (keyword_as)
+          (parenthesized_expression
+            (invocation
+              (object_reference
+                (identifier))
+              (term
+                (field
+                  (identifier)))))
+          (keyword_stored))))))
+
+================================================================================
+SQLite: ordinary typeless columns
+================================================================================
+
+CREATE TABLE records (key, title NOT NULL, parent REFERENCES refs(id), checked CHECK(abs(key)>0), typed TEXT);
+
+--------------------------------------------------------------------------------
+
+(program
+  (statement
+    (create_table
+      (keyword_create)
+      (keyword_table)
+      (object_reference
+        (identifier))
+      (column_definitions
+        (column_definition
+          (identifier))
+        (column_definition
+          (identifier)
+          (keyword_not)
+          (keyword_null))
+        (column_definition
+          (identifier)
+          (keyword_references)
+          (object_reference
+            (identifier))
+          (identifier))
+        (column_definition
+          (identifier)
+          (keyword_check)
+          (binary_expression
+            (invocation
+              (object_reference
+                (identifier))
+              (term
+                (field
+                  (identifier))))
+            (literal)))
+        (column_definition
+          (identifier)
+          (keyword_text))))))
+
+================================================================================
+SQLite: typeless ALTER columns and column collation
+================================================================================
+
+ALTER TABLE t ADD y;
+ALTER TABLE t ADD COLUMN x COLLATE NOCASE CHECK(abs(id)>0);
+
+--------------------------------------------------------------------------------
+
+(program
+  (statement
+    (alter_table
+      (keyword_alter)
+      (keyword_table)
+      (object_reference
+        (identifier))
+      (add_column
+        (keyword_add)
+        (column_definition
+          (identifier)))))
+  (statement
+    (alter_table
+      (keyword_alter)
+      (keyword_table)
+      (object_reference
+        (identifier))
+      (add_column
+        (keyword_add)
+        (keyword_column)
+        (column_definition
+          (identifier)
+          (keyword_collate)
+          (identifier)
+          (keyword_check)
+          (binary_expression
+            (invocation
+              (object_reference
+                (identifier))
+              (term
+                (field
+                  (identifier))))
+            (literal)))))))
+
+================================================================================
+SQLite: foreign keys with omitted parent columns
+================================================================================
+CREATE TABLE p (id INTEGER PRIMARY KEY);
+CREATE TABLE inline_child (pid REFERENCES p ON UPDATE CASCADE);
+CREATE TABLE table_child (pid INTEGER, FOREIGN KEY (pid) REFERENCES p);
+CREATE TABLE explicit_child (pid INTEGER, FOREIGN KEY (pid) REFERENCES p(id));
+
+--------------------------------------------------------------------------------
+
+(program
+  (statement
+    (create_table
+      (keyword_create)
+      (keyword_table)
+      (object_reference
+        (identifier))
+      (column_definitions
+        (column_definition
+          (identifier)
+          (int
+            (keyword_int))
+          (keyword_primary)
+          (keyword_key)))))
+  (statement
+    (create_table
+      (keyword_create)
+      (keyword_table)
+      (object_reference
+        (identifier))
+      (column_definitions
+        (column_definition
+          (identifier)
+          (keyword_references)
+          (object_reference
+            (identifier))
+          (keyword_on)
+          (keyword_update)
+          (keyword_cascade)))))
+  (statement
+    (create_table
+      (keyword_create)
+      (keyword_table)
+      (object_reference
+        (identifier))
+      (column_definitions
+        (column_definition
+          (identifier)
+          (int
+            (keyword_int)))
+        (constraints
+          (constraint
+            (keyword_foreign)
+            (keyword_key)
+            (ordered_columns
+              (column
+                (identifier)))
+            (keyword_references)
+            (object_reference
+              (identifier)))))))
+  (statement
+    (create_table
+      (keyword_create)
+      (keyword_table)
+      (object_reference
+        (identifier))
+      (column_definitions
+        (column_definition
+          (identifier)
+          (int
+            (keyword_int)))
+        (constraints
+          (constraint
+            (keyword_foreign)
+            (keyword_key)
+            (ordered_columns
+              (column
+                (identifier)))
+            (keyword_references)
+            (object_reference
+              (identifier))
+            (identifier)))))))
+
+================================================================================
+SQLite: collated PRIMARY KEY columns
+================================================================================
+
+PRAGMA foreign_keys = ON;
+CREATE TABLE p (a TEXT COLLATE NOCASE, b INTEGER, PRIMARY KEY (a COLLATE NOCASE DESC, b));
+CREATE TABLE c (x TEXT, y INTEGER, FOREIGN KEY(x,y) REFERENCES p);
+
+--------------------------------------------------------------------------------
+
+(program
+  (statement
+    (pragma_statement
+      (keyword_pragma)
+      (object_reference
+        (identifier))
+      (identifier)))
+  (statement
+    (create_table
+      (keyword_create)
+      (keyword_table)
+      (object_reference
+        (identifier))
+      (column_definitions
+        (column_definition
+          (identifier)
+          (keyword_text)
+          (keyword_collate)
+          (identifier))
+        (column_definition
+          (identifier)
+          (int
+            (keyword_int)))
+        (constraints
+          (constraint
+            (keyword_primary)
+            (keyword_key)
+            (ordered_columns
+              (column
+                (identifier)
+                (keyword_collate)
+                (identifier)
+                (direction
+                  (keyword_desc)))
+              (column
+                (identifier))))))))
+  (statement
+    (create_table
+      (keyword_create)
+      (keyword_table)
+      (object_reference
+        (identifier))
+      (column_definitions
+        (column_definition
+          (identifier)
+          (keyword_text))
+        (column_definition
+          (identifier)
+          (int
+            (keyword_int)))
+        (constraints
+          (constraint
+            (keyword_foreign)
+            (keyword_key)
+            (ordered_columns
+              (column
+                (identifier))
+              (column
+                (identifier)))
+            (keyword_references)
+            (object_reference
+              (identifier))))))))
+
+================================================================================
+SQLite: named collated PRIMARY KEY
+================================================================================
+
+CREATE TABLE p (a TEXT, b INTEGER, CONSTRAINT pk PRIMARY KEY (a COLLATE "nocase" ASC, b DESC));
+
+--------------------------------------------------------------------------------
+
+(program
+  (statement
+    (create_table
+      (keyword_create)
+      (keyword_table)
+      (object_reference
+        (identifier))
+      (column_definitions
+        (column_definition
+          (identifier)
+          (keyword_text))
+        (column_definition
+          (identifier)
+          (int
+            (keyword_int)))
+        (constraints
+          (constraint
+            (keyword_constraint)
+            (identifier)
+            (keyword_primary)
+            (keyword_key)
+            (ordered_columns
+              (column
+                (identifier)
+                (keyword_collate)
+                (identifier)
+                (direction
+                  (keyword_asc)))
+              (column
+                (identifier)
+                (direction
+                  (keyword_desc))))))))))
+
+================================================================================
+SQLite: collated UNIQUE constraint columns
+================================================================================
+PRAGMA foreign_keys=ON;
+CREATE TABLE unique_parent (
+  a TEXT CHECK(length(a)>0), b INTEGER, c TEXT,
+  UNIQUE (a COLLATE "nocase" DESC, b ASC), PRIMARY KEY (c)
+);
+
+--------------------------------------------------------------------------------
+
+(program
+  (statement
+    (pragma_statement
+      (keyword_pragma)
+      (object_reference
+        (identifier))
+      (identifier)))
+  (statement
+    (create_table
+      (keyword_create)
+      (keyword_table)
+      (object_reference
+        (identifier))
+      (column_definitions
+        (column_definition
+          (identifier)
+          (keyword_text)
+          (keyword_check)
+          (binary_expression
+            (invocation
+              (object_reference
+                (identifier))
+              (term
+                (field
+                  (identifier))))
+            (literal)))
+        (column_definition
+          (identifier)
+          (int
+            (keyword_int)))
+        (column_definition
+          (identifier)
+          (keyword_text))
+        (constraints
+          (constraint
+            (keyword_unique)
+            (ordered_columns
+              (column
+                (identifier)
+                (keyword_collate)
+                (identifier)
+                (direction
+                  (keyword_desc)))
+              (column
+                (identifier)
+                (direction
+                  (keyword_asc)))))
+          (constraint
+            (keyword_primary)
+            (keyword_key)
+            (ordered_columns
+              (column
+                (identifier)))))))))
+
+================================================================================
+SQLite: named UNIQUE constraints
+================================================================================
+CREATE TABLE t (
+  a TEXT, b INTEGER, c TEXT,
+  CONSTRAINT uq_plain UNIQUE (c),
+  CONSTRAINT "uq collated" UNIQUE (a COLLATE NOCASE DESC, b ASC)
+);
+
+--------------------------------------------------------------------------------
+
+(program
+  (statement
+    (create_table
+      (keyword_create)
+      (keyword_table)
+      (object_reference
+        (identifier))
+      (column_definitions
+        (column_definition
+          (identifier)
+          (keyword_text))
+        (column_definition
+          (identifier)
+          (int
+            (keyword_int)))
+        (column_definition
+          (identifier)
+          (keyword_text))
+        (constraints
+          (constraint
+            (keyword_constraint)
+            (identifier)
+            (keyword_unique)
+            (ordered_columns
+              (column
+                (identifier))))
+          (constraint
+            (keyword_constraint)
+            (identifier)
+            (keyword_unique)
+            (ordered_columns
+              (column
+                (identifier)
+                (keyword_collate)
+                (identifier)
+                (direction
+                  (keyword_desc)))
+              (column
+                (identifier)
+                (direction
+                  (keyword_asc))))))))))
+
+================================================================================
+SQLite: doubled double quotes and backticks in foreign key names
+================================================================================
+CREATE TABLE "Parent""dot" ("Id""col" INTEGER PRIMARY KEY);
+CREATE TABLE `Child``dot` (`X``col` REFERENCES "PARENT""DOT"("ID""COL"));
+CREATE TABLE `Second``parent` (`Id``col` INTEGER PRIMARY KEY);
+CREATE TABLE "Child""second" ("Y""col" REFERENCES `SECOND``PARENT`);
+
+--------------------------------------------------------------------------------
+
+(program
+  (statement
+    (create_table
+      (keyword_create)
+      (keyword_table)
+      (object_reference
+        (identifier))
+      (column_definitions
+        (column_definition
+          (literal)
+          (int
+            (keyword_int))
+          (keyword_primary)
+          (keyword_key)))))
+  (statement
+    (create_table
+      (keyword_create)
+      (keyword_table)
+      (object_reference
+        (identifier))
+      (column_definitions
+        (column_definition
+          (identifier)
+          (keyword_references)
+          (object_reference
+            (identifier))
+          (identifier)))))
+  (statement
+    (create_table
+      (keyword_create)
+      (keyword_table)
+      (object_reference
+        (identifier))
+      (column_definitions
+        (column_definition
+          (identifier)
+          (int
+            (keyword_int))
+          (keyword_primary)
+          (keyword_key)))))
+  (statement
+    (create_table
+      (keyword_create)
+      (keyword_table)
+      (object_reference
+        (identifier))
+      (column_definitions
+        (column_definition
+          (literal)
+          (keyword_references)
+          (object_reference
+            (identifier)))))))
+
+================================================================================
+SQLite: explicit END transactions with and without a final semicolon
+================================================================================
+BEGIN TRANSACTION;
+CREATE TABLE p (id INTEGER PRIMARY KEY);
+END;
+BEGIN;
+CREATE TABLE c (pid REFERENCES p);
+END TRANSACTION
+
+--------------------------------------------------------------------------------
+
+(program
+  (transaction
+    (keyword_begin)
+    (keyword_transaction)
+    (statement
+      (create_table
+        (keyword_create)
+        (keyword_table)
+        (object_reference
+          (identifier))
+        (column_definitions
+          (column_definition
+            (identifier)
+            (int
+              (keyword_int))
+            (keyword_primary)
+            (keyword_key)))))
+    (keyword_commit))
+  (transaction
+    (keyword_begin)
+    (statement
+      (create_table
+        (keyword_create)
+        (keyword_table)
+        (object_reference
+          (identifier))
+        (column_definitions
+          (column_definition
+            (identifier)
+            (keyword_references)
+            (object_reference
+              (identifier))))))
+    (keyword_commit)
+    (keyword_transaction)))
+
+================================================================================
+SQLite: bracketed table and column names
+================================================================================
+CREATE TABLE [Parent.dot] ([I d] INTEGER PRIMARY KEY);
+CREATE TABLE [Child.dot] ([X.y] REFERENCES [PARENT.DOT]([I D]));
+CREATE TABLE child (x REFERENCES [parent.dot]);
+ALTER TABLE [PARENT.DOT] ADD COLUMN [z z];
+
+--------------------------------------------------------------------------------
+
+(program
+  (statement
+    (create_table
+      (keyword_create)
+      (keyword_table)
+      (object_reference
+        (identifier))
+      (column_definitions
+        (column_definition
+          (identifier)
+          (int
+            (keyword_int))
+          (keyword_primary)
+          (keyword_key)))))
+  (statement
+    (create_table
+      (keyword_create)
+      (keyword_table)
+      (object_reference
+        (identifier))
+      (column_definitions
+        (column_definition
+          (identifier)
+          (keyword_references)
+          (object_reference
+            (identifier))
+          (identifier)))))
+  (statement
+    (create_table
+      (keyword_create)
+      (keyword_table)
+      (object_reference
+        (identifier))
+      (column_definitions
+        (column_definition
+          (identifier)
+          (keyword_references)
+          (object_reference
+            (identifier))))))
+  (statement
+    (alter_table
+      (keyword_alter)
+      (keyword_table)
+      (object_reference
+        (identifier))
+      (add_column
+        (keyword_add)
+        (keyword_column)
+        (column_definition
+          (identifier))))))
+
+================================================================================
+SQLite: bracketed columns in ALTER TABLE
+================================================================================
+ALTER TABLE main.[T.dot] RENAME COLUMN [Old name] TO [New.name];
+ALTER TABLE [T.dot] DROP [New.name];
+
+--------------------------------------------------------------------------------
+
+(program
+  (statement
+    (alter_table
+      (keyword_alter)
+      (keyword_table)
+      (object_reference
+        (identifier)
+        (identifier))
+      (rename_column
+        (keyword_rename)
+        (keyword_column)
+        (identifier)
+        (keyword_to)
+        (identifier))))
+  (statement
+    (alter_table
+      (keyword_alter)
+      (keyword_table)
+      (object_reference
+        (identifier))
+      (drop_column
+        (keyword_drop)
+        (identifier)))))
+
+================================================================================
+SQLite: single-quoted table names and string expressions
+================================================================================
+CREATE TABLE main.parent (id INTEGER PRIMARY KEY);
+CREATE TABLE 'child' (pid REFERENCES 'P''ARENT'(id), note TEXT DEFAULT 'p''arent');
+SELECT 'p''arent';
+
+--------------------------------------------------------------------------------
+
+(program
+  (statement
+    (create_table
+      (keyword_create)
+      (keyword_table)
+      (object_reference
+        (identifier)
+        (identifier))
+      (column_definitions
+        (column_definition
+          (identifier)
+          (int
+            (keyword_int))
+          (keyword_primary)
+          (keyword_key)))))
+  (statement
+    (create_table
+      (keyword_create)
+      (keyword_table)
+      (object_reference
+        (identifier))
+      (column_definitions
+        (column_definition
+          (identifier)
+          (keyword_references)
+          (object_reference
+            (identifier))
+          (identifier))
+        (column_definition
+          (identifier)
+          (keyword_text)
+          (keyword_default)
+          (literal)))))
+  (statement
+    (select
+      (keyword_select)
+      (select_expression
+        (term
+          (literal))))))
+
+================================================================================
+Bracketed SQLite relations and CTE names
+================================================================================
+
+CREATE VIEW v AS WITH [t] AS (SELECT x FROM u)
+SELECT a.x FROM [t] AS a JOIN main.[t] AS b ON a.x = b.x;
+
+--------------------------------------------------------------------------------
+
+(program
+  (statement
+    (create_view
+      (keyword_create)
+      (keyword_view)
+      (object_reference
+        (identifier))
+      (keyword_as)
+      (create_query
+        (keyword_with)
+        (cte
+          (identifier)
+          (keyword_as)
+          (statement
+            (select
+              (keyword_select)
+              (select_expression
+                (term
+                  (field
+                    (identifier)))))
+            (from
+              (keyword_from)
+              (relation
+                (object_reference
+                  (identifier))))))
+        (select
+          (keyword_select)
+          (select_expression
+            (term
+              (field
+                (object_reference
+                  (identifier))
+                (identifier)))))
+        (from
+          (keyword_from)
+          (relation
+            (object_reference
+              (identifier))
+            (keyword_as)
+            (identifier))
+          (join
+            (keyword_join)
+            (relation
+              (object_reference
+                (identifier)
+                (identifier))
+              (keyword_as)
+              (identifier))
+            (keyword_on)
+            (binary_expression
+              (field
+                (object_reference
+                  (identifier))
+                (identifier))
+              (field
+                (object_reference
+                  (identifier))
+                (identifier)))))))))
+
+================================================================================
+Bracketed SQLite relation aliases
+================================================================================
+
+SELECT a.x FROM t AS [a];
+SELECT a.x FROM (SELECT b.x FROM t [b]) [a];
+
+--------------------------------------------------------------------------------
+
+(program
+  (statement
+    (select
+      (keyword_select)
+      (select_expression
+        (term
+          (field
+            (object_reference
+              (identifier))
+            (identifier)))))
+    (from
+      (keyword_from)
+      (relation
+        (object_reference
+          (identifier))
+        (keyword_as)
+        (identifier))))
+  (statement
+    (select
+      (keyword_select)
+      (select_expression
+        (term
+          (field
+            (object_reference
+              (identifier))
+            (identifier)))))
+    (from
+      (keyword_from)
+      (relation
+        (subquery
+          (select
+            (keyword_select)
+            (select_expression
+              (term
+                (field
+                  (object_reference
+                    (identifier))
+                  (identifier)))))
+          (from
+            (keyword_from)
+            (relation
+              (object_reference
+                (identifier))
+              (identifier))))
+        (identifier)))))
+
+================================================================================
+Bracketed SQLite INSERT targets
+================================================================================
+
+INSERT INTO [child.dot] VALUES (1);
+INSERT INTO [main].[child.dot] VALUES (2);
+
+--------------------------------------------------------------------------------
+
+(program
+  (statement
+    (insert
+      (keyword_insert)
+      (keyword_into)
+      (object_reference
+        (identifier))
+      (keyword_values)
+      (list
+        (literal))))
+  (statement
+    (insert
+      (keyword_insert)
+      (keyword_into)
+      (object_reference
+        (identifier)
+        (identifier))
+      (keyword_values)
+      (list
+        (literal)))))

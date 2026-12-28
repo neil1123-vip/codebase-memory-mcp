@@ -1,0 +1,29 @@
+================================================================================
+SQLite EXPLAIN QUERY PLAN
+================================================================================
+
+eXpLaIn QuErY pLaN SELECT * FROM t WHERE id = 1;
+
+--------------------------------------------------------------------------------
+
+(program
+  (statement
+    (keyword_explain)
+    (keyword_query)
+    (keyword_plan)
+    (select
+      (keyword_select)
+      (select_expression
+        (term
+          value: (all_fields))))
+    (from
+      (keyword_from)
+      (relation
+        (object_reference
+          name: (identifier)))
+      (where
+        (keyword_where)
+        predicate: (binary_expression
+          left: (field
+            name: (identifier))
+          right: (literal))))))

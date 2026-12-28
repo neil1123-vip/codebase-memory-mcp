@@ -1,0 +1,64 @@
+================================================================================
+LIKE escape and comment-separated NOT LIKE keep their three operands
+================================================================================
+
+SELECT a LIKE b ESCAPE c, a NOT /* gap */ LIKE b ESCAPE c || d FROM t;
+
+--------------------------------------------------------------------------------
+
+(program
+  (statement
+    (select
+      (keyword_select)
+      (select_expression
+        (term
+          value: (binary_expression
+            left: (field name: (identifier))
+            operator: (keyword_like)
+            right: (field name: (identifier))
+            (keyword_escape)
+            escape: (field name: (identifier))))
+        (term
+          value: (binary_expression
+            left: (field name: (identifier))
+            operator: (not_like (keyword_not) (marginalia) (keyword_like))
+            right: (field name: (identifier))
+            (keyword_escape)
+            escape: (binary_expression
+              left: (field name: (identifier))
+              operator: (op_other)
+              right: (field name: (identifier)))))))
+    (from
+      (keyword_from)
+      (relation (object_reference name: (identifier))))))
+
+================================================================================
+ESCAPE remains available as an alias, function and field
+================================================================================
+
+SELECT a LIKE b AS escape, a escape, escape(a), t.escape FROM t;
+
+--------------------------------------------------------------------------------
+
+(program
+  (statement
+    (select
+      (keyword_select)
+      (select_expression
+        (term
+          value: (binary_expression
+            left: (field name: (identifier))
+            operator: (keyword_like)
+            right: (field name: (identifier)))
+          (keyword_as)
+          alias: (identifier))
+        (term value: (field name: (identifier)) alias: (identifier))
+        (term
+          value: (invocation
+            (object_reference name: (identifier))
+            parameter: (term value: (field name: (identifier)))))
+        (term
+          value: (field (object_reference name: (identifier)) name: (identifier)))))
+    (from
+      (keyword_from)
+      (relation (object_reference name: (identifier))))))

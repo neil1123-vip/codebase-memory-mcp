@@ -1,0 +1,81 @@
+================================================================================
+SQLite UPSERT with a conflict target
+================================================================================
+
+INSERT INTO settings (key, value) VALUES ('app', ?)
+ON CONFLICT(key) DO UPDATE SET value = excluded.value;
+
+--------------------------------------------------------------------------------
+
+(program
+  (statement
+    (insert
+      (keyword_insert)
+      (keyword_into)
+      (object_reference name: (identifier))
+      (list
+        (column (identifier))
+        (column (identifier)))
+      (keyword_values)
+      (list (literal) (parameter))
+      (keyword_on)
+      (keyword_conflict)
+      (ordered_columns (column name: (identifier)))
+      (keyword_do)
+      (keyword_update)
+      (keyword_set)
+      (assignment
+        left: (field name: (identifier))
+        right: (field
+          (object_reference name: (identifier))
+          name: (identifier))))))
+
+================================================================================
+SQLite UPSERT with target and update predicates
+================================================================================
+
+INSERT INTO partial VALUES ('app', 1, 1)
+ON CONFLICT([name] COLLATE nocase DESC, [active]) WHERE active = 1
+DO UPDATE SET value = excluded.value WHERE partial.value < excluded.value;
+
+--------------------------------------------------------------------------------
+
+(program
+  (statement
+    (insert
+      (keyword_insert)
+      (keyword_into)
+      (object_reference name: (identifier))
+      (keyword_values)
+      (list (literal) (literal) (literal))
+      (keyword_on)
+      (keyword_conflict)
+      (ordered_columns
+        (column
+          name: (identifier)
+          (keyword_collate)
+          collation: (identifier)
+          (direction (keyword_desc)))
+        (column name: (identifier)))
+      (where
+        (keyword_where)
+        predicate: (binary_expression
+          left: (field name: (identifier))
+          right: (literal)))
+      (keyword_do)
+      (keyword_update)
+      (keyword_set)
+      (assignment
+        left: (field name: (identifier))
+        right: (field
+          (object_reference name: (identifier))
+          name: (identifier)))
+      (where
+        (keyword_where)
+        predicate: (binary_expression
+          left: (field
+            (object_reference name: (identifier))
+            name: (identifier))
+          right: (field
+            (object_reference name: (identifier))
+            name: (identifier)))))))

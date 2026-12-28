@@ -1,0 +1,77 @@
+==================
+Function call in a column CHECK constraint
+==================
+
+CREATE TABLE providers (
+  model_settings TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(model_settings))
+);
+
+---
+
+(program
+  (statement
+    (create_table
+      (keyword_create)
+      (keyword_table)
+      (object_reference (identifier))
+      (column_definitions
+        (column_definition
+          (identifier)
+          (keyword_text)
+          (keyword_not)
+          (keyword_null)
+          (keyword_default)
+          (literal)
+          (keyword_check)
+          (invocation
+            (object_reference (identifier))
+            (term (field (identifier)))))))))
+
+==================
+Function call in a named table CHECK constraint
+==================
+
+CREATE TABLE providers (
+  model_settings TEXT,
+  CONSTRAINT valid_settings CHECK (json_valid(trim(model_settings)))
+);
+
+---
+
+(program
+  (statement
+    (create_table
+      (keyword_create)
+      (keyword_table)
+      (object_reference (identifier))
+      (column_definitions
+        (column_definition (identifier) (keyword_text))
+        (constraints
+          (constraint
+            (keyword_constraint)
+            (identifier)
+            (keyword_check)
+            (invocation
+              (object_reference (identifier))
+              (term
+                (invocation
+                  (object_reference (identifier))
+                  (term (field (identifier))))))))))))
+
+==================
+Incomplete function in a CHECK constraint
+:error
+==================
+
+CREATE TABLE providers (model_settings TEXT CHECK (json_valid(,model_settings)));
+
+---
+
+==================
+Function in a CHECK constraint with a missing right operand
+:error
+==================
+
+CREATE TABLE providers (model_settings TEXT CHECK (json_valid(model_settings) =));
+
+---
