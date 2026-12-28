@@ -20,8 +20,9 @@ class McpError(Exception):
 
 
 class McpServer:
-    def __init__(self, binary, cache_dir=None, extra_env=None, cwd=None):
+    def __init__(self, binary, cache_dir=None, extra_env=None, cwd=None, args=()):
         self.binary = binary
+        self.args = args
         self._id = 0
         self.proc = None
         self._stderr = []
@@ -44,7 +45,7 @@ class McpServer:
 
     def start(self):
         self.proc = subprocess.Popen(
-            [self.binary],
+            [self.binary, *self.args],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             env=self.env, cwd=self.cwd, bufsize=0)
         self._stderr_thread = threading.Thread(target=self._drain_stderr, daemon=True)

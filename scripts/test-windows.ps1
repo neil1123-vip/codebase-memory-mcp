@@ -21,6 +21,10 @@
                       * test_mcp_stdio.py         guards #654      (clean stdio stderr)
                       * test_daemon_stability.py guards the daemon parameter
                         surface, crash recovery, busy-stop refusal, and churn
+                      * test_cbm_supervisor.py guards handshake recovery,
+                        cancellation, and non-replay after child exit
+                      * test_supervisor_handoff.py checks maintenance,
+                        executable replacement, and a fresh session after EOF
                       * test_windows_update_handoff.py guards that `update`
                         hands off to install.ps1 instead of replacing its own
                         running image (the removed launcher stub's only job)
@@ -169,6 +173,7 @@ $guards = @(
     "tests\windows\test_ui_drive_listing.py",
     "tests\windows\test_cli_non_ascii_arg.py",
     "tests\windows\test_mcp_stdio.py",
+    "tests\windows\test_supervisor_handoff.py",
     "tests\windows\test_windows_update_handoff.py"
 )
 
@@ -181,13 +186,16 @@ $guardSkips = @()
 $fixedKeepers = @()
 
 Write-Host "`n--- Green guards ---" -ForegroundColor Cyan
+& $py -B tests\windows\test_cbm_supervisor.py
+if ($LASTEXITCODE -ne 0) { $guardFailures += "tests\windows\test_cbm_supervisor.py" }
 foreach ($t in $guards) {
     Write-Host "`n=== $t ===" -ForegroundColor Cyan
     & $py $t $guardBin
     $code = $LASTEXITCODE
     if ($code -eq 0) {
         Write-Host "GREEN ($t)" -ForegroundColor Green
-    } elseif ($code -eq 1 -or $t -eq "tests\windows\test_windows_update_handoff.py") {
+    } elseif ($code -eq 1 -or $t -eq "tests\windows\test_windows_update_handoff.py" -or
+              $t -eq "tests\windows\test_supervisor_handoff.py") {
         Write-Host "RED ($t) - REGRESSION: a fixed Windows bug is broken again" -ForegroundColor Red
         $guardFailures += $t
     } elseif ($code -eq 2) {

@@ -112,6 +112,8 @@ def main():
     env = dict(os.environ)
     env["CBM_CACHE_DIR"] = os.path.join(work, "cache")
     os.makedirs(env["CBM_CACHE_DIR"], exist_ok=True)
+    env["CBM_RUNTIME_DIR"] = os.path.join(work, "runtime")
+    os.makedirs(env["CBM_RUNTIME_DIR"])
     proc = subprocess.Popen([binary, "--ui=true", "--port=%d" % port],
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, env=env)

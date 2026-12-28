@@ -80,8 +80,10 @@ def run(command, env, timeout=30):
 def isolated_environment(work):
     home = work / "home"
     cache = work / "cache"
+    runtime = work / "runtime"
     home.mkdir(parents=True)
     cache.mkdir(parents=True)
+    runtime.mkdir()
     env = dict(os.environ)
     env.update(
         {
@@ -90,6 +92,7 @@ def isolated_environment(work):
             "APPDATA": str(home / "AppData" / "Roaming"),
             "LOCALAPPDATA": str(home / "AppData" / "Local"),
             "CBM_CACHE_DIR": str(cache),
+            "CBM_RUNTIME_DIR": str(runtime),
             "PYTHONUTF8": "1",
         }
     )

@@ -22,6 +22,7 @@ import sys
 import tempfile
 
 from mcp_stdio import McpServer
+from test_daemon_stability import runtime_for, section_dirs, wait_status_not_running
 
 # The OS path-not-found message as reported in #654 (English and Spanish
 # Windows). Named so a RED says exactly which known leak came back.
@@ -66,17 +67,15 @@ def main():
         return 2
 
     with tempfile.TemporaryDirectory(prefix="cbm-mcp-stdio-") as work:
-        cache = os.path.join(work, "cache")
-        runtime = os.path.join(work, "runtime")
-        os.makedirs(cache)
-        os.makedirs(runtime)
+        cache = section_dirs(work, "stdio")
         # The verdict reads the text log shape, so select it explicitly: an
         # inherited CBM_LOG_FORMAT=json must not turn every record into a raw
         # line.
         server = McpServer(
             binary,
             cache_dir=cache,
-            extra_env={"CBM_RUNTIME_DIR": runtime, "CBM_LOG_FORMAT": "text"},
+            extra_env={"CBM_RUNTIME_DIR": runtime_for(cache), "CBM_LOG_FORMAT": "text"},
+            cwd=work,
         )
         try:
             with server:
@@ -94,6 +93,9 @@ def main():
                 raise RuntimeError(
                     "daemon cleanup failed (%d): %s" % (stop.returncode, detail.strip())
                 )
+            # Stop acknowledges shutdown before the daemon releases its log.
+            if not wait_status_not_running(binary, cache, 15):
+                raise RuntimeError("private daemon did not retire after stdio closed")
 
     if not server.stderr_complete(STDERR_EOF_BACKSTOP_S):
         print(
