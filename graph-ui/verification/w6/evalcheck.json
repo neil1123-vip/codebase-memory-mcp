@@ -10,7 +10,7 @@
     "passRate": 0.6,
     "citationCompliance": 0.9,
     "appliesTo": "der Sieger JEDER Modellklasse, nicht das Feld im Schnitt",
-    "source": "docs/adr/0001-modellwahl.md (Abschnitt Entscheidung), tests/scaffold/w5b.test.mjs Zeilen 51 und 53, PLAN.md Abschnitt 5"
+    "source": "docs/adr/0001-modellwahl.md (Evaluation limits), tests/scaffold/w5b.test.mjs"
   },
   "baselineFile": "verification/w5/eval.json",
   "comparisons": [
@@ -22,7 +22,7 @@
       "passRateDelta": 0,
       "improved": false,
       "recordedCitation": 0.932,
-      "measuredCitation": 0.932,
+      "measuredCitation": 0.909,
       "citationBound": 0.9,
       "withinTolerance": true,
       "reasons": []
@@ -31,9 +31,9 @@
       "modelClass": "B",
       "name": "gemma-4-E4B",
       "recordedPassRate": 0.841,
-      "measuredPassRate": 0.841,
-      "passRateDelta": 0,
-      "improved": false,
+      "measuredPassRate": 0.864,
+      "passRateDelta": 0.023,
+      "improved": true,
       "recordedCitation": 1,
       "measuredCitation": 1,
       "citationBound": 0.9,
@@ -49,30 +49,30 @@
       "contextTokens": 3072,
       "quantisation": "Q4_K - Medium",
       "port": 4400,
-      "readyMs": 20923,
+      "readyMs": 11244,
       "questions": 44,
       "passRate": 0.682,
-      "citationCompliance": 0.932,
+      "citationCompliance": 0.909,
       "citationMeasured": 44,
       "citationUnmeasured": 0,
-      "meanTokPerSec": 86.236,
+      "meanTokPerSec": 7.531,
       "failedQuestions": [
-        "who-01-de",
-        "what-04-en",
-        "what-05-de",
+        "what-01-de",
         "what-08-en",
         "what-09-de",
         "what-10-en",
         "err-05-de",
         "err-06-en",
-        "if-01-de",
         "if-02-en",
+        "if-05-de",
         "if-06-en",
+        "entry-02-en",
         "entry-03-de",
         "entry-04-en",
+        "entry-05-de",
         "cmp-02-en"
       ],
-      "totalMs": 53763
+      "totalMs": 360101
     },
     {
       "modelClass": "B",
@@ -81,23 +81,22 @@
       "contextTokens": 8192,
       "quantisation": "Q4_K - Medium",
       "port": 4400,
-      "readyMs": 3224,
+      "readyMs": 41776,
       "questions": 44,
-      "passRate": 0.841,
+      "passRate": 0.864,
       "citationCompliance": 1,
       "citationMeasured": 44,
       "citationUnmeasured": 0,
-      "meanTokPerSec": 32.074,
+      "meanTokPerSec": 2.996,
       "failedQuestions": [
         "what-01-de",
-        "what-07-de",
         "what-08-en",
         "err-05-de",
         "entry-03-de",
         "entry-04-en",
         "cmp-04-en"
       ],
-      "totalMs": 53873
+      "totalMs": 626244
     }
   ],
   "leftoverProcesses": 0,
@@ -108,14 +107,14 @@
   ],
   "sidecarPort": {
     "port": 4141,
-    "sockets": 2,
+    "sockets": 0,
     "usedByThisRun": false,
     "affectsResult": false,
     "note": "Der Produktport. Dieser Lauf startet dort nichts und beendet dort nichts. Die Zahl zaehlt jeden Prozess mit einem Socket auf dem Port, Server wie Client (lsof -ti), und beschreibt den Rechner, nicht diesen Lauf."
   },
   "method": "Nur die zwei in verification/w5/eval.json aufgezeichneten Klassensieger, alle Fragen aus eval/questions.json, dieselben Karten aus dem Produkt-Compiler, Temperatur 0 und Seed 42 (beides in src/chat/chat-client.ts). Verglichen wird die Trefferquote gegen die Aufzeichnung mit Toleranz 0.05 und die Zitattreue hart gegen die Grenze 0.9. Eine GESTIEGENE Trefferquote ist kein Fehler.",
-  "generatedAt": "2026-08-31T13:55:50.886Z",
-  "totalMs": 125004,
+  "generatedAt": "2026-12-27T08:52:43.522Z",
+  "totalMs": 991320,
   "error": null,
   "extras": {
     "leftovers": [
@@ -143,16 +142,10 @@
             "check": {
               "ok": true,
               "cited": [
+                "K2",
                 "K3",
-                "K1",
-                "K4",
-                "K5",
-                "K6",
-                "K7",
-                "K8",
                 "K9",
-                "K10",
-                "K11"
+                "K10"
               ],
               "unknown": [],
               "violations": [],
@@ -161,12 +154,10 @@
             },
             "citationOk": true,
             "truncated": false,
-            "missing": [
-              "registerUserRoutes"
-            ],
+            "missing": [],
             "forbiddenHits": [],
-            "answerChars": 122,
-            "tokensPerSecond": 63.246
+            "answerChars": 238,
+            "tokensPerSecond": 7.203
           },
           {
             "id": "who-02-en",
@@ -190,7 +181,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 210,
-            "tokensPerSecond": 91.275
+            "tokensPerSecond": 8.571
           },
           {
             "id": "who-03-de",
@@ -201,7 +192,6 @@
               "cited": [
                 "K2",
                 "K3",
-                "K4",
                 "K5"
               ],
               "unknown": [],
@@ -213,8 +203,8 @@
             "truncated": false,
             "missing": [],
             "forbiddenHits": [],
-            "answerChars": 60,
-            "tokensPerSecond": 72.674
+            "answerChars": 195,
+            "tokensPerSecond": 9.008
           },
           {
             "id": "who-04-en",
@@ -223,8 +213,10 @@
             "check": {
               "ok": true,
               "cited": [
+                "K2",
+                "K1",
                 "K3",
-                "K2"
+                "K4"
               ],
               "unknown": [],
               "violations": [],
@@ -235,8 +227,8 @@
             "truncated": false,
             "missing": [],
             "forbiddenHits": [],
-            "answerChars": 103,
-            "tokensPerSecond": 85.011
+            "answerChars": 154,
+            "tokensPerSecond": 8.994
           },
           {
             "id": "who-05-de",
@@ -246,7 +238,9 @@
               "ok": true,
               "cited": [
                 "K2",
-                "K3"
+                "K3",
+                "K5",
+                "K6"
               ],
               "unknown": [],
               "violations": [],
@@ -257,8 +251,8 @@
             "truncated": false,
             "missing": [],
             "forbiddenHits": [],
-            "answerChars": 167,
-            "tokensPerSecond": 93.06
+            "answerChars": 240,
+            "tokensPerSecond": 9.583
           },
           {
             "id": "who-06-en",
@@ -280,7 +274,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 103,
-            "tokensPerSecond": 84.599
+            "tokensPerSecond": 7.895
           },
           {
             "id": "who-07-de",
@@ -302,8 +296,8 @@
             "truncated": false,
             "missing": [],
             "forbiddenHits": [],
-            "answerChars": 186,
-            "tokensPerSecond": 92.905
+            "answerChars": 244,
+            "tokensPerSecond": 8.639
           },
           {
             "id": "who-08-en",
@@ -324,7 +318,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 62,
-            "tokensPerSecond": 76.696
+            "tokensPerSecond": 7.186
           },
           {
             "id": "what-01-de",
@@ -334,11 +328,13 @@
               "ok": true,
               "cited": [
                 "K2",
-                "K11",
                 "K5",
                 "K6",
                 "K7",
-                "K8"
+                "K8",
+                "K9",
+                "K10",
+                "K11"
               ],
               "unknown": [],
               "violations": [],
@@ -347,10 +343,13 @@
             },
             "citationOk": true,
             "truncated": false,
-            "missing": [],
+            "missing": [
+              "validateUser",
+              "insert"
+            ],
             "forbiddenHits": [],
-            "answerChars": 257,
-            "tokensPerSecond": 93.714
+            "answerChars": 80,
+            "tokensPerSecond": 7.007
           },
           {
             "id": "what-02-en",
@@ -360,6 +359,10 @@
               "ok": true,
               "cited": [
                 "K2",
+                "K3",
+                "K4",
+                "K5",
+                "K6",
                 "K7"
               ],
               "unknown": [],
@@ -371,8 +374,8 @@
             "truncated": false,
             "missing": [],
             "forbiddenHits": [],
-            "answerChars": 140,
-            "tokensPerSecond": 84.991
+            "answerChars": 469,
+            "tokensPerSecond": 11.004
           },
           {
             "id": "what-03-de",
@@ -393,35 +396,30 @@
             "truncated": false,
             "missing": [],
             "forbiddenHits": [],
-            "answerChars": 159,
-            "tokensPerSecond": 96.667
+            "answerChars": 171,
+            "tokensPerSecond": 9.265
           },
           {
             "id": "what-04-en",
             "klass": "what-is",
             "deterministic": false,
             "check": {
-              "ok": false,
+              "ok": true,
               "cited": [
-                "K4",
-                "K2"
+                "K2",
+                "K4"
               ],
               "unknown": [],
-              "violations": [
-                {
-                  "line": "No card covers it, and no other cards answer the question about what symbols hotspotScan calls.",
-                  "reason": "no-citation"
-                }
-              ],
+              "violations": [],
               "noCardOnly": false,
               "measured": true
             },
-            "citationOk": false,
+            "citationOk": true,
             "truncated": false,
             "missing": [],
             "forbiddenHits": [],
-            "answerChars": 224,
-            "tokensPerSecond": 100
+            "answerChars": 77,
+            "tokensPerSecond": 8.25
           },
           {
             "id": "what-05-de",
@@ -431,6 +429,7 @@
               "ok": true,
               "cited": [
                 "K1",
+                "K2",
                 "K5",
                 "K6",
                 "K7"
@@ -442,13 +441,10 @@
             },
             "citationOk": true,
             "truncated": false,
-            "missing": [
-              "loadConfig",
-              "createApp"
-            ],
+            "missing": [],
             "forbiddenHits": [],
-            "answerChars": 58,
-            "tokensPerSecond": 73.034
+            "answerChars": 297,
+            "tokensPerSecond": 10.628
           },
           {
             "id": "what-06-en",
@@ -469,8 +465,8 @@
             "truncated": false,
             "missing": [],
             "forbiddenHits": [],
-            "answerChars": 243,
-            "tokensPerSecond": 93.702
+            "answerChars": 216,
+            "tokensPerSecond": 9.341
           },
           {
             "id": "what-07-de",
@@ -479,8 +475,7 @@
             "check": {
               "ok": true,
               "cited": [
-                "K1",
-                "K2"
+                "K1"
               ],
               "unknown": [],
               "violations": [],
@@ -491,8 +486,8 @@
             "truncated": false,
             "missing": [],
             "forbiddenHits": [],
-            "answerChars": 252,
-            "tokensPerSecond": 103.75
+            "answerChars": 109,
+            "tokensPerSecond": 8.739
           },
           {
             "id": "what-08-en",
@@ -515,7 +510,7 @@
             ],
             "forbiddenHits": [],
             "answerChars": 128,
-            "tokensPerSecond": 93.182
+            "tokensPerSecond": 9.284
           },
           {
             "id": "what-09-de",
@@ -549,7 +544,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 154,
-            "tokensPerSecond": 94.518
+            "tokensPerSecond": 9.614
           },
           {
             "id": "what-10-en",
@@ -558,7 +553,10 @@
             "check": {
               "ok": true,
               "cited": [
-                "K1"
+                "K2",
+                "K5",
+                "K6",
+                "K7"
               ],
               "unknown": [],
               "violations": [],
@@ -571,8 +569,8 @@
               "getOrder"
             ],
             "forbiddenHits": [],
-            "answerChars": 223,
-            "tokensPerSecond": 98.485
+            "answerChars": 58,
+            "tokensPerSecond": 6.529
           },
           {
             "id": "err-01-de",
@@ -595,7 +593,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 76,
-            "tokensPerSecond": 61.503
+            "tokensPerSecond": 4.988
           },
           {
             "id": "err-02-en",
@@ -606,7 +604,8 @@
               "cited": [
                 "K2",
                 "K5",
-                "K3"
+                "K3",
+                "K4"
               ],
               "unknown": [],
               "violations": [],
@@ -617,8 +616,8 @@
             "truncated": false,
             "missing": [],
             "forbiddenHits": [],
-            "answerChars": 183,
-            "tokensPerSecond": 91.76
+            "answerChars": 194,
+            "tokensPerSecond": 8.437
           },
           {
             "id": "err-03-de",
@@ -627,9 +626,7 @@
             "check": {
               "ok": true,
               "cited": [
-                "K2",
-                "K4",
-                "K5"
+                "K2"
               ],
               "unknown": [],
               "violations": [],
@@ -640,8 +637,8 @@
             "truncated": false,
             "missing": [],
             "forbiddenHits": [],
-            "answerChars": 198,
-            "tokensPerSecond": 93.19
+            "answerChars": 24,
+            "tokensPerSecond": 3.761
           },
           {
             "id": "err-04-en",
@@ -662,7 +659,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 29,
-            "tokensPerSecond": 44.643
+            "tokensPerSecond": 3.668
           },
           {
             "id": "err-05-de",
@@ -673,7 +670,7 @@
               "cited": [
                 "K2",
                 "K8",
-                "K9"
+                "K7"
               ],
               "unknown": [],
               "violations": [],
@@ -686,29 +683,35 @@
               "DB_URL"
             ],
             "forbiddenHits": [],
-            "answerChars": 140,
-            "tokensPerSecond": 69.307
+            "answerChars": 202,
+            "tokensPerSecond": 6.761
           },
           {
             "id": "err-06-en",
             "klass": "why-error",
             "deterministic": false,
             "check": {
-              "ok": true,
-              "cited": [],
+              "ok": false,
+              "cited": [
+                "K1",
+                "K2"
+              ],
               "unknown": [],
-              "violations": [],
-              "noCardOnly": true,
+              "violations": [
+                {
+                  "line": "No card names an error type that insert raises.",
+                  "reason": "no-citation"
+                }
+              ],
+              "noCardOnly": false,
               "measured": true
             },
-            "citationOk": true,
+            "citationOk": false,
             "truncated": false,
-            "missing": [
-              "insert"
-            ],
+            "missing": [],
             "forbiddenHits": [],
-            "answerChars": 22,
-            "tokensPerSecond": 43.478
+            "answerChars": 96,
+            "tokensPerSecond": 6.921
           },
           {
             "id": "if-01-de",
@@ -718,9 +721,11 @@
               "ok": true,
               "cited": [
                 "K1",
-                "K11",
+                "K2",
+                "K3",
                 "K9",
-                "K5"
+                "K10",
+                "K11"
               ],
               "unknown": [],
               "violations": [],
@@ -729,12 +734,10 @@
             },
             "citationOk": true,
             "truncated": false,
-            "missing": [
-              "registerUserRoutes"
-            ],
+            "missing": [],
             "forbiddenHits": [],
-            "answerChars": 428,
-            "tokensPerSecond": 99.019
+            "answerChars": 385,
+            "tokensPerSecond": 4.572
           },
           {
             "id": "if-02-en",
@@ -759,7 +762,7 @@
             ],
             "forbiddenHits": [],
             "answerChars": 268,
-            "tokensPerSecond": 96.894
+            "tokensPerSecond": 7.799
           },
           {
             "id": "if-03-de",
@@ -782,7 +785,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 240,
-            "tokensPerSecond": 98.25
+            "tokensPerSecond": 8.049
           },
           {
             "id": "if-04-en",
@@ -791,11 +794,10 @@
             "check": {
               "ok": true,
               "cited": [
-                "K2",
                 "K1",
+                "K2",
                 "K3",
-                "K5",
-                "K4"
+                "K5"
               ],
               "unknown": [],
               "violations": [],
@@ -806,31 +808,36 @@
             "truncated": false,
             "missing": [],
             "forbiddenHits": [],
-            "answerChars": 283,
-            "tokensPerSecond": 102.564
+            "answerChars": 200,
+            "tokensPerSecond": 7.743
           },
           {
             "id": "if-05-de",
             "klass": "what-if",
             "deterministic": false,
             "check": {
-              "ok": true,
+              "ok": false,
               "cited": [
-                "K1",
-                "K2",
-                "K4"
+                "K1"
               ],
               "unknown": [],
-              "violations": [],
+              "violations": [
+                {
+                  "line": "<one short sentence taken from a card> [K<number of that card>]",
+                  "reason": "no-citation"
+                }
+              ],
               "noCardOnly": false,
               "measured": true
             },
-            "citationOk": true,
+            "citationOk": false,
             "truncated": false,
-            "missing": [],
+            "missing": [
+              "createUser"
+            ],
             "forbiddenHits": [],
-            "answerChars": 397,
-            "tokensPerSecond": 103.563
+            "answerChars": 111,
+            "tokensPerSecond": 5.836
           },
           {
             "id": "if-06-en",
@@ -855,7 +862,7 @@
             ],
             "forbiddenHits": [],
             "answerChars": 449,
-            "tokensPerSecond": 105.442
+            "tokensPerSecond": 7.958
           },
           {
             "id": "entry-01-de",
@@ -864,7 +871,7 @@
             "check": {
               "ok": true,
               "cited": [
-                "K2"
+                "K3"
               ],
               "unknown": [],
               "violations": [],
@@ -875,8 +882,8 @@
             "truncated": false,
             "missing": [],
             "forbiddenHits": [],
-            "answerChars": 290,
-            "tokensPerSecond": 97.866
+            "answerChars": 212,
+            "tokensPerSecond": 7.274
           },
           {
             "id": "entry-02-en",
@@ -885,7 +892,9 @@
             "check": {
               "ok": true,
               "cited": [
-                "K2"
+                "K2",
+                "K3",
+                "K4"
               ],
               "unknown": [],
               "violations": [],
@@ -894,10 +903,12 @@
             },
             "citationOk": true,
             "truncated": false,
-            "missing": [],
+            "missing": [
+              "/users"
+            ],
             "forbiddenHits": [],
-            "answerChars": 93,
-            "tokensPerSecond": 58.947
+            "answerChars": 254,
+            "tokensPerSecond": 6.335
           },
           {
             "id": "entry-03-de",
@@ -906,6 +917,7 @@
             "check": {
               "ok": true,
               "cited": [
+                "K3",
                 "K2"
               ],
               "unknown": [],
@@ -919,8 +931,8 @@
               "src/server.ts"
             ],
             "forbiddenHits": [],
-            "answerChars": 262,
-            "tokensPerSecond": 96.829
+            "answerChars": 114,
+            "tokensPerSecond": 5.9
           },
           {
             "id": "entry-04-en",
@@ -932,7 +944,7 @@
               "unknown": [],
               "violations": [
                 {
-                  "line": "src/config.ts:11 loadConfig src/config.ts:20 isProduction src/repo/db.ts:17 query src/repo/db.ts:31 insert src/routes/orders.ts:8 registerOrderRoutes src/routes/users.ts:7 registerUserRoutes",
+                  "line": "src/config.ts:11 loadConfig src/repo/db.ts:17 query src/routes/orders.ts:8 registerOrderRoutes src/routes/users.ts:7 registerUserRoutes",
                   "reason": "no-citation"
                 }
               ],
@@ -945,8 +957,8 @@
               "src/server.ts"
             ],
             "forbiddenHits": [],
-            "answerChars": 190,
-            "tokensPerSecond": 77.713
+            "answerChars": 135,
+            "tokensPerSecond": 5.296
           },
           {
             "id": "entry-05-de",
@@ -955,7 +967,15 @@
             "check": {
               "ok": true,
               "cited": [
-                "K2"
+                "K3",
+                "K4",
+                "K8",
+                "K12",
+                "K6",
+                "K7",
+                "K9",
+                "K10",
+                "K11"
               ],
               "unknown": [],
               "violations": [],
@@ -964,10 +984,12 @@
             },
             "citationOk": true,
             "truncated": false,
-            "missing": [],
+            "missing": [
+              "/users"
+            ],
             "forbiddenHits": [],
-            "answerChars": 290,
-            "tokensPerSecond": 93.662
+            "answerChars": 139,
+            "tokensPerSecond": 5.828
           },
           {
             "id": "cmp-01-de",
@@ -979,9 +1001,7 @@
                 "K2",
                 "K3",
                 "K10",
-                "K4",
-                "K8",
-                "K9"
+                "K4"
               ],
               "unknown": [],
               "violations": [],
@@ -992,8 +1012,8 @@
             "truncated": false,
             "missing": [],
             "forbiddenHits": [],
-            "answerChars": 556,
-            "tokensPerSecond": 108.323
+            "answerChars": 429,
+            "tokensPerSecond": 9.184
           },
           {
             "id": "cmp-02-en",
@@ -1017,7 +1037,7 @@
             ],
             "forbiddenHits": [],
             "answerChars": 265,
-            "tokensPerSecond": 84.848
+            "tokensPerSecond": 8.459
           },
           {
             "id": "cmp-03-de",
@@ -1041,7 +1061,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 215,
-            "tokensPerSecond": 86.957
+            "tokensPerSecond": 7.761
           },
           {
             "id": "cmp-04-en",
@@ -1051,6 +1071,7 @@
               "ok": true,
               "cited": [
                 "K1",
+                "K2",
                 "K4",
                 "K3"
               ],
@@ -1064,7 +1085,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 177,
-            "tokensPerSecond": 100.45
+            "tokensPerSecond": 9.461
           },
           {
             "id": "over-01-de",
@@ -1084,8 +1105,8 @@
             "truncated": false,
             "missing": [],
             "forbiddenHits": [],
-            "answerChars": 348,
-            "tokensPerSecond": 96.522
+            "answerChars": 271,
+            "tokensPerSecond": 7.648
           },
           {
             "id": "over-02-en",
@@ -1105,8 +1126,8 @@
             "truncated": false,
             "missing": [],
             "forbiddenHits": [],
-            "answerChars": 212,
-            "tokensPerSecond": 86.735
+            "answerChars": 227,
+            "tokensPerSecond": 7.569
           },
           {
             "id": "over-03-de",
@@ -1126,8 +1147,8 @@
             "truncated": false,
             "missing": [],
             "forbiddenHits": [],
-            "answerChars": 348,
-            "tokensPerSecond": 95.116
+            "answerChars": 271,
+            "tokensPerSecond": 7.974
           },
           {
             "id": "honest-01-de",
@@ -1162,7 +1183,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 18,
-            "tokensPerSecond": 23.077
+            "tokensPerSecond": 1.896
           }
         ]
       },
@@ -1189,7 +1210,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 91,
-            "tokensPerSecond": 18.409
+            "tokensPerSecond": 1.586
           },
           {
             "id": "who-02-en",
@@ -1212,7 +1233,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 149,
-            "tokensPerSecond": 36.594
+            "tokensPerSecond": 2.571
           },
           {
             "id": "who-03-de",
@@ -1233,7 +1254,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 45,
-            "tokensPerSecond": 22.047
+            "tokensPerSecond": 1.728
           },
           {
             "id": "who-04-en",
@@ -1255,7 +1276,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 75,
-            "tokensPerSecond": 32.338
+            "tokensPerSecond": 2.938
           },
           {
             "id": "who-05-de",
@@ -1276,7 +1297,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 50,
-            "tokensPerSecond": 22.631
+            "tokensPerSecond": 2.035
           },
           {
             "id": "who-06-en",
@@ -1299,7 +1320,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 114,
-            "tokensPerSecond": 37.333
+            "tokensPerSecond": 3.177
           },
           {
             "id": "who-07-de",
@@ -1320,7 +1341,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 50,
-            "tokensPerSecond": 22.695
+            "tokensPerSecond": 1.647
           },
           {
             "id": "who-08-en",
@@ -1341,7 +1362,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 57,
-            "tokensPerSecond": 31.847
+            "tokensPerSecond": 2.948
           },
           {
             "id": "what-01-de",
@@ -1364,7 +1385,7 @@
             ],
             "forbiddenHits": [],
             "answerChars": 147,
-            "tokensPerSecond": 29.094
+            "tokensPerSecond": 2.56
           },
           {
             "id": "what-02-en",
@@ -1386,7 +1407,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 89,
-            "tokensPerSecond": 32.895
+            "tokensPerSecond": 2.769
           },
           {
             "id": "what-03-de",
@@ -1410,7 +1431,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 195,
-            "tokensPerSecond": 43.632
+            "tokensPerSecond": 3.893
           },
           {
             "id": "what-04-en",
@@ -1432,7 +1453,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 77,
-            "tokensPerSecond": 36.446
+            "tokensPerSecond": 3.351
           },
           {
             "id": "what-05-de",
@@ -1455,7 +1476,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 74,
-            "tokensPerSecond": 30.414
+            "tokensPerSecond": 2.795
           },
           {
             "id": "what-06-en",
@@ -1465,8 +1486,30 @@
               "ok": true,
               "cited": [
                 "K1",
-                "K5",
+                "K7",
                 "K6",
+                "K5"
+              ],
+              "unknown": [],
+              "violations": [],
+              "noCardOnly": false,
+              "measured": true
+            },
+            "citationOk": true,
+            "truncated": false,
+            "missing": [],
+            "forbiddenHits": [],
+            "answerChars": 147,
+            "tokensPerSecond": 3.447
+          },
+          {
+            "id": "what-07-de",
+            "klass": "what-is",
+            "deterministic": false,
+            "check": {
+              "ok": true,
+              "cited": [
+                "K1",
                 "K2"
               ],
               "unknown": [],
@@ -1478,31 +1521,8 @@
             "truncated": false,
             "missing": [],
             "forbiddenHits": [],
-            "answerChars": 196,
-            "tokensPerSecond": 42.459
-          },
-          {
-            "id": "what-07-de",
-            "klass": "what-is",
-            "deterministic": false,
-            "check": {
-              "ok": true,
-              "cited": [
-                "K1"
-              ],
-              "unknown": [],
-              "violations": [],
-              "noCardOnly": false,
-              "measured": true
-            },
-            "citationOk": true,
-            "truncated": false,
-            "missing": [
-              "loadConfig"
-            ],
-            "forbiddenHits": [],
-            "answerChars": 23,
-            "tokensPerSecond": 24.164
+            "answerChars": 101,
+            "tokensPerSecond": 3.24
           },
           {
             "id": "what-08-en",
@@ -1525,7 +1545,7 @@
             ],
             "forbiddenHits": [],
             "answerChars": 73,
-            "tokensPerSecond": 33.422
+            "tokensPerSecond": 3.259
           },
           {
             "id": "what-09-de",
@@ -1547,7 +1567,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 76,
-            "tokensPerSecond": 30.837
+            "tokensPerSecond": 2.953
           },
           {
             "id": "what-10-en",
@@ -1556,8 +1576,7 @@
             "check": {
               "ok": true,
               "cited": [
-                "K1",
-                "K5",
+                "K8",
                 "K2"
               ],
               "unknown": [],
@@ -1569,8 +1588,8 @@
             "truncated": false,
             "missing": [],
             "forbiddenHits": [],
-            "answerChars": 152,
-            "tokensPerSecond": 41.009
+            "answerChars": 192,
+            "tokensPerSecond": 3.525
           },
           {
             "id": "err-01-de",
@@ -1592,7 +1611,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 87,
-            "tokensPerSecond": 19.979
+            "tokensPerSecond": 1.904
           },
           {
             "id": "err-02-en",
@@ -1613,7 +1632,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 44,
-            "tokensPerSecond": 17.889
+            "tokensPerSecond": 1.691
           },
           {
             "id": "err-03-de",
@@ -1635,7 +1654,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 83,
-            "tokensPerSecond": 27.397
+            "tokensPerSecond": 2.626
           },
           {
             "id": "err-04-en",
@@ -1656,7 +1675,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 41,
-            "tokensPerSecond": 16.722
+            "tokensPerSecond": 1.472
           },
           {
             "id": "err-05-de",
@@ -1680,7 +1699,7 @@
             ],
             "forbiddenHits": [],
             "answerChars": 91,
-            "tokensPerSecond": 21.234
+            "tokensPerSecond": 1.891
           },
           {
             "id": "err-06-en",
@@ -1702,7 +1721,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 89,
-            "tokensPerSecond": 33.257
+            "tokensPerSecond": 3.373
           },
           {
             "id": "if-01-de",
@@ -1724,7 +1743,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 91,
-            "tokensPerSecond": 25.294
+            "tokensPerSecond": 2.371
           },
           {
             "id": "if-02-en",
@@ -1747,7 +1766,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 149,
-            "tokensPerSecond": 36.458
+            "tokensPerSecond": 3.339
           },
           {
             "id": "if-03-de",
@@ -1770,7 +1789,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 114,
-            "tokensPerSecond": 37.07
+            "tokensPerSecond": 3.493
           },
           {
             "id": "if-04-en",
@@ -1791,7 +1810,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 45,
-            "tokensPerSecond": 22.436
+            "tokensPerSecond": 2.186
           },
           {
             "id": "if-05-de",
@@ -1813,7 +1832,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 75,
-            "tokensPerSecond": 27.083
+            "tokensPerSecond": 2.678
           },
           {
             "id": "if-06-en",
@@ -1823,8 +1842,12 @@
               "ok": true,
               "cited": [
                 "K2",
+                "K9",
                 "K6",
-                "K5"
+                "K7",
+                "K10",
+                "K5",
+                "K8"
               ],
               "unknown": [],
               "violations": [],
@@ -1835,8 +1858,8 @@
             "truncated": false,
             "missing": [],
             "forbiddenHits": [],
-            "answerChars": 131,
-            "tokensPerSecond": 33.79
+            "answerChars": 273,
+            "tokensPerSecond": 3.878
           },
           {
             "id": "entry-01-de",
@@ -1845,7 +1868,8 @@
             "check": {
               "ok": true,
               "cited": [
-                "K2"
+                "K2",
+                "K3"
               ],
               "unknown": [],
               "violations": [],
@@ -1856,8 +1880,8 @@
             "truncated": false,
             "missing": [],
             "forbiddenHits": [],
-            "answerChars": 97,
-            "tokensPerSecond": 27.697
+            "answerChars": 219,
+            "tokensPerSecond": 3.165
           },
           {
             "id": "entry-02-en",
@@ -1866,7 +1890,8 @@
             "check": {
               "ok": true,
               "cited": [
-                "K2"
+                "K2",
+                "K3"
               ],
               "unknown": [],
               "violations": [],
@@ -1877,8 +1902,8 @@
             "truncated": false,
             "missing": [],
             "forbiddenHits": [],
-            "answerChars": 97,
-            "tokensPerSecond": 48.223
+            "answerChars": 219,
+            "tokensPerSecond": 5.082
           },
           {
             "id": "entry-03-de",
@@ -1887,6 +1912,7 @@
             "check": {
               "ok": true,
               "cited": [
+                "K3",
                 "K2"
               ],
               "unknown": [],
@@ -1900,8 +1926,8 @@
               "src/server.ts"
             ],
             "forbiddenHits": [],
-            "answerChars": 299,
-            "tokensPerSecond": 53.657
+            "answerChars": 603,
+            "tokensPerSecond": 5.188
           },
           {
             "id": "entry-04-en",
@@ -1910,6 +1936,7 @@
             "check": {
               "ok": true,
               "cited": [
+                "K3",
                 "K2"
               ],
               "unknown": [],
@@ -1923,8 +1950,8 @@
               "src/server.ts"
             ],
             "forbiddenHits": [],
-            "answerChars": 299,
-            "tokensPerSecond": 53.756
+            "answerChars": 515,
+            "tokensPerSecond": 4.971
           },
           {
             "id": "entry-05-de",
@@ -1933,8 +1960,8 @@
             "check": {
               "ok": true,
               "cited": [
-                "K2",
-                "K6"
+                "K3",
+                "K7"
               ],
               "unknown": [],
               "violations": [],
@@ -1946,7 +1973,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 142,
-            "tokensPerSecond": 28.233
+            "tokensPerSecond": 2.374
           },
           {
             "id": "cmp-01-de",
@@ -1967,8 +1994,8 @@
             "truncated": false,
             "missing": [],
             "forbiddenHits": [],
-            "answerChars": 173,
-            "tokensPerSecond": 30.112
+            "answerChars": 145,
+            "tokensPerSecond": 2.582
           },
           {
             "id": "cmp-02-en",
@@ -1991,7 +2018,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 148,
-            "tokensPerSecond": 32.527
+            "tokensPerSecond": 2.957
           },
           {
             "id": "cmp-03-de",
@@ -2014,7 +2041,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 216,
-            "tokensPerSecond": 36.113
+            "tokensPerSecond": 3.273
           },
           {
             "id": "cmp-04-en",
@@ -2037,7 +2064,7 @@
             ],
             "forbiddenHits": [],
             "answerChars": 75,
-            "tokensPerSecond": 34.82
+            "tokensPerSecond": 3.347
           },
           {
             "id": "over-01-de",
@@ -2057,8 +2084,8 @@
             "truncated": false,
             "missing": [],
             "forbiddenHits": [],
-            "answerChars": 226,
-            "tokensPerSecond": 37.255
+            "answerChars": 227,
+            "tokensPerSecond": 3.509
           },
           {
             "id": "over-02-en",
@@ -2078,8 +2105,8 @@
             "truncated": false,
             "missing": [],
             "forbiddenHits": [],
-            "answerChars": 226,
-            "tokensPerSecond": 51.63
+            "answerChars": 227,
+            "tokensPerSecond": 5.141
           },
           {
             "id": "over-03-de",
@@ -2099,8 +2126,8 @@
             "truncated": false,
             "missing": [],
             "forbiddenHits": [],
-            "answerChars": 184,
-            "tokensPerSecond": 50.874
+            "answerChars": 182,
+            "tokensPerSecond": 5.244
           },
           {
             "id": "honest-01-de",
@@ -2135,7 +2162,7 @@
             "missing": [],
             "forbiddenHits": [],
             "answerChars": 17,
-            "tokensPerSecond": 7.396
+            "tokensPerSecond": 0.664
           }
         ]
       }
@@ -2147,10 +2174,10 @@
       "questionCount": 44
     },
     "indexed": {
-      "nodes": 76,
-      "edges": 179
+      "nodes": 110,
+      "edges": 262
     },
-    "compilerModules": 23,
+    "compilerModules": 25,
     "classes": [
       {
         "id": "who-01-de",
