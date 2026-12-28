@@ -35,6 +35,12 @@ function api(reply: { ok?: boolean; status?: number; body: string }): { api: Atl
 }
 
 describe('AtlasApi, the projects routes', () => {
+    it.each(['@bytes:7372632fff', '@utf8:@bytes:ff/a\n&b'])('round-trips the tree identity %j', async (path) => {
+        const { api: client, calls } = api({ body: JSON.stringify({ path, children: [] }) });
+        expect((await client.tree('repo', path)).path).toBe(path);
+        expect(new URL(calls[0]!.url).searchParams.get('path')).toBe(path);
+    });
+
     it.each(['', 'http://127.0.0.1:9749'])('attributes failed requests to their decoded project with base %s', async (base) => {
         const reports: ErrorReport[] = [];
         const stopObserving = observeErrors((report) => reports.push(report));

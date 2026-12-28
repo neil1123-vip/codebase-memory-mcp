@@ -11,7 +11,8 @@ import { fileURLToPath } from 'node:url';
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const read = (path) => readFileSync(join(ROOT, path), 'utf8');
 const git = (...args) => execFileSync('git', args, { cwd: ROOT, encoding: 'utf8' }).trim();
-const report = () => JSON.parse(read('verification/w6/release.json'));
+const report = () => JSON.parse(readFileSync(
+  resolve(ROOT, process.env.CBM_RELEASE_REPORT ?? 'verification/w6/release.json'), 'utf8'));
 
 const trackedProofs = () => git('ls-files', 'verification')
   .split('\n')

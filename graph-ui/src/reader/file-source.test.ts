@@ -39,6 +39,12 @@ const noModuleRoute: Route = {
     text: rowsText(MODULE_COLUMNS, []),
 };
 
+const legacyIndexedRoute: Route = {
+    tool: 'get_code_snippet',
+    when: (args) => typeof args['indexed_path'] === 'string',
+    toolError: 'qualified_name is required',
+};
+
 function snippetRoute(json: Record<string, unknown>): Route {
     return { tool: 'get_code_snippet', json };
 }
@@ -108,6 +114,130 @@ describe('loadFileDocument', () => {
         // unbekannt und wird nicht erfunden.
         expect(doc.fileLastLine).toBeUndefined();
         expect(doc.qnSource).toBe('graph-file');
+    });
+
+    it('opens distinct files when a POSIX filename contains a literal backslash', async () => {
+        const literalPath = 'a\\b.go';
+        const literalQn = 'probe-small./a\\b.go.__file__';
+        const slashQn = 'probe-small.a.b.go.__file__';
+        const { client, rpc } = clientFor([
+            legacyIndexedRoute,
+            noModuleRoute,
+            {
+                tool: 'query_graph',
+                when: queryContains('n.file_path = "a\\\\b.go"'),
+                text: rowsText(FILE_COLUMNS, [[JSON.stringify(literalQn)]]),
+            },
+            {
+                tool: 'query_graph',
+                when: queryContains('n.file_path = "a/b.go"'),
+                text: rowsText(FILE_COLUMNS, [[slashQn]]),
+            },
+            { tool: 'query_graph', when: queryContains('MATCH (n:File)'), text: rowsText(FILE_COLUMNS, []) },
+            {
+                tool: 'get_code_snippet',
+                when: (args) => args['qualified_name'] === literalQn,
+                json: { source: 'package literal\n' },
+            },
+            {
+                tool: 'get_code_snippet',
+                when: (args) => args['qualified_name'] === slashQn,
+                json: { source: 'package nested\n' },
+            },
+        ]);
+
+        await expect(loadFileDocument(client, PROJECT, literalPath, 'indexed')).resolves.toMatchObject({
+            path: literalPath, qualifiedName: literalQn, qnSource: 'graph-file', source: 'package literal\n',
+        });
+        expect(rpc.toolsCalled()).toEqual(['get_code_snippet', 'query_graph', 'query_graph', 'get_code_snippet']);
+        await expect(loadFileDocument(client, PROJECT, './' + literalPath)).resolves.toMatchObject({
+            path: literalPath, qualifiedName: literalQn, source: 'package literal\n',
+        });
+        await expect(loadFileDocument(client, PROJECT, 'a/b.go')).resolves.toMatchObject({
+            path: 'a/b.go', qualifiedName: slashQn, source: 'package nested\n',
+        });
+    });
+
+    it('normalizes Windows separators after the exact path lookup misses', async () => {
+        const { client, rpc } = clientFor([
+            {
+                ...moduleRoute('probe-small.src.main', 3),
+                when: queryContains('n.file_path = "src/main.ts"'),
+            },
+            noModuleRoute,
+            { tool: 'query_graph', when: queryContains('MATCH (n:File)'), text: rowsText(FILE_COLUMNS, []) },
+            snippetRoute({ start_line: 1, end_line: 3, source: 'export const main = true;\n' }),
+        ]);
+
+        await expect(loadFileDocument(client, PROJECT, 'src\\main.ts')).resolves.toMatchObject({
+            path: 'src/main.ts', qualifiedName: 'probe-small.src.main', qnSource: 'derived',
+        });
+        expect(rpc.toolsCalled()).toEqual(['query_graph', 'query_graph', 'query_graph', 'get_code_snippet']);
+    });
+
+    it.each([
+        ['a\\b.go', 'a/b.go'],
+        ['src/a\\b.go', 'src/a/b.go'],
+        [' a.go', 'a.go'],
+    ])('does not fall back from the indexed path %j to %j', async (indexedPath, otherPath) => {
+        const { client, rpc } = clientFor([
+            legacyIndexedRoute,
+            {
+                ...moduleRoute('probe-small.other', 1),
+                when: queryContains(`n.file_path = "${otherPath}"`),
+            },
+            noModuleRoute,
+            { tool: 'query_graph', when: queryContains('MATCH (n:File)'), text: rowsText(FILE_COLUMNS, []) },
+            snippetRoute({ source: 'package other\n' }),
+        ]);
+
+        await expect(loadFileDocument(client, PROJECT, indexedPath, 'indexed')).rejects.toMatchObject({
+            name: 'FileNotReadableError', path: indexedPath,
+        });
+        expect(rpc.toolsCalled()).toEqual(['get_code_snippet', 'query_graph', 'query_graph']);
+    });
+
+    it('preserves control characters and quoted path bytes in the exact source request', async () => {
+        const path = 'src/a\u0001\n\t"\\b\u007f.go';
+        const qn = `probe-small.${path}.__file__`;
+        const { client, rpc } = clientFor([snippetRoute({
+            indexed_path: path, qualified_name: qn, label: 'File', start_line: 1, end_line: 2,
+            source: 'package literal\n',
+        })]);
+
+        await expect(loadFileDocument(client, PROJECT, path, 'indexed')).resolves.toMatchObject({
+            path, qualifiedName: qn, source: 'package literal\n',
+        });
+        expect(rpc.calls).toEqual([{ tool: 'get_code_snippet', args: {
+            project: PROJECT, indexed_path: path, source_mode: 'full', format: 'json',
+        } }]);
+    });
+
+    it.each(['a\u0001\n.go', '@bytes:612fff2e676f', '@utf8:@bytes:612fff2e676f'])('does not guess a symbol for an absent indexed path %j', async (path) => {
+        const { client, rpc } = clientFor([
+            { tool: 'get_code_snippet', toolError: 'indexed file not found' },
+        ]);
+
+        await expect(loadFileDocument(client, PROJECT, path, 'indexed')).rejects.toMatchObject({
+            name: 'FileNotReadableError', path,
+        });
+        expect(rpc.toolsCalled()).toEqual(['get_code_snippet']);
+    });
+
+    it.each([
+        { label: 'NUL', path: 'a\0.go' },
+        { label: 'an unpaired surrogate', path: 'a\uD800.go' },
+        { label: '4096 UTF-8 bytes', path: 'é'.repeat(2048) },
+    ])('rejects a path containing $label before querying', async ({ path }) => {
+        const { client, rpc } = clientFor([
+            moduleRoute('probe-small.other', 1),
+            snippetRoute({ source: 'package other\n' }),
+        ]);
+
+        await expect(loadFileDocument(client, PROJECT, path, 'indexed')).rejects.toMatchObject({
+            name: 'FileNotReadableError', path,
+        });
+        expect(rpc.toolsCalled()).toEqual([]);
     });
 
     it('keeps File QN verbatim for same-stem tsx when sibling css holds the Module QN', async () => {
@@ -341,6 +471,66 @@ describe('loadFileDocument, seit dem schlanken Vertrag (#1597)', () => {
             .rejects.toBeInstanceOf(FileNotReadableError);
         await expect(loadFileDocument(client, PROJECT, 'src/ui/http_server.c'))
             .rejects.toThrow(/could not read/);
+    });
+});
+
+describe('indexed path source pages', () => {
+    const path = '@bytes:7372632f612fff2e676f';
+    const qualified_name = '@bytes:70726f62652e612eff';
+    function pages(second: Record<string, unknown> = {}, first: Record<string, unknown> = {}) {
+        const identity = { indexed_path: path, qualified_name, label: 'Module', source_mode: 'full' };
+        return clientFor([
+            {
+                tool: 'get_code_snippet',
+                when: (args) => args['indexed_path'] === path && args['start_line'] === undefined,
+                json: { ...identity, source: 'first page\n', start_line: 1, end_line: 500,
+                    next_start_line: 501, original_end_line: 503, ...first },
+            },
+            {
+                tool: 'get_code_snippet',
+                when: (args) => args['indexed_path'] === path && args['start_line'] === 501,
+                json: { ...identity, source: 'second page\n', start_line: 501, end_line: 503, ...second },
+            },
+        ]);
+    }
+
+    it('sends the same encoded path each page and never uses an encoded qualified name as a selector', async () => {
+        const { client, rpc } = pages();
+        await expect(loadFileDocument(client, PROJECT, path, 'indexed')).resolves.toMatchObject({
+            path, qualifiedName: qualified_name, source: 'first page\nsecond page\n', firstLine: 1,
+            lastLine: 503, truncated: false,
+        });
+        expect(rpc.toolsCalled()).toEqual(['get_code_snippet', 'get_code_snippet']);
+        expect(rpc.calls.map(call => call.args['qualified_name'])).toEqual([undefined, undefined]);
+    });
+
+    it.each([
+        { indexed_path: '@utf8:' + path }, { qualified_name: 'different' }, { start_line: 502 },
+    ])('keeps only the verified page when the next page changes %j', async (second) => {
+        const { client } = pages(second);
+        await expect(loadFileDocument(client, PROJECT, path, 'indexed')).resolves.toMatchObject({
+            source: 'first page\n', lastLine: 500, truncated: true,
+        });
+    });
+
+    it('does not open a first page that identifies a literal reserved-prefix filename instead', async () => {
+        const { client, rpc } = pages({}, { indexed_path: '@utf8:' + path });
+        await expect(loadFileDocument(client, PROJECT, path, 'indexed')).rejects.toThrow('different indexed file');
+        expect(rpc.toolsCalled()).toEqual(['get_code_snippet']);
+    });
+
+    it('stops at a repeated continuation before requesting a second page', async () => {
+        const { client, rpc } = pages({}, { next_start_line: 1 });
+        await expect(loadFileDocument(client, PROJECT, path, 'indexed')).resolves.toMatchObject({
+            source: 'first page\n', lastLine: 500, truncated: true,
+        });
+        expect(rpc.toolsCalled()).toEqual(['get_code_snippet']);
+    });
+
+    it('does not send an encoded identity to a legacy graph lookup when the exact selector is unavailable', async () => {
+        const { client, rpc } = clientFor([legacyIndexedRoute]);
+        await expect(loadFileDocument(client, PROJECT, path, 'indexed')).rejects.toThrow('qualified_name is required');
+        expect(rpc.toolsCalled()).toEqual(['get_code_snippet']);
     });
 });
 

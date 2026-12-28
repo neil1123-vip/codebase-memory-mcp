@@ -22,6 +22,8 @@
  *    hier endet und nicht durch die Produktlogik wandert.
  */
 
+import { unescapeOutputPrefix } from '../app/module-qn';
+
 /**
  * Der Leerwert einer kompakten Zelle.
  *
@@ -298,6 +300,8 @@ export interface DetectChangesResult {
     changed_files: string[];
     changed_count?: number;
     impacted_symbols: DetectedSymbol[];
+    /** Server-reported impact count across pages, including zero. */
+    impacted_total?: number;
     depth?: number;
     /**
      * Wie viele Deklarationen der Server als Ausgangspunkt genommen hat.
@@ -318,6 +322,7 @@ export interface CodeSnippetResult {
     qualified_name?: string;
     label?: string;
     file_path?: string;
+    indexed_path?: string;
     start_line?: number;
     end_line?: number;
     source: string;
@@ -342,6 +347,19 @@ export interface CodeSnippetResult {
     source_clipped?: boolean;
     /** Der Deckel, bei dem gekappt wurde. Nur gesetzt, wenn gekappt wurde. */
     clipped_at_lines?: number;
+}
+
+export interface IndexedCodeSnippetResult extends CodeSnippetResult {
+    indexed_path: string;
+    qualified_name: string;
+    label: 'Module' | 'File';
+    start_line: number;
+    end_line: number;
+}
+
+export interface FileOutlineResult {
+    hasMore: boolean;
+    rows: { name: string; label: string; startLine?: number; endLine?: number; qualifiedName: string }[];
 }
 
 export interface SearchGraphHit {
@@ -426,8 +444,11 @@ export function readCodeSnippet(value: unknown): CodeSnippetResult {
         file_path: toText(raw['file_path']),
         start_line: toOptionalNumber(raw['start_line']),
         end_line: toOptionalNumber(raw['end_line']),
-        source: typeof raw['source'] === 'string' ? (raw['source'] as string) : '',
+        source: typeof raw['source'] === 'string' ? unescapeOutputPrefix(raw['source']) : '',
     };
+    if (typeof raw['indexed_path'] === 'string') {
+        result.indexed_path = raw['indexed_path'];
+    }
     // Nur uebernehmen, wenn der Server es sagt. `false` waere hier die Aussage
     // "nicht gekappt", und die hat ein Server, der das Feld gar nicht kennt,
     // nicht gemacht.
@@ -456,6 +477,28 @@ export function readCodeSnippet(value: unknown): CodeSnippetResult {
         result.original_end_line = originalEnd;
     }
     return result;
+}
+
+export function readFileOutline(value: unknown, path: string, limit: number): FileOutlineResult {
+    const raw = record(value);
+    if (raw['file_path'] !== path) throw new Error('The file outline identifies a different indexed file.');
+    const columns = ['name', 'label', 'lines', 'qn'];
+    const { cols, rows, has_more } = raw;
+    if (!Array.isArray(cols) || cols.length !== columns.length
+        || !columns.every((column, index) => column === cols[index])
+        || !Array.isArray(rows) || rows.length > limit || typeof has_more !== 'boolean') {
+        throw new Error('The file outline has invalid columns, rows, or pagination.');
+    }
+    return { hasMore: has_more, rows: rows.map((row: unknown) => {
+        if (!Array.isArray(row) || row.length !== columns.length || !row.every((cell) => typeof cell === 'string')) {
+            throw new Error('The file outline returned a malformed declaration row.');
+        }
+        const [name, label, lines, qualifiedName] = row as string[];
+        const match = /^(\d+)-(\d+)$/.exec(lines);
+        const start = Number(match?.[1]), end = Number(match?.[2]);
+        const validRange = Number.isSafeInteger(start) && Number.isSafeInteger(end) && start >= 1 && end >= start;
+        return { name, label, startLine: validRange ? start : undefined, endLine: validRange ? end : undefined, qualifiedName };
+    }) };
 }
 
 /**
@@ -589,6 +632,7 @@ export function readDetectChanges(value: unknown): DetectChangesResult {
         changed_files: toStringList(raw['changed_files']),
         changed_count: toOptionalNumber(raw['changed_count']),
         impacted_symbols: symbols,
+        impacted_total: toOptionalNumber(raw['impacted_total']),
         depth: toOptionalNumber(raw['depth']),
         seed_symbols: toOptionalNumber(raw['seed_symbols']),
         truncated: raw['truncated'] === true,

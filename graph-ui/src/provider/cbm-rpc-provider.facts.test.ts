@@ -16,6 +16,7 @@ import {
     STRATEGIES,
     knowledgeStateFor,
 } from './cbm-rpc-provider';
+import { COLUMNS } from './cypher';
 import { RpcIntelligenceClient } from './rpc-client';
 import {
     FakeRpc,
@@ -89,6 +90,70 @@ describe('the knowledge state table', () => {
         for (const [, context] of cases) {
             expect(knowledgeStateFor(context)).not.toBe('ambiguous');
         }
+    });
+});
+
+describe('change impact caller traversal', () => {
+    const file = 'src/services/userService.ts';
+    const declaration = `${RECORDED_PROJECT}.src.services.userService.createUser`;
+    const caller = `${RECORDED_PROJECT}.src.routes.users.registerUserRoutes`;
+    const declarations: Route[] = [
+        { tool: 'query_graph', when: queryContains('(n:Function)'),
+            text: rowsText([...COLUMNS.declarations], [['createUser', declaration, file, '23', '36', 'false']]) },
+        { tool: 'query_graph', when: queryContains('(n:Method)'), text: rowsText([...COLUMNS.declarations], []) },
+    ];
+    const queriesCallers = queryContains('b.qualified_name');
+
+    it.each([[0, false], [3, true]])('uses the server total %i for an empty impact page', async (total, truncated) => {
+        const { provider: p, rpc } = provider([
+            listProjectsRoute(),
+            { tool: 'detect_changes', json: {
+                changed_files: [file], seed_symbols: 1, impacted: [], impacted_total: total, truncated,
+            } },
+            ...declarations,
+        ]);
+
+        const impact = await p.changeImpact(ROOT);
+        expect(impact.symbols).toMatchObject([{ qualifiedName: declaration, changeKind: 'declared' }]);
+        expect(impact.walkedDistance).toBe(0);
+        expect(impact.truncated).toBe(truncated);
+        expect(rpc.callsTo('query_graph').filter(({ args }) => queriesCallers(args))).toHaveLength(0);
+    });
+
+    it.each([false, true])('walks for legacy declarations and preserves server truncation %s', async (truncated) => {
+        const { provider: p, rpc } = provider([
+            listProjectsRoute(),
+            { tool: 'detect_changes', json: {
+                changed_files: [file], impacted_symbols: [{ name: 'createUser', label: 'Function', file }], truncated,
+            } },
+            ...declarations,
+            { tool: 'query_graph', when: queryContains(declaration), recording: 'calls-in' },
+            { tool: 'query_graph', when: queryContains(caller), text: rowsText([...COLUMNS.callsIn], []) },
+        ]);
+
+        const impact = await p.changeImpact(ROOT);
+        expect(impact.symbols).toEqual(expect.arrayContaining([
+            expect.objectContaining({ qualifiedName: caller, changeKind: 'caller', distance: 1 }),
+        ]));
+        expect(impact.truncated).toBe(truncated);
+        expect(rpc.callsTo('query_graph').filter(({ args }) => queriesCallers(args))).toHaveLength(2);
+    });
+
+    it('uses server callers with hop values from responses without totals', async () => {
+        const { provider: p, rpc } = provider([
+            listProjectsRoute(),
+            { tool: 'detect_changes', json: { changed_files: [file], impacted: [
+                { qn: caller, label: 'Function', file: 'src/routes/users.ts', hop: 2 },
+            ] } },
+            ...declarations,
+        ]);
+
+        const impact = await p.changeImpact(ROOT);
+        expect(impact.symbols).toEqual(expect.arrayContaining([
+            expect.objectContaining({ qualifiedName: caller, changeKind: 'caller', distance: 2 }),
+        ]));
+        expect(impact.walkedDistance).toBe(2);
+        expect(rpc.callsTo('query_graph').filter(({ args }) => queriesCallers(args))).toHaveLength(0);
     });
 });
 

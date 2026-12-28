@@ -11,6 +11,19 @@ describe('reader graph focus', () => {
     it('frames every loaded node in the active file when no symbol is resolved', () => {
         expect([...readerGraphFocus(nodes, 'src/a.ts').ids]).toEqual([1, 2]);
     });
+    it('keeps a literal file separate from the nested file in the graph and reader', () => {
+        const literal = 'src\\a.ts';
+        const withLiteral = [...nodes, { ...nodes[0], id: 4, file_path: literal }];
+        expect([...readerGraphFocus(withLiteral, './' + literal).ids]).toEqual([4]);
+        expect([...readerGraphFocus(withLiteral, 'src/a.ts').ids]).toEqual([1, 2]);
+        expect(readerGraphFocus(nodes, literal).ids.size).toBe(0);
+        const symbol: SymbolRef = { name: 'first', uri: 'file:///workspace/src%5Ca.ts', kind: 'function', range: { start: { line: 1, character: 0 }, end: { line: 8, character: 0 } } };
+        expect(symbolMatchesReader(symbol, './' + literal)).toBe(true);
+        expect(symbolMatchesReader(symbol, 'src/a.ts')).toBe(false);
+        const selection = { path: literal, text: 'return value;', startLine: 2, startColumn: 1, endLine: 3, endColumn: 1 };
+        expect(markedSourceRange(selection, literal)).toEqual({ startLine: 2, endLine: 2 });
+        expect(markedSourceRange(selection, 'src/a.ts')).toBeUndefined();
+    });
     it('narrows to the literal selected source range', () => {
         expect([...readerGraphFocus(nodes, 'src/a.ts', { startLine: 12, endLine: 14 }).ids]).toEqual([2]);
         expect([...readerGraphFocus(nodes, 'src/a.ts', { startLine: 6, endLine: 12 }).ids]).toEqual([1, 2]);

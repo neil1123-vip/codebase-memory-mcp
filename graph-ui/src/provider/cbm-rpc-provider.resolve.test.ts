@@ -33,6 +33,53 @@ const enclosingRoutes: Route[] = [
     { tool: 'query_graph', when: queryContains('(n:Class)'), recording: 'enclosing-class' },
 ];
 
+describe('resolving positions by exact indexed path', () => {
+    const bytePath = '@bytes:7372632fff2e7473';
+    const declarations = [
+        ['class', 'Class', '1-50', 'p.Class'],
+        ['method', 'Method', '40-49', 'p.Class.method'],
+    ];
+    function resolve(path: string, reply: Record<string, unknown> = {}, line = 47) {
+        const { provider, rpc } = providerWith([
+            ...enclosingRoutes,
+            { tool: 'get_file_outline', json: { file_path: path, cols: ['name', 'label', 'lines', 'qn'],
+                rows: declarations, has_more: false, ...reply } },
+        ]);
+        const result = provider.resolveSymbolAt(ROOT, path, line, { projectName: RECORDED_PROJECT });
+        return { result, rpc };
+    }
+
+    it.each([bytePath, '@utf8:' + bytePath, 'src/%2F\n.ts'])('uses the indexed path %j and selects its innermost declaration', async path => {
+        const { result, rpc } = resolve(path);
+        await expect(result).resolves.toMatchObject({ kind: 'ok', symbol: {
+            qualifiedName: 'p.Class.method', uri: `file://${ROOT}/${path.split('/').map(encodeURIComponent).join('/')}`,
+            range: { start: { line: 39 }, end: { line: 48 } },
+        }, enclosing: [{ qualifiedName: 'p.Class' }] });
+        expect(rpc.calls).toEqual([{ tool: 'get_file_outline', args: {
+            project: RECORDED_PROJECT, file_path: path, limit: 200, path_encoding: 'output', format: 'json',
+            labels: ['Method', 'Function', 'Class'],
+        } }]);
+    });
+
+    it('does not choose a visible candidate from an incomplete outline', async () => {
+        const { result, rpc } = resolve(bytePath, { has_more: true });
+        await expect(result).resolves.toMatchObject({ kind: 'engine-unavailable', reason: expect.stringContaining('incomplete') });
+        expect(rpc.toolsCalled()).toEqual(['get_file_outline']);
+    });
+
+    it('does not query a literal sibling when a complete outline has no matching declaration', async () => {
+        const { result, rpc } = resolve(bytePath, {}, 51);
+        await expect(result).resolves.toEqual({ kind: 'no-symbol-at-line', filePath: bytePath });
+        expect(rpc.toolsCalled()).toEqual(['get_file_outline']);
+    });
+
+    it('reports the limit when the selected declaration cannot be used in the graph by name', async () => {
+        const { result, rpc } = resolve(bytePath, { rows: [['method', 'Method', '40-49', '@bytes:702eff']] });
+        await expect(result).resolves.toMatchObject({ kind: 'engine-unavailable', reason: expect.stringContaining('cannot read its facts by name') });
+        expect(rpc.toolsCalled()).toEqual(['get_file_outline']);
+    });
+});
+
 describe('capabilities', () => {
 
     const bare = (): CbmRpcProvider =>

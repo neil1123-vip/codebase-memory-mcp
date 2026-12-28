@@ -162,6 +162,7 @@ export class AtlasApi {
      * Der Server antwortet je Anfrage mit genau einer Ebene. Der Explorer
      * fragt darum je aufgeklapptem Ordner einmal nach, statt einen ganzen Baum
      * zu erwarten, den es auf dieser Route nicht gibt.
+     * The path keeps the exact encoding returned in the tree response.
      */
     async tree(project: string, path = ''): Promise<TreeLevel> {
         const query = new URLSearchParams({ project });

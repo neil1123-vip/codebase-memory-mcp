@@ -886,7 +886,8 @@ body {
     color: var(--atlas-dim);
 }
 
-.atlas-tree-mark[data-coverage='partial'] {
+.atlas-tree-mark[data-coverage='partial'],
+.atlas-tree-mark[data-coverage='limited'] {
     color: var(--atlas-alarm);
     font-weight: 700;
 }

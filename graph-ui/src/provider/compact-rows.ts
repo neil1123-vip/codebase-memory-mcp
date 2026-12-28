@@ -108,30 +108,18 @@ function cellTokens(line: string): { value: string; quoted: boolean }[] {
             break;
         }
         if (line[i] === '"') {
+            const start = i;
             i += 1;
-            let buf = '';
-            let closed = false;
-            while (i < line.length) {
-                const ch = line[i];
-                if (ch === '\\' && i + 1 < line.length) {
-                    buf += line[i + 1];
-                    i += 2;
-                    continue;
-                }
-                if (ch === '"') {
-                    i += 1;
-                    closed = true;
-                    break;
-                }
-                buf += ch;
-                i += 1;
+            while (i < line.length && line[i] !== '"') {
+                i += line[i] === '\\' ? 2 : 1;
             }
-            if (!closed) {
+            if (i >= line.length) {
                 throw new Error(
                     `kompakte Zeile hat ein nicht geschlossenes Anfuehrungszeichen: ${line.trim()}`,
                 );
             }
-            cells.push({ value: buf, quoted: true });
+            i += 1;
+            cells.push({ value: JSON.parse(line.slice(start, i)), quoted: true });
             continue;
         }
         const start = i;
@@ -170,7 +158,7 @@ function collectRows(
     let i = from;
     while (i < lines.length && DATA_LINE.test(lines[i])) {
         const cells = cellTokens(lines[i].slice(2)).map(cell => {
-            const ref = !cell.quoted && refs ? /^@(\d+)\+(.*)$/.exec(cell.value) : null;
+            const ref = !cell.quoted && refs ? /^@(\d+)\+(.*)$/s.exec(cell.value) : null;
             if (!ref) return cell.value;
             const prefix = refs!.get(Number(ref[1]));
             if (prefix === undefined) throw new Error(`${label}: unknown reference @${ref[1]}`);
@@ -228,7 +216,7 @@ function validateCounts(parsed: CompactRows | SearchResults): void {
  * Kopf mehr oder weniger Zeilen ankuendigt, als dann kommen.
  */
 export function parseCompactRows(text: string): CompactRows {
-    const lines = text.split('\n');
+    const lines = text.split(/\r?\n/);
     let i = 0;
     while (i < lines.length && lines[i].trim().length === 0) {
         i += 1;
@@ -345,7 +333,7 @@ export function parseCompactRows(text: string): CompactRows {
  * Trefferzeilen / `has_more:`).
  */
 export function parseSearchResults(text: string): SearchResults {
-    const lines = text.split('\n');
+    const lines = text.split(/\r?\n/);
     let total: number | undefined;
     let mode: string | undefined;
     let columns: string[] | undefined;

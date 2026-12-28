@@ -68,6 +68,7 @@ import type {
     TraceResult
 } from '../core/intelligence-provider';
 import type { CodeAtlasSymbolKind, Range, SymbolRef } from '../core/focus-protocol';
+import { toFileUri } from '../ir/file-uri';
 import type {
     CallerRef,
     CallSite,
@@ -80,7 +81,7 @@ import type {
 } from '../core/semantic-ir';
 
 import { EngineError, EngineUnavailableError } from './engine-errors';
-import { RpcIntelligenceClient } from './rpc-client';
+import { requiresExactIndexLookup, RpcIntelligenceClient } from './rpc-client';
 import { isAmbiguousPath, toBoolean, toOptionalNumber } from './rpc-schemas';
 import type { DetectedSymbol, PathHop, PathWalk } from './rpc-schemas';
 import type { EnclosingLabel } from './cypher';
@@ -88,6 +89,7 @@ import {
     CALLABLE_LABELS,
     COLUMNS,
     COMPLEXITY_BATCH_LIMIT,
+    DEFAULT_LIMIT,
     ENCLOSING_LABELS,
     callersOfAny,
     callsIn,
@@ -534,6 +536,40 @@ export class CbmRpcProvider implements IntelligenceProvider {
         }
     }
 
+    private async outlineCandidates(project: string, filePath: string, line: number): Promise<EnclosingCandidate[]> {
+        if (/[\0\uD800-\uDFFF]/u.test(filePath)) throw new Error('The file path cannot be represented exactly.');
+        const outline = await this.client.getFileOutline(project, filePath, ENCLOSING_LABELS, DEFAULT_LIMIT);
+        if (outline.hasMore) throw new Error('The file outline is incomplete. The enclosing declaration could not be verified.');
+        const candidates: EnclosingCandidate[] = [];
+        for (const { label, name, startLine, endLine, qualifiedName } of outline.rows) {
+            const enclosingLabel = ENCLOSING_LABELS.find(known => known === label);
+            if (!enclosingLabel || startLine === undefined || endLine === undefined) {
+                throw new Error('The file outline could not verify all declaration ranges.');
+            }
+            if (line >= startLine && line <= endLine) {
+                candidates.push({ label: enclosingLabel, name: name || qualifiedName, qualifiedName, startLine, endLine });
+            }
+        }
+        return candidates;
+    }
+
+    private async graphCandidates(project: string, filePath: string, line: number): Promise<EnclosingCandidate[]> {
+        const candidates: EnclosingCandidate[] = [];
+        for (const label of ENCLOSING_LABELS) {
+            const rows = await this.client.queryRows(project, enclosingByLabel(label, filePath, line));
+            for (const row of rows) {
+                const qualifiedName = row[COLUMNS.enclosing[1]];
+                const startLine = toOptionalNumber(row[COLUMNS.enclosing[2]]);
+                const endLine = toOptionalNumber(row[COLUMNS.enclosing[3]]);
+                if (qualifiedName && startLine !== undefined && endLine !== undefined) {
+                    candidates.push({ label, name: row[COLUMNS.enclosing[0]] ?? qualifiedName,
+                        qualifiedName, startLine, endLine });
+                }
+            }
+        }
+        return candidates;
+    }
+
     async resolveSymbolAt(
         workspaceRoot: string,
         filePath: string,
@@ -553,51 +589,40 @@ export class CbmRpcProvider implements IntelligenceProvider {
             return { kind: 'file-not-indexed', filePath };
         }
 
+        const exact = requiresExactIndexLookup(filePath);
         try {
-            const candidates: EnclosingCandidate[] = [];
-            for (const label of ENCLOSING_LABELS) {
-                const rows = await this.client.queryRows(project, enclosingByLabel(label, filePath, oneBasedLine));
-                for (const row of rows) {
-                    const qualifiedName = row[COLUMNS.enclosing[1]];
-                    const startLine = toOptionalNumber(row[COLUMNS.enclosing[2]]);
-                    const endLine = toOptionalNumber(row[COLUMNS.enclosing[3]]);
-                    if (!qualifiedName || startLine === undefined || endLine === undefined) {
-                        continue;
-                    }
-                    candidates.push({
-                        label,
-                        name: row[COLUMNS.enclosing[0]] ?? qualifiedName,
-                        qualifiedName,
-                        startLine,
-                        endLine
-                    });
-                }
-            }
-
-            if (candidates.length === 0) {
+            const candidates = exact ? await this.outlineCandidates(project, filePath, oneBasedLine)
+                : await this.graphCandidates(project, filePath, oneBasedLine);
+            const innermost = pickInnermost(candidates);
+            if (!innermost) {
+                if (exact) return { kind: 'no-symbol-at-line', filePath };
                 const fileRows = await this.client.queryRows(project, fileExists(filePath));
                 return fileRows.length > 0
                     ? { kind: 'no-symbol-at-line', filePath }
                     : { kind: 'file-not-indexed', filePath };
             }
 
-            const innermost = pickInnermost(candidates)!;
+            const hasSafeName = (candidate: EnclosingCandidate): boolean =>
+                !!candidate.qualifiedName && !requiresExactIndexLookup(candidate.qualifiedName);
+            if (exact && !hasSafeName(innermost)) {
+                return { kind: 'engine-unavailable', reason: 'This declaration has an encoded or unsupported symbol name. The graph cannot read its facts by name.' };
+            }
             const toRef = (candidate: EnclosingCandidate): SymbolRef => ({
                 nodeId: stableNodeId(candidate.qualifiedName),
                 name: candidate.name,
                 qualifiedName: candidate.qualifiedName,
                 kind: symbolKindOf(candidate.label),
-                uri: fileUri(workspaceRoot, filePath),
+                uri: exact ? toFileUri(workspaceRoot, filePath)! : fileUri(workspaceRoot, filePath),
                 range: graphRange(candidate.startLine, candidate.endLine),
                 projectName: project
             });
             const enclosing = candidates
-                .filter(candidate => candidate !== innermost)
+                .filter(candidate => candidate !== innermost && (!exact || hasSafeName(candidate)))
                 .sort((a, b) => (a.endLine - a.startLine) - (b.endLine - b.startLine))
                 .map(toRef);
             return { kind: 'ok', symbol: toRef(innermost), enclosing };
         } catch (error) {
-            if (error instanceof EngineUnavailableError) {
+            if (error instanceof EngineUnavailableError || (exact && error instanceof Error)) {
                 return { kind: 'engine-unavailable', reason: error.message };
             }
             if (error instanceof EngineError) {
@@ -1288,8 +1313,8 @@ export class CbmRpcProvider implements IntelligenceProvider {
      * changed declarations themselves are reported only as a number
      * (`seed_symbols`), scoped to the changed hunks. So a row with a step is
      * read as a caller at that step and the walk below is left to the server,
-     * and the changed symbols are recovered from the index. Which of the two
-     * answers arrived is never assumed; it is read off the row.
+     * and the changed symbols are recovered from the index. The impact total
+     * also identifies a server walk when there are no caller rows to inspect.
      *
      * That recovery is the one thing the 0.9.0 reading deliberately refused,
      * and it is refused here too wherever the tool did name declarations: an
@@ -1382,18 +1407,15 @@ export class CbmRpcProvider implements IntelligenceProvider {
             symbols.push(symbol);
         }
 
-        /*
-         * The provider's own caller walk runs only when the tool did none.
-         *
-         * With the hop column present the server has already walked, and
-         * walking again from a frontier that holds symbols at step two would
-         * label their callers "one step out". One walk or the other, never
-         * both halves of two.
-         */
-        const walk = callerRows.length > 0
-            ? { symbols: [] as ChangeImpactSymbol[], distance: reportedDistance, truncated: result.truncated === true }
-            : await this.walkCallers(project, symbols);
-        symbols.push(...walk.symbols);
+        let walkedDistance = reportedDistance;
+        let truncated = result.truncated === true;
+        // The total identifies a server walk even when the current page is empty.
+        if (result.impacted_total === undefined && callerRows.length === 0) {
+            const walk = await this.walkCallers(project, symbols);
+            symbols.push(...walk.symbols);
+            walkedDistance = walk.distance;
+            truncated ||= walk.truncated;
+        }
 
         return {
             baselineRef: sinceRef,
@@ -1401,8 +1423,8 @@ export class CbmRpcProvider implements IntelligenceProvider {
             depth: result.depth,
             symbols,
             seedSymbols: result.seed_symbols,
-            walkedDistance: Math.max(reportedDistance, walk.distance),
-            truncated: walk.truncated,
+            walkedDistance,
+            truncated,
             impacted: symbols.map(symbol => ({
                 name: symbol.name,
                 qualifiedName: symbol.qualifiedName,

@@ -32,6 +32,7 @@ export const COVERAGE_SOURCE_NOTE =
 export const COVERAGE_LABELS: Record<CoverageState, string> = {
     indexed: 'indexed',
     unresolved: 'unresolved calls',
+    limited: 'analysis limited',
     partial: 'partially parsed',
     skipped: 'skipped',
     'not-indexed': 'not indexed',
@@ -47,6 +48,7 @@ export const COVERAGE_LABELS: Record<CoverageState, string> = {
 export const COVERAGE_MARKS: Record<CoverageState, string> = {
     indexed: '',
     unresolved: '?',
+    limited: '!',
     partial: '!',
     skipped: 'x',
     'not-indexed': '-',
@@ -59,7 +61,8 @@ export const COVERAGE_FOLDER_MARK = '●';
 /** Was die Legende zu einer Stufe sagt. */
 export const COVERAGE_DESCRIPTIONS: Record<CoverageState, string> = {
     indexed: 'in the graph, no recorded issue',
-    unresolved: 'in the graph, but some calls name no definition in the project',
+    unresolved: 'in the graph with unresolved call targets',
+    limited: 'indexed; some call targets need source verification',
     partial: 'indexed, but constructs in the listed line ranges may be missing',
     skipped: 'the indexer gave up on it, with its own reason',
     'not-indexed': 'excluded by design (gitignore/.cbmignore), with the rule as the reason',
@@ -80,7 +83,13 @@ export function coverageTooltip(state: CoverageState, reason = ''): string {
         return 'indexed: the graph carries this file and no source recorded an issue';
     }
     if (state === 'unresolved') {
-        return 'unresolved calls: the graph carries this file, but some of its calls name no definition in the project';
+        return 'unresolved calls: the graph carries this file. Some call targets could not be resolved.'
+            + (trimmed.length > 0 ? ` Recorded reason: ${trimmed}.` : '');
+    }
+    if (state === 'limited') {
+        return 'analysis limited: the file is indexed; definitions and observed calls remain available. '
+            + (trimmed.length > 0 ? `Recorded reason: ${trimmed}. ` : '')
+            + 'Verify call targets in source.';
     }
     if (state === 'partial') {
         return trimmed.length > 0
@@ -149,6 +158,10 @@ export function partialFileNote(path: string, reason = ''): string {
           + 'The text below is the file; the graph around it is incomplete.'
         : `${path} is only partially parsed: constructs inside the flagged ranges may be missing from the graph. `
           + 'The text below is the file; the graph around it is incomplete.';
+}
+
+export function callDiagnosticFileNote(path: string, state: 'limited' | 'unresolved', reason = ''): string {
+    return `${path}: ${coverageTooltip(state, reason)}`;
 }
 
 /**

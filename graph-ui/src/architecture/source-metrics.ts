@@ -1,3 +1,4 @@
+import { literalWorkspacePath as pathKey } from '../app/module-qn';
 import type { GraphData } from '../galaxy/types';
 import type { SemanticNode } from './semantic-graph';
 import { areaTrail, MAP_RELATIONS } from './repository-map';
@@ -38,7 +39,6 @@ const COLORS: Record<string, string> = {
     Vue: '#80d0ae', Svelte: '#e5a88d', HTML: '#dfa184', CSS: '#b8a0e2', SCSS: '#d9a0c4', SQL: '#d3be7e', Shell: '#a9c98c',
     Markdown: '#a3b2bf', JSON: '#b7bfaa', YAML: '#c3afb0', TOML: '#bbaea2', Unknown: '#81939e',
 };
-const pathKey = (path: string) => path.replaceAll('\\', '/').replace(/^\.\//, '').replace(/\/+/g, '/');
 const compare = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
 
 /** File-type classification, not a claim that an embedded language was parsed. */

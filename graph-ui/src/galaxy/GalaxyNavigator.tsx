@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { COLUMNS, fileExists } from '../provider/cypher';
 import { RpcIntelligenceClient } from '../provider/rpc-client';
 import type { SearchGraphHit } from '../provider/rpc-schemas';
+import { fileQueryPaths } from '../search/path-query';
 import type { GraphScope } from './graph-scope';
 import { galaxyNodeNameText } from './galaxy-strings';
 import { graphNodeName, graphNodeTitle, nodeDisplayName, nodeFilePath } from './node-names';
@@ -9,19 +11,32 @@ import type { GraphNode } from './types';
 export const FOCUS_GALAXY_SEARCH = 'cbm:focus-galaxy-search';
 /** `name` is the shown name (a Branch node reads "django-demo · detached HEAD", round 4, N1); `title` keeps the one of the index. */
 interface Choice { key: string; name: string; title?: string; detail: string; kind: string; scope: GraphScope; node?: GraphNode }
+const indexedFileChoice = (path: string): Choice => ({
+    key: path, name: path, kind: 'File', detail: 'Indexed file', scope: { kind: 'file', path, name: path },
+});
+
+async function findIndexedPath(client: RpcIntelligenceClient, project: string, query: string, signal: AbortSignal): Promise<string | undefined> {
+    for (const path of fileQueryPaths(query)) {
+        if (signal.aborted) return undefined;
+        const rows = await client.queryRows(project, fileExists(path));
+        if (rows.some(row => row[COLUMNS.fileExists[1]] === path)) return path;
+        if (rows.length) throw new Error('The index returned a different file path.');
+    }
+    return undefined;
+}
+
 /** Server hits also expose selectable file/folder clusters outside the layout. */
 export function choicesFromSearchHits(hits: readonly SearchGraphHit[]): Choice[] {
     const choices = new Map<string, Choice>();
     for (const hit of hits) {
-        const file = nodeFilePath({ ...hit });
+        const path = nodeFilePath({ ...hit });
         const shown = nodeDisplayName({ name: hit.name, label: hit.label, qualifiedName: hit.qualified_name });
         if (hit.qualified_name) choices.set(hit.qualified_name, { key: hit.qualified_name, name: shown,
             ...shown !== hit.name ? { title: galaxyNodeNameText.branchTitle(shown, hit.name, hit.qualified_name) } : {},
-            detail: file ?? hit.qualified_name, kind: hit.label ?? 'Symbol',
+            detail: path ?? hit.qualified_name, kind: hit.label ?? 'Symbol',
             scope: { kind: 'symbol', qualifiedName: hit.qualified_name, name: hit.name } });
-        if (!file) continue;
-        const path = file.replace(/\\/g, '/');
-        choices.set(path, { key: path, name: path, kind: 'File', detail: 'Indexed file', scope: { kind: 'file', path, name: path } });
+        if (!path) continue;
+        choices.set(path, indexedFileChoice(path));
         const parts = path.split('/');
         for (let i = 1; i < parts.length; i++) {
             const folder = parts.slice(0, i).join('/');
@@ -45,9 +60,10 @@ export default function GalaxyNavigator({ nodes, onSelect, onSelectScope, projec
     embedded?: boolean;
 }) {
     const [query, setQuery] = useState('');
-    const [remote, setRemote] = useState<Choice[]>([]);
+    const [remote, setRemote] = useState<{ query: string; project: string; choices: Choice[]; exact?: true }>();
     const [status, setStatus] = useState('');
     const [pickerOpen, setPickerOpen] = useState(false);
+    const canSelectScope = onSelectScope !== undefined;
     const container = useRef<HTMLDivElement>(null);
     const details = useRef<HTMLDetailsElement>(null), input = useRef<HTMLInputElement>(null);
     useEffect(() => {
@@ -64,21 +80,38 @@ export default function GalaxyNavigator({ nodes, onSelect, onSelectScope, projec
         return () => window.removeEventListener('pointerdown', dismiss);
     }, [embedded, pickerOpen]);
     useEffect(() => {
-        setRemote([]); setStatus('');
+        setRemote(undefined); setStatus('');
         if (!project || query.trim().length < 2 || (embedded && !pickerOpen)) return;
         const abort = new AbortController();
         const timer = setTimeout(() => {
             setStatus('Searching index…');
             const client = new RpcIntelligenceClient({ fetch: fetchImpl, signal: abort.signal });
-            client.searchGraph(project, { query: query.trim(), limit: 12, signal: abort.signal }).then(result => {
+            void (async () => {
+                let exactFailed = false;
+                if (canSelectScope) {
+                    const path = await findIndexedPath(client, project, query, abort.signal).catch(() => {
+                        exactFailed = true;
+                        return undefined;
+                    });
+                    if (abort.signal.aborted) return;
+                    if (path !== undefined) {
+                        setRemote({ query, project, choices: [indexedFileChoice(path)], exact: true });
+                        setStatus('');
+                        return;
+                    }
+                }
+                const result = await client.searchGraph(project, { query: query.trim(), limit: 12, signal: abort.signal });
                 if (abort.signal.aborted) return;
-                setRemote(choicesFromSearchHits(result.results));
-                setStatus(result.total && result.total > 12 ? 'Top matches · refine to narrow' : '');
-            }).catch(() => { if (!abort.signal.aborted) setStatus('Index search unavailable · loaded matches shown'); });
+                setRemote({ query, project, choices: choicesFromSearchHits(result.results) });
+                setStatus(exactFailed ? 'Exact file lookup unavailable · symbol matches shown'
+                    : result.total && result.total > 12 ? 'Top matches · refine to narrow' : '');
+            })().catch(() => { if (!abort.signal.aborted) setStatus('Index search unavailable · loaded matches shown'); });
         }, 250);
         return () => { clearTimeout(timer); abort.abort(); };
-    }, [project, query, fetchImpl, embedded, pickerOpen]);
+    }, [project, query, fetchImpl, embedded, pickerOpen, canSelectScope]);
     const matches = useMemo(() => {
+        const settled = remote?.query === query && remote.project === project ? remote : undefined;
+        if (settled?.exact) return settled.choices;
         const needle = query.trim().toLocaleLowerCase();
         const choices: Choice[] = [], paths = new Map<string, number>();
         for (const node of nodes) {
@@ -105,9 +138,9 @@ export default function GalaxyNavigator({ nodes, onSelect, onSelectScope, projec
         }
         const priority = (choice: Choice) => searchPriority(choice, needle);
         const unique = new Map(choices.map(choice => [choice.key, choice]));
-        for (const choice of remote) if (!unique.has(choice.key)) unique.set(choice.key, choice);
+        for (const choice of settled?.choices ?? []) if (!unique.has(choice.key)) unique.set(choice.key, choice);
         return [...unique.values()].sort((a, b) => priority(a) - priority(b) || a.name.localeCompare(b.name)).slice(0, 12);
-    }, [nodes, query, remote, onSelectScope]);
+    }, [nodes, project, query, remote, onSelectScope]);
     const results = <>
         {status && <small role="status">{status}</small>}
         <ul>{matches.map(choice => <li key={choice.key}>

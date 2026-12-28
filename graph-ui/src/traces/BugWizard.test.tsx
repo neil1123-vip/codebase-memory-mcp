@@ -13,7 +13,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import BugWizard from './BugWizard';
+import BugWizard, { type BugWizardProps } from './BugWizard';
 import type { BugPathNode, BugPathsDto } from './bug-paths';
 import {
     BUG_WIZARD_NO_DIVERGENCE,
@@ -91,16 +91,20 @@ function handlerSet() {
 
 type Handlers = ReturnType<typeof handlerSet>;
 
-async function render(paths: BugPathsDto | undefined, over: Partial<Handlers> = {}): Promise<Handlers> {
+async function render(
+    paths: BugPathsDto | undefined,
+    over: Partial<Handlers & Pick<BugWizardProps, 'project' | 'loadRuntimeArchive'>> = {},
+): Promise<Handlers> {
     const handlers: Handlers = { ...handlerSet(), ...over };
     await act(async () => {
         root.render(
             <BugWizard
-                project="codeatlasweb-w4b"
+                project={over.project ?? 'codeatlasweb-w4b'}
                 target={TARGET}
                 paths={paths}
                 status={paths === undefined ? 'loading' : 'ready'}
                 message=""
+                loadRuntimeArchive={over.loadRuntimeArchive}
                 onHop={handlers.onHop}
                 onChangeTarget={handlers.onChangeTarget}
                 onClose={handlers.onClose}
@@ -115,6 +119,36 @@ const at = (testid: string): HTMLElement | null =>
 
 const all = (testid: string): HTMLElement[] =>
     [...container.querySelectorAll<HTMLElement>(`[data-testid="${testid}"]`)];
+
+const REPORT = 'ab'.repeat(32);
+const ARCHIVE_SITE = {
+    path: 'src/caller.ts',
+    start_byte: 12,
+    end_byte: 24,
+    recorded_caller_qn: 'project.caller',
+    recorded_target_qn: 'project.target',
+    observed_target: { path: 'src/target.ts', name_start_byte: 4, name_end_byte: 10 },
+    status: 'matched',
+    observed_target_status: 'matched',
+    archive_status: 'active',
+};
+
+function archiveResponse(status: 'archived' | 'not_found', callSites: unknown[] = []) {
+    return { status, project: 'codeatlasweb-w4b', runtime_sha256: REPORT, call_sites: callSites };
+}
+
+async function lookupArchive(input?: string): Promise<void> {
+    const form = at('atlas-runtime-archive')!.querySelector('form')!;
+    await act(async () => {
+        if (input !== undefined) {
+            const field = form.querySelector('input')!;
+            const setInput = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+            setInput.call(field, input);
+            field.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+        form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+}
 
 describe('BugWizard', () => {
 
@@ -223,5 +257,130 @@ describe('BugWizard', () => {
         expect(at('atlas-bugwizard-busy')).not.toBeNull();
         expect(at('atlas-bugwizard-static-empty')).toBeNull();
         expect(at('atlas-bugwizard-no-divergence')).toBeNull();
+    });
+
+    it('revalidates both archived endpoints without adding paths or divergence edges', async () => {
+        const loadRuntimeArchive = vi.fn().mockResolvedValue(archiveResponse('archived', [
+            ARCHIVE_SITE,
+            { ...ARCHIVE_SITE, status: 'source_mismatch', observed_target_status: 'caller_unverified', archive_status: 'stale' },
+            { ...ARCHIVE_SITE, archive_status: 'stale', archive_reason: 'binding_changed' },
+        ]));
+        await render(FULL, { loadRuntimeArchive });
+        await lookupArchive(` ${REPORT.toUpperCase()} `);
+
+        expect(loadRuntimeArchive).toHaveBeenCalledWith(REPORT);
+        const sites = all('atlas-runtime-archive-site');
+        expect(sites.map((site) => site.dataset.status)).toEqual(['active', 'stale', 'stale']);
+        expect(sites[0].textContent).toContain('Caller · matched · project.caller');
+        expect(sites[0].textContent).toContain('src/caller.ts · bytes [12, 24)');
+        expect(sites[0].textContent).toContain('Observed target · matched · project.target');
+        expect(sites[0].textContent).toContain('src/target.ts · bytes [4, 10)');
+        expect(sites[1].textContent).toContain('Caller · source mismatch');
+        expect(sites[1].textContent).toContain('Observed target · caller unverified');
+        expect(sites[2].textContent).toContain('binding changed');
+        expect(at('atlas-bugwizard')?.dataset.events).toBe('2');
+        expect(all('atlas-bugwizard-observed-chain')).toHaveLength(1);
+        expect(at('atlas-bugwizard-runtime-only')?.dataset.count).toBe('2');
+    });
+
+    it('shows a pinned package member and its stale status alongside indexed declarations', async () => {
+        const packageSite = {
+            ...ARCHIVE_SITE,
+            recorded_target_qn: undefined,
+            observed_target: undefined,
+            observed_target_status: undefined,
+            observed_package_target: {
+                package: 'playwright-core', version: '1.62.1', member: 'Route.fulfill',
+                path: 'lib/coreBundle.js', name_start_byte: 2802071, name_end_byte: 2802078,
+            },
+            observed_package_target_status: 'verified',
+        };
+        const loadRuntimeArchive = vi.fn().mockResolvedValue(archiveResponse('archived', [
+            ARCHIVE_SITE,
+            packageSite,
+            { ...packageSite, archive_status: 'stale', observed_package_target_status: 'package_mismatch' },
+        ]));
+        await render(FULL, { loadRuntimeArchive });
+        await lookupArchive(REPORT);
+        const sites = all('atlas-runtime-archive-site');
+        expect(sites.map((site) => site.dataset.status)).toEqual(['active', 'active', 'stale']);
+        expect(sites[1]?.textContent).toContain('playwright-core@1.62.1 · Route.fulfill');
+        expect(sites[1]?.textContent).toContain('lib/coreBundle.js · bytes [2802071, 2802078)');
+        expect(sites[2]?.textContent).toContain('package mismatch');
+    });
+
+    it('shows approved host reports and marks revoked reports stale', async () => {
+        const hostSite = {
+            ...ARCHIVE_SITE,
+            observed_target: undefined,
+            observed_target_status: undefined,
+            recorded_target_qn: undefined,
+            observed_host_target: {
+                runtime: 'edge', version: '157.0.4341.60', platform: 'win32-x64',
+                module: 'msedge.dll', member: 'Response.prototype.json',
+            },
+            observed_host_target_status: 'report_verified',
+        };
+        const loadRuntimeArchive = vi.fn()
+            .mockResolvedValueOnce(archiveResponse('archived', [hostSite]))
+            .mockResolvedValueOnce(archiveResponse('archived', [
+                { ...hostSite, archive_status: 'stale', observed_host_target_status: 'report_unapproved' },
+            ]))
+            .mockResolvedValueOnce(archiveResponse('archived', [{ ...hostSite, observed_target: ARCHIVE_SITE.observed_target }]));
+        await render(EMPTY, { loadRuntimeArchive });
+        await lookupArchive(REPORT);
+        const [site] = all('atlas-runtime-archive-site');
+        expect(site.dataset.status).toBe('active');
+        expect(site.textContent).toContain('edge@157.0.4341.60 · Response.prototype.json');
+        expect(site.textContent).toContain('msedge.dll · win32-x64');
+        await lookupArchive();
+        const [stale] = all('atlas-runtime-archive-site');
+        expect(stale.dataset.status).toBe('stale');
+        expect(stale.textContent).toContain('report unapproved');
+        await lookupArchive();
+        expect(at('atlas-runtime-archive')?.querySelector('[role="alert"]')?.textContent).toContain('invalid call site target');
+    });
+
+    it('validates report digests and distinguishes missing archives from errors', async () => {
+        const loadRuntimeArchive = vi.fn()
+            .mockResolvedValueOnce(archiveResponse('not_found'))
+            .mockResolvedValueOnce(archiveResponse('archived'))
+            .mockResolvedValueOnce(archiveResponse('archived', Array(33).fill(ARCHIVE_SITE)))
+            .mockResolvedValueOnce({ ...archiveResponse('archived', [ARCHIVE_SITE]), project: 'another-project' })
+            .mockRejectedValueOnce(new Error('snapshot changed'));
+        await render(EMPTY, { loadRuntimeArchive });
+        await lookupArchive('invalid');
+        expect(loadRuntimeArchive).not.toHaveBeenCalled();
+        expect(at('atlas-runtime-archive')?.querySelector('input')?.getAttribute('aria-invalid')).toBe('true');
+        await lookupArchive(REPORT);
+        expect(at('atlas-runtime-archive')?.querySelector('[role="status"]')?.textContent).toContain('No runtime archive found');
+        await lookupArchive();
+        expect(at('atlas-runtime-archive')?.querySelector('[role="status"]')?.textContent).toContain('no archived call sites');
+        await lookupArchive();
+        expect(at('atlas-runtime-archive')?.querySelector('[role="alert"]')?.textContent).toContain('did not match');
+        expect(all('atlas-runtime-archive-site')).toHaveLength(0);
+        await lookupArchive();
+        expect(at('atlas-runtime-archive')?.querySelector('[role="alert"]')?.textContent).toContain('did not match');
+        expect(all('atlas-runtime-archive-site')).toHaveLength(0);
+        await lookupArchive();
+        expect(at('atlas-runtime-archive')?.querySelector('[role="alert"]')?.textContent).toContain('snapshot changed');
+    });
+
+    it('ignores earlier responses after retry and project change', async () => {
+        const pending: Array<(value: unknown) => void> = [];
+        const loadRuntimeArchive = vi.fn(() => new Promise((resolve) => pending.push(resolve)));
+        await render(FULL, { loadRuntimeArchive });
+        await lookupArchive(REPORT);
+        await lookupArchive();
+        await act(async () => { pending[1](archiveResponse('not_found')); });
+        await act(async () => { pending[0](archiveResponse('archived', [ARCHIVE_SITE])); });
+        expect(at('atlas-runtime-archive')?.querySelector('[role="status"]')?.textContent).toContain('No runtime archive found');
+
+        await lookupArchive();
+        await render(FULL, { project: 'next-project', loadRuntimeArchive });
+        await act(async () => { pending[2](archiveResponse('archived', [ARCHIVE_SITE])); });
+        expect(at('atlas-runtime-archive')?.querySelector('input')?.value).toBe('');
+        expect(at('atlas-runtime-archive')?.querySelector('[role="status"]')?.textContent).toBe('');
+        expect(all('atlas-runtime-archive-site')).toHaveLength(0);
     });
 });

@@ -47,6 +47,7 @@ import {
     readArchitecture,
     readCodeSnippet,
     readDetectChanges,
+    readFileOutline,
     readIndexStatus,
     readListProjects,
     readPathResult,
@@ -56,12 +57,28 @@ import type {
     ArchitectureResult,
     CodeSnippetResult,
     DetectChangesResult,
+    FileOutlineResult,
+    IndexedCodeSnippetResult,
     IndexStatusResult,
     ListProjectsResult,
     PathResult,
     QueryGraphResult,
     SearchGraphResult,
 } from './rpc-schemas';
+
+type SnippetWindow = { startLine?: number; maxLines?: number };
+
+const CODE_SNIPPET_TOOL = 'get_code_snippet';
+
+export function isEncodedIndexedPath(path: string): boolean {
+    return path.startsWith('@bytes:') || path.startsWith('@utf8:');
+}
+
+/** These index values cannot be round-tripped through the Cypher query builder. */
+export function requiresExactIndexLookup(value: string): boolean {
+    return isEncodedIndexedPath(value) || /[\x00-\x1f\x7f]|[\uD800-\uDFFF]/u.test(value)
+        || new TextEncoder().encode(value).length > 4095;
+}
 
 /** Werkzeuge, die die Read-only-Allowlist des Servers nicht anbietet. */
 export const RPC_BLOCKED_TOOLS = ['index_repository', 'delete_project', 'ingest_traces'] as const;
@@ -320,6 +337,7 @@ export class RpcIntelligenceClient {
             scopes?: readonly string[];
             scopeLimit?: number;
             scopeOffset?: number;
+            pathEncoding?: 'output';
         },
     ): Promise<unknown> {
         return this.json('check_index_coverage', {
@@ -328,6 +346,15 @@ export class RpcIntelligenceClient {
             ...(args.scopes === undefined ? {} : { scopes: [...args.scopes] }),
             ...(args.scopeLimit === undefined ? {} : { scope_limit: args.scopeLimit }),
             ...(args.scopeOffset === undefined ? {} : { scope_offset: args.scopeOffset }),
+            ...(args.pathEncoding === undefined ? {} : { path_encoding: args.pathEncoding }),
+        });
+    }
+
+    async checkRuntimeArchive(project: string, rootPath: string, digest: string): Promise<unknown> {
+        return this.json('check_index_coverage', {
+            project,
+            root_path: rootPath,
+            runtime_sha256: digest,
         });
     }
 
@@ -403,11 +430,47 @@ export class RpcIntelligenceClient {
     async getCodeSnippet(
         project: string,
         qualifiedName: string,
-        window?: { startLine?: number; maxLines?: number },
+        window?: SnippetWindow,
+    ): Promise<CodeSnippetResult> {
+        return this.readSnippet(project, { qualified_name: qualifiedName }, window);
+    }
+
+    /** Undefined means an older server rejected the selector for an ordinary path. */
+    async getIndexedCodeSnippet(
+        project: string,
+        indexedPath: string,
+        window?: SnippetWindow,
+    ): Promise<IndexedCodeSnippetResult | undefined> {
+        const snippet = await this.readSnippet(project, { indexed_path: indexedPath }, window).catch((error: unknown) => {
+            if (error instanceof EngineError && error.status === 200 && !isEncodedIndexedPath(indexedPath)
+                && error.message === 'get_code_snippet: /rpc get_code_snippet: qualified_name is required') {
+                return undefined;
+            }
+            throw error;
+        });
+        if (snippet === undefined) return undefined;
+        const { indexed_path, qualified_name, label, start_line, end_line } = snippet;
+        if (indexed_path !== indexedPath || !qualified_name || (label !== 'Module' && label !== 'File')) {
+            throw new EngineError(CODE_SNIPPET_TOOL, 'The source reply identifies a different indexed file.');
+        }
+        if (snippet.source_mode && snippet.source_mode !== 'full') {
+            throw new EngineError(CODE_SNIPPET_TOOL, 'The server did not return full source.');
+        }
+        if (!start_line || !end_line || !Number.isSafeInteger(start_line) || !Number.isSafeInteger(end_line)
+            || start_line < 1 || end_line < start_line || start_line !== (window?.startLine ?? 1)) {
+            throw new EngineError(CODE_SNIPPET_TOOL, 'The source reply does not match the requested line range.');
+        }
+        return { ...snippet, indexed_path, qualified_name, label, start_line, end_line };
+    }
+
+    private async readSnippet(
+        project: string,
+        selector: { qualified_name: string } | { indexed_path: string },
+        window?: SnippetWindow,
     ): Promise<CodeSnippetResult> {
         const args: Record<string, unknown> = {
             project,
-            qualified_name: qualifiedName,
+            ...selector,
             source_mode: 'full',
         };
         if (window?.startLine !== undefined) {
@@ -416,11 +479,56 @@ export class RpcIntelligenceClient {
         if (window?.maxLines !== undefined) {
             args['max_lines'] = window.maxLines;
         }
-        return readCodeSnippet(await this.json('get_code_snippet', args));
+        return readCodeSnippet(await this.json(CODE_SNIPPET_TOOL, args));
+    }
+
+    async getFileOutline(project: string, path: string, labels: readonly string[], limit: number): Promise<FileOutlineResult> {
+        return readFileOutline(await this.json('get_file_outline', {
+            project, file_path: path, path_encoding: 'output', labels: [...labels], limit,
+        }), path, limit);
     }
 
     async getArchitecture(project: string, aspects: string[] = ['all']): Promise<ArchitectureResult> {
-        return readArchitecture(await this.json('get_architecture', { project, aspects }));
+        const tool = 'get_architecture';
+        const args = { project, aspects: [...aspects] };
+        const includesCycles = args.aspects.includes('cycles');
+        const cursors = new Set<string>();
+        let cursor: string | undefined;
+        let result: ArchitectureResult | undefined;
+        let fileTreeTotal: number | undefined;
+        for (;;) {
+            const raw = await this.json(tool, cursor === undefined ? args : { ...args, cursor });
+            if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+                throw new EngineError(tool, 'Invalid architecture response.');
+            }
+            const { next_cursor: next, file_tree_total: total, file_tree_offset: offset } =
+                raw as Record<string, unknown>;
+            const page = readArchitecture(raw);
+            if (next !== undefined && (typeof next !== 'string' || next.trim().length === 0 || cursors.has(next))) {
+                throw new EngineError(tool, 'Invalid or repeated architecture cursor.');
+            }
+            const filesRead = result?.file_tree.length ?? 0;
+            const end = filesRead + page.file_tree.length;
+            if (cursor !== undefined || next !== undefined || total !== undefined || offset !== undefined) {
+                if (typeof total !== 'number' || !Number.isSafeInteger(total) || total < end
+                    || (fileTreeTotal !== undefined && fileTreeTotal !== total) || offset !== filesRead
+                    || (cursor !== undefined && page.file_tree.length === 0)
+                    || (end < total && next === undefined)
+                    || (end === total && next !== undefined && !includesCycles)) {
+                    throw new EngineError(tool, 'Incomplete architecture file tree.');
+                }
+                fileTreeTotal = total;
+            }
+            if (result === undefined) {
+                result = page;
+            } else {
+                for (const entry of page.file_tree) result.file_tree.push(entry);
+            }
+            // The server emits file rows before cycle members, which the UI does not consume.
+            if (next === undefined || (includesCycles && end === fileTreeTotal)) return result;
+            cursors.add(next);
+            cursor = next;
+        }
     }
 
     /**

@@ -21,4 +21,12 @@ describe('search priority', () => {
         expect(searchPriority(folder, 'working')).toBe(2);
         expect(searchPriority({ ...branch, name: 'other', scope: { kind: 'symbol' as const, qualifiedName: 'a.b', name: 'other' } }, 'working')).toBe(3);
     });
+
+    it('gives the literal file its own scope alongside the nested file', () => {
+        const choices = choicesFromSearchHits([
+            { name: 'first', file_path: 'a\\b.go' },
+            { name: 'second', file_path: 'a/b.go' },
+        ]);
+        expect(choices.map(choice => choice.key)).toEqual(['a\\b.go', 'a/b.go', 'a/']);
+    });
 });

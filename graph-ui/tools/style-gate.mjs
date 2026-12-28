@@ -71,7 +71,7 @@
 import { execFile } from 'node:child_process';
 import { readFile, mkdir, writeFile } from 'node:fs/promises';
 import { existsSync, statSync } from 'node:fs';
-import { dirname, join, relative, resolve } from 'node:path';
+import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
@@ -109,9 +109,10 @@ const log = (...parts) => console.log('[style-gate]', ...parts);
 
 /** Alles, was in dieses Repository gehoert: verfolgt plus neu und nicht ignoriert. */
 async function repositoryFiles() {
+    const git = process.env.GIT_EXECUTABLE || 'git';
     const listed = async (args) => {
-        const { stdout } = await execFileAsync('git', args, { cwd: ROOT, maxBuffer: 32 * 1024 * 1024 });
-        return stdout.split('\n').map((line) => line.trim()).filter(Boolean);
+        const { stdout } = await execFileAsync(git, [...args, '-z'], { cwd: ROOT, maxBuffer: 32 * 1024 * 1024 });
+        return stdout.split('\0').filter(Boolean);
     };
     const tracked = await listed(['ls-files']);
     const untracked = await listed(['ls-files', '--others', '--exclude-standard']);
@@ -169,8 +170,9 @@ async function main() {
      * Das gilt auch fuer den eingecheckten Bericht am Standardort, wenn --out
      * woanders hin schreibt: er ist ein frueherer Lauf desselben Werkzeugs.
      */
-    const selfReport = relative(ROOT, out);
-    const ownReports = new Set([selfReport, relative(ROOT, DEFAULT_OUT)]);
+    const gitPath = (path) => relative(ROOT, path).split(sep).join('/');
+    const selfReport = gitPath(out);
+    const ownReports = new Set([selfReport, gitPath(DEFAULT_OUT)]);
     const files = (await repositoryFiles()).filter((path) => !ownReports.has(path));
     const dashHits = [];
     const dashExceptions = [];

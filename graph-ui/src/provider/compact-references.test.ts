@@ -44,6 +44,16 @@ describe('compact prefix directories', () => {
         expect(parseCompactRows(response).rows).toEqual([['@0+unchanged', 'src/']]);
     });
 
+    it('decodes escaped cells beside references in a CRLF page', () => {
+        const response = prefix + 'rows: 1  (cols: file name)\n  @1+main.c "@0+\\n\\u0001\\\\n"\ntotal: 1\n';
+        expect(parseCompactRows(response.replaceAll('\n', '\r\n')).rows).toEqual([['src/main.c', '@0+\n\u0001\\n']]);
+    });
+
+    it('preserves Unicode line separators inside a reference suffix', () => {
+        const file = 'a\u2028b\u2029c';
+        expect(parseCompactRows(prefix + table.replace('main.c', file)).rows[0][1]).toBe('src/' + file);
+    });
+
     it('does not recursively expand dictionary declarations', () => {
         const response = 'rows_refs: 1  (cols: id prefix)\n  4 "@99+literal/"\nrows_ref_rule: @N+suffix=prefix+suffix\n'
             + 'rows: 1  (cols: path)\n  @4+file.c\ntotal: 1\n';

@@ -7,6 +7,7 @@
  */
 import { describe, expect, it } from 'vitest';
 import {
+    callDiagnosticFileNote,
     COVERAGE_DESCRIPTIONS,
     COVERAGE_LABELS,
     COVERAGE_MARKS,
@@ -52,6 +53,18 @@ describe('COVERAGE_SOURCE_NOTE', () => {
 });
 
 describe('coverageTooltip', () => {
+
+    it('keeps limited analysis distinct from skipped or failed parsing', () => {
+        for (const reason of ['', 'callback context budget exceeded', '3 unresolved calls']) {
+            const text = coverageTooltip('limited', reason);
+            expect(text).toContain('the file is indexed');
+            expect(text).toContain('definitions and observed calls remain available');
+            expect(text).toContain('Verify call targets in source');
+            expect(text).not.toMatch(/Nothing of it|partially parsed|lines|skipped/);
+            if (reason) expect(text).toContain(reason);
+        }
+        expect(coverageTooltip('limited')).not.toContain('budget');
+    });
 
     it('nennt bei partial Zeilenbereiche und keine Symbolzahl', () => {
         const text = coverageTooltip('partial', '12-18,24');
@@ -112,6 +125,23 @@ describe('partialFileNote', () => {
         const text = partialFileNote('src/broken.ts', '12-18');
         expect(text).toContain('12-18');
         expect(text).toContain('The text below is the file');
+    });
+});
+
+describe('callDiagnosticFileNote', () => {
+    it('retains the readable file and the reported call-analysis reason', () => {
+        const text = callDiagnosticFileNote('src/callbacks.ts', 'limited', 'callback context budget exceeded');
+        expect(text).toContain('src/callbacks.ts');
+        expect(text).toContain('callback context budget exceeded');
+        expect(text).toContain('definitions and observed calls remain available');
+        expect(text).not.toMatch(/has no content|partially parsed/);
+    });
+
+    it('keeps the unresolved-call diagnostics visible in the reader', () => {
+        const text = callDiagnosticFileNote('src/Order.java', 'unresolved', '3 unresolved calls');
+        expect(text).toContain('src/Order.java');
+        expect(text).toContain('the graph carries this file');
+        expect(text).toContain('3 unresolved calls');
     });
 });
 

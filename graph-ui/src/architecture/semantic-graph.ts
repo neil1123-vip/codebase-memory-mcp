@@ -1,3 +1,4 @@
+import { literalWorkspacePath } from '../app/module-qn';
 import type { RouteRef } from '../core/intelligence-provider';
 import type { GraphData, GraphEdge, GraphNode } from '../galaxy/types';
 import { areaLevels, areaOf, areaTrail, MAP_RELATIONS } from './repository-map';
@@ -204,7 +205,7 @@ interface HierarchyBox {
     z: number;
 }
 const hierarchyPath = (path: string | undefined) => !path || path === '{}' ? undefined
-    : path.replaceAll('\\', '/').replace(/^\.\//, '').replace(/\/+/g, '/').replace(/\/$/, '');
+    : literalWorkspacePath(path);
 const parentPath = (path: string) => path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '';
 const hierarchyNodeOrder = (a: SemanticNode, b: SemanticNode) => compare(hierarchyPath(a.filePath) ?? a.areaPath ?? '', hierarchyPath(b.filePath) ?? b.areaPath ?? '')
     || (a.line ?? 0) - (b.line ?? 0) || compare(a.id, b.id);

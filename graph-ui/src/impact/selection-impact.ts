@@ -1,3 +1,5 @@
+import { unescapeOutputPrefix } from '../app/module-qn';
+
 /** Selection impact deliberately keeps graph evidence and Git association apart. */
 export interface SelectionImpactTarget {
     filePath: string;
@@ -235,20 +237,37 @@ export function evidenceTarget(node: ImpactEvidenceNode): SelectionImpactTarget 
 /** Display-only local command; quote even shell metacharacters in Git filenames. */
 export function localCommitCommand(hash: string, ...paths: string[]): string {
     if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(hash)) return 'Commit hash unavailable';
-    const quote = (value: string): string => `'${value.replaceAll("'", "'\\''")}'`;
+    const quote = (path: string): string => {
+        // Bash byte escapes keep the filename intact through the Unicode clipboard.
+        if (/^@bytes:(?:[0-9a-f]{2})+$/.test(path))
+            return `$':(literal)${path.slice(7).replace(/../g, '\\x$&')}'`;
+        const value = unescapeOutputPrefix(path);
+        const spec = value.startsWith(':') || /[*?[\\]/.test(value) ? `:(literal)${value}` : value;
+        return `'${spec.replaceAll("'", "'\\''")}'`;
+    };
     return `git show ${hash} -- ${paths.map(quote).join(' ')}`;
 }
 
 export async function fetchSelectionImpact(project: string, target: SelectionImpactTarget,
     signal?: AbortSignal, refresh = false, doFetch: typeof fetch = globalThis.fetch): Promise<SelectionImpactReply> {
-    const query = new URLSearchParams({ project, file: target.filePath });
-    if (target.qualifiedName) query.set('node', target.qualifiedName);
-    else if (target.id !== undefined) query.set('node', `#${target.id}`);
+    const query = new URLSearchParams({ project, file: target.filePath, path_encoding: 'output' });
+    const qn = target.qualifiedName;
+    const id = qn ? undefined : target.id;
+    if (qn) query.set('node', qn);
+    else if (id !== undefined) query.set('node', `#${id}`);
     if (refresh) query.set('refresh', '1');
     const response = await doFetch(`/api/impact-analysis?${query}`, { signal });
     if (!response.ok) throw new Error(`Impact analysis returned HTTP ${response.status}`);
     const reply = readSelectionImpact(await response.json());
-    if (reply.status === 'ready' && (reply.project !== project || reply.file_path !== target.filePath))
-        throw new Error('Impact response belongs to a different selection');
+    if (reply.status === 'ready') {
+        const scope = qn || id !== undefined ? 'symbol' : 'file';
+        const wrongSeed = reply.structural.findings.some(({ path }) => {
+            const seed = path.at(-1)?.to;
+            return seed?.file_path !== target.filePath || (qn && seed.qualified_name !== qn)
+                || (id !== undefined && seed.id !== id);
+        });
+        if (reply.project !== project || reply.file_path !== target.filePath || reply.scope !== scope || wrongSeed)
+            throw new Error('Impact response belongs to a different selection');
+    }
     return reply;
 }

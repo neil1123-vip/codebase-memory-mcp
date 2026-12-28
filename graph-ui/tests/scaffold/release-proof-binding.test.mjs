@@ -12,7 +12,8 @@ import { citationComplianceOf } from '../../tools/lib/eval-citation-summary.mjs'
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const read = (path) => readFileSync(join(ROOT, path), 'utf8');
 const git = (...args) => execFileSync('git', args, { cwd: ROOT, encoding: 'utf8' }).trim();
-const report = () => JSON.parse(read('verification/w6/release.json'));
+const report = () => JSON.parse(readFileSync(
+    resolve(ROOT, process.env.CBM_RELEASE_REPORT ?? 'verification/w6/release.json'), 'utf8'));
 const PROOF_FILES = ['verification/w6/evalcheck.json', 'verification/w6/release.json'];
 
 test('AC1: the report binds the exact eval artifact by path, hash and fresh time', () => {
@@ -36,9 +37,10 @@ test('AC2: a parent-bound proof commit contains both and only both generated fil
     const head = git('rev-parse', 'HEAD');
     const parent = git('rev-parse', 'HEAD^');
     if (r.sourceHead === parent) {
-        const files = git('diff-tree', '--no-commit-id', '--name-only', '-r', 'HEAD')
-            .split('\n').filter(Boolean).sort();
-        assert.deepEqual(files, [...PROOF_FILES].sort(),
+        const files = git('diff-tree', '--no-commit-id', '--name-only', '--no-renames',
+            '-r', '-z', 'HEAD').split('\0').filter(Boolean).sort();
+        const prefix = git('rev-parse', '--show-prefix');
+        assert.deepEqual(files, PROOF_FILES.map((path) => prefix + path).sort(),
             'der Elternfall ist nur fuer einen reinen Zwei-Dateien-Beweiscommit erlaubt');
         return;
     }

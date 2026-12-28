@@ -4,10 +4,10 @@ import { sourceQuote, type SourceQuote, type SourceReader } from './repository-g
 /** Small, sequential batches keep source reads bounded and owned by this project snapshot. */
 export function useRepositoryGuide(paths: string[], readSource?: SourceReader) {
     const [reading, setReading] = useState<{ key?: string; reader?: SourceReader; quotes: Record<string, SourceQuote>; finished: boolean; failures: number }>({ quotes: {}, finished: false, failures: 0 });
-    const key = paths.join('\n');
+    const key = JSON.stringify(paths);
     useEffect(() => {
         let active = true;
-        const list = key.split('\n').filter(Boolean).slice(0, 29);
+        const list = (JSON.parse(key) as string[]).filter(Boolean).slice(0, 29);
         setReading({ key, reader: readSource, quotes: {}, finished: !readSource || list.length === 0, failures: 0 });
         if (!readSource || list.length === 0) return;
         void (async () => {

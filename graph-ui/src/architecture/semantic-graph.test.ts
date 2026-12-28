@@ -22,6 +22,10 @@ const hierarchyNode = (id: string, filePath?: string, line = 1): SemanticNode =>
     position: [0, 0, 0], count: 1, members: [], filePath, line });
 
 describe('source folder hierarchy layout', () => {
+    it('only creates platforms for directories in the indexed path', () => {
+        const platforms = layoutFolderHierarchy([hierarchyNode('literal', 'a\\b/file.go'), hierarchyNode('nested', 'a/b/file.go')]);
+        expect(platforms.map(platform => platform.path).sort()).toEqual(['a', 'a/b', 'a\\b']);
+    });
     it('connects overview and dependency projections to real ancestor platforms without changing evidence', () => {
         const input: GraphData = { ...fixture, nodes: [...fixture.nodes, node(20, 'apps/web/app.ts'), node(21, 'README.md')], total_nodes: 6 };
         const full = buildSemanticGraph(input, { view: 'overview' });

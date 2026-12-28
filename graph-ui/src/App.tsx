@@ -152,7 +152,7 @@ import {
 } from './app/keyboard';
 import { markHandled } from './app/key-probe';
 import { WIRED_MENU_SHORTCUTS } from './app/shortcuts';
-import { baseName, pathSegments } from './app/module-qn';
+import { baseName, indexedPathSegments, sourceMatchesPath } from './app/module-qn';
 import HelpOverlay from './help/HelpOverlay';
 import {
     directoryPaths,
@@ -168,6 +168,8 @@ import { loadCoverage, loadPathCoverage } from './app/coverage-source';
 import { keepsReadyTwinForTarget } from './app/ready-twin-target';
 import type { CoveragePathAnswer } from './app/tree-model';
 import {
+    callDiagnosticFileNote,
+    COVERAGE_LABELS,
     freshnessNote,
     freshnessNoteNeeded,
     partialFileNote,
@@ -846,6 +848,11 @@ function ProjectWindowView({ projectWindow }: { projectWindow: ProjectWindow<Win
     const openProject = projectWindow.open;
 
     const [project, setProject] = useState('');
+    const loadRuntimeArchive = useCallback(async (digest: string): Promise<unknown> => {
+        const { rootPath } = await api.repoInfo(project);
+        if (!rootPath) throw new Error('Indexed project root is unavailable.');
+        return client.checkRuntimeArchive(project, rootPath, digest);
+    }, [api, client, project]);
     const selectionScope = `${project}:${workspace}`;
     const onSelectionEvidence = useCallback((context: BrowserChatContext | undefined) => {
         setProactiveSelection(previous => context
@@ -1820,7 +1827,7 @@ function ProjectWindowView({ projectWindow }: { projectWindow: ProjectWindow<Win
 
             setReaderStatus('loading');
             setReaderMessage(messages.reader.loading(path, READER_RPC_TOOL));
-            loadFileDocument(client, project, path)
+            loadFileDocument(client, project, path, 'indexed')
                 .then((loaded) => {
                     if (ticket !== loadTicket.current) {
                         return;
@@ -4064,7 +4071,8 @@ function ProjectWindowView({ projectWindow }: { projectWindow: ProjectWindow<Win
         treeNoteParts.push('joining the coverage lists ...');
     } else {
         treeNoteParts.push(
-            `${coverage.counts.partial} partial, ${coverage.counts.skipped} skipped, `
+            `${coverage.counts.partial} partial, ${coverage.counts.callbackLimited} files with callback limits, `
+            + `${coverage.counts.skipped} skipped, `
             + `${coverage.counts.notIndexedFiles} files and ${coverage.counts.notIndexedDirs} folders `
             + `not indexed, ${coverage.counts.scopeEntries} coverage entries joined in`,
         );
@@ -4158,19 +4166,17 @@ function ProjectWindowView({ projectWindow }: { projectWindow: ProjectWindow<Win
         status.push({ label: messages.statusbar.chipExplored, value: explored, state: 'ok' });
     }
 
-    /*
-     * Die Notiz ueber dem Editor.
-     *
-     * Nur fuer die eine Lage, in der der Text dasteht und trotzdem
-     * unvollstaendig gelesen wurde: eine partiell geparste Datei. Die Faelle
-     * ohne Inhalt sagen ihre Begruendung an der Stelle, an der sonst der Text
-     * stuende, und brauchen darum keine zweite Zeile darueber.
-     */
+    // Parsing and call diagnostics can accompany readable source.
     const openRecord = coverage.records.get(activePath);
     const coverageNote =
         readerStatus === 'ready' && openRecord?.state === 'partial'
             ? { state: 'partially parsed', text: partialFileNote(activePath, openRecord.reason) }
-            : undefined;
+            : readerStatus === 'ready' && (openRecord?.state === 'limited' || openRecord?.state === 'unresolved')
+                ? {
+                    state: COVERAGE_LABELS[openRecord.state],
+                    text: callDiagnosticFileNote(activePath, openRecord.state, openRecord.reason),
+                }
+                : undefined;
 
     useEffect(() => {
         globalThis.__atlasCoverage = {
@@ -4515,8 +4521,16 @@ function ProjectWindowView({ projectWindow }: { projectWindow: ProjectWindow<Win
     const readMapSource = useCallback(async (path: string, startLine = 1, maxLines = 65) => {
         const qualifiedName = fileQualifiedName(repositoryReading.snapshot, path);
         if (!qualifiedName) throw new Error(workspaceText.sourceOutsideSnapshot);
-        return client.getCodeSnippet(project, qualifiedName, { startLine, maxLines });
-    }, [client, project, repositoryReading.snapshot]);
+        const window = { startLine, maxLines };
+        const source = await client.getIndexedCodeSnippet(project, path, window);
+        if (source) return source;
+        const legacy = await client.getCodeSnippet(project, qualifiedName, window);
+        const rootPath = legacy.file_path === path ? '' : (await api.repoInfo(project)).rootPath;
+        if (legacy.qualified_name !== qualifiedName || !legacy.file_path || !sourceMatchesPath(legacy.file_path, path, rootPath)) {
+            throw new Error('The source reply identifies a different indexed file.');
+        }
+        return legacy;
+    }, [api, client, project, repositoryReading.snapshot]);
     const clearGraphSelection = () => {
         setGalaxySelection(undefined);
         setGalaxySelectionProject('');
@@ -4740,6 +4754,7 @@ function ProjectWindowView({ projectWindow }: { projectWindow: ProjectWindow<Win
         ) : explainTab === 'bug' && project.length > 0 ? (
             <BugWizard
                 project={project}
+                loadRuntimeArchive={loadRuntimeArchive}
                 target={bugTarget}
                 paths={bugPathsDto}
                 status={bugStatus}
@@ -4910,7 +4925,7 @@ function ProjectWindowView({ projectWindow }: { projectWindow: ProjectWindow<Win
                 onToggle: toggleDirectory,
                 onKeyDown: onTreeKeyDown,
             }}
-            breadcrumb={activePath.length > 0 ? pathSegments(activePath) : []}
+            breadcrumb={indexedPathSegments(activePath)}
             truncationNote={document?.truncationNote ?? ''}
             coverageNote={coverageNote}
             commandValue={command}

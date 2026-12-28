@@ -1,11 +1,8 @@
 /**
  * Eine Datei fuer den Reader holen, und ehrlich sagen, was davon angekommen ist.
  *
- * Der Server hat keinen Endpunkt, der eine Datei ausliefert. Es gibt keinen
- * /api/file in diesem historischen Providerpfad.
- * Was es gibt, ist `get_code_snippet` auf einem indizierten Symbol. Der
- * Modul-Knoten ist das Symbol, das die ganze Datei umspannt, und ueber ihn
- * kommt der Reader an den Quelltext.
+ * `get_code_snippet` liest einen exakten Indexpfad bzw. bei aelteren Servern
+ * den qualifizierten Namen eines indizierten Modul- oder File-Knotens.
  *
  * Der Weg hat einen Preis und der wird hier nicht versteckt:
  *
@@ -22,14 +19,15 @@
  *    umreisst der Server jeden Container ab 200 Zeilen und schickt gar
  *    keinen Quelltext. Einen "load more"-Knopf gibt es weiterhin nicht: die
  *    Seiten kommen von selbst, und was nicht kommt, steht als Satz darunter.
- * 3. **Nur, was indiziert ist.** Eine Datei ohne Modul-Knoten ist ueber diesen
+ * 3. **Nur, was indiziert ist.** Eine Datei ohne Modul- oder File-Knoten ist ueber diesen
  *    Weg nicht lesbar. Der Reader sagt das, statt eine leere Flaeche zu zeigen.
  */
 
-import { fileNodeForPath, moduleForFile, COLUMNS } from '../provider/cypher';
-import type { RpcIntelligenceClient } from '../provider/rpc-client';
+import { fileNodeForPath, moduleForFile, COLUMNS, FilePathLiteralError } from '../provider/cypher';
+import { EngineError } from '../provider/engine-errors';
+import { isEncodedIndexedPath, type RpcIntelligenceClient } from '../provider/rpc-client';
 import type { CodeSnippetResult } from '../provider/rpc-schemas';
-import { moduleQualifiedName, normalizeWorkspacePath } from '../app/module-qn';
+import { literalWorkspacePath, moduleQualifiedName, normalizeWorkspacePath, sourceMatchesPath } from '../app/module-qn';
 import { reportError } from '../provider/error-observer';
 
 /** Das Werkzeug, aus dem der Inhalt des Readers kommt. Der Beweislauf schreibt es mit. */
@@ -163,19 +161,53 @@ export function truncationNoteFor(lastLine: number, fileLastLine: number | undef
     return `lines ${lastLine + 1}-${fileLastLine} not loaded: ${capPart} (get_code_snippet). The window arguments are ignored by this server, so there is nothing to load them with.`;
 }
 
-/**
- * Eine Datei laden: Namen ableiten, gegen den Graphen halten, Quelltext holen,
- * Vollstaendigkeit beurteilen.
- */
-export async function loadFileDocument(
+async function openReaderSource(
     client: RpcIntelligenceClient,
     project: string,
     filePath: string,
-): Promise<ReaderDocument> {
-    const path = normalizeWorkspacePath(filePath);
-    const derivedQualifiedName = moduleQualifiedName(project, path);
+    pathKind: 'indexed' | 'compatible',
+) {
+    const indexed = pathKind === 'indexed';
+    let path = indexed ? filePath : literalWorkspacePath(filePath);
+    if (indexed) {
+        if (path.includes('\0') || /[\uD800-\uDFFF]/u.test(path)
+            || (!isEncodedIndexedPath(path) && new TextEncoder().encode(path).length > 4095)) {
+            throw notReadable(path, 'The path cannot be represented exactly by the source API.');
+        }
+        const snippet = await client.getIndexedCodeSnippet(project, path).catch((error: unknown) => {
+            if (error instanceof EngineError && error.status === 200
+                && error.message === 'get_code_snippet: /rpc get_code_snippet: indexed file not found') {
+                throw notReadable(path, `The index has no Module or File node for ${path}.`);
+            }
+            throw error;
+        });
+        if (snippet) {
+            const qnSource: QnSource = snippet.label === 'Module' ? 'graph-module' : 'graph-file';
+            return {
+                path, snippet, qualifiedName: snippet.qualified_name, qnSource,
+                fileLastLine: snippet.original_end_line ?? (snippet.source_clipped ? undefined : snippet.end_line),
+                readPage: (startLine: number) => client.getIndexedCodeSnippet(project, path, {
+                    startLine, maxLines: SOURCE_PAGE_LINES,
+                }),
+            };
+        }
+    }
 
-    const node = await lookupModuleNode(client, project, path);
+    const normalizedPath = indexed ? path : normalizeWorkspacePath(filePath);
+    let node: Awaited<ReturnType<typeof lookupModuleNode>>;
+    try {
+        node = await lookupModuleNode(client, project, path);
+        if (node === undefined && path !== normalizedPath) {
+            path = normalizedPath;
+            node = await lookupModuleNode(client, project, path);
+        }
+    } catch (error) {
+        if (error instanceof FilePathLiteralError) {
+            throw notReadable(path, error.message);
+        }
+        throw error;
+    }
+
     if (node === undefined) {
         throw notReadable(
             path,
@@ -185,6 +217,33 @@ export async function loadFileDocument(
 
     const qualifiedName = node.qualifiedName;
     const snippet = await client.getCodeSnippet(project, qualifiedName);
+    return {
+        path, snippet, qualifiedName, qnSource: node.source,
+        fileLastLine: snippet.original_end_line ?? node.endLine,
+        readPage: (startLine: number) => client.getCodeSnippet(project, qualifiedName, {
+            startLine, maxLines: SOURCE_PAGE_LINES,
+        }),
+    };
+}
+
+function matchesReaderSource(snippet: CodeSnippetResult, path: string, qualifiedName: string): boolean {
+    if (snippet.qualified_name !== undefined && snippet.qualified_name !== qualifiedName) return false;
+    if (snippet.indexed_path !== undefined) return snippet.indexed_path === path;
+    return snippet.file_path === undefined || sourceMatchesPath(snippet.file_path, path);
+}
+
+/** Load source and keep the first verified page if a later page is unavailable. */
+export async function loadFileDocument(
+    client: RpcIntelligenceClient,
+    project: string,
+    filePath: string,
+    pathKind: 'indexed' | 'compatible' = 'compatible',
+): Promise<ReaderDocument> {
+    const { path, snippet, qualifiedName, qnSource, fileLastLine, readPage } =
+        await openReaderSource(client, project, filePath, pathKind);
+    if (!matchesReaderSource(snippet, path, qualifiedName)) {
+        throw notReadable(path, 'The source reply identifies a different indexed file.');
+    }
     if (snippet.source.length === 0 || snippet.source === SOURCE_UNAVAILABLE) {
         throw notReadable(
             path,
@@ -210,18 +269,20 @@ export async function loadFileDocument(
     let pages = 1;
     let pageFailed = false;
     while (next !== undefined && pages < MAX_SOURCE_PAGES) {
-        let page: CodeSnippetResult;
+        if (next !== lastLine + 1) {
+            pageFailed = true;
+            break;
+        }
+        let page: CodeSnippetResult | undefined;
         try {
-            page = await client.getCodeSnippet(project, qualifiedName, {
-                startLine: next,
-                maxLines: SOURCE_PAGE_LINES,
-            });
+            page = await readPage(next);
         } catch {
             pageFailed = true;
             break;
         }
-        if (page.source.length === 0 || page.source === SOURCE_UNAVAILABLE
-            || (page.start_line !== undefined && page.start_line !== next)) {
+        if (!page || page.source.length === 0 || page.source === SOURCE_UNAVAILABLE
+            || page.start_line !== next || page.end_line === undefined || page.end_line < next
+            || !matchesReaderSource(page, path, qualifiedName)) {
             pageFailed = true;
             break;
         }
@@ -229,21 +290,21 @@ export async function loadFileDocument(
             source += '\n';
         }
         source += page.source;
-        lastLine = page.end_line ?? lastLine;
+        lastLine = page.end_line;
         next = page.next_start_line;
         pages += 1;
     }
-    const fileLastLine = snippet.original_end_line ?? node.endLine;
     const pagesMissing = pageFailed || next !== undefined;
     const singleWindowClipped = pages === 1 && snippet.next_start_line === undefined
         && snippet.source_clipped === true;
     const shortOfFile = fileLastLine !== undefined && fileLastLine > lastLine;
     const truncated = pagesMissing || singleWindowClipped || shortOfFile;
 
+    const derivedQualifiedName = moduleQualifiedName(project, path);
     const document: ReaderDocument = {
         path,
         qualifiedName,
-        qnSource: qualifiedName === derivedQualifiedName ? 'derived' : node.source,
+        qnSource: qualifiedName === derivedQualifiedName ? 'derived' : qnSource,
         derivedQualifiedName,
         source,
         firstLine,

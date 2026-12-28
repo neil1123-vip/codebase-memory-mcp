@@ -31,7 +31,7 @@
 import type { SymbolSearchHit } from '../core/intelligence-provider';
 import type { RankedHit } from './semantic-search';
 import { queryTerms, rankHits } from './semantic-search';
-import { fileQueryPath } from './path-query';
+import { fileQueryPaths } from './path-query';
 
 /**
  * Wie viele Kandidaten ein Wort beitragen darf.
@@ -150,14 +150,16 @@ export async function searchByMeaning(
     opts: MeaningOptions = {},
     fanInOf: (hit: SymbolSearchHit) => number = () => 0,
 ): Promise<MeaningAnswer> {
-    const path = fileQueryPath(query);
-    if (path && searcher.searchFile) {
+    const paths = fileQueryPaths(query);
+    if (paths.length && searcher.searchFile) {
         if (opts.signal?.aborted) return { hits: [], candidates: [], complete: false, aborted: true };
         try {
-            const file = await searcher.searchFile(root, path, opts);
-            if (opts.signal?.aborted) return { hits: [], candidates: [], complete: false, aborted: true };
-            if (file?.filePath === path) {
-                return { hits: rankHits([file], query, fanInOf), candidates: [file], complete: false, aborted: false };
+            for (const candidate of paths) {
+                const file = await searcher.searchFile(root, candidate, opts);
+                if (opts.signal?.aborted) return { hits: [], candidates: [], complete: false, aborted: true };
+                if (!file) continue;
+                if (file.filePath !== candidate) break;
+                return { hits: rankHits([file], candidate, fanInOf), candidates: [file], complete: false, aborted: false };
             }
         } catch { /* Keep available token matches; never invent the requested file. */ }
     }

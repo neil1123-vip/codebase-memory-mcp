@@ -5,6 +5,7 @@
  * Auswahl, Doppelklick und leere Flaeche; Analyse und Routen kommen aus
  * festen Antworten.
  */
+import { setImmediate } from 'node:timers/promises';
 import { act, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -90,7 +91,7 @@ async function render(changes: Partial<ArchitecturePanelProps> = {}): Promise<vo
     await settle();
 }
 async function settle(): Promise<void> {
-    for (let round = 0; round < 4; round++) await act(async () => { await vi.dynamicImportSettled(); await new Promise(resolve => setTimeout(resolve, 0)); });
+    for (let round = 0; round < 4; round++) await act(async () => { await vi.dynamicImportSettled(); await setImmediate(); });
 }
 const buttons = (scope: ParentNode = container) => [...scope.querySelectorAll<HTMLButtonElement>('button')];
 const byText = (text: string, scope?: ParentNode) => buttons(scope).find(button => button.textContent === text);

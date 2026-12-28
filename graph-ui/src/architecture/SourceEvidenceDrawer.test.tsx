@@ -5,6 +5,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import SourceEvidenceDrawer, { fileQualifiedName, type SourceEvidenceTarget } from './SourceEvidenceDrawer';
 import type { GraphData, GraphNode } from '../galaxy/types';
 import type { CodeSnippetResult } from '../provider/rpc-schemas';
+import type { RpcIntelligenceClient } from '../provider/rpc-client';
 import { COLUMNS, fileNodeForPath, moduleForFile } from '../provider/cypher';
 import projectLockEof from './fixtures/project-lock-eof.json';
 
@@ -26,7 +27,8 @@ function page(first = 2901, overrides: Partial<CodeSnippetResult> = {}): CodeSni
 const cleanups: (() => Promise<void>)[] = [];
 afterEach(async () => { for (const clean of cleanups.splice(0)) await clean(); vi.restoreAllMocks(); });
 async function mount(getCodeSnippet = vi.fn(async (_project: string, _qn: string, window?: { startLine?: number; maxLines?: number }) => page(window?.startLine)),
-    queryRows = vi.fn(async (_project: string, _query: string): Promise<Record<string, string>[]> => []), snapshot: GraphData | null = graph) {
+    queryRows = vi.fn(async (_project: string, _query: string): Promise<Record<string, string>[]> => []), snapshot: GraphData | null = graph,
+    getIndexedCodeSnippet: RpcIntelligenceClient['getIndexedCodeSnippet'] = vi.fn(async () => undefined)) {
     const container = document.createElement('div'); document.body.append(container);
     const root = createRoot(container), onClose = vi.fn(), onExplore = vi.fn();
     let mounted = true;
@@ -34,7 +36,7 @@ async function mount(getCodeSnippet = vi.fn(async (_project: string, _qn: string
     cleanups.push(unmount);
     const render = async (target: SourceEvidenceTarget = { filePath: path, line: 2909, kind: 'callsite' }, project = 'cbm-pr2068') => {
         await act(async () => root.render(<SourceEvidenceDrawer project={project} target={target} graph={snapshot ?? undefined}
-            client={{ getCodeSnippet, queryRows }} onClose={onClose} onExplore={onExplore} />));
+            client={{ getCodeSnippet, getIndexedCodeSnippet, queryRows }} onClose={onClose} onExplore={onExplore} />));
     };
     await render();
     const click = async (name: string) => {
@@ -61,6 +63,49 @@ it('resolves source directly by project and path when Explore has no architectur
     const ui = await mount(undefined, queryRows, null);
     expect(queryRows).toHaveBeenCalledExactlyOnceWith('cbm-pr2068', moduleForFile(path));
     expect(ui.getCodeSnippet).toHaveBeenCalledWith('cbm-pr2068', moduleName, { startLine: 2901, maxLines: 160 });
+    expect(ui.container.querySelector('[data-selected=true]')?.textContent).toContain('2909');
+});
+
+it('opens an encoded index path directly and rejects a different qualified name on the next page', async () => {
+    const encoded = '@bytes:7372632f612fff2e676f';
+    const indexed = vi.fn(async (_project: string, filePath: string, window?: { startLine?: number }) => {
+        if (filePath !== encoded) return undefined;
+        const start_line = window?.startLine ?? 1;
+        return { ...page(start_line), indexed_path: encoded, label: 'Module' as const,
+            qualified_name: start_line === 1 ? moduleName : 'cbm-pr2068.other',
+            start_line, end_line: start_line + 159 };
+    });
+    const ui = await mount(undefined, undefined, graph, indexed);
+    ui.getCodeSnippet.mockClear();
+    await ui.render({ filePath: encoded, line: 9 });
+    expect(indexed).toHaveBeenLastCalledWith('cbm-pr2068', encoded, { startLine: 1, maxLines: 160 });
+    expect(ui.container.querySelector('[data-selected=true]')?.textContent).toContain('9');
+    expect(ui.queryRows).not.toHaveBeenCalled();
+    expect(ui.getCodeSnippet).not.toHaveBeenCalled();
+    await ui.click('Next lines');
+    expect(indexed).toHaveBeenLastCalledWith('cbm-pr2068', encoded, { startLine: 161, maxLines: 160 });
+    expect(ui.container.querySelector('[role=alert]')?.textContent).toContain('different indexed file');
+    expect(ui.container.querySelector('pre')).toBeNull();
+});
+
+it('checks the exact absolute source path for a literal backslash filename', async () => {
+    const literal = 'a\\b.go', nested = 'a/b.go';
+    const queryRows = vi.fn(async () => [{ [COLUMNS.moduleForFile[0]]: moduleName }]);
+    const snippet = vi.fn(async (_project: string, _qn: string, window?: { startLine?: number; maxLines?: number }) => page(window?.startLine, {
+        file_path: '/workspace/' + literal,
+    }));
+    const ui = await mount(snippet, queryRows, null);
+    queryRows.mockClear();
+    await ui.render({ filePath: './' + literal, line: 10 });
+    expect(queryRows).toHaveBeenCalledExactlyOnceWith('cbm-pr2068', moduleForFile(literal));
+    expect(ui.container.querySelector('[data-selected=true]')?.textContent).toContain('10');
+    await ui.render({ filePath: nested, line: 10 });
+    expect(ui.container.querySelector('[role=alert]')?.textContent).toContain('different file path');
+    expect(ui.container.querySelector('pre')).toBeNull();
+});
+
+it('still accepts Windows separators in an absolute daemon source path', async () => {
+    const ui = await mount(vi.fn(async () => page(2901, { file_path: 'C:\\repo\\src\\daemon\\application.c' })));
     expect(ui.container.querySelector('[data-selected=true]')?.textContent).toContain('2909');
 });
 

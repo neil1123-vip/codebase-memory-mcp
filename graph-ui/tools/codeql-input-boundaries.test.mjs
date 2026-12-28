@@ -47,18 +47,31 @@ it('serves an allowed static fixture and rejects traversal and sibling prefixes'
     expect((await request(root, '/spike-extra/outside.txt')).status).toBe(404);
 });
 
-it('rejects a symlink escaping an allowed static root', async () => {
+it('rejects a link escaping an allowed static root', async () => {
     const root = fixture();
-    symlinkSync(join(root, 'outside.txt'), join(root, 'spike', 'escape.txt'));
-    expect((await request(root, '/spike/escape.txt')).status).toBe(404);
+    if (process.platform === 'win32') {
+        symlinkSync(join(root, 'spike-extra'), join(root, 'spike', 'escape'), 'junction');
+        expect((await request(root, '/spike/escape/outside.txt')).status).toBe(404);
+    } else {
+        symlinkSync(join(root, 'outside.txt'), join(root, 'spike', 'escape.txt'));
+        expect((await request(root, '/spike/escape.txt')).status).toBe(404);
+    }
 });
 
 it('returns not found for malformed URL encoding instead of throwing', async () => {
     expect((await request(fixture(), '/spike/%zz')).status).toBe(404);
 });
 
-it('allows a symlink whose real target stays inside the static root', async () => {
+it('allows a link whose real target stays inside the static root', async () => {
     const root = fixture();
-    symlinkSync(join(root, 'spike', 'index.html'), join(root, 'spike', 'alias.html'));
-    expect(await request(root, '/spike/alias.html')).toEqual({ status: 200, body: 'fixture' });
+    if (process.platform === 'win32') {
+        const target = join(root, 'spike', 'target');
+        mkdirSync(target);
+        writeFileSync(join(target, 'index.html'), 'fixture');
+        symlinkSync(target, join(root, 'spike', 'alias'), 'junction');
+        expect(await request(root, '/spike/alias/index.html')).toEqual({ status: 200, body: 'fixture' });
+    } else {
+        symlinkSync(join(root, 'spike', 'index.html'), join(root, 'spike', 'alias.html'));
+        expect(await request(root, '/spike/alias.html')).toEqual({ status: 200, body: 'fixture' });
+    }
 });

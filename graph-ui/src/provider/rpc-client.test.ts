@@ -143,6 +143,19 @@ describe('die Werkzeuge, die von sich aus JSON liefern', () => {
         expect(rpc.callsTo('get_code_snippet')[0]?.args).toMatchObject({ source_mode: 'full', start_line: 1, max_lines: 500 });
     });
 
+    it('unescapes one reserved prefix in source text while preserving the indexed identity', async () => {
+        const path = '@utf8:@bytes:ff';
+        for (const source of ['@bytes:ff\n', '@utf8:@bytes:ff\n']) {
+            const { client: c } = client([{
+                tool: 'get_code_snippet',
+                json: { indexed_path: path, qualified_name: 'p.raw', label: 'File',
+                    start_line: 1, end_line: 1, source: '@utf8:' + source },
+            }]);
+            expect(await c.getIndexedCodeSnippet(RECORDED_PROJECT, path))
+                .toMatchObject({ indexed_path: path, source });
+        }
+    });
+
     it('liest den Indexzustand', async () => {
         const { client: c } = client([{
             tool: 'index_status',
@@ -171,6 +184,14 @@ describe('die Werkzeuge, die von sich aus JSON liefern', () => {
         expect(rpc.calls[0].args['paths']).toEqual(['src/a.ts']);
         expect(rpc.calls[0].args['scopes']).toBeUndefined();
         expect(rpc.calls[0].args['scope_limit']).toBeUndefined();
+        expect(rpc.calls[0].args['path_encoding']).toBeUndefined();
+    });
+
+    it('sends an encoded coverage path unchanged with its encoding', async () => {
+        const { client: c, rpc } = client([{ tool: 'check_index_coverage', json: { paths: [] } }]);
+        const paths = ['@bytes:7372632fff2e676f', '@utf8:@bytes:7372632fff2e676f'];
+        await c.checkIndexCoverage(RECORDED_PROJECT, { paths, pathEncoding: 'output' });
+        expect(rpc.calls[0].args).toMatchObject({ paths, path_encoding: 'output' });
     });
 
     it('fragt ihn nach Scopes mit Seitengrenze und Versatz', async () => {
@@ -189,6 +210,16 @@ describe('die Werkzeuge, die von sich aus JSON liefern', () => {
         const { client: c } = client([{ tool: 'check_index_coverage', notAllowed: true }]);
         await expect(c.checkIndexCoverage(RECORDED_PROJECT, { scopes: ['.'] }))
             .rejects.toBeInstanceOf(EngineUnavailableError);
+    });
+
+    it('reads a runtime archive by its project root and report digest', async () => {
+        const digest = 'a'.repeat(64);
+        const payload = { status: 'not_found', runtime_sha256: digest, call_sites: [] };
+        const { client: c, rpc } = client([{ tool: 'check_index_coverage', json: payload }]);
+        expect(await c.checkRuntimeArchive(RECORDED_PROJECT, 'E:/fixtures/project', digest)).toEqual(payload);
+        expect(rpc.calls[0]?.args).toEqual({
+            project: RECORDED_PROJECT, root_path: 'E:/fixtures/project', runtime_sha256: digest, format: 'json',
+        });
     });
 });
 
@@ -300,6 +331,137 @@ describe('die Werkzeuge, die erst auf Bitte JSON liefern', () => {
         // sagt, dass leer hier nicht "es gibt keine" heisst.
         expect(overview.routes).toEqual([]);
         expect(overview.file_tree).toHaveLength(2);
+    });
+
+    it('follows architecture cursors and keeps the initial overview', async () => {
+        const cols = ['path', 'type', 'children'];
+        const { client: c, rpc } = client([
+            {
+                tool: 'get_architecture',
+                when: args => args.cursor === undefined,
+                json: {
+                    total_nodes: 76,
+                    languages: { cols: ['language', 'files'], rows: [['TypeScript', 2]] },
+                    file_tree: { cols, rows: [['src', 'dir', 2]] },
+                    file_tree_total: 3,
+                    file_tree_offset: 0,
+                    next_cursor: 'first',
+                },
+            },
+            {
+                tool: 'get_architecture',
+                when: args => args.cursor === 'first',
+                json: {
+                    file_tree: { cols, rows: [['src/main.ts', 'file', 0]] },
+                    file_tree_total: 3,
+                    file_tree_offset: 1,
+                    next_cursor: 'second',
+                },
+            },
+            {
+                tool: 'get_architecture',
+                when: args => args.cursor === 'second',
+                json: {
+                    file_tree: { cols, rows: [['src/types.ts', 'file', 0]] },
+                    file_tree_total: 3,
+                    file_tree_offset: 2,
+                },
+            },
+        ]);
+        const overview = await c.getArchitecture(RECORDED_PROJECT);
+        expect(overview.total_nodes).toBe(76);
+        expect(overview.languages).toEqual([{ language: 'TypeScript', file_count: 2 }]);
+        expect(overview.file_tree).toEqual([
+            { path: 'src', type: 'dir', children: 2 },
+            { path: 'src/main.ts', type: 'file', children: 0 },
+            { path: 'src/types.ts', type: 'file', children: 0 },
+        ]);
+        const args = { project: RECORDED_PROJECT, aspects: ['all'], format: 'json' };
+        expect(rpc.calls.map(call => call.args)).toEqual([
+            args, { ...args, cursor: 'first' }, { ...args, cursor: 'second' },
+        ]);
+    });
+
+    it.each([
+        ['repeated cursor', { next_cursor: 'first' }, /repeated architecture cursor/],
+        ['malformed cursor', { next_cursor: '' }, /Invalid or repeated architecture cursor/],
+        ['missing cursor', { next_cursor: undefined }, /Incomplete architecture file tree/],
+        ['skipped page', { file_tree_offset: 2 }, /Incomplete architecture file tree/],
+        ['changed total', { file_tree_total: 4 }, /Incomplete architecture file tree/],
+        ['missing file tree', { file_tree: undefined }, /Incomplete architecture file tree/],
+    ])('rejects architecture continuation with %s', async (_label, override, error) => {
+        const cols = ['path', 'type', 'children'];
+        const { client: c, rpc } = client([
+            {
+                tool: 'get_architecture',
+                when: args => args.cursor === undefined,
+                json: {
+                    file_tree: { cols, rows: [['src', 'dir', 2]] },
+                    file_tree_total: 3,
+                    file_tree_offset: 0,
+                    next_cursor: 'first',
+                },
+            },
+            {
+                tool: 'get_architecture',
+                when: args => args.cursor === 'first',
+                json: {
+                    file_tree: { cols, rows: [['src/main.ts', 'file', 0]] },
+                    file_tree_total: 3,
+                    file_tree_offset: 1,
+                    next_cursor: 'second',
+                    ...override,
+                },
+            },
+        ]);
+        await expect(c.getArchitecture(RECORDED_PROJECT)).rejects.toThrow(error);
+        expect(rpc.calls).toHaveLength(2);
+    });
+
+    it('returns the overview for an explicit cycles request without following cycle pages', async () => {
+        const { client: c, rpc } = client([{
+            tool: 'get_architecture',
+            json: {
+                total_nodes: 76,
+                cycles_total: 1,
+                file_tree_total: 0,
+                file_tree_offset: 0,
+                next_cursor: 'cycle-members',
+            },
+        }]);
+        const overview = await c.getArchitecture(RECORDED_PROJECT, ['cycles']);
+        expect(overview.total_nodes).toBe(76);
+        expect(overview.file_tree).toEqual([]);
+        expect(rpc.calls).toHaveLength(1);
+    });
+
+    it('reads the complete file tree in a mixed request before stopping at cycle pages', async () => {
+        const cols = ['path', 'type', 'children'];
+        const { client: c, rpc } = client([
+            {
+                tool: 'get_architecture',
+                when: args => args.cursor === undefined,
+                json: {
+                    file_tree: { cols, rows: [['src', 'dir', 1]] },
+                    file_tree_total: 2,
+                    file_tree_offset: 0,
+                    next_cursor: 'more-files',
+                },
+            },
+            {
+                tool: 'get_architecture',
+                when: args => args.cursor === 'more-files',
+                json: {
+                    file_tree: { cols, rows: [['src/main.ts', 'file', 0]] },
+                    file_tree_total: 2,
+                    file_tree_offset: 1,
+                    next_cursor: 'cycle-members',
+                },
+            },
+        ]);
+        const overview = await c.getArchitecture(RECORDED_PROJECT, ['file_tree', 'cycles']);
+        expect(overview.file_tree.map(entry => entry.path)).toEqual(['src', 'src/main.ts']);
+        expect(rpc.calls).toHaveLength(2);
     });
 
     it('liest die Aenderungsmenge unter beiden Schreibweisen der Symbolliste', async () => {

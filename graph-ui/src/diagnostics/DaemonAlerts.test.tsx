@@ -77,9 +77,9 @@ describe('Shared persistent daemon event feed', () => {
     });
     it('shows shared index gaps immediately without a percentage or triggering diagnosis', async () => {
         const onDiagnose = vi.fn();
-        const coverage = buildCoverageIndex({ scopes: [{ requestedScope: '.', scope: '.', total: 2, status: 'complete', hasMore: false, entries: [{ path: 'broken.ts', kind: 'parse_partial', detail: '3-5' }, { path: 'vendor/', kind: 'not_indexed_dir', detail: 'gitignore' }] }] });
+        const coverage = buildCoverageIndex({ scopes: [{ requestedScope: '.', scope: '.', total: 4, status: 'complete', hasMore: false, entries: [{ path: 'broken.ts', kind: 'parse_partial', detail: '3-5' }, { path: 'vendor/', kind: 'not_indexed_dir', detail: 'gitignore' }, { path: 'callbacks.ts', kind: 'callback_context', detail: 'callback context budget exceeded' }, { path: 'callbacks.ts', kind: 'unresolved_calls', detail: '3 unresolved calls' }] }] });
         await act(async () => root.render(<DaemonAlerts reading={{ data: readLogs({ lines: [], records: [], total: 0, persistent: true }), updatedAt: null, loading: false, error: null }} coverage={coverage} coverageKnown onDiagnose={onDiagnose} />));
-        expect(container.querySelector('.daemon-coverage-summary')?.textContent).toBe('Index coverage: 1 partially parsed paths · 0 skipped · 1 intentionally excluded.');
+        expect(container.querySelector('.daemon-coverage-summary')?.textContent).toBe('Index coverage: 1 partially parsed paths · 1 analysis limited · 0 skipped · 1 intentionally excluded.');
         expect(container.textContent).not.toMatch(/\d+%/); expect(onDiagnose).not.toHaveBeenCalled();
     });
     it('reports paths with unresolved calls in the coverage summary when present', async () => {

@@ -1,10 +1,11 @@
+import { literalWorkspacePath } from '../app/module-qn';
 import type { SymbolRef } from '../core/focus-protocol';
 import type { ReaderSelection } from '../reader/MonacoReader';
 import { workspacePathOf } from '../twin/twin-target';
 import type { GraphEdge, GraphNode } from './types';
 
 export interface SourceFocusRange { startLine: number; endLine: number }
-const normalizedPath = (path: string) => (path.startsWith('file:') ? workspacePathOf(path) : path).replace(/\\/g, '/').replace(/^\.\//, '');
+const normalizedPath = (path: string) => literalWorkspacePath(path.startsWith('file:') ? workspacePathOf(path) : path);
 
 /** Cursor movement alone is not an explicit graph selection. */
 export function markedSourceRange(selection: Omit<ReaderSelection, 'sourceVersion'> | undefined, filePath: string): SourceFocusRange | undefined {
@@ -33,7 +34,8 @@ export function symbolMatchesReader(symbol: SymbolRef | undefined, filePath: str
 }
 
 export function readerGraphFocus(nodes: readonly GraphNode[], filePath: string, range?: SourceFocusRange): { ids: Set<number>; message: string } {
-    const fileNodes = nodes.filter((node) => node.file_path && normalizedPath(node.file_path) === normalizedPath(filePath));
+    const path = normalizedPath(filePath);
+    const fileNodes = nodes.filter((node) => node.file_path && normalizedPath(node.file_path) === path);
     if (fileNodes.length === 0) return { ids: new Set(), message: `${filePath} is not in the loaded graph layout.` };
     if (range) {
         const overlapping = fileNodes.filter((node) => !['File', 'Folder', 'Module', 'Package', 'Namespace'].includes(node.label)

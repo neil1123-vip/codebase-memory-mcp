@@ -11,11 +11,11 @@
 
 import { createHash } from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
-import { existsSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, realpathSync, statSync } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
-import { dirname, join, relative, resolve } from 'node:path';
+import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { promisify } from 'node:util';
+import { promisify, stripVTControlCharacters } from 'node:util';
 
 import {
     ATTRIBUTION_PATTERNS,
@@ -24,6 +24,7 @@ import {
     RULE_FILE_PATTERN,
     WATCHED_NAMES,
 } from './lib/forbidden-names.mjs';
+import { operationalClientReference, OPERATIONAL_CLIENT_REASON } from './lib/operational-client-reference.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -117,7 +118,7 @@ const REPORTS_NOT_SCANNED = [
     'verification/w6/release.json',
 ];
 
-/** Die zwei und nur zwei Dateien, die dieser Gate-Lauf selbst erzeugt. */
+/** Die zwei kanonischen Dateien eines Beweiscommits. */
 const GENERATED_PROOF_FILES = [
     'verification/w6/evalcheck.json',
     'verification/w6/release.json',
@@ -259,6 +260,112 @@ const EXPECTED_ARTIFACTS = {
         'verification/w15/hybrid.json',
         'verification/w15/netdeny.json',
     ],
+    'pr-2068': [
+        'verification/pr-2068/agent-setup-integration.json',
+        'verification/pr-2068/agents-after-restart.json',
+        'verification/pr-2068/agents-before-restart.json',
+        'verification/pr-2068/audit-architecture.json',
+        'verification/pr-2068/audit-context-steady.json',
+        'verification/pr-2068/audit-daemon-views.json',
+        'verification/pr-2068/audit-impact.json',
+        'verification/pr-2068/audit-manifest.json',
+        'verification/pr-2068/audit-style.log.gz',
+        'verification/pr-2068/before-browser.json',
+        'verification/pr-2068/before-dom.txt',
+        'verification/pr-2068/before-feedback-errors/errors-e2e-attempt1.json',
+        'verification/pr-2068/before-feedback-errors/errors-e2e-attempt2.json',
+        'verification/pr-2068/before-feedback-errors/errors-e2e-attempt3.json',
+        'verification/pr-2068/before-feedback-errors/errors-e2e.json',
+        'verification/pr-2068/before-feedback-errors/errors-reviewed-local-report.txt',
+        'verification/pr-2068/change-analysis-compact-layout-failure.json',
+        'verification/pr-2068/change-analysis-e2e-failure-dom.txt',
+        'verification/pr-2068/change-analysis-e2e.json',
+        'verification/pr-2068/change-analysis-source-resolution-failure.json',
+        'verification/pr-2068/compare-preview.json',
+        'verification/pr-2068/coverage-investigation.json',
+        'verification/pr-2068/coverage-ui-check.json',
+        'verification/pr-2068/errors-e2e-attempt1.json',
+        'verification/pr-2068/errors-e2e-attempt2.json',
+        'verification/pr-2068/errors-e2e-attempt3.json',
+        'verification/pr-2068/errors-e2e.json',
+        'verification/pr-2068/errors-reviewed-local-report.txt',
+        'verification/pr-2068/explore-context-e2e-failure-dom.txt',
+        'verification/pr-2068/explore-context-e2e.json',
+        'verification/pr-2068/explore-context-settled-before-provisional-fix.json',
+        'verification/pr-2068/explore-search-provisional-observation.json',
+        'verification/pr-2068/feedback-acceptance-tests.log.gz',
+        'verification/pr-2068/feedback-acceptance.log.gz',
+        'verification/pr-2068/feedback-alert-final-tests.log.gz',
+        'verification/pr-2068/feedback-alert-tests.log.gz',
+        'verification/pr-2068/feedback-e2e-first-run.json',
+        'verification/pr-2068/feedback-e2e.json',
+        'verification/pr-2068/feedback-embed-build.log.gz',
+        'verification/pr-2068/feedback-failure-0.txt',
+        'verification/pr-2068/feedback-failure-1.txt',
+        'verification/pr-2068/feedback-frontend-build.log.gz',
+        'verification/pr-2068/feedback-frontend-unit-initial.log.gz',
+        'verification/pr-2068/feedback-live-migration.json',
+        'verification/pr-2068/feedback-native-scope-tests.log.gz',
+        'verification/pr-2068/feedback-native-tests.log.gz',
+        'verification/pr-2068/feedback-promises.log.gz',
+        'verification/pr-2068/feedback-style.log.gz',
+        'verification/pr-2068/feedback-typecheck.log.gz',
+        'verification/pr-2068/feedback-ui-build.log.gz',
+        'verification/pr-2068/feedback-unit-final-tests.log.gz',
+        'verification/pr-2068/feedback-unit-tests.log.gz',
+        'verification/pr-2068/final-agent-boundary-initial-unavailable.json',
+        'verification/pr-2068/final-agent-diagnosis-restart.json',
+        'verification/pr-2068/final-comparison.json',
+        'verification/pr-2068/final-frontend-acceptance.log.gz',
+        'verification/pr-2068/final-frontend-build.log.gz',
+        'verification/pr-2068/final-frontend-promises.log.gz',
+        'verification/pr-2068/final-frontend-style.log.gz',
+        'verification/pr-2068/final-frontend-unit.log.gz',
+        'verification/pr-2068/final-index-run.json',
+        'verification/pr-2068/final-operational-client-gate.log.gz',
+        'verification/pr-2068/final-reviewed-local-diagnosis.json',
+        'verification/pr-2068/frontend-acceptance.log.gz',
+        'verification/pr-2068/frontend-build.log.gz',
+        'verification/pr-2068/frontend-lifecycle-check.json',
+        'verification/pr-2068/frontend-unit-tests.log.gz',
+        'verification/pr-2068/handoff-acceptance.log.gz',
+        'verification/pr-2068/handoff-build.log.gz',
+        'verification/pr-2068/handoff-client-gate.log.gz',
+        'verification/pr-2068/handoff-hook.log.gz',
+        'verification/pr-2068/handoff-promises.log.gz',
+        'verification/pr-2068/handoff-recheck/repair-map-e2e.json',
+        'verification/pr-2068/handoff-style.log.gz',
+        'verification/pr-2068/handoff-unit.log.gz',
+        'verification/pr-2068/hook-tests.log.gz',
+        'verification/pr-2068/impact-evidence-check.json',
+        'verification/pr-2068/impact-real-response.json',
+        'verification/pr-2068/log-archives.json',
+        'verification/pr-2068/manifest-original-delivery.json',
+        'verification/pr-2068/manifest.json',
+        'verification/pr-2068/map-e2e.json',
+        'verification/pr-2068/native-activity-tests.log.gz',
+        'verification/pr-2068/native-final-job-status-tests.log.gz',
+        'verification/pr-2068/native-full-tests.log.gz',
+        'verification/pr-2068/native-lint.log.gz',
+        'verification/pr-2068/native-log-transport-repair.log.gz',
+        'verification/pr-2068/native-map-resolution-repair.log.gz',
+        'verification/pr-2068/promises.json',
+        'verification/pr-2068/provider-search-fix.json',
+        'verification/pr-2068/repair-drawer-eof-api.json',
+        'verification/pr-2068/repair-errors-e2e.json',
+        'verification/pr-2068/repair-errors-reviewed-local-report.txt',
+        'verification/pr-2068/repair-guide-review.json',
+        'verification/pr-2068/repair-guide-review.json.gz',
+        'verification/pr-2068/repair-map-callsite-failure.json',
+        'verification/pr-2068/repair-map-e2e.json',
+        'verification/pr-2068/repair-map-eof-failure.json',
+        'verification/pr-2068/repair-map-transport.json',
+        'verification/pr-2068/repository-snapshot.json',
+        'verification/pr-2068/research-captures.json',
+        'verification/pr-2068/source-evidence-fallback.json',
+        'verification/pr-2068/stylegate-full.json.gz',
+        'verification/pr-2068/stylegate.json',
+    ],
 };
 
 
@@ -275,6 +382,7 @@ function run(command, args, options = {}) {
                 npm_config_audit: 'false',
                 npm_config_fund: 'false',
                 CI: '1',
+                ...options.env,
             },
             stdio: ['ignore', 'pipe', 'pipe'],
         });
@@ -336,6 +444,7 @@ async function scanStyle(files) {
     const dashExceptions = [];
     const attributionHits = [];
     const attributionExceptions = [];
+    const operationalClientExceptions = [];
     const patternHits = [];
     let textFiles = 0;
     let binaryFiles = 0;
@@ -374,6 +483,8 @@ async function scanStyle(files) {
                 const namesTheRule = RULE_SENTENCE.test(line) || RULE_FILE_PATTERN.test(line);
                 if (!claimsAuthorship && namesTheRule) {
                     attributionExceptions.push(where);
+                } else if (operationalClientReference(path, line)) {
+                    operationalClientExceptions.push({ ...where, reason: OPERATIONAL_CLIENT_REASON });
                 } else {
                     attributionHits.push(where);
                 }
@@ -386,6 +497,7 @@ async function scanStyle(files) {
         dashExceptions,
         attributionHits,
         attributionExceptions,
+        operationalClientExceptions,
         patternHits,
         textFiles,
         binaryFiles,
@@ -451,6 +563,16 @@ async function documentedTestClaims() {
     return { claims, skippedProtocols };
 }
 
+function resolveReportPath(path) {
+    try {
+        return realpathSync(path);
+    } catch (error) {
+        const parent = dirname(path);
+        if (error.code !== 'ENOENT' || parent === path) throw error;
+        return join(resolveReportPath(parent), relative(parent, path));
+    }
+}
+
 async function main() {
     const totalStarted = Date.now();
     const args = process.argv.slice(2);
@@ -460,6 +582,18 @@ async function main() {
             out = resolve(args[i + 1]);
             i += 1;
         }
+    }
+    const outputPath = relative(ROOT, out).split(sep).join('/');
+    const outputStat = lstatSync(out, { throwIfNoEntry: false });
+    if (outputStat && (!outputStat.isFile() || outputStat.nlink > 1)) {
+        throw new Error(`Der Releasebericht braucht eine eigene regulaere Datei: ${outputPath}`);
+    }
+    const outputKey = outputPath.toLowerCase();
+    const outputTarget = resolveReportPath(out).toLowerCase();
+    const protectedPaths = Object.values(EXPECTED_ARTIFACTS).flat();
+    if (protectedPaths.some((path) => path.toLowerCase() === outputKey ||
+        resolveReportPath(join(ROOT, path)).toLowerCase() === outputTarget)) {
+        throw new Error(`Der Releasebericht darf das Beweisartefakt ${outputPath} nicht ueberschreiben`);
     }
 
     const failures = [];
@@ -500,7 +634,7 @@ async function main() {
     const evalCheck = await run('npm', ['run', 'eval:check']);
     const evalCheckPass = evalCheck.code === 0;
     extras.evalCheck = { exit: evalCheck.code, ms: evalCheck.ms, out: tail(evalCheck.out, 16) };
-    const evalCheckFile = join(ROOT, 'verification', 'w6', 'evalcheck.json');
+    const evalCheckFile = join(ROOT, GENERATED_PROOF_FILES[0]);
     const evalcheck = {
         path: GENERATED_PROOF_FILES[0],
         sha256: '',
@@ -546,7 +680,8 @@ async function main() {
         (path) => path.startsWith('verification/')
             && !/\.(?:png|jpe?g|webm|mp4|md)$/.test(path)
             && !listedPaths.has(path)
-            && relative(ROOT, out) !== path,
+            && path !== GENERATED_PROOF_FILES[1]
+            && outputPath !== path,
     );
     const allSmokeArtifactsPresent = missingArtifacts.length === 0 && unlistedArtifacts.length === 0;
     log(`Artefakte: ${artifactList.length} erwartet, ${missingArtifacts.length} fehlen, `
@@ -563,7 +698,8 @@ async function main() {
     const attributionHits = style.attributionHits.length + style.patternHits.length;
     const dashHitsOutsideDocumentedQuotes = style.dashHits.length;
     log(`Stil: ${attributionHits} Attribution (${style.attributionExceptions.length} Verbotssaetze `
-        + `ausgenommen), ${dashHitsOutsideDocumentedQuotes} lange Striche ausserhalb dokumentierter `
+        + `und ${style.operationalClientExceptions.length} betriebliche Client-Verweise ausgenommen), `
+        + `${dashHitsOutsideDocumentedQuotes} lange Striche ausserhalb dokumentierter `
         + `Zitate (${style.dashExceptions.length} dokumentiert)`);
 
     // 5. Der Arbeitsbaum steht schon gemessen da, ganz oben in 0a. Der Grund
@@ -604,9 +740,12 @@ async function main() {
     // ------------------------------------------------------ 7. Die Unit-Suite
     log('npm run test:unit');
     const unit = await run('npm', ['run', 'test:unit']);
-    const unitPass = unit.code === 0;
-    const unitTests = Number(/Tests\s+(\d+)\s+passed/.exec(unit.out)?.[1] ?? Number.NaN);
-    const unitFiles = Number(/Test Files\s+(\d+)\s+passed/.exec(unit.out)?.[1] ?? Number.NaN);
+    const unitSummary = stripVTControlCharacters(unit.out);
+    const unitTests = Number(/Tests\s+(\d+)\s+passed/.exec(unitSummary)?.[1] ?? Number.NaN);
+    const unitFiles = Number(/Test Files\s+(\d+)\s+passed/.exec(unitSummary)?.[1] ?? Number.NaN);
+    const unitCountsValid = Number.isSafeInteger(unitTests) && unitTests > 0
+        && Number.isSafeInteger(unitFiles) && unitFiles > 0;
+    const unitPass = unit.code === 0 && unitCountsValid;
     extras.unit = {
         exit: unit.code,
         ms: unit.ms,
@@ -644,6 +783,7 @@ async function main() {
             attributionMatches: style.attributionHits,
             attributionPatternMatches: style.patternHits,
             documentedAttributionExceptions: style.attributionExceptions.length,
+            operationalClientExceptions: style.operationalClientExceptions,
             dashMatches: style.dashHits,
             documentedQuoteExceptions: style.dashExceptions.length,
             /*
@@ -704,20 +844,25 @@ async function main() {
     /* Der oeffentliche Skriptweg ist Teil des Vertrags: aktuelle Node-Versionen
      * behandeln das Verzeichnis nicht mehr als Testdatei-Glob. */
     log('npm run test');
-    const suite = await run('npm', ['run', 'test']);
-    const fullSuitePass = suite.code === 0;
+    const suite = await run('npm', ['run', 'test'], { env: { CBM_RELEASE_REPORT: out } });
+    const suiteSummary = stripVTControlCharacters(suite.out);
     const tapCount = (label) => Number(
         new RegExp(`^(?:#\\s*|ℹ\\s*)${label}\\s+(\\d+)\\s*$`, 'mi')
-            .exec(suite.out)?.[1] ?? Number.NaN,
+            .exec(suiteSummary)?.[1] ?? Number.NaN,
     );
     const scaffoldTests = tapCount('tests');
     const scaffoldPassCount = tapCount('pass');
     const scaffoldFail = tapCount('fail');
+    const scaffoldCountsValid = Number.isSafeInteger(scaffoldTests) && scaffoldTests > 0
+        && Number.isSafeInteger(scaffoldPassCount) && Number.isSafeInteger(scaffoldFail)
+        && scaffoldPassCount + scaffoldFail === scaffoldTests;
+    const fullSuitePass = suite.code === 0 && scaffoldCountsValid && scaffoldFail === 0;
     const failedTests = [...new Set([
-        ...(suite.out.match(/^not ok \d+ - .*$/gm) ?? [])
+        ...(suiteSummary.match(/^not ok \d+ - .*$/gm) ?? [])
             .map((line) => line.replace(/^not ok \d+ - /, '').trim()),
-        ...(suite.out.match(/^✖\s+.+$/gm) ?? [])
-            .map((line) => line.replace(/^✖\s+/, '').replace(/\s+\([\d.]+ms\)$/, '').trim()),
+        ...(suiteSummary.match(/^✖\s+.+$/gm) ?? [])
+            .map((line) => line.replace(/^✖\s+/, '').replace(/\s+\([\d.]+ms\)$/, '').trim())
+            .filter((name) => name !== 'failing tests:'),
     ])];
     log(`Abnahmesuite: exit ${suite.code}, ${scaffoldPassCount}/${scaffoldTests} gruen, `
         + `${scaffoldFail} rot nach ${suite.ms} ms`);
@@ -759,10 +904,14 @@ async function main() {
     log('geschrieben:', out);
 
     if (!fullSuitePass) {
-        failures.push(`die Abnahmesuite ist rot (${scaffoldFail} von ${scaffoldTests})`);
+        failures.push(scaffoldCountsValid
+            ? `die Abnahmesuite ist rot (${scaffoldFail} von ${scaffoldTests}, Exit ${suite.code})`
+            : `die Testzahlen der Abnahmesuite fehlen oder sind inkonsistent (Exit ${suite.code})`);
     }
     if (!unitPass) {
-        failures.push('die Unit-Suite ist rot');
+        failures.push(unitCountsValid
+            ? `die Unit-Suite ist rot (Exit ${unit.code})`
+            : `die Testzahlen der Unit-Suite fehlen oder sind ungueltig (Exit ${unit.code})`);
     }
     if (!evalCheckPass) {
         const why = (extras.evalCheck.reasons ?? []).join('; ');

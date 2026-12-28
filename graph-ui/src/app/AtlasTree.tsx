@@ -111,19 +111,12 @@ export function markFor(row: TreeRow): string {
     return row.kind === 'dir' ? COVERAGE_FOLDER_MARK : COVERAGE_MARKS[state];
 }
 
-/**
- * Die drei Toene, die ein Status-Punkt tragen kann.
- *
- * Drei und nicht fuenf: der Punkt beantwortet die Frage "steht hinter dieser
- * Datei etwas im Graphen", und darauf gibt es drei Antworten. Welcher der drei
- * Gruende die dritte ausgeloest hat, sagt der Tooltip und die Legende; eine
- * eigene Farbe je Grund waere eine Palette, die niemand mehr auswendig kann.
- */
+/** Indexed files with limited analysis share the warning tone with partial parses. */
 export function dotToneOf(state: CoverageState): 'indexed' | 'partial' | 'absent' {
     if (state === 'indexed' || state === 'unresolved') {
         return 'indexed';
     }
-    return state === 'partial' ? 'partial' : 'absent';
+    return state === 'partial' || state === 'limited' ? 'partial' : 'absent';
 }
 
 /** Der Tooltip einer Zeile. */

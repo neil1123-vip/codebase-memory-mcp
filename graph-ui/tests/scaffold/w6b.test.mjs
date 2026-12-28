@@ -46,7 +46,8 @@ test('AC2: the fresh context audit closed its findings', () => {
 });
 
 test('AC3: the release gate proves the release', () => {
-  const r = JSON.parse(read('verification/w6/release.json'));
+  const r = JSON.parse(readFileSync(
+    resolve(ROOT, process.env.CBM_RELEASE_REPORT ?? 'verification/w6/release.json'), 'utf8'));
   assert.equal(r.fullSuitePass, true);
   assert.equal(r.unitPass, true);
   assert.equal(r.allSmokeArtifactsPresent, true);

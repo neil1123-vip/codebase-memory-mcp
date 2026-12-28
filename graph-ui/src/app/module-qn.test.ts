@@ -8,11 +8,14 @@
 import { describe, expect, it } from 'vitest';
 import {
     baseName,
+    indexedPathSegments,
+    literalWorkspacePath,
     fileQualifiedName,
     moduleQnFromFileQn,
     moduleQualifiedName,
     normalizeWorkspacePath,
     pathSegments,
+    sourceMatchesPath,
     stripLastExtension,
 } from './module-qn';
 
@@ -98,6 +101,22 @@ describe('Pfad-Hilfen der Anzeige', () => {
     it('nennt den Dateinamen fuer den Tab', () => {
         expect(baseName('src/services/userService.ts')).toBe('userService.ts');
         expect(baseName('package.json')).toBe('package.json');
+        expect(baseName('./a\\b.go')).toBe('a\\b.go');
+    });
+
+    it('displays encoded paths with their own directory and filename segments', () => {
+        expect(indexedPathSegments('@bytes:efbbbf2f62f12f782e7473')).toEqual(['\ufeff', '@bytes:62f1', 'x.ts']);
+        expect(indexedPathSegments('@utf8:@bytes:ff/@utf8:literal/a\t.ts')).toEqual(['@utf8:@bytes:ff', '@utf8:@utf8:literal', 'a\t.ts']);
+        expect(baseName('@bytes:7372632fff')).toBe('@bytes:ff');
+        expect(literalWorkspacePath('@bytes:7372632fff')).toBe('@bytes:7372632fff');
+    });
+
+    it('matches legacy source against the full project path when the root is known', () => {
+        expect(sourceMatchesPath('src/a.ts', 'src/a.ts', '/repo')).toBe(true);
+        expect(sourceMatchesPath('/repo/src/a.ts', 'src/a.ts', '/repo')).toBe(true);
+        expect(sourceMatchesPath('C:\\repo/src/a.ts', 'src/a.ts', 'C:\\repo')).toBe(true);
+        expect(sourceMatchesPath('/repo/other/src/a.ts', 'src/a.ts', '/repo')).toBe(false);
+        expect(sourceMatchesPath('/repo/src/a.ts', 'src/a.ts', '')).toBe(false);
     });
 
     it('normalisiert Rueckwaerts-Schraegstriche mit', () => {

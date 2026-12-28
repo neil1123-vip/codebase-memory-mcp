@@ -128,6 +128,14 @@ describe('organic relationship clusters', () => {
         expect(first.groups[0]!.label).toBe('src');
     });
 
+    it('does not infer a folder from a literal backslash in a root file', () => {
+        const source = cliques();
+        const literal = layoutOrganicClusters({ ...source, nodes: source.nodes.map(candidate => ({
+            ...candidate, file_path: 'src\\shared.ts',
+        })) });
+        expect(literal.groups.map(group => group.label)).toEqual(Array(literal.groups.length).fill('Relationship group'));
+    });
+
     it('uses irregular volume rather than rings, aligned rows or a flattened plane for a hub neighborhood', () => {
         const source: GraphData = { nodes: Array.from({ length: 80 }, (_, id) => node(id)),
             edges: Array.from({ length: 79 }, (_, index) => edge(0, index + 1)), total_nodes: 80 };

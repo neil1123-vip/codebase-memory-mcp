@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { baseName, literalWorkspacePath, sourceMatchesPath } from '../app/module-qn';
 import type { RpcIntelligenceClient } from '../provider/rpc-client';
 import type { CodeSnippetResult } from '../provider/rpc-schemas';
 import type { GraphData } from '../galaxy/types';
@@ -15,14 +16,15 @@ const validLine = (value: number | undefined): value is number => value !== unde
 export function fileQualifiedName(graph: GraphData | undefined, path: string): string | undefined {
     // File nodes may carry 0..0 and only return the first source fragment.
     // Module nodes own the whole-file range used by the source paging API.
-    return graph?.nodes.find(node => node.file_path === path && node.label === 'Module' && node.qualified_name)?.qualified_name
-        ?? graph?.nodes.find(node => node.file_path === path && node.label === 'File' && node.qualified_name)?.qualified_name;
+    const relative = literalWorkspacePath(path);
+    return graph?.nodes.find(node => node.file_path === relative && node.label === 'Module' && node.qualified_name)?.qualified_name
+        ?? graph?.nodes.find(node => node.file_path === relative && node.label === 'File' && node.qualified_name)?.qualified_name;
 }
 
 /** Source stays next to its referring map/analysis. No external resources are loaded. */
 export default function SourceEvidenceDrawer({ project, target, graph, client, onClose, onExplore }: {
     project: string; target: SourceEvidenceTarget; graph?: GraphData;
-    client: Pick<RpcIntelligenceClient, 'getCodeSnippet' | 'queryRows'>; onClose: () => void;
+    client: Pick<RpcIntelligenceClient, 'getCodeSnippet' | 'queryRows' | 'getIndexedCodeSnippet'>; onClose: () => void;
     onExplore: (target: SourceEvidenceTarget) => void;
 }) {
     const qualifiedName = fileQualifiedName(graph, target.filePath);
@@ -34,6 +36,7 @@ export default function SourceEvidenceDrawer({ project, target, graph, client, o
     const [refresh, setRefresh] = useState(0);
     const readKey = JSON.stringify([targetKey, start, refresh]);
     const activeKey = useRef(readKey); activeKey.current = readKey;
+    const identity = useRef<{ key: string; qualifiedName: string; indexed: boolean } | undefined>(undefined);
     const [reading, setReading] = useState<{ key: string; source?: CodeSnippetResult; error?: string }>();
     // A new target can render before its effect. Never relabel old file contents.
     const current = reading?.key === readKey ? reading : undefined;
@@ -56,35 +59,45 @@ export default function SourceEvidenceDrawer({ project, target, graph, client, o
         const fail = (error: unknown) => {
             if (alive) setReading({ key: readKey, error: error instanceof Error ? error.message : String(error) });
         };
-        if (!project || !target.filePath || /[\x00-\x1f\x7f]/.test(target.filePath)) {
+        if (!project || !target.filePath || /[\0\uD800-\uDFFF]/u.test(target.filePath)) {
             fail('Select a project and a valid repository file to inspect source evidence.');
             return;
         }
         void (async () => {
-            let resolvedName = qualifiedName;
-            if (!resolvedName) {
+            const path = literalWorkspacePath(target.filePath);
+            const window = { startLine: start, maxLines: PAGE_LINES };
+            const identityKey = JSON.stringify([targetKey, refresh]);
+            const previous = identity.current?.key === identityKey ? identity.current : undefined;
+            const exact = await client.getIndexedCodeSnippet(project, target.filePath, window);
+            if (!alive) return;
+            if (previous?.indexed && !exact) throw new Error('The server could not verify the indexed path for this page.');
+            let resolvedName = exact?.qualified_name ?? qualifiedName;
+            if (!exact && !resolvedName) {
                 // Evidence can originate in Explore or a bounded impact result,
                 // before the user has ever loaded the architecture snapshot.
-                const modules = await client.queryRows(project, moduleForFile(target.filePath));
+                const modules = await client.queryRows(project, moduleForFile(path));
                 if (!alive) return;
                 resolvedName = modules[0]?.[COLUMNS.moduleForFile[0]] || undefined;
                 if (!resolvedName) {
-                    const files = await client.queryRows(project, fileNodeForPath(target.filePath));
+                    const files = await client.queryRows(project, fileNodeForPath(path));
                     if (!alive) return;
                     resolvedName = files[0]?.[COLUMNS.fileNode[0]] || undefined;
                 }
             }
             if (!resolvedName) throw new Error('No indexed Module or File declaration was found for this project and path. Check index diagnostics or choose another source location.');
-            const source = await client.getCodeSnippet(project, resolvedName, { startLine: start, maxLines: PAGE_LINES });
+            const source = exact ?? await client.getCodeSnippet(project, resolvedName, window);
             if (!alive) return;
-            if (source.qualified_name && source.qualified_name !== resolvedName) throw new Error('The source reply identifies a different indexed file. Refresh the map before following this evidence.');
-            const returnedPath = source.file_path?.replace(/\\/g, '/');
-            if (returnedPath && returnedPath !== target.filePath && !returnedPath.endsWith(`/${target.filePath}`))
+            if ((source.qualified_name && source.qualified_name !== resolvedName)
+                || (previous && previous.qualifiedName !== resolvedName)) {
+                throw new Error('The source reply identifies a different indexed file. Refresh the map before following this evidence.');
+            }
+            if (!exact && source.file_path && !sourceMatchesPath(source.file_path, path))
                 throw new Error('The source reply identifies a different file path.');
             if (!validLine(source.start_line) || !validLine(source.end_line) || source.end_line < source.start_line)
                 throw new Error('The source reply has no usable line range. No source location can be verified.');
             if (source.source_mode && source.source_mode !== 'full') throw new Error('The daemon returned an outline instead of source. Open Explore to inspect the available file information.');
             if (source.source.trim() === '(source not available)') throw new Error('The daemon could not read the current local source.');
+            identity.current = { key: identityKey, qualifiedName: resolvedName, indexed: exact !== undefined };
             setReading({ key: readKey, source });
         })().catch(fail);
         return () => { alive = false; };
@@ -132,7 +145,7 @@ export default function SourceEvidenceDrawer({ project, target, graph, client, o
     return <aside className="source-evidence-drawer" role="dialog" aria-modal="false" aria-label="Source evidence" onKeyDown={event => {
         if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); onClose(); }
     }}>
-        <header><div><span>Source evidence</span><h2>{target.name ?? target.filePath.split('/').at(-1)}</h2></div>
+        <header><div><span>Source evidence</span><h2>{target.name ?? baseName(target.filePath)}</h2></div>
             <button ref={closeRef} onClick={onClose} aria-label="Close source evidence">Close</button></header>
         <p className="source-evidence-location">{target.filePath}{requestedLine ? `:${requestedLine}` : ''}</p>
         <p className="source-evidence-note">{target.kind === 'callsite' ? 'Indexed call site' : target.kind === 'declaration' ? 'Indexed declaration' : 'Requested source location'}.

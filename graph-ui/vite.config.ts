@@ -84,9 +84,17 @@ export default defineConfig({
     outDir: 'dist',
     assetsDir: 'assets',
     sourcemap: false,
-    // Monaco bringt viel mit. Der Deckel wird angehoben statt uebergangen,
-    // damit eine echte Ueberraschung spaeter wieder auffaellt.
     chunkSizeWarningLimit: 4096,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          // Keep the language definitions on their existing lazy import paths.
+          if (id.includes('/node_modules/monaco-editor/') && !id.includes('/languages/definitions/')) {
+            return 'monaco';
+          }
+        },
+      },
+    },
   },
   server: {
     port: devPort,
@@ -100,6 +108,10 @@ export default defineConfig({
     // Standard ist node: Parser, Transport und IR sind reine Logik. Nur die
     // Render-Tests schalten per Docblock auf jsdom um.
     environment: 'node',
+    // Node 26's Web Storage globals shadow jsdom's per-window storage.
+    execArgv: process.allowedNodeEnvironmentFlags.has('--no-experimental-webstorage')
+      ? ['--no-experimental-webstorage']
+      : [],
     include: ['src/**/*.test.ts', 'src/**/*.test.tsx', 'tools/**/*.test.mjs'],
   },
 });

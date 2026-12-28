@@ -44,6 +44,23 @@ export function normalizeWorkspacePath(path: string): string {
     return value;
 }
 
+/** Keep filename bytes from the index, where only a slash separates directories. */
+export function literalWorkspacePath(path: string): string {
+    return pathSegments(path).join('/');
+}
+
+/** Match an indexed path to an absolute or workspace-relative source reply. */
+export function sourceMatchesPath(reply: string, path: string, rootPath?: string): boolean {
+    if (rootPath !== undefined) return reply === path || (rootPath !== '' && reply === `${rootPath}/${path}`);
+    const expected = literalWorkspacePath(path);
+    const literal = literalWorkspacePath(reply);
+    if (literal === expected) return true;
+    if (reply.startsWith('/')) return literal.endsWith(`/${expected}`);
+    // Windows can return a drive or UNC root with native separators.
+    return /^(?:[A-Za-z]:[\\/]|\\\\)/.test(reply)
+        && literalWorkspacePath(reply.replace(/\\/g, '/')).endsWith(`/${expected}`);
+}
+
 /**
  * Der Pfad ohne seine letzte Endung.
  *
@@ -91,11 +108,83 @@ export function moduleQnFromFileQn(fileQualifiedNameValue: string): string | und
 
 /** Die Segmente eines Pfades, wie die Breadcrumb sie zeigt. */
 export function pathSegments(filePath: string): string[] {
-    return normalizeWorkspacePath(filePath).split('/').filter((segment) => segment.length > 0);
+    return filePath.split('/').filter((segment) => segment.length > 0 && segment !== '.');
+}
+
+const BYTE_PATH_PREFIX = '@bytes:';
+const UTF8_PATH_PREFIX = '@utf8:';
+const utf8PathDecoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+const utf8PathEncoder = new TextEncoder();
+const SLASH_BYTE = 0x2f;
+
+function reservedPathPrefix(text: string): boolean {
+    return text.startsWith(BYTE_PATH_PREFIX) || text.startsWith(UTF8_PATH_PREFIX);
+}
+
+function escapePathPrefix(text: string): string {
+    return reservedPathPrefix(text) ? UTF8_PATH_PREFIX + text : text;
+}
+
+export function unescapeOutputPrefix(value: string): string {
+    const text = value.slice(UTF8_PATH_PREFIX.length);
+    return value.startsWith(UTF8_PATH_PREFIX) && reservedPathPrefix(text) ? text : value;
+}
+
+function hexPathBytes(bytes: Uint8Array): string {
+    return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+function decodeBytePath(path: string): Uint8Array | undefined {
+    if (!path.startsWith(BYTE_PATH_PREFIX)) return undefined;
+    const hex = path.slice(BYTE_PATH_PREFIX.length);
+    if (!/^(?:[0-9a-f]{2})+$/.test(hex)) return undefined;
+    return Uint8Array.from(hex.match(/../g)!, (byte) => Number.parseInt(byte, 16));
+}
+
+function encodePathBytes(bytes: Uint8Array): string {
+    try {
+        return escapePathPrefix(utf8PathDecoder.decode(bytes));
+    } catch {
+        return BYTE_PATH_PREFIX + hexPathBytes(bytes);
+    }
+}
+
+/** Ancestor identity uses the same whole-path encoding as the server. */
+export function indexedPathParent(path: string): string {
+    const bytes = decodeBytePath(path);
+    if (bytes) {
+        const slash = bytes.lastIndexOf(SLASH_BYTE);
+        return slash === -1 ? '' : encodePathBytes(bytes.subarray(0, slash));
+    }
+    const text = unescapeOutputPrefix(path);
+    const slash = text.lastIndexOf('/');
+    return slash === -1 ? '' : escapePathPrefix(text.slice(0, slash));
+}
+
+/** Match descendants whose full path is encoded as bytes, including the separator. */
+export function indexedByteDescendantPrefix(path: string): string {
+    const hex = path.startsWith(BYTE_PATH_PREFIX)
+        ? path
+        : BYTE_PATH_PREFIX + hexPathBytes(utf8PathEncoder.encode(unescapeOutputPrefix(path)));
+    return hex + '2f';
+}
+
+/** Display each component in the same form as the tree API's name field. */
+export function indexedPathSegments(path: string): string[] {
+    const bytes = decodeBytePath(path);
+    if (!bytes) return pathSegments(unescapeOutputPrefix(path)).map(escapePathPrefix);
+    const segments: string[] = [];
+    let start = 0;
+    for (let end = 0; end <= bytes.length; end += 1) {
+        if (end === bytes.length || bytes[end] === SLASH_BYTE) {
+            if (end > start) segments.push(encodePathBytes(bytes.subarray(start, end)));
+            start = end + 1;
+        }
+    }
+    return segments;
 }
 
 /** Der Dateiname ohne Verzeichnisse. Der Name eines Tabs. */
 export function baseName(filePath: string): string {
-    const segments = pathSegments(filePath);
-    return segments.length === 0 ? filePath : segments[segments.length - 1];
+    return indexedPathSegments(filePath).at(-1) ?? filePath;
 }

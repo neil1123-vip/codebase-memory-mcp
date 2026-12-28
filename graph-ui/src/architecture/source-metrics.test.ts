@@ -29,8 +29,20 @@ describe('source size and language encoding', () => {
         const onlySymbols = collectSourceMetrics({ nodes: [node(1, 'file.ts', 'Function', 1, 999)], edges: [], total_nodes: 1 });
         expect(onlySymbols.total.lines).toBeUndefined();
     });
+    it('keeps literal and nested inventory entries separate when measuring lines and connections', () => {
+        const input: GraphData = { nodes: [node(1, 'a\\b.go', 'Module', 1, 90), node(2, 'a/b.go', 'Module', 1, 100),
+            node(3, 'a/b.go', 'Function', 8, 9)], edges: [{ id: 1, source: 2, target: 3, type: 'CALLS' }], total_nodes: 3 };
+        const catalog = collectSourceMetrics(input);
+        expect(catalog).toEqual(collectSourceMetrics(input, ['a\\b.go', 'a/b.go']));
+        expect(catalog.total).toMatchObject({ lines: 190, files: 2 });
+        expect(catalog.files.get('a\\b.go')).toMatchObject({ lines: 90, connection: 'none' });
+        expect(catalog.files.get('a/b.go')).toMatchObject({ lines: 100, connection: 'connected' });
+        expect(catalog.areas.get('(root)')?.lines).toBe(90);
+        const root = buildSemanticGraph(input, { view: 'overview', areaPath: '(root)' });
+        expect(measureSourceNode(root.nodes.find(item => item.filePath === 'a\\b.go')!, catalog)?.lines).toBe(90);
+    });
     it('normalizes file identity and uses the longest complete module range deterministically', () => {
-        const input: GraphData = { nodes: [node(1, './src/api/a.ts', 'Module', 1, 90), node(2, 'src\\api\\a.ts', 'Module', 1, 100),
+        const input: GraphData = { nodes: [node(1, './src/api/a.ts', 'Module', 1, 90), node(2, 'src//api/a.ts', 'Module', 1, 100),
             node(3, 'src/api/a.ts', 'Module', 8, 800)], edges: [], total_nodes: 3 };
         expect(collectSourceMetrics(input).total).toMatchObject({ lines: 100, files: 1 });
         expect(collectSourceMetrics(input)).toEqual(collectSourceMetrics({ ...input, nodes: [...input.nodes].reverse() }));

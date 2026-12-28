@@ -156,7 +156,7 @@ it('explains the brick encodings and allows a uniform-height structural view', a
 });
 it('keeps isolated and coverage-only files reachable through the inventory and visibility filter', async () => {
     const coverage = { records: new Map([['assets/logo.svg', { path: 'assets/logo.svg', kind: 'file' as const, state: 'not-indexed' as const, reason: 'excluded type', sources: ['coverage'] }]]),
-        truncations: [], counts: { partial: 0, skipped: 0, notIndexedDirs: 0, notIndexedFiles: 1, scopeEntries: 1 } };
+        truncations: [], counts: { partial: 0, callbackLimited: 0, skipped: 0, notIndexedDirs: 0, notIndexedFiles: 1, scopeEntries: 1 } };
     const onNavigate = vi.fn();
     await act(async () => root.render(<SpatialArchitecture project="sample" graph={graph} overview={{ ...overview, files: ['src/api/main.ts', 'empty/unused.ts'] }} coverage={coverage} view="overview" filter="" active onNavigate={onNavigate} onView={vi.fn()} />));
     expect(host.textContent).toContain('File inventory · 3 known files');

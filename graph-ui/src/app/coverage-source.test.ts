@@ -197,7 +197,7 @@ describe('loadPathCoverage', () => {
             }),
         } as unknown as RpcIntelligenceClient;
         const answer = await loadPathCoverage(client, 'p', 'src/a.ts');
-        expect(calls[0]).toEqual({ paths: ['src/a.ts'] });
+        expect(calls[0]).toEqual({ paths: ['src/a.ts'], pathEncoding: 'output' });
         expect(answer?.freshness).toBe('metadata_changed');
         expect(answer?.coverage[0]?.match).toBe('exact');
     });
@@ -207,5 +207,16 @@ describe('loadPathCoverage', () => {
             checkIndexCoverage: vi.fn(async () => ({ paths: [], scopes: [] })),
         } as unknown as RpcIntelligenceClient;
         expect(await loadPathCoverage(client, 'p', 'x.ts')).toBeUndefined();
+    });
+
+    it('sends the indexed identity and ignores a different file in the response', async () => {
+        const path = '@bytes:7372632fff';
+        const checkIndexCoverage = vi.fn(async () => ({ paths: [
+            { path: '@utf8:@bytes:7372632fff', freshness: 'metadata_changed' },
+            { path, freshness: 'metadata_match' },
+        ] }));
+        const client = { checkIndexCoverage } as unknown as RpcIntelligenceClient;
+        expect(await loadPathCoverage(client, 'p', path)).toMatchObject({ path, freshness: 'metadata_match' });
+        expect(checkIndexCoverage).toHaveBeenCalledWith('p', { paths: [path], pathEncoding: 'output' });
     });
 });

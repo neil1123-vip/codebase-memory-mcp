@@ -314,6 +314,17 @@ export function importEdges(limit = IMPORT_EDGE_LIMIT): string {
  */
 export const MODULE_LABEL = 'Module';
 
+export class FilePathLiteralError extends Error {}
+
+/** Match the server's string lexer (src/cypher/cypher.c) without losing filename bytes. */
+function escapeFilePathLiteral(filePath: string): string {
+    if (filePath.includes('\0') || /[\uD800-\uDFFF]/u.test(filePath)
+        || new TextEncoder().encode(filePath).length > 4095) {
+        throw new FilePathLiteralError('The graph query cannot represent this file path exactly.');
+    }
+    return filePath.replace(/["\\]/g, '\\$&').replaceAll('\n', '\\n').replaceAll('\t', '\\t');
+}
+
 /**
  * Der Modul-Knoten einer Datei, mit seiner Zeilenspanne.
  *
@@ -323,7 +334,7 @@ export const MODULE_LABEL = 'Module';
  * auseinandergehen.
  */
 export function moduleForFile(filePath: string): string {
-    return `MATCH (n:${MODULE_LABEL}) WHERE n.${NODE_PROPS.filePath} = "${escapeLiteral(filePath)}"`
+    return `MATCH (n:${MODULE_LABEL}) WHERE n.${NODE_PROPS.filePath} = "${escapeFilePathLiteral(filePath)}"`
         + ` ${ret(COLUMNS.moduleForFile)} LIMIT 1`;
 }
 
@@ -337,7 +348,7 @@ export function moduleForFile(filePath: string): string {
  * mit, und genau deshalb ist es der zweite Weg und nicht der erste.
  */
 export function fileNodeForPath(filePath: string): string {
-    return `MATCH (n:${FILE_LABEL}) WHERE n.${NODE_PROPS.filePath} = "${escapeLiteral(filePath)}"`
+    return `MATCH (n:${FILE_LABEL}) WHERE n.${NODE_PROPS.filePath} = "${escapeFilePathLiteral(filePath)}"`
         + ` ${ret(COLUMNS.fileNode)} LIMIT 1`;
 }
 

@@ -72,6 +72,27 @@ describe('explicit file path search', () => {
         expect(searchSymbols).toHaveBeenCalled();
     });
 
+    it('checks the literal filename before Windows-style directory notation', async () => {
+        const literal = 'a\\b.go', nested = 'a/b.go';
+        const files = fileCandidates([nested, literal]);
+        expect(rankLocalCandidates(files, './' + literal).map(row => row.hit.filePath)).toEqual([literal]);
+        expect(rankLocalCandidates(files.slice(0, 1), literal)).toEqual([]);
+
+        const searchSymbols = vi.fn(async () => []);
+        const searchFile = vi.fn(async (_root: string, filePath: string): Promise<SymbolSearchHit | undefined> => ({
+            filePath, name: filePath.split('/').at(-1)!, kind: 'unknown' as const,
+        }));
+        const exact = await searchByMeaning({ searchFile, searchSymbols }, '/', './' + literal);
+        expect(searchFile).toHaveBeenCalledExactlyOnceWith('/', literal, {});
+        expect(exact.hits.map(row => [row.hit.filePath, row.pathMatch])).toEqual([[literal, 'file']]);
+
+        searchFile.mockClear().mockResolvedValueOnce(undefined);
+        const fallback = await searchByMeaning({ searchFile, searchSymbols }, '/', '.\\a\\b.go');
+        expect(searchFile.mock.calls.map(call => call[1])).toEqual(['.\\a\\b.go', nested]);
+        expect(fallback.hits.map(row => [row.hit.filePath, row.pathMatch])).toEqual([[nested, 'file']]);
+        expect(searchSymbols).not.toHaveBeenCalled();
+    });
+
     it('does not attribute a mismatched provider file to the requested path', async () => {
         const answer = await searchByMeaning({ searchFile: async () => wrong, searchSymbols: async () => [] }, '/', path);
         expect(answer.hits).toEqual([]);
@@ -90,7 +111,7 @@ describe('explicit file path search', () => {
 
     it('normalizes relative path notation without fuzzy case folding or directory traversal', () => {
         expect(fileQueryPath('./src/daemon/application.c')).toBe(path);
-        expect(fileQueryPath('src\\daemon\\application.c')).toBe(path);
+        expect(fileQueryPath('src\\daemon\\application.c')).toBe('src\\daemon\\application.c');
         expect(fileQueryPath('README.md')).toBe('README.md');
         for (const value of ['../private.c', '/tmp/file.c', 'C:\\private.c', 'src/../private.c', 'src/', 'find callers'])
             expect(fileQueryPath(value)).toBeUndefined();

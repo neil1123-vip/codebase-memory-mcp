@@ -7,11 +7,12 @@ import { fetchSelectionImpact, localCommitCommand, readSelectionImpact, selectio
 import type { SelectionImpact, SelectionImpactReply } from './selection-impact';
 
 /** Explicit test data; no claim about the production repository. */
-function fixture(file = 'core.ts'): SelectionImpact {
-    const origin = { id: 1, name: 'core', qualified_name: 'fixture.core', file_path: file, line: 3 };
+function fixture(file = 'core.ts', qualifiedName?: string): SelectionImpact {
+    const origin = { id: 1, name: 'core', qualified_name: qualifiedName ?? 'fixture.core', file_path: file, line: 3 };
     const caller = { id: 2, name: 'caller', qualified_name: 'fixture.caller', file_path: 'caller.ts', line: 8 };
     return {
-        status: 'ready', project: 'fixture', file_path: file, scope: 'file', computed_at: 1700000000, cache_seconds: 30,
+        status: 'ready', project: 'fixture', file_path: file, scope: qualifiedName ? 'symbol' : 'file',
+        computed_at: 1700000000, cache_seconds: 30,
         snapshot: { indexed_at: '2026-09-09T10:00:00Z', generation: 'legacy', index_revision: 'unknown',
             freshness: 'Index equivalence to HEAD is unverified.', coverage_recording: 'unavailable', coverage: [] },
         structural: { available: true, basis: 'CALLS and IMPORTS', max_depth: 4, visit_cap: 600, result_cap: 60,
@@ -58,17 +59,40 @@ describe('selection impact evidence', () => {
         expect(() => readSelectionImpact({ status: 'ready' })).toThrow();
     });
     it('validates same-origin response identity and sends the selected file and qualified name', async () => {
-        const request = vi.fn<typeof fetch>(async () => new Response(JSON.stringify(fixture())));
+        const request = vi.fn<typeof fetch>(async () => new Response(JSON.stringify(fixture('core.ts', 'fixture.core'))));
         const response = await fetchSelectionImpact('fixture', { filePath: 'core.ts', qualifiedName: 'fixture.core' }, undefined, false, request);
         expect(response.status).toBe('ready');
-        expect(request.mock.calls[0]?.[0]).toBe('/api/impact-analysis?project=fixture&file=core.ts&node=fixture.core');
-        await expect(fetchSelectionImpact('another', { filePath: 'core.ts' }, undefined, false, request))
+        expect(request.mock.calls[0]?.[0]).toBe('/api/impact-analysis?project=fixture&file=core.ts&path_encoding=output&node=fixture.core');
+        await expect(fetchSelectionImpact('another', { filePath: 'core.ts', qualifiedName: 'fixture.core' }, undefined, false, request))
+            .rejects.toThrow('different selection');
+    });
+    it.each(['', '@utf8:'])('keeps encoded files and their literal lookalikes distinct (%j)', async prefix => {
+        const filePath = prefix + '@bytes:ff2e7473';
+        const qualifiedName = prefix + '@bytes:666978747572652eff';
+        const otherPrefix = prefix ? '' : '@utf8:';
+        const data = fixture(filePath, qualifiedName);
+        const request = vi.fn<typeof fetch>(async () => new Response(JSON.stringify(data)));
+        const target = { filePath, qualifiedName };
+        const fileReply = fixture(filePath);
+        request.mockResolvedValueOnce(new Response(JSON.stringify(fileReply)));
+        await expect(fetchSelectionImpact('fixture', { filePath }, undefined, false, request)).resolves.toEqual(fileReply);
+        await expect(fetchSelectionImpact('fixture', target, undefined, false, request)).resolves.toEqual(data);
+        const query = new URL(String(request.mock.calls[1]?.[0]), 'http://localhost').searchParams;
+        expect(Object.fromEntries(query)).toEqual({ project: 'fixture', file: filePath, node: qualifiedName, path_encoding: 'output' });
+        await expect(fetchSelectionImpact('fixture', { ...target, filePath: otherPrefix + '@bytes:ff2e7473' }, undefined, false, request))
+            .rejects.toThrow('different selection');
+        await expect(fetchSelectionImpact('fixture', { ...target, qualifiedName: otherPrefix + '@bytes:666978747572652eff' }, undefined, false, request))
             .rejects.toThrow('different selection');
     });
     it('quotes displayed Git commands without enabling shell substitutions in file names', () => {
         expect(localCommitCommand('a'.repeat(40), '$(touch unexpected).ts', "it's.ts"))
             .toBe(`git show ${'a'.repeat(40)} -- '$(touch unexpected).ts' 'it'\\''s.ts'`);
         expect(localCommitCommand('--exec=bad', 'core.ts')).toBe('Commit hash unavailable');
+    });
+    it('uses exact Git pathspecs for byte filenames, reserved prefixes and glob characters', () => {
+        const hash = 'a'.repeat(40);
+        expect(localCommitCommand(hash, '@bytes:ff2e7473', '@utf8:@bytes:ff2e7473', 'src/[x]*.ts'))
+            .toBe(`git show ${hash} -- $':(literal)\\xff\\x2e\\x74\\x73' '@bytes:ff2e7473' ':(literal)src/[x]*.ts'`);
     });
 });
 

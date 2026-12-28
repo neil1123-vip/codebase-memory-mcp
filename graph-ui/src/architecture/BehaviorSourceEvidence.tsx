@@ -1,4 +1,6 @@
 import { useEffect, useState } from 'react';
+import { sourceMatchesPath } from '../app/module-qn';
+import { isEncodedIndexedPath, RpcIntelligenceClient } from '../provider/rpc-client';
 import { callToolJson } from '../provider/rpc-transport';
 import { readCodeSnippet, type CodeSnippetResult } from '../provider/rpc-schemas';
 import type { SystemPathEdge, SystemSymbol } from './system-architecture-source';
@@ -23,15 +25,22 @@ export default function BehaviorSourceEvidence({ project, generation, symbol, ca
         setReading({ key });
         void (async () => {
             try {
-                const source = readCodeSnippet(await callToolJson('get_code_snippet', {
-                    project, qualified_name: symbol.qualified_name, source_mode: 'full', format: 'json',
-                    start_line: Math.max(1, (line ?? 1) - 8), max_lines: 32,
-                }, { signal: controller.signal }));
+                const startLine = Math.max(1, (line ?? 1) - 8);
+                const maxLines = 32;
+                const options = { signal: controller.signal };
+                const indexed = isEncodedIndexedPath(file);
+                const source = indexed
+                    ? await new RpcIntelligenceClient(options).getIndexedCodeSnippet(project, file, { startLine, maxLines })
+                    : readCodeSnippet(await callToolJson('get_code_snippet', {
+                        project, qualified_name: symbol.qualified_name, source_mode: 'full', format: 'json',
+                        start_line: startLine, max_lines: maxLines,
+                    }, options));
                 if (controller.signal.aborted) return;
-                const path = source.file_path?.replaceAll('\\', '/');
-                if (source.qualified_name && source.qualified_name !== symbol.qualified_name)
+                if (!source) throw new Error('The server could not verify the indexed path for this operation.');
+                // A path request returns the enclosing file, so its QN belongs to the Module or File node.
+                if (!indexed && source.qualified_name && source.qualified_name !== symbol.qualified_name)
                     throw new Error('Source identity changed. Refresh the analysis before following this call.');
-                if (!path || (path !== file && !path.endsWith(`/${file}`)))
+                if (!indexed && (!source.file_path || !sourceMatchesPath(source.file_path, file)))
                     throw new Error('The returned source does not match this call location.');
                 if (source.source_mode && source.source_mode !== 'full') throw new Error('Full source is unavailable for this operation.');
                 const lines = source.source.split('\n');

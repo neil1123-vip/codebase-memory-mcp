@@ -15,10 +15,6 @@ set -euo pipefail
 DIST_DIR="${1:?Usage: embed-frontend.sh <dist_dir> <output_dir>}"
 OUTPUT_DIR="${2:?Usage: embed-frontend.sh <dist_dir> <output_dir>}"
 
-# Clean old embedded objects (asset hashes change on each build)
-rm -rf "$OUTPUT_DIR"
-mkdir -p "$OUTPUT_DIR"
-
 # Detect platform — Linux uses ld -r -b binary, everything else uses xxd+cc
 IS_LINUX=false
 if [[ "$(uname -s)" == "Linux" ]] && ! [[ "$(uname -s)" =~ MINGW|MSYS ]]; then
@@ -60,6 +56,38 @@ if [[ ${#FILES[@]} -eq 0 ]]; then
     exit 1
 fi
 
+ASSETS_C="src/ui/embedded_assets.c"
+stamp="$OUTPUT_DIR/.embed-manifest"
+# The lookup table is shared by BUILD_DIR variants. Check it along with
+# every object so a different build or a partial clean cannot give a hit.
+hash=(sha256sum)
+if ! command -v sha256sum >/dev/null; then hash=(shasum -a 256); fi
+inputs=
+manifest() {
+    local objects=("$OUTPUT_DIR"/embed_*.o)
+    [[ -f "${objects[0]:-}" ]] || return 1
+    printf '%s\n' "$inputs"
+    "${hash[@]}" "$ASSETS_C" "${objects[@]}"
+}
+if $IS_LINUX; then
+    tool=("${LD:-ld}")
+else
+    read -r -a tool <<< "${CC:-cc}"
+fi
+if command -v "${hash[0]}" >/dev/null && tool_path=$(command -v "${tool[0]}") &&
+    tool_version=$("${tool[@]}" --version 2>/dev/null); then
+    inputs="$(uname -sm) $tool_path ${tool[*]} ${ARCHFLAGS:-} $tool_version"
+    inputs+=$'\n'$( "${hash[@]}" "$0" "${FILES[@]}" )
+    if [[ -f "$stamp" && -f "$ASSETS_C" ]] && current=$(manifest) &&
+        [[ "$current" == "$(<"$stamp")" ]]; then
+        echo "Reusing embedded assets in $OUTPUT_DIR"
+        exit 0
+    fi
+fi
+
+# Clean old embedded objects (asset hashes change on each build)
+rm -rf "$OUTPUT_DIR"
+mkdir -p "$OUTPUT_DIR"
 echo "Embedding ${#FILES[@]} files from $DIST_DIR"
 
 # Generate object files
@@ -94,7 +122,6 @@ for file in "${FILES[@]}"; do
 done
 
 # Generate embedded_assets.c
-ASSETS_C="src/ui/embedded_assets.c"
 cat > "$ASSETS_C" <<'HEADER'
 /*
  * embedded_assets.c — Generated file mapping URL paths to embedded bytes.
@@ -189,6 +216,11 @@ const cbm_embedded_file_t *cbm_embedded_lookup(const char *path) {
     return NULL;
 }
 LOOKUP
+
+if [[ -n "${inputs:-}" ]]; then
+    manifest > "$stamp.tmp"
+    mv "$stamp.tmp" "$stamp"
+fi
 
 echo "Generated $ASSETS_C with ${#FILES[@]} embedded files"
 echo "Object files in $OUTPUT_DIR:"

@@ -112,7 +112,7 @@ export async function loadPathCoverage(
     path: string,
 ): Promise<CoveragePathAnswer | undefined> {
     const answer = readCoverageAnswer(
-        await client.checkIndexCoverage(project, { paths: [path] }),
+        await client.checkIndexCoverage(project, { paths: [path], pathEncoding: 'output' }),
     );
-    return answer.paths[0];
+    return answer.paths.find((entry) => entry.path === path);
 }

@@ -229,7 +229,7 @@ function relax(particles: Particle[], pairs: readonly Pair[], iterations: number
 }
 
 function sharedDirectory(nodes: readonly GraphNode[]): string {
-    const paths = nodes.flatMap(node => node.file_path ? [node.file_path.replace(/\\/g, '/').split('/').slice(0, -1)] : []);
+    const paths = nodes.flatMap(node => node.file_path ? [node.file_path.split('/').slice(0, -1)] : []);
     if (!paths.length) return 'Relationship group';
     const common = [...paths[0]!];
     for (const path of paths.slice(1)) {

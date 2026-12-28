@@ -30,6 +30,18 @@ it('finishes an empty inspection without leaving a permanent loading state', asy
     expect(read).not.toHaveBeenCalled();
 });
 
+it('keeps newlines inside filenames and distinguishes a different path list', async () => {
+    const path = 'src/a\nsrc/b.ts';
+    const read = vi.fn(async () => ({ source: '// Coordinates clients and resource subscriptions.' }));
+    const ui = await mount([path], read);
+    expect(read.mock.calls).toEqual([[path, 1, 65]]);
+    expect(Object.keys(ui.result().quotes)).toEqual([path]);
+
+    await ui.render(['src/a', 'src/b.ts']);
+    expect(read.mock.calls.slice(1)).toEqual([['src/a', 1, 65], ['src/b.ts', 1, 65]]);
+    expect(Object.keys(ui.result().quotes)).toEqual(['src/a', 'src/b.ts']);
+});
+
 it('does not transfer stale descriptions across a path or reader switch', async () => {
     const resolve: ((value: { source: string }) => void)[] = [];
     const reader = vi.fn(() => new Promise<{ source: string }>(done => resolve.push(done)));

@@ -89,10 +89,10 @@ import {
 import { loadCompiler } from './lib/compiler-bundle.mjs';
 import { citationComplianceOf } from './lib/eval-citation-summary.mjs';
 import { EVAL_BOUNDS, violationsOf } from './lib/eval-bounds.mjs';
+import { resolveEvalBinary } from './lib/eval-binary.mjs';
 import { EVAL_PORT_FLOOR, llamaProps, startLlama, stopLlama } from './lib/llama.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const BINARY = join(ROOT, 'cbm', 'build', 'c', 'codebase-memory-mcp');
 const FIXTURE = join(ROOT, 'fixtures', 'atlas-sample');
 const QUESTIONS = join(ROOT, 'eval', 'questions.json');
 const BASELINE = join(ROOT, 'verification', 'w5', 'eval.json');
@@ -159,9 +159,7 @@ async function main() {
     const ownPorts = [];
 
     try {
-        if (!existsSync(BINARY)) {
-            throw new Error(`Binary fehlt: ${BINARY} (erst 'make -f Makefile.cbm cbm-with-ui' im cbm-Clone bauen)`);
-        }
+        const binary = await resolveEvalBinary(ROOT);
         if (!existsSync(FIXTURE)) {
             throw new Error(`Fixture fehlt: ${FIXTURE}`);
         }
@@ -203,15 +201,16 @@ async function main() {
 
         // ------------------------------------------------- HOME und Index --
         home = await mkdtemp(join(tmpdir(), 'codeatlasweb-w6b-evalcheck-home-'));
-        runtimeDir = await mkdtemp('/private/tmp/codeatlasweb-w6b-evalcheck-run-');
+        // Use the same short, trusted parent directory as the C daemon.
+        runtimeDir = await mkdtemp(process.platform === 'darwin' ? '/private/tmp/cbm-eval-' : '/tmp/cbm-eval-');
         process.env.CBM_RUNTIME_DIR = runtimeDir;
-        const indexed = await indexRepository(BINARY, { home, repoPath: FIXTURE, project: PROJECT });
+        const indexed = await indexRepository(binary, { home, repoPath: FIXTURE, project: PROJECT });
         extras.indexed = { nodes: indexed.nodes, edges: indexed.edges };
         log(`indiziert: ${PROJECT} (${indexed.nodes} Knoten, ${indexed.edges} Kanten)`);
 
         serverPort = await findFreePort(SERVER_PORT_FLOOR);
         ownPorts.push(serverPort);
-        const started = await startServer(BINARY, { home, port: serverPort, log: serverLog });
+        const started = await startServer(binary, { home, port: serverPort, log: serverLog });
         serverChild = started.child;
         log(`C-Server auf ${serverPort}`);
 
