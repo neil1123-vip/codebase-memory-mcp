@@ -604,7 +604,7 @@ int cbm_pipeline_complexity_recompute_store(cbm_store_t *store, const char *proj
     tld_graph_t g = {0};
     int *tld = NULL;
     bool ok = tld_gather_store(db, project, &arena, &g) && (!g.maxid || tld_run(&g, &tld));
-    if (ok && g.seed_count && cbm_store_begin(store) == CBM_STORE_OK) {
+    if (ok && g.seed_count && tld && cbm_store_begin(store) == CBM_STORE_OK) {
         sqlite3_stmt *st = NULL;
         ok = sqlite3_prepare_v2(db,
                                 "UPDATE nodes SET properties = cbm_cx_set(properties, ?1, ?2) "

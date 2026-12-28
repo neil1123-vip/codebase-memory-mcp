@@ -7,6 +7,7 @@
  * before the empty-resolution fallbacks — so they emit the same edges.
  */
 #include "pipeline/pipeline_internal.h"
+#include "pipeline/lsp_resolve.h"
 #include "graph_buffer/graph_buffer.h"
 #include "foundation/constants.h"
 #include "foundation/str_util.h"
@@ -112,4 +113,19 @@ void cbm_pipeline_emit_spawn(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source, co
                  SPAWN_CONF_EXPANDED);
     }
     cbm_gbuf_insert_edge(gbuf, source->id, process_id, "SPAWNS", edge_props);
+}
+
+bool cbm_pipeline_emit_bound_spawn(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source,
+                                   const CBMCall *call, const CBMResolvedCall *resolved,
+                                   CBMLanguage lang) {
+    if (!resolved || !resolved->strategy || strcmp(resolved->strategy, "lsp_ts_node_spawn") != 0 ||
+        cbm_pipeline_invocation_site_rank(resolved, call) != 2)
+        return false;
+    CBMCall classified = *call;
+    classified.callee_name = resolved->callee_qn;
+    cbm_pipeline_spawn_t spawn;
+    if (!cbm_pipeline_spawn_site(gbuf, lang, &classified, NULL, NULL, &spawn))
+        return false;
+    cbm_pipeline_emit_spawn(gbuf, source, call, &spawn);
+    return true;
 }

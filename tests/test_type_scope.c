@@ -1120,21 +1120,26 @@ static uint64_t ts_decline_work(int n, const char **reason) {
     for (int i = 0; i < n; i++) {
         char *json = (char *)malloc(256);
         snprintf(json, 256,
-                 "{\"v\":11,\"lang\":%d,\"lsp\":[{\"qn\":\"p.f%d.New\",\"sn\":\"New\",\"lb\":"
-                 "\"Function\",\"lg\":%d,\"ty\":\"store.T%d=p.store.T%d\"}],\"reg\":[],\"py\":null}",
+                 "{\"v\":20,\"lang\":%d,\"lsp\":[{\"qn\":\"p.f%d.New\",\"sn\":\"New\",\"lb\":"
+                 "\"Function\",\"lg\":%d,\"ty\":\"store.T%d=p.store.T%d\","
+                 "\"gu\":null,\"gd\":null,\"gin\":null,\"giq\":null}],\"reg\":[],\"py\":null}",
                  (int)CBM_LANG_GO, i, (int)CBM_LANG_GO, i, i);
         rows[i].defs_json = json;
     }
     char before_row[256];
-    snprintf(before_row, sizeof(before_row),
-             "{\"v\":11,\"lang\":%d,\"lsp\":[{\"qn\":\"p.store.T%d\",\"sn\":\"T%d\",\"lb\":\"Struct\","
-             "\"lg\":%d,\"al\":\"Impl\"}],\"reg\":[],\"py\":null}",
-             (int)CBM_LANG_GO, n - 1, n - 1, (int)CBM_LANG_GO);
+    snprintf(
+        before_row, sizeof(before_row),
+        "{\"v\":20,\"lang\":%d,\"lsp\":[{\"qn\":\"p.store.T%d\",\"sn\":\"T%d\",\"lb\":\"Struct\","
+        "\"lg\":%d,\"al\":\"Impl\",\"gu\":null,\"gd\":null,\"gin\":null,\"giq\":null}],"
+        "\"reg\":[],\"py\":null}",
+        (int)CBM_LANG_GO, n - 1, n - 1, (int)CBM_LANG_GO);
     char after_row[256];
-    snprintf(after_row, sizeof(after_row),
-             "{\"v\":11,\"lang\":%d,\"lsp\":[{\"qn\":\"p.store.T%d\",\"sn\":\"T%d\",\"lb\":\"Struct\","
-             "\"lg\":%d,\"al\":null}],\"reg\":[],\"py\":null}",
-             (int)CBM_LANG_GO, n - 1, n - 1, (int)CBM_LANG_GO);
+    snprintf(
+        after_row, sizeof(after_row),
+        "{\"v\":20,\"lang\":%d,\"lsp\":[{\"qn\":\"p.store.T%d\",\"sn\":\"T%d\",\"lb\":\"Struct\","
+        "\"lg\":%d,\"al\":null,\"gu\":null,\"gd\":null,\"gin\":null,\"giq\":null}],"
+        "\"reg\":[],\"py\":null}",
+        (int)CBM_LANG_GO, n - 1, n - 1, (int)CBM_LANG_GO);
     const char *old_rows[] = {before_row};
     const char *new_rows[] = {after_row};
     uint64_t work = 0;
@@ -2019,9 +2024,8 @@ TEST(type_scope_go_package_values) {
 /* Finding 4: `package svc` and `package svc_test` in one directory declare
  * a value of one name (svc.go: real, a_test.go: fake); b_test.go uses the
  * fake one, use.go the real one. Their values share a directory QN, so
- * neither is typed, in either file order; and a function value called
- * through `conf.Hook()` keeps main's edge (the value is no call target of
- * the LSP). */
+ * neither is typed, in either file order. The call through the exported
+ * function value `conf.Hook()` keeps its call site with an unknown target. */
 static int go_test_package_case(bool tests_last) {
     const char *a_test = tests_last ? "svc/za_test.go" : "svc/a_test.go";
     const char *b_test = tests_last ? "svc/zb_test.go" : "svc/b_test.go";
@@ -2064,12 +2068,29 @@ static int go_test_package_case(bool tests_last) {
         int use_fake = ts_calls_to(s, project, "Use", "fake.Store.Get", NULL);
         int use_real = ts_calls_to(s, project, "Use", "real.Store.Get", NULL);
         int hook = ts_calls_to(s, project, "Run", "conf.Hook", NULL);
-        int hook_main = ts_calls_to(s, project, "Run", "conf.Hook", "\"strategy\":\"import_map\"");
+        int hook_impl = ts_calls_to(s, project, "Run", "conf.impl", NULL);
+        sqlite3_stmt *site = NULL;
+        int unresolved_hook = -1;
+        if (sqlite3_prepare_v2(cbm_store_get_db(s),
+                "SELECT count(*) FROM call_sites s JOIN nodes c"
+                " ON c.project=s.project AND c.qualified_name=s.caller_qn"
+                " JOIN nodes v ON v.project=s.project"
+                " WHERE s.project=?1 AND s.rel_path='app/app.go' AND c.name='Run'"
+                " AND s.leaf='Hook' AND s.is_reference=0 AND s.end_byte-s.start_byte=11"
+                " AND s.category IN ('dynamic_callable','unresolved') AND s.target_qn=''"
+                " AND v.file_path='conf/conf.go' AND v.label='Variable' AND v.name='Hook'",
+                -1, &site, NULL) == SQLITE_OK &&
+            sqlite3_bind_text(site, 1, project, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+            sqlite3_step(site) == SQLITE_ROW) {
+            unresolved_hook = sqlite3_column_int(site, 0);
+        }
+        sqlite3_finalize(site);
         printf("  go test package (%s, tests %s): helper real=%d fake=%d, Use real=%d fake=%d, "
-               "Run->conf.Hook=%d (import_map %d)\n",
+               "Run->conf.Hook=%d Run->conf.impl=%d unresolved Hook=%d\n",
                run ? "4 workers" : "1 worker", tests_last ? "last" : "first", helper_real,
-               helper_fake, use_real, use_fake, hook, hook_main);
-        bad += helper_real + helper_fake + use_fake + use_real != 0 || hook != 1 || hook_main != 1;
+               helper_fake, use_real, use_fake, hook, hook_impl, unresolved_hook);
+        bad += helper_real != 0 || helper_fake != 0 || use_fake != 0 || use_real != 0 ||
+               hook != 0 || hook_impl != 0 || unresolved_hook != 1;
         cbm_store_close(s);
     }
     th_rmtree(tmp);
@@ -2247,49 +2268,104 @@ static const ts_file_t go_iface_embed_files[] = {
                    "func Result(s cart.Shop) string { return s.Owner().Label() }\n"},
     {NULL, NULL}};
 
-static int go_iface_embed_check(cbm_store_t *s, const char *project, const char *label) {
-    static const struct {
-        const char *from;
-        const char *to; /* the one declaration reached; NULL: none of `leaf` */
-        const char *leaf;
-    } want[] = {
-        {"HereSame", "cart.Items.List", "List"},
-        {"HereOther", "stock.Stock.Reserve", "Reserve"},
-        {"HereOwn", "cart.Own.List", "List"},
-        {"HereBoth", NULL, "Count"},
-        {"HereSplit", NULL, "Reserve"},
-        {"HereStruct", "cart.Items.List", "List"},
-        {"HereExt", "cart.Items.List", "List"},
-        {"HereClose", NULL, "Close"},
-        {"HereFault", "cart.Items.List", "List"},
-        {"HereError", NULL, "Error"},
-        {"Same", "cart.Items.List", "List"},
-        {"Direct", "cart.Service.Clear", "Clear"},
-        {"Other", "stock.Stock.Reserve", "Reserve"},
-        {"Deep", "stock.Stock.Reserve", "Reserve"},
-        {"Twice", "cart.Items.List", "List"},
-        {"OwnList", "cart.Own.List", "List"},
-        {"Tied", NULL, "Count"},
-        {"SplitTied", NULL, "Reserve"},
-        {"InStruct", "stock.Stock.Reserve", "Reserve"},
-        {"Close", NULL, "Close"},
-        {"Result", "cart.Person.Label", "Label"},
-    };
+typedef struct {
+    const char *caller;
+    const char *leaf;
+    const char *target; /* the concrete method, if any */
+    bool dynamic;
+} go_iface_call_t;
+
+static int go_iface_dynamic_sites(cbm_store_t *s, const char *project, const go_iface_call_t *call) {
+    sqlite3_stmt *stmt = NULL;
+    static const char sql[] =
+        "SELECT count(*) FROM call_sites WHERE project=?1 AND caller_qn LIKE '%.'||?2 "
+        "AND leaf=?3 AND category='dynamic_callable' AND target_qn='' "
+        "AND strategy='lsp_interface_dispatch' AND reason='dynamic_callable_target_unknown'";
+    int count = -1;
+    if (sqlite3_prepare_v2(cbm_store_get_db(s), sql, -1, &stmt, NULL) == SQLITE_OK &&
+        sqlite3_bind_text(stmt, 1, project, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+        sqlite3_bind_text(stmt, 2, call->caller, -1, SQLITE_STATIC) == SQLITE_OK &&
+        sqlite3_bind_text(stmt, 3, call->leaf, -1, SQLITE_STATIC) == SQLITE_OK &&
+        sqlite3_step(stmt) == SQLITE_ROW) {
+        count = sqlite3_column_int(stmt, 0);
+    }
+    sqlite3_finalize(stmt);
+    return count;
+}
+
+static int go_iface_check(cbm_store_t *s, const char *project, const char *label,
+                          const go_iface_call_t *want, size_t count) {
     int bad = 0;
-    for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
-        int all = ts_calls_to(s, project, want[i].from, want[i].leaf, NULL);
-        int hit = want[i].to ? ts_calls_to(s, project, want[i].from, want[i].to, TS_LSP) : 0;
-        if (all != (want[i].to ? 1 : 0) || hit != all) {
-            printf("  go interface embedding (%s): %s -> %s: %d of %d\n", label, want[i].from,
-                   want[i].to ? want[i].to : "none", hit, all);
+    for (size_t i = 0; i < count; i++) {
+        const go_iface_call_t *call = &want[i];
+        int all = ts_calls_to(s, project, call->caller, call->leaf, NULL);
+        int hit = call->target ? ts_calls_to(s, project, call->caller, call->target, TS_LSP) : 0;
+        int dynamic = call->dynamic ? go_iface_dynamic_sites(s, project, call) : 0;
+        if (all != (call->target ? 1 : 0) || hit != all || dynamic != (int)call->dynamic) {
+            printf("  go interface (%s): %s -> %s: %d of %d CALLS, %d dynamic\n", label,
+                   call->caller, call->leaf, hit, all, dynamic);
             bad = 1;
         }
     }
     return bad;
 }
 
+static int go_iface_embed_check(cbm_store_t *s, const char *project, const char *label) {
+    static const go_iface_call_t want[] = {
+        {"HereSame", "List", NULL, true},       {"HereOther", "Reserve", NULL, true},
+        {"HereOwn", "List", NULL, true},        {"HereBoth", "Count", NULL, false},
+        {"HereSplit", "Reserve", NULL, false},  {"HereStruct", "List", NULL, true},
+        {"HereExt", "List", NULL, true},        {"HereClose", "Close", NULL, false},
+        {"HereFault", "List", NULL, true},      {"HereError", "Error", NULL, false},
+        {"Same", "List", NULL, true},           {"Direct", "Clear", NULL, true},
+        {"Other", "Reserve", NULL, true},       {"Deep", "Reserve", NULL, true},
+        {"Twice", "List", NULL, true},          {"OwnList", "List", NULL, true},
+        {"Tied", "Count", NULL, false},         {"SplitTied", "Reserve", NULL, false},
+        {"InStruct", "Reserve", NULL, true},    {"Close", "Close", NULL, false},
+        {"Result", "Owner", NULL, true},        {"Result", "Label", "cart.Person.Label", false},
+    };
+    return go_iface_check(s, project, label, want, sizeof(want) / sizeof(want[0]));
+}
+
 TEST(type_scope_go_embedded_interface_methods) {
     return ts_twins("goiface", go_iface_embed_files, CBM_LANG_GO, go_iface_embed_check);
+}
+
+TEST(type_scope_go_interface_contract_keeps_declaring_method) {
+    static const char source[] =
+        "package p\n"
+        "type Person struct{}\n"
+        "func (*Person) Label() string { return \"\" }\n"
+        "type Items interface { Owner() *Person }\n"
+        "type Service interface { Items; Clear() }\n"
+        "type Handler struct { Service }\n"
+        "func show(h Handler) string { h.Clear(); return h.Owner().Label() }\n";
+    CBMFileResult *r = cbm_extract_file(source, (int)strlen(source), CBM_LANG_GO, "p", "main.go",
+                                       0, NULL, NULL);
+    ASSERT_NOT_NULL(r);
+    static const char *const targets[] = {"p.Service.Clear", "p.Items.Owner", "p.Person.Label"};
+    int matches[sizeof(targets) / sizeof(targets[0])] = {0};
+    for (int i = 0; i < r->resolved_calls.count; i++) {
+        const CBMResolvedCall *call = &r->resolved_calls.items[i];
+        for (size_t j = 0; j < sizeof(targets) / sizeof(targets[0]); j++) {
+            if (!call->callee_qn || strcmp(call->callee_qn, targets[j]) != 0)
+                continue;
+            ASSERT_EQ(call->kind, CBM_RESOLVED_INVOCATION);
+            if (j < 2) {
+                ASSERT_STR_EQ(call->strategy, "lsp_interface_dispatch");
+                ASSERT_STR_EQ(call->reason, "dynamic_callable_target_unknown");
+                ASSERT_TRUE(call->confidence == 0.0f);
+            } else {
+                ASSERT_TRUE(call->confidence > 0.0f);
+            }
+            matches[j]++;
+        }
+    }
+    cbm_free_result(r);
+    for (size_t j = 0; j < sizeof(targets) / sizeof(targets[0]); j++) {
+        ASSERT_EQ(matches[j], 1);
+    }
+    PASS();
 }
 
 /* `Svc` embeds an interface from outside the project, so what it has is not
@@ -2321,25 +2397,13 @@ static const ts_file_t go_iface_beside_files[] = {
     {NULL, NULL}};
 
 static int go_iface_beside_check(cbm_store_t *s, const char *project, const char *label) {
-    static const struct {
-        const char *from;
-        const char *to; /* NULL: no method of the name `leaf` */
-        const char *leaf;
-    } want[] = {{"HereRun", "cart.Base.Run", "Run"},   {"HerePrint", "cart.Log.Print", "Print"},
-                {"HereList", NULL, "List"},           {"Run", "cart.Base.Run", "Run"},
-                {"Print", "cart.Log.Print", "Print"}, {"List", NULL, "List"},
-                {"HereOwn", "cart.Own.List", "List"}, {"Own", "cart.Own.List", "List"}};
-    int bad = 0;
-    for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
-        int all = ts_calls_to(s, project, want[i].from, want[i].leaf, NULL);
-        int hit = want[i].to ? ts_calls_to(s, project, want[i].from, want[i].to, TS_LSP) : 0;
-        if (all != (want[i].to ? 1 : 0) || hit != all) {
-            printf("  go beside an unknown interface (%s): %s -> %s: %d of %d\n", label,
-                   want[i].from, want[i].to ? want[i].to : "none", hit, all);
-            bad = 1;
-        }
-    }
-    return bad;
+    static const go_iface_call_t want[] = {
+        {"HereRun", "Run", "cart.Base.Run", false},   {"HerePrint", "Print", "cart.Log.Print", false},
+        {"HereList", "List", NULL, false},            {"Run", "Run", "cart.Base.Run", false},
+        {"Print", "Print", "cart.Log.Print", false},  {"List", "List", NULL, false},
+        {"HereOwn", "List", NULL, true},             {"Own", "List", NULL, true},
+    };
+    return go_iface_check(s, project, label, want, sizeof(want) / sizeof(want[0]));
 }
 
 TEST(type_scope_go_members_beside_an_unknown_interface) {
@@ -2911,10 +2975,8 @@ TEST(type_scope_incremental_named_type_embed_change_matches_full) {
 /* An update that changes what an interface embeds: the callers of the outer
  * interface are in files that did not change. */
 static int go_iface_embed_after(cbm_store_t *s, const char *project, const char *label) {
-    int old_target = ts_calls_to(s, project, "Run", "p1.Items.List", NULL);
-    int new_target = ts_calls_to(s, project, "Run", "p2.Items.List", TS_LSP);
-    printf("  go embedded interface change (%s): old=%d new=%d\n", label, old_target, new_target);
-    return !(old_target == 0 && new_target == 1);
+    static const go_iface_call_t want[] = {{"Run", "List", NULL, true}};
+    return go_iface_check(s, project, label, want, sizeof(want) / sizeof(want[0]));
 }
 
 TEST(type_scope_incremental_embedded_interface_change_matches_full) {
@@ -2936,6 +2998,7 @@ TEST(type_scope_incremental_embedded_interface_change_matches_full) {
                                                 go_iface_embed_after);
     ASSERT_TRUE(r.same_graph);
     ASSERT_EQ(r.after_bad, 0);
+    ASSERT_STR_EQ(r.plan.decline, "go_interface_embeds_changed");
     /* The interface's own file and its callers re-read, with 40 files around. */
     const ts_file_t body[] = {
         {"app/app.go", "package app\n\nimport \"example.com/shop/cart\"\n\n"
@@ -2952,17 +3015,10 @@ TEST(type_scope_incremental_embedded_interface_change_matches_full) {
  * or J loses the method that kept Two's from being one declaration. No index from
  * scratch when Solo, which no interface embeds, loses the same method, or when I
  * loses one that Apart has too, as no interface embeds both. */
-static int go_iface_methods_after(cbm_store_t *s, const char *project, const char *label) {
-    int one = ts_calls_to(s, project, "CallOne", "cart.J.List", TS_LSP);
-    int two = ts_calls_to(s, project, "CallTwo", "cart.I.List", TS_LSP);
-    printf("  go interface methods change (%s): one=%d two=%d\n", label, one, two);
-    return !((one == 1 && two == 0) || (one == 0 && two == 1));
-}
-
-static int go_iface_methods_before(cbm_store_t *s, const char *project, const char *label) {
-    (void)label;
-    return ts_calls_to(s, project, "CallOne", "cart.I.List", TS_LSP) != 1 ||
-           ts_calls_to(s, project, "CallTwo", "List", TS_LSP) != 0;
+static int go_iface_methods_check(cbm_store_t *s, const char *project, const char *label) {
+    static const go_iface_call_t want[] = {
+        {"CallOne", "List", NULL, true}, {"CallTwo", "List", NULL, true}};
+    return go_iface_check(s, project, label, want, sizeof(want) / sizeof(want[0]));
 }
 
 TEST(type_scope_incremental_go_interface_methods_change_matches_full) {
@@ -2987,12 +3043,14 @@ TEST(type_scope_incremental_go_interface_methods_change_matches_full) {
         {{"cart/ij.go", "package cart\n\ntype I interface {\n\tList()\n\tKeep()\n}\n\n"
                         "type J interface{}\n"},
          {NULL, NULL}}};
+    const char *declines[] = {"go_interface_embeds_changed", "go_embedded_method_lost"};
     int wrong = 0;
     for (size_t i = 0; i < sizeof(edits) / sizeof(edits[0]); i++) {
         ts_incr_result_t r =
             ts_incremental_checked(files, CBM_LANG_GO, 0, edits[i], "go interface methods change",
-                                   NULL, go_iface_methods_after);
-        wrong += !r.same_graph || r.after_bad != 0;
+                                   NULL, go_iface_methods_check);
+        wrong += !r.same_graph || r.after_bad != 0 || !r.plan.decline ||
+                 strcmp(r.plan.decline, declines[i]) != 0;
     }
     ASSERT_EQ(wrong, 0);
     const ts_file_t repairs[][2] = {
@@ -3003,8 +3061,8 @@ TEST(type_scope_incremental_go_interface_methods_change_matches_full) {
     for (size_t i = 0; i < sizeof(repairs) / sizeof(repairs[0]); i++) {
         ts_incr_result_t r = ts_incremental_checked(files, CBM_LANG_GO, 0, repairs[i],
                                                     "go interface method without a twin",
-                                                    go_iface_methods_before,
-                                                    go_iface_methods_before);
+                                                    go_iface_methods_check,
+                                                    go_iface_methods_check);
         ASSERT_EQ(r.route, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
         ASSERT_TRUE(r.same_graph);
         ASSERT_EQ(r.before_bad + r.after_bad, 0);
@@ -3304,6 +3362,7 @@ SUITE(type_scope) {
     RUN_TEST(type_scope_go_embedded_members_promote);
     RUN_TEST(type_scope_go_promotion_takes_the_shallowest_depth);
     RUN_TEST(type_scope_go_embedded_interface_methods);
+    RUN_TEST(type_scope_go_interface_contract_keeps_declaring_method);
     RUN_TEST(type_scope_go_members_beside_an_unknown_interface);
     RUN_TEST(type_scope_go_embedded_field_names_are_fields);
     RUN_TEST(type_scope_go_function_declared_types_are_not_the_package_types);

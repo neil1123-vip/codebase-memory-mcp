@@ -59,9 +59,9 @@ typedef struct {
 } CallNodeManifestEntry;
 
 enum {
-    EXPECTED_HISTORICAL_CALL_NODE_TOTAL = 233,
-    EXPECTED_ACTIVE_PRIMARY_TOTAL = 203,
-    EXPECTED_DIRECT_CALLS = 166,
+    EXPECTED_HISTORICAL_CALL_NODE_TOTAL = 234,
+    EXPECTED_ACTIVE_PRIMARY_TOTAL = 204,
+    EXPECTED_DIRECT_CALLS = 167,
     EXPECTED_CONSTRUCTOR_CALLS = 23,
     EXPECTED_OPERATOR_CALLS = 12,
     EXPECTED_IMPLICIT_CALLS = 2,
@@ -70,7 +70,7 @@ enum {
     EXPECTED_CALLEE_WRAPPERS = 8,
     EXPECTED_ARGUMENT_WRAPPERS = 1,
     EXPECTED_CONTROL_OR_DOCUMENT_NONCALLS = 6,
-    EXPECTED_PRIMARY_OWNERS = 203,
+    EXPECTED_PRIMARY_OWNERS = 204,
     EXPECTED_SYNTHETIC_OWNERS = 10,
     EXPECTED_NO_CALL_EDGE_OWNERS = 20,
     EXPECTED_PRIMARY_OPERATOR_CALLS = 4,
@@ -82,6 +82,8 @@ enum {
 
 static const CallNodeManifestEntry CALL_NODE_MANIFEST[] = {
     ENTRY(CBM_LANG_GO, "call_expression", DIRECT_CALL, PRIMARY_EXTRACTOR, true, true),
+    /* This syntax also carries generic and function-table calls that need semantic resolution. */
+    ENTRY(CBM_LANG_GO, "type_conversion_expression", DIRECT_CALL, PRIMARY_EXTRACTOR, true, true),
     ENTRY(CBM_LANG_PYTHON, "call", DIRECT_CALL, PRIMARY_EXTRACTOR, true, true),
     ENTRY(CBM_LANG_PYTHON, "with_statement", CONTROL_OR_DOCUMENT_NONCALL, NO_CALL_EDGE, true,
           false),
@@ -340,7 +342,7 @@ static const CallNodeManifestEntry CALL_NODE_MANIFEST[] = {
 #define MANIFEST_COUNT (sizeof(CALL_NODE_MANIFEST) / sizeof(CALL_NODE_MANIFEST[0]))
 
 _Static_assert(MANIFEST_COUNT == EXPECTED_HISTORICAL_CALL_NODE_TOTAL,
-               "call-node manifest must contain exactly 230 entries");
+               "call-node manifest entry count must match the ledger");
 _Static_assert(EXPECTED_DIRECT_CALLS + EXPECTED_CONSTRUCTOR_CALLS + EXPECTED_OPERATOR_CALLS +
                        EXPECTED_IMPLICIT_CALLS + EXPECTED_DSL_INVOCATIONS +
                        EXPECTED_BUILD_DEPENDENCIES + EXPECTED_CALLEE_WRAPPERS +

@@ -249,7 +249,7 @@ bool cbm_path_for_file_api(const char *path, char *out, size_t out_size) {
 /* ── mkstemp (Windows lacks it) ───────────────────────────────── */
 
 #ifdef _WIN32
-int cbm_mkstemp(char *tmpl) {
+static int win_mkstemp(char *tmpl, int extra_flags) {
     /* Rewrite /tmp/ to %TEMP%\ like cbm_mkdtemp */
     /* Per-call storage: daemon project workers can create staging files
      * concurrently, so a process-global scratch buffer is a data race. */
@@ -303,7 +303,8 @@ int cbm_mkstemp(char *tmpl) {
             saved_errno = ENAMETOOLONG;
             break;
         }
-        int fd = _wopen(wide_open, _O_CREAT | _O_EXCL | _O_RDWR | _O_BINARY, _S_IREAD | _S_IWRITE);
+        int fd = _wopen(wide_open, _O_CREAT | _O_EXCL | _O_RDWR | _O_BINARY | extra_flags,
+                        _S_IREAD | _S_IWRITE);
         saved_errno = errno;
         free(wide_open);
         if (fd >= 0) {
@@ -320,6 +321,14 @@ int cbm_mkstemp(char *tmpl) {
     free(wide_template);
     errno = saved_errno;
     return CBM_NOT_FOUND;
+}
+
+int cbm_mkstemp(char *tmpl) {
+    return win_mkstemp(tmpl, 0);
+}
+
+int cbm_mkstemp_delete_on_close(char *tmpl) {
+    return win_mkstemp(tmpl, _O_TEMPORARY | _O_NOINHERIT);
 }
 #endif
 

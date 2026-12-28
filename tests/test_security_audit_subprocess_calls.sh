@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Exercise the real source audit against isolated subprocess-call fixtures.
+# Exercise the real source audit against isolated subprocess and file I/O fixtures.
 # Wrapper allowances must cover cbm_popen and cbm_popen_git, while raw popen
 # requires its own allowance. Identifier substrings must match neither family.
 set -euo pipefail
@@ -25,9 +25,9 @@ with tempfile.TemporaryDirectory(prefix="cbm-security-subprocess-") as directory
     for name in ("security-audit.sh", "security-network-source-audit.py"):
         shutil.copy2(root / "scripts" / name, fixture / "scripts" / name)
 
-    def check(label, source, allowances, status, required, forbidden=()):
+    def check(label, source, allowances, status, required, forbidden=(), path="src/probe.c"):
         global passed
-        (fixture / "src" / "probe.c").write_text(source, encoding="utf-8")
+        (fixture / path).write_text(source, encoding="utf-8")
         (fixture / "scripts" / "security-allowlist.txt").write_text(
             allowances, encoding="utf-8"
         )
@@ -102,6 +102,64 @@ with tempfile.TemporaryDirectory(prefix="cbm-security-subprocess-") as directory
     check("time proximity excludes identifier substrings", source, "", 0,
           (audited,), ("BLOCKED:", time_review))
 
-print(f"=== subprocess source audit: {passed} passed, {len(failures)} failed ===")
+    literal = '"https://example.org/fixture"'
+    reviewed_url = f"URL_LITERAL:src/probe.c:{literal}\n"
+    check("an exact fixture line is allowed", f"    {literal}\n", reviewed_url,
+          0, (audited,), ("BLOCKED:",))
+    check("a fixture URL in a different statement is blocked", f"use({literal});\n",
+          reviewed_url, 1, ("URL not on allow-list",))
+    check("a fixture in another file is blocked", literal + "\n",
+          reviewed_url.replace("probe.c", "other.c"), 1, ("URL not on allow-list",))
+    (fixture / "src" / "probe.c").unlink()
+    (fixture / "src" / "mcp").mkdir()
+    mcp_path = "src/mcp/mcp.c"
+    reviewed_read = "void cbm_mcp_read_message(void) { fread(buf, 1, 1, in); }\n"
+    source = '/* fread */\nconst char *label = "fread";\n' + reviewed_read
+    check("MCP file I/O ignores comments and literals", source, "", 0,
+          (audited,), ("BLOCKED:",), path=mcp_path)
+    check("MCP file I/O refuses a second use in one helper",
+          reviewed_read.replace("; }", "; fread(buf, 1, 1, in); }"), "", 1,
+          ("unreviewed file I/O use of fread in cbm_mcp_read_message",), path=mcp_path)
+    check("MCP file I/O refuses a use moved to a new helper",
+          reviewed_read.replace("cbm_mcp_read_message", "probe"), "", 1,
+          ("unreviewed file I/O use of fread in probe",), path=mcp_path)
+
+    capture = (
+        'void coverage_path_freshness_capture(void) {\n'
+        '    FILE *file = indexed ? cbm_fopen_indexed_source(root, rel) : cbm_fopen(path, "rb");\n'
+        '    mcp_read_file_bytes(file, bytes);\n'
+        '}\n'
+    )
+    check("coverage capture selects the opener and passes the stream to the reader",
+          capture + 'void mcp_read_file_bytes(void) { fread(buf, 1, size, file); }\n',
+          "", 0, (audited,), ("BLOCKED:",), path=mcp_path)
+    check("coverage capture refuses sequential alternative openers",
+          capture.replace("indexed ? ", "").replace(" : ", "; if (!indexed) file = "),
+          "", 1, ("unreviewed file I/O use of cbm_fopen in coverage_path_freshness_capture",),
+          path=mcp_path)
+    for name, args in (("cbm_fopen_indexed_source", "root, rel"), ("cbm_fopen", 'path, "rb"')):
+        call = f"{name}({args});"
+        check(f"coverage capture refuses a second {name}",
+              capture.replace("}", call + " }"), "", 1,
+              (f"unreviewed file I/O use of {name} in coverage_path_freshness_capture",), path=mcp_path)
+        check(f"the stream reader cannot reopen a path with {name}",
+              f"void mcp_read_file_bytes(void) {{ {call} }}\n", "", 1,
+              (f"unreviewed file I/O use of {name} in mcp_read_file_bytes",), path=mcp_path)
+
+    for helper, name, call in (
+        ("detect_git_open", "cbm_fopen", 'cbm_fopen(output->path, "rb");'),
+        ("detect_read_patch", "fread", "fread(buf, 1, size, file);"),
+    ):
+        check(f"{helper} permits one {name} call",
+              f"void {helper}(void) {{ {call} }}\n", "", 0,
+              (audited,), ("BLOCKED:",), path=mcp_path)
+        check(f"{helper} refuses a second {name} call",
+              f"void {helper}(void) {{ {call} {call} }}\n", "", 1,
+              (f"unreviewed file I/O use of {name} in {helper}",), path=mcp_path)
+        check(f"handle_detect_changes no longer permits {name}",
+              f"void handle_detect_changes(void) {{ {call} }}\n", "", 1,
+              (f"unreviewed file I/O use of {name} in handle_detect_changes",), path=mcp_path)
+
+print(f"=== source audit fixtures: {passed} passed, {len(failures)} failed ===")
 sys.exit(1 if failures else 0)
 PY

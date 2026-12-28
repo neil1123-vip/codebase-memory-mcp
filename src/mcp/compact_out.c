@@ -1,7 +1,10 @@
 /* compact_out.c — tree-format emission helpers. See compact_out.h for the contract. */
 #include "mcp/compact_out.h"
+#include "foundation/constants.h"
+#include "foundation/mem_core.h"
 
 #include <ctype.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,11 +23,20 @@ static bool sb_reserve(cbm_sb_t *sb, size_t extra) {
     if (sb->oom) {
         return false;
     }
-    if (sb->len + extra + 1 <= sb->cap) {
+    if (extra >= SIZE_MAX - sb->len) {
+        sb->oom = true;
+        return false;
+    }
+    size_t required = sb->len + extra + 1;
+    if (sb->buf && required <= sb->cap) {
         return true;
     }
     size_t ncap = sb->cap ? sb->cap : SB_INITIAL_CAP;
-    while (ncap < sb->len + extra + 1) {
+    while (ncap < required) {
+        if (ncap > SIZE_MAX / 2) {
+            ncap = required;
+            break;
+        }
         ncap *= 2;
     }
     char *nbuf = (char *)realloc(sb->buf, ncap);
@@ -140,30 +152,37 @@ static size_t utf8_sequence_length(const unsigned char *p, size_t remaining) {
     return 0;
 }
 
-static bool output_text_requires_encoding(const char *data, size_t len) {
+static bool output_has_reserved_prefix(const char *data, size_t len) {
     static const char bytes_prefix[] = "@bytes:";
     static const char utf8_prefix[] = "@utf8:";
-    if (!data) {
-        return len != 0;
-    }
-    if ((len >= sizeof(bytes_prefix) - 1 &&
-         memcmp(data, bytes_prefix, sizeof(bytes_prefix) - 1) == 0) ||
-        (len >= sizeof(utf8_prefix) - 1 &&
-         memcmp(data, utf8_prefix, sizeof(utf8_prefix) - 1) == 0)) {
-        return true;
-    }
+    return (len >= sizeof(bytes_prefix) - 1 &&
+            memcmp(data, bytes_prefix, sizeof(bytes_prefix) - 1) == 0) ||
+           (len >= sizeof(utf8_prefix) - 1 &&
+            memcmp(data, utf8_prefix, sizeof(utf8_prefix) - 1) == 0);
+}
+
+static bool output_valid_utf8(const char *data, size_t len) {
     size_t offset = 0;
     while (offset < len) {
         size_t sequence = utf8_sequence_length((const unsigned char *)data + offset, len - offset);
         if (!sequence) {
-            return true;
+            return false;
         }
         offset += sequence;
     }
-    return false;
+    return true;
+}
+
+static bool output_text_requires_encoding(const char *data, size_t len) {
+    return data ? output_has_reserved_prefix(data, len) || !output_valid_utf8(data, len) : len != 0;
 }
 
 bool cbm_output_encode_text(const char *data, size_t len, char **encoded, size_t *encoded_len) {
+    return cbm_output_encode_text_alloc(data, len, encoded, encoded_len, NULL, NULL);
+}
+
+bool cbm_output_encode_text_alloc(const char *data, size_t len, char **encoded, size_t *encoded_len,
+                                  void *(*allocate)(void *, size_t), void *context) {
     static const char bytes_prefix[] = "@bytes:";
     static const char utf8_prefix[] = "@utf8:";
     static const char hex[] = "0123456789abcdef";
@@ -172,32 +191,19 @@ bool cbm_output_encode_text(const char *data, size_t len, char **encoded, size_t
     }
     *encoded = NULL;
     *encoded_len = len;
-    if (!output_text_requires_encoding(data, len)) {
+    bool valid_utf8 = output_valid_utf8(data, len);
+    if (valid_utf8 && !output_has_reserved_prefix(data, len)) {
         return true;
     }
 
-    bool valid_utf8 = true;
-    size_t offset = 0;
-    while (valid_utf8 && offset < len) {
-        size_t sequence = utf8_sequence_length((const unsigned char *)data + offset, len - offset);
-        if (!sequence) {
-            valid_utf8 = false;
-            break;
-        }
-        offset += sequence;
-    }
-
     size_t prefix_len = valid_utf8 ? sizeof(utf8_prefix) - 1 : sizeof(bytes_prefix) - 1;
-    size_t payload_len = len;
-    if (!valid_utf8) {
-        if (len > ((size_t)-1 - prefix_len - 1) / 2) {
-            return false;
-        }
-        payload_len = len * 2;
-    } else if (len > (size_t)-1 - prefix_len - 1) {
+    size_t width = valid_utf8 ? 1 : 2;
+    if (len > ((size_t)-1 - prefix_len - 1) / width) {
         return false;
     }
-    char *out = (char *)malloc(prefix_len + payload_len + 1);
+    size_t payload_len = len * width;
+    size_t size = prefix_len + payload_len + 1;
+    char *out = allocate ? allocate(context, size) : malloc(size);
     if (!out) {
         return false;
     }
@@ -216,6 +222,64 @@ bool cbm_output_encode_text(const char *data, size_t len, char **encoded, size_t
     *encoded_len = prefix_len + payload_len;
     out[*encoded_len] = '\0';
     *encoded = out;
+    return true;
+}
+
+bool cbm_output_decode_path(const char *text, size_t len, char *out, size_t cap) {
+    static const char digits[] = "0123456789abcdef";
+    if (!text || !out || memchr(text, '\0', len))
+        return false;
+    if (len >= 7 && !memcmp(text, "@bytes:", 7)) {
+        text += 7;
+        len -= 7;
+        if (len % 2 || len / 2 >= cap)
+            return false;
+        for (size_t i = 0; i < len; i += 2) {
+            const char *hi = strchr(digits, text[i]);
+            const char *lo = strchr(digits, text[i + 1]);
+            if (!hi || !lo || (hi == digits && lo == digits))
+                return false;
+            out[i / 2] = (char)((hi - digits) * 16 + (lo - digits));
+        }
+        out[len / 2] = '\0';
+        return !output_valid_utf8(out, len / 2);
+    }
+    if (len >= 6 && !memcmp(text, "@utf8:", 6)) {
+        text += 6;
+        len -= 6;
+        if (!output_has_reserved_prefix(text, len))
+            return false;
+    }
+    if (len >= cap || !output_valid_utf8(text, len))
+        return false;
+    memcpy(out, text, len);
+    out[len] = '\0';
+    return true;
+}
+
+bool cbm_indexed_path_valid(const char *path, bool directory) {
+    if (!path || strlen(path) >= CBM_SZ_4K)
+        return false;
+    if (path[0] == '/' || (path[0] == '\\' && path[1] == '\\') ||
+        (isalpha((unsigned char)path[0]) && path[1] == ':'))
+        return false;
+#ifdef _WIN32
+    if (strchr(path, '\\'))
+        return false;
+#endif
+    if (directory && (!path[0] || strcmp(path, ".") == 0))
+        return true;
+    if (!path[0] || (!directory && path[strlen(path) - 1] == '/'))
+        return false;
+    for (const char *part = path; *part;) {
+        size_t size = strcspn(part, "/");
+        if (size == 0 || (size == 1 && part[0] == '.') ||
+            (size == 2 && part[0] == '.' && part[1] == '.'))
+            return false;
+        part += size;
+        if (*part == '/')
+            part++;
+    }
     return true;
 }
 
@@ -449,13 +513,13 @@ void cbm_tree_row_end(cbm_sb_t *sb) {
 enum {
     TREE_PREFIX_MIN_LEN = 12,
     TREE_PREFIX_MIN_USES = 3,
+    TREE_PREFIX_MAX_CELLS = 8192,
     TREE_PREFIX_MIN_SAVING = 64,
     TREE_PREFIX_MIN_PERCENT = 15,
     TREE_PREFIX_MIN_TOKEN_SHAPE_PERCENT = 1,
     TREE_PREFIX_MAX_REFS = 16,
     TREE_PREFIX_MAX_SEEDS = 1024,
     TREE_PREFIX_MAX_CANDIDATES = 512,
-    TREE_PREFIX_MAX_CELLS = 8192,
     TREE_PREFIX_MAX_LEN = 16 * 1024,
 };
 
@@ -620,16 +684,10 @@ static size_t tree_sorted_prefix_count(const char *const *values, size_t count,
     return lo - first;
 }
 
-static int tree_prefix_choice(const char *value, const tree_prefix_candidate_t *candidates,
-                              int selected_count, bool active_only) {
-    if (!value) {
-        return -1;
-    }
-    size_t value_len = strlen(value);
-    if (output_text_requires_encoding(value, value_len) || needs_quotes(value)) {
-        return -1;
-    }
-    int choice = -1;
+static int tree_prefix_match(const char *value, size_t value_len,
+                             const tree_prefix_candidate_t *candidates, int selected_count,
+                             bool active_only) {
+    int choice = CBM_NOT_FOUND;
     size_t longest = 0;
     for (int i = 0; i < selected_count; i++) {
         if ((active_only && !candidates[i].active) || value_len < candidates[i].len ||
@@ -644,14 +702,23 @@ static int tree_prefix_choice(const char *value, const tree_prefix_candidate_t *
     return choice;
 }
 
+static int tree_prefix_choice(const char *value, const tree_prefix_candidate_t *candidates,
+                              int selected_count, bool active_only) {
+    size_t len = value ? strlen(value) : 0;
+    if (!len || output_text_requires_encoding(value, len) || needs_quotes_n(value, len)) {
+        return CBM_NOT_FOUND;
+    }
+    return tree_prefix_match(value, len, candidates, selected_count, active_only);
+}
+
 /* Unquoted @N+suffix is reserved for a directory reference whenever a table
  * has a sibling <key>_refs table. Quote matching literals so a decoder can
  * always distinguish data from an encoded reference. */
 static bool tree_looks_like_prefix_ref(const char *value) {
-    if (!value || value[0] != '@' || !isdigit((unsigned char)value[1])) {
+    if (!value || value[0] != '@' || !isdigit((unsigned char)value[SKIP_ONE])) {
         return false;
     }
-    const char *p = value + 2;
+    const char *p = value + PAIR_LEN;
     while (isdigit((unsigned char)*p)) {
         p++;
     }
@@ -672,56 +739,14 @@ static void tree_prefix_candidates_free(tree_prefix_candidate_t *candidates, int
     }
 }
 
-static void tree_table_rows_impl(cbm_sb_t *sb, const char *key, int nrows, const char *const *cols,
-                                 int ncols, const char *const *cells, const bool *string_cols,
-                                 const bool *prefix_cols) {
-    if (!sb || !key || !cols || !cells || nrows < TREE_PREFIX_MIN_USES || ncols < 1 ||
-        !prefix_cols || (size_t)nrows > (size_t)-1 / (size_t)ncols) {
-        if (sb && key && cols && cells && nrows >= 0 && ncols >= 0) {
-            tree_render_table_direct(sb, key, nrows, cols, ncols, cells, string_cols);
-        }
-        return;
-    }
-
-    size_t cell_count = (size_t)nrows * (size_t)ncols;
-    if (cell_count > TREE_PREFIX_MAX_CELLS) {
-        tree_render_table_direct(sb, key, nrows, cols, ncols, cells, string_cols);
-        return;
-    }
-
-    const char **seeds = (const char **)malloc(sizeof(*seeds) * TREE_PREFIX_MAX_SEEDS);
-    tree_prefix_candidate_t *candidates =
-        (tree_prefix_candidate_t *)calloc(TREE_PREFIX_MAX_CANDIDATES, sizeof(*candidates));
-    if (!seeds || !candidates) {
-        free(seeds);
-        free(candidates);
-        tree_render_table_direct(sb, key, nrows, cols, ncols, cells, string_cols);
-        return;
-    }
-
-    int seed_count = 0;
-    for (size_t i = 0; i < cell_count && seed_count < TREE_PREFIX_MAX_SEEDS; i++) {
-        int col = (int)(i % (size_t)ncols);
-        if (!tree_column_is_prefixable(string_cols, prefix_cols, col)) {
-            continue;
-        }
-        const char *value = cells[i];
-        if (value && strlen(value) >= TREE_PREFIX_MIN_LEN && !needs_quotes(value)) {
-            seeds[seed_count++] = value;
-        }
-    }
-    if (seed_count < TREE_PREFIX_MIN_USES) {
-        free(seeds);
-        free(candidates);
-        tree_render_table_direct(sb, key, nrows, cols, ncols, cells, string_cols);
-        return;
-    }
+static int tree_prefix_discover(tree_prefix_candidate_t *candidates, const char **seeds,
+                                int seed_count) {
     qsort(seeds, (size_t)seed_count, sizeof(*seeds), tree_string_ptr_compare);
 
     int candidate_count = 0;
     bool candidate_oom = false;
-    for (int i = 1; i < seed_count && !candidate_oom; i++) {
-        const char *left = seeds[i - 1];
+    for (int i = SKIP_ONE; i < seed_count && !candidate_oom; i++) {
+        const char *left = seeds[i - SKIP_ONE];
         const char *right = seeds[i];
         size_t shared = 0;
         while (left[shared] && right[shared] && left[shared] == right[shared] &&
@@ -737,20 +762,413 @@ static void tree_table_rows_impl(cbm_sb_t *sb, const char *key, int nrows, const
                 !tree_prefix_candidate_add(candidates, &candidate_count, left, boundary);
         }
     }
-    free(seeds);
-    if (candidate_oom || candidate_count == 0) {
+    if (candidate_oom) {
         tree_prefix_candidates_free(candidates, candidate_count);
-        free(candidates);
-        tree_render_table_direct(sb, key, nrows, cols, ncols, cells, string_cols);
+        return 0;
+    }
+    return candidate_count;
+}
+
+static int tree_prefix_rank(tree_prefix_candidate_t *candidates, int candidate_count,
+                            const char *const *eligible_values, size_t eligible_count) {
+    enum { REF_COST = 5, ENTRY_COST = 12 };
+    /* Score candidates independently first. The final byte-for-byte render
+     * comparison below accounts for overlap and directory overhead exactly. */
+    for (int i = 0; i < candidate_count; i++) {
+        candidates[i].uses =
+            tree_sorted_prefix_count(eligible_values, eligible_count, &candidates[i]);
+        if (candidates[i].uses >= TREE_PREFIX_MIN_USES && candidates[i].len > REF_COST) {
+            size_t gross = candidates[i].uses * (candidates[i].len - REF_COST);
+            size_t entry_cost = candidates[i].len + ENTRY_COST;
+            candidates[i].score = gross > entry_cost ? gross - entry_cost : 0;
+        }
+    }
+    qsort(candidates, (size_t)candidate_count, sizeof(*candidates), tree_prefix_score_compare);
+
+    int selected_count = 0;
+    while (selected_count < candidate_count && selected_count < TREE_PREFIX_MAX_REFS &&
+           candidates[selected_count].score > 0) {
+        selected_count++;
+    }
+    return selected_count;
+}
+
+static void tree_write_directory(cbm_sb_t *sb, const char *refs_key, const char *rule_key,
+                                 const tree_prefix_candidate_t *candidates, int count,
+                                 int active_count) {
+    const char *ref_cols[] = {"id", "prefix"};
+    cbm_tree_table_header(sb, refs_key, active_count, ref_cols, PAIR_LEN);
+    for (int i = 0; i < count; i++) {
+        if (!candidates[i].active) {
+            continue;
+        }
+        cbm_tree_row_begin(sb);
+        cbm_tree_cell_int(sb, candidates[i].id, true);
+        cbm_sb_append_n(sb, " ", SKIP_ONE);
+        /* A ref-looking directory entry is a declaration, never a nested reference. */
+        tree_append_unambiguous_literal(sb, candidates[i].text);
+        cbm_tree_row_end(sb);
+    }
+    cbm_tree_scalar_str(sb, rule_key, "@N+suffix=prefix+suffix");
+}
+
+static void tree_write_ref(cbm_sb_t *sb, const tree_prefix_candidate_t *entry, const char *value) {
+    char ref[CBM_SZ_32];
+    (void)snprintf(ref, sizeof(ref), "@%d+", entry->id);
+    cbm_sb_append(sb, ref);
+    cbm_sb_append(sb, value + entry->len);
+}
+
+typedef struct {
+    size_t bytes;
+    size_t units;
+} tree_size_t;
+
+static bool tree_compact_saves(tree_size_t plain, tree_size_t compact) {
+    enum { PERCENT = 100 };
+    size_t saving = plain.bytes > compact.bytes ? plain.bytes - compact.bytes : 0;
+    size_t units = plain.units > compact.units ? plain.units - compact.units : 0;
+    return saving >= TREE_PREFIX_MIN_SAVING &&
+           (uint64_t)saving * PERCENT >= (uint64_t)plain.bytes * TREE_PREFIX_MIN_PERCENT &&
+           (uint64_t)units * PERCENT >= (uint64_t)plain.units * TREE_PREFIX_MIN_TOKEN_SHAPE_PERCENT;
+}
+
+/* Select one dictionary per page. Each prefix becomes usable on its third
+ * occurrence; never charge or disclose a prefix used only by later rows. */
+typedef struct {
+    tree_prefix_candidate_t refs[TREE_PREFIX_MAX_REFS];
+    int count;
+    bool *prefix_cols;
+    const char *key;
+    const char *refs_key;
+    const char *rule_key;
+    cbm_sb_t scratch;
+    tree_size_t header;
+    tree_size_t direct;
+    tree_size_t literals;
+    tree_size_t replaced[TREE_PREFIX_MAX_REFS];
+    tree_size_t references[TREE_PREFIX_MAX_REFS];
+    tree_size_t directory;
+    unsigned mask;
+} tree_page_plan_t;
+
+typedef struct {
+    size_t bytes;
+    unsigned mask;
+} tree_page_cost_t;
+
+static void tree_page_select_batch(tree_page_plan_t *plan, const char **seeds, int count) {
+    if (count < TREE_PREFIX_MIN_USES) {
         return;
     }
+    tree_prefix_candidate_t *candidates =
+        cbm_calloc_array(CBM_MEM_CLASS_OTHER, TREE_PREFIX_MAX_CANDIDATES, sizeof(*candidates));
+    if (!candidates) {
+        return;
+    }
+    int found = tree_prefix_discover(candidates, seeds, count);
+    int selected = tree_prefix_rank(candidates, found, seeds, (size_t)count);
+    int moved = 0;
+    while (moved < selected && plan->count < TREE_PREFIX_MAX_REFS) {
+        candidates[moved].uses = 0;
+        candidates[moved].id = plan->count;
+        plan->refs[plan->count++] = candidates[moved++];
+    }
+    tree_prefix_candidates_free(candidates + moved, found - moved);
+    cbm_free(CBM_MEM_CLASS_OTHER, candidates);
+}
 
-    const char **eligible_values = (const char **)malloc(sizeof(*eligible_values) * cell_count);
+static bool tree_page_seed(const tree_page_plan_t *plan, int col, const char *s, size_t len,
+                           size_t *bytes) {
+    if (!plan->prefix_cols[col] || len < TREE_PREFIX_MIN_LEN) {
+        *bytes += len;
+        return false;
+    }
+    int id = tree_prefix_match(s, len, plan->refs, plan->count, false);
+    if (id >= 0) {
+        *bytes += len - plan->refs[id].len + SKIP_ONE;
+        return false;
+    }
+    if (needs_quotes_n(s, len) || output_has_reserved_prefix(s, len)) {
+        *bytes += len;
+        return false;
+    }
+    return true;
+}
+
+/* Allow interleaved columns to reach three uses before ranking their prefixes.
+ * Later batches can fill unused slots without evicting earlier matches. */
+static void tree_page_select(const cbm_tree_page_t *page, tree_page_plan_t *plan) {
+    const char *seeds[TREE_PREFIX_MAX_SEEDS];
+    int count = 0;
+    size_t bytes = 0;
+    size_t pending = 0;
+    for (int r = 0; r < page->nrows && bytes <= page->budget; r++) {
+        bytes += (size_t)page->ncols + PAIR_LEN;
+        for (int c = 0; c < page->ncols && count < TREE_PREFIX_MAX_SEEDS; c++) {
+            const char *s = page->rows[r][c];
+            size_t len = s ? strlen(s) : 0;
+            if (!tree_page_seed(plan, c, s, len, &bytes)) {
+                continue;
+            }
+            seeds[count++] = s;
+            pending += len;
+        }
+        /* Keep each projection together, including the last use in a wide row. */
+        if (page->ncols > TREE_PREFIX_MAX_SEEDS - count ||
+            bytes + (pending / TREE_PREFIX_MIN_USES) >= page->budget) {
+            int before = plan->count;
+            tree_page_select_batch(plan, seeds, count);
+            if (plan->count == TREE_PREFIX_MAX_REFS) {
+                return;
+            }
+            bytes += before == plan->count ? pending : (size_t)count;
+            count = 0;
+            pending = 0;
+        }
+    }
+    tree_page_select_batch(plan, seeds, count);
+}
+
+static tree_size_t tree_page_measure(cbm_sb_t *scratch) {
+    tree_size_t size = {scratch->len, tree_token_shape_units(scratch->buf)};
+    scratch->len = 0;
+    return size;
+}
+
+static void tree_page_add(tree_size_t *sum, tree_size_t size) {
+    sum->bytes += size.bytes;
+    sum->units += size.units;
+}
+
+static void tree_page_cell(tree_page_plan_t *plan, const char *value, bool string_cell, int id) {
+    cbm_sb_t *scratch = &plan->scratch;
+    if (string_cell) {
+        append_value(scratch, value);
+    } else {
+        cbm_sb_append(scratch, value ? value : "null");
+    }
+    tree_size_t literal = tree_page_measure(scratch);
+    tree_page_add(&plan->direct, literal);
+    if (!plan->count) {
+        return;
+    }
+    if (string_cell && tree_looks_like_prefix_ref(value)) {
+        tree_append_unambiguous_literal(scratch, value);
+        literal = tree_page_measure(scratch);
+    }
+    tree_page_add(&plan->literals, literal);
+    if (id >= 0) {
+        plan->refs[id].uses++;
+        tree_page_add(&plan->replaced[id], literal);
+        tree_write_ref(scratch, &plan->refs[id], value);
+        tree_page_add(&plan->references[id], tree_page_measure(scratch));
+    }
+}
+
+static int tree_page_activate(tree_page_plan_t *plan, unsigned mask) {
+    int count = 0;
+    for (int i = 0; i < plan->count; i++) {
+        plan->refs[i].active = (mask & ((unsigned)SKIP_ONE << (unsigned)i)) != 0;
+        count += plan->refs[i].active;
+    }
+    return count;
+}
+
+static tree_page_cost_t tree_page_cost(tree_page_plan_t *plan) {
+    tree_size_t plain = plan->direct;
+    tree_page_add(&plain, plan->header);
+    tree_size_t compact = plan->literals;
+    unsigned mask = 0;
+    for (int i = 0; i < plan->count; i++) {
+        if (plan->refs[i].uses >= TREE_PREFIX_MIN_USES) {
+            mask |= (unsigned)SKIP_ONE << (unsigned)i;
+            compact.bytes -= plan->replaced[i].bytes;
+            compact.units -= plan->replaced[i].units;
+            tree_page_add(&compact, plan->references[i]);
+        }
+    }
+    if (mask != plan->mask) {
+        int active = tree_page_activate(plan, mask);
+        tree_write_directory(&plan->scratch, plan->refs_key, plan->rule_key, plan->refs,
+                             plan->count, active);
+        plan->directory = tree_page_measure(&plan->scratch);
+        plan->mask = mask;
+    }
+    tree_page_add(&compact, plan->header);
+    tree_page_add(&compact, plan->directory);
+    if (mask && tree_compact_saves(plain, compact)) {
+        return (tree_page_cost_t){compact.bytes, mask};
+    }
+    return (tree_page_cost_t){plain.bytes, 0};
+}
+
+static int tree_page_choice(const tree_page_plan_t *plan, const char *value, int col) {
+    return plan->count && plan->prefix_cols[col]
+               ? tree_prefix_choice(value, plan->refs, plan->count, false)
+               : CBM_NOT_FOUND;
+}
+
+static int tree_page_measure_rows(const cbm_tree_page_t *page, tree_page_plan_t *plan,
+                                  tree_page_cost_t *cost) {
+    int next_width = SKIP_ONE;
+    size_t lower_bound = 0;
+    for (int r = 0; r < page->nrows; r++) {
+        int count = r + SKIP_ONE;
+        if (count == next_width) {
+            cbm_tree_table_header(&plan->scratch, plan->key, count, page->columns, page->ncols);
+            plan->header = tree_page_measure(&plan->scratch);
+            next_width *= CBM_DECIMAL_BASE;
+        }
+        /* Newline and the next indentation form one whitespace token. */
+        tree_size_t framing = {(size_t)page->ncols + PAIR_LEN, (size_t)page->ncols};
+        lower_bound += framing.bytes;
+        tree_page_add(&plan->direct, framing);
+        tree_page_add(&plan->literals, framing);
+        for (int c = 0; c < page->ncols; c++) {
+            const char *value = page->rows[r][c];
+            size_t len = value ? strlen(value) : 0;
+            int id = tree_page_choice(plan, value, c);
+            size_t removable = id >= 0 ? plan->refs[id].len : 0;
+            lower_bound += len > removable ? len - removable : SKIP_ONE;
+            if (lower_bound > page->budget) {
+                return r;
+            }
+            tree_page_cell(plan, value, tree_column_is_string(page->string_cols, c), id);
+        }
+        cost[r] = tree_page_cost(plan);
+        if (plan->scratch.oom) {
+            return CBM_NOT_FOUND;
+        }
+        if (!plan->count && cost[r].bytes > page->budget) {
+            return r;
+        }
+    }
+    return page->nrows;
+}
+
+static void tree_page_render(cbm_sb_t *sb, const cbm_tree_page_t *page, tree_page_plan_t *plan,
+                             int count, unsigned mask) {
+    if (mask) {
+        int active = tree_page_activate(plan, mask);
+        tree_write_directory(sb, plan->refs_key, plan->rule_key, plan->refs, plan->count, active);
+    }
+    cbm_tree_table_header(sb, plan->key, count, page->columns, page->ncols);
+    for (int r = 0; r < count; r++) {
+        cbm_tree_row_begin(sb);
+        for (int c = 0; c < page->ncols; c++) {
+            const char *value = page->rows[r][c];
+            if (c) {
+                cbm_sb_append_n(sb, " ", SKIP_ONE);
+            }
+            if (!tree_column_is_string(page->string_cols, c)) {
+                cbm_sb_append(sb, value ? value : "null");
+                continue;
+            }
+            if (!mask) {
+                append_value(sb, value);
+                continue;
+            }
+            int choice = tree_page_choice(plan, value, c);
+            if (choice >= 0 && plan->refs[choice].active) {
+                tree_write_ref(sb, &plan->refs[choice], value);
+            } else {
+                tree_append_unambiguous_literal(sb, value);
+            }
+        }
+        cbm_tree_row_end(sb);
+    }
+}
+
+int cbm_tree_page_rows(cbm_sb_t *sb, const cbm_tree_page_t *page) {
+    const char *key = page->key ? page->key : "rows";
+    if (page->nrows == 0) {
+        cbm_tree_table_header(sb, key, 0, page->columns, page->ncols);
+        return 0;
+    }
+    tree_page_plan_t plan = {.key = key, .refs_key = "rows_refs", .rule_key = "rows_ref_rule"};
+    tree_page_cost_t *cost =
+        cbm_calloc_array(CBM_MEM_CLASS_OTHER, (size_t)page->nrows, sizeof(*cost));
+    if (!cost) {
+        return CBM_NOT_FOUND;
+    }
+    plan.prefix_cols = cbm_calloc_array(CBM_MEM_CLASS_OTHER, (size_t)page->ncols, sizeof(bool));
+    if (plan.prefix_cols) {
+        bool eligible = false;
+        for (int c = 0; c < page->ncols; c++) {
+            plan.prefix_cols[c] =
+                tree_column_is_string(page->string_cols, c) && page->prefixable(page->columns[c]);
+            eligible |= plan.prefix_cols[c];
+        }
+        if (eligible) {
+            tree_page_select(page, &plan);
+        }
+    }
+    char *custom_keys = NULL;
+    int count = CBM_NOT_FOUND;
+    if (page->key && plan.count) {
+        size_t key_len = strlen(page->key);
+        size_t cap = key_len + sizeof("_ref_rule");
+        custom_keys = cbm_calloc_array(CBM_MEM_CLASS_OTHER, PAIR_LEN, cap);
+        if (!custom_keys) {
+            goto done;
+        }
+        (void)snprintf(custom_keys, cap, "%s_refs", page->key);
+        (void)snprintf(custom_keys + cap, cap, "%s_ref_rule", page->key);
+        plan.refs_key = custom_keys;
+        plan.rule_key = custom_keys + cap;
+    }
+    count = tree_page_measure_rows(page, &plan, cost);
+    /* The final page can omit a cursor. Activation can shorten any partial page. */
+    while (count > 0) {
+        tree_page_cost_t candidate = cost[count - SKIP_ONE];
+        if (candidate.bytes <= page->budget && page->fits(page->ctx, count, candidate.bytes)) {
+            break;
+        }
+        count--;
+    }
+    if (count >= 0) {
+        if (count > SKIP_ONE && page->row_compare) {
+            qsort(page->rows, (size_t)count, sizeof(*page->rows), page->row_compare);
+        }
+        tree_page_render(sb, page, &plan, count, count ? cost[count - SKIP_ONE].mask : 0);
+    }
+done:
+    cbm_free(CBM_MEM_CLASS_OTHER, custom_keys);
+    tree_prefix_candidates_free(plan.refs, plan.count);
+    cbm_free(CBM_MEM_CLASS_OTHER, plan.prefix_cols);
+    cbm_free(CBM_MEM_CLASS_OTHER, cost);
+    cbm_sb_free(&plan.scratch);
+    return count;
+}
+
+static int tree_table_select(tree_prefix_candidate_t *candidates, size_t cell_count, int ncols,
+                             const char *const *cells, const bool *string_cols,
+                             const bool *prefix_cols) {
+    const char *seeds[TREE_PREFIX_MAX_SEEDS];
+    int seed_count = 0;
+    for (size_t i = 0; i < cell_count && seed_count < TREE_PREFIX_MAX_SEEDS; i++) {
+        int col = (int)(i % (size_t)ncols);
+        if (!tree_column_is_prefixable(string_cols, prefix_cols, col)) {
+            continue;
+        }
+        const char *value = cells[i];
+        if (value && strlen(value) >= TREE_PREFIX_MIN_LEN && !needs_quotes(value)) {
+            seeds[seed_count++] = value;
+        }
+    }
+    if (seed_count < TREE_PREFIX_MIN_USES) {
+        return 0;
+    }
+    int candidate_count = tree_prefix_discover(candidates, seeds, seed_count);
+    if (!candidate_count) {
+        return 0;
+    }
+    const char **eligible_values =
+        cbm_calloc_array(CBM_MEM_CLASS_OTHER, cell_count, sizeof(*eligible_values));
     if (!eligible_values) {
         tree_prefix_candidates_free(candidates, candidate_count);
-        free(candidates);
-        tree_render_table_direct(sb, key, nrows, cols, ncols, cells, string_cols);
-        return;
+        return 0;
     }
     size_t eligible_count = 0;
     for (size_t cell = 0; cell < cell_count; cell++) {
@@ -764,32 +1182,16 @@ static void tree_table_rows_impl(cbm_sb_t *sb, const char *key, int nrows, const
     }
     qsort(eligible_values, eligible_count, sizeof(*eligible_values), tree_string_ptr_compare);
 
-    /* Score candidates independently first. The final byte-for-byte render
-     * comparison below accounts for overlap and directory overhead exactly. */
-    for (int i = 0; i < candidate_count; i++) {
-        candidates[i].uses =
-            tree_sorted_prefix_count(eligible_values, eligible_count, &candidates[i]);
-        if (candidates[i].uses >= TREE_PREFIX_MIN_USES && candidates[i].len > 5) {
-            size_t gross = candidates[i].uses * (candidates[i].len - 5);
-            size_t entry_cost = candidates[i].len + 12;
-            candidates[i].score = gross > entry_cost ? gross - entry_cost : 0;
-        }
-    }
-    free(eligible_values);
-    qsort(candidates, (size_t)candidate_count, sizeof(*candidates), tree_prefix_score_compare);
+    int selected_count =
+        tree_prefix_rank(candidates, candidate_count, eligible_values, eligible_count);
+    cbm_free(CBM_MEM_CLASS_OTHER, eligible_values);
+    tree_prefix_candidates_free(candidates + selected_count, candidate_count - selected_count);
+    return selected_count;
+}
 
-    int selected_count = 0;
-    while (selected_count < candidate_count && selected_count < TREE_PREFIX_MAX_REFS &&
-           candidates[selected_count].score > 0) {
-        selected_count++;
-    }
-    if (selected_count == 0) {
-        tree_prefix_candidates_free(candidates, candidate_count);
-        free(candidates);
-        tree_render_table_direct(sb, key, nrows, cols, ncols, cells, string_cols);
-        return;
-    }
-
+static int tree_table_activate(tree_prefix_candidate_t *candidates, int selected_count,
+                               size_t cell_count, int ncols, const char *const *cells,
+                               const bool *string_cols, const bool *prefix_cols) {
     size_t exclusive_uses[TREE_PREFIX_MAX_REFS] = {0};
     for (size_t cell = 0; cell < cell_count; cell++) {
         int col = (int)(cell % (size_t)ncols);
@@ -809,81 +1211,41 @@ static void tree_table_rows_impl(cbm_sb_t *sb, const char *key, int nrows, const
             candidates[i].id = active_count++;
         }
     }
-    if (active_count == 0) {
-        tree_prefix_candidates_free(candidates, candidate_count);
-        free(candidates);
-        tree_render_table_direct(sb, key, nrows, cols, ncols, cells, string_cols);
-        return;
-    }
+    return active_count;
+}
 
-    signed char *active_choices = (signed char *)malloc(cell_count);
-    if (!active_choices) {
-        tree_prefix_candidates_free(candidates, candidate_count);
-        free(candidates);
-        tree_render_table_direct(sb, key, nrows, cols, ncols, cells, string_cols);
-        return;
-    }
-    for (size_t cell = 0; cell < cell_count; cell++) {
-        int col = (int)(cell % (size_t)ncols);
-        int choice = tree_column_is_prefixable(string_cols, prefix_cols, col)
-                         ? tree_prefix_choice(cells[cell], candidates, selected_count, true)
-                         : -1;
-        active_choices[cell] = (signed char)choice;
-    }
-
+static char *tree_table_compact(const char *key, int nrows, const char *const *cols, int ncols,
+                                const char *const *cells, const bool *string_cols,
+                                const bool *prefix_cols, const tree_prefix_candidate_t *candidates,
+                                int selected_count, int active_count) {
     size_t key_len = strlen(key);
     char *refs_key = (char *)malloc(key_len + sizeof("_refs"));
     char *rule_key = (char *)malloc(key_len + sizeof("_ref_rule"));
     if (!refs_key || !rule_key) {
         free(refs_key);
         free(rule_key);
-        free(active_choices);
-        tree_prefix_candidates_free(candidates, candidate_count);
-        free(candidates);
-        tree_render_table_direct(sb, key, nrows, cols, ncols, cells, string_cols);
-        return;
+        return NULL;
     }
-    snprintf(refs_key, key_len + sizeof("_refs"), "%s_refs", key);
-    snprintf(rule_key, key_len + sizeof("_ref_rule"), "%s_ref_rule", key);
-
-    cbm_sb_t plain;
-    cbm_sb_init(&plain);
-    tree_render_table_direct(&plain, key, nrows, cols, ncols, cells, string_cols);
-    char *plain_text = cbm_sb_finish(&plain);
+    (void)snprintf(refs_key, key_len + sizeof("_refs"), "%s_refs", key);
+    (void)snprintf(rule_key, key_len + sizeof("_ref_rule"), "%s_ref_rule", key);
 
     cbm_sb_t compact;
     cbm_sb_init(&compact);
-    const char *ref_cols[] = {"id", "prefix"};
-    cbm_tree_table_header(&compact, refs_key, active_count, ref_cols, 2);
-    for (int i = 0; i < selected_count; i++) {
-        if (!candidates[i].active) {
-            continue;
-        }
-        cbm_tree_row_begin(&compact);
-        cbm_tree_cell_int(&compact, candidates[i].id, true);
-        cbm_sb_append_n(&compact, " ", 1);
-        /* Directories are declarations, never recursively expanded refs. Quote
-         * a ref-looking prefix anyway so a simple decoder cannot mistake it
-         * for another directory entry. */
-        tree_append_unambiguous_literal(&compact, candidates[i].text);
-        cbm_tree_row_end(&compact);
-    }
-    cbm_tree_scalar_str(&compact, rule_key, "@N+suffix=prefix+suffix");
+    tree_write_directory(&compact, refs_key, rule_key, candidates, selected_count, active_count);
     cbm_tree_table_header(&compact, key, nrows, cols, ncols);
     for (int row = 0; row < nrows; row++) {
         cbm_tree_row_begin(&compact);
         for (int col = 0; col < ncols; col++) {
             if (col > 0) {
-                cbm_sb_append_n(&compact, " ", 1);
+                cbm_sb_append_n(&compact, " ", SKIP_ONE);
             }
-            const char *value = cells[(size_t)row * (size_t)ncols + (size_t)col];
+            const char *value = cells[((size_t)row * (size_t)ncols) + (size_t)col];
             bool string_cell = tree_column_is_string(string_cols, col);
-            int choice = active_choices[(size_t)row * (size_t)ncols + (size_t)col];
+            int choice = tree_column_is_prefixable(string_cols, prefix_cols, col)
+                             ? tree_prefix_choice(value, candidates, selected_count, true)
+                             : CBM_NOT_FOUND;
             if (choice >= 0) {
-                char ref[24];
-                snprintf(ref, sizeof(ref), "@%d+", candidates[choice].id);
-                cbm_sb_append(&compact, ref);
-                cbm_sb_append(&compact, value + candidates[choice].len);
+                tree_write_ref(&compact, &candidates[choice], value);
             } else if (string_cell) {
                 tree_append_unambiguous_literal(&compact, value);
             } else {
@@ -892,22 +1254,56 @@ static void tree_table_rows_impl(cbm_sb_t *sb, const char *key, int nrows, const
         }
         cbm_tree_row_end(&compact);
     }
-    char *compact_text = cbm_sb_finish(&compact);
+    free(refs_key);
+    free(rule_key);
+    return cbm_sb_finish(&compact);
+}
 
-    bool use_compact = false;
-    if (plain_text && compact_text) {
-        size_t plain_len = strlen(plain_text);
-        size_t compact_len = strlen(compact_text);
-        size_t saving = plain_len > compact_len ? plain_len - compact_len : 0;
-        size_t plain_token_shape = tree_token_shape_units(plain_text);
-        size_t compact_token_shape = tree_token_shape_units(compact_text);
-        size_t token_shape_saving =
-            plain_token_shape > compact_token_shape ? plain_token_shape - compact_token_shape : 0;
-        use_compact =
-            saving >= TREE_PREFIX_MIN_SAVING &&
-            saving * 100 >= plain_len * TREE_PREFIX_MIN_PERCENT &&
-            token_shape_saving * 100 >= plain_token_shape * TREE_PREFIX_MIN_TOKEN_SHAPE_PERCENT;
+static void tree_table_rows_impl(cbm_sb_t *sb, const char *key, int nrows, const char *const *cols,
+                                 int ncols, const char *const *cells, const bool *string_cols,
+                                 const bool *prefix_cols) {
+    if (!sb || !key || !cols || !cells || nrows < TREE_PREFIX_MIN_USES || ncols < SKIP_ONE ||
+        !prefix_cols || (size_t)nrows > SIZE_MAX / (size_t)ncols) {
+        if (sb && key && cols && cells && nrows >= 0 && ncols >= 0) {
+            tree_render_table_direct(sb, key, nrows, cols, ncols, cells, string_cols);
+        }
+        return;
     }
+
+    size_t cell_count = (size_t)nrows * (size_t)ncols;
+    if (cell_count > TREE_PREFIX_MAX_CELLS) {
+        tree_render_table_direct(sb, key, nrows, cols, ncols, cells, string_cols);
+        return;
+    }
+
+    tree_prefix_candidate_t *candidates =
+        cbm_calloc_array(CBM_MEM_CLASS_OTHER, TREE_PREFIX_MAX_CANDIDATES, sizeof(*candidates));
+    int selected = candidates ? tree_table_select(candidates, cell_count, ncols, cells, string_cols,
+                                                  prefix_cols)
+                              : 0;
+    int active = selected ? tree_table_activate(candidates, selected, cell_count, ncols, cells,
+                                                string_cols, prefix_cols)
+                          : 0;
+    char *compact_text = active ? tree_table_compact(key, nrows, cols, ncols, cells, string_cols,
+                                                     prefix_cols, candidates, selected, active)
+                                : NULL;
+    tree_prefix_candidates_free(candidates, selected);
+    cbm_free(CBM_MEM_CLASS_OTHER, candidates);
+    if (!compact_text) {
+        tree_render_table_direct(sb, key, nrows, cols, ncols, cells, string_cols);
+        return;
+    }
+
+    cbm_sb_t plain;
+    cbm_sb_init(&plain);
+    tree_render_table_direct(&plain, key, nrows, cols, ncols, cells, string_cols);
+    char *plain_text = cbm_sb_finish(&plain);
+
+    bool use_compact =
+        plain_text &&
+        tree_compact_saves(
+            (tree_size_t){strlen(plain_text), tree_token_shape_units(plain_text)},
+            (tree_size_t){strlen(compact_text), tree_token_shape_units(compact_text)});
     if (use_compact) {
         cbm_sb_append(sb, compact_text);
     } else if (plain_text) {
@@ -918,11 +1314,6 @@ static void tree_table_rows_impl(cbm_sb_t *sb, const char *key, int nrows, const
 
     free(plain_text);
     free(compact_text);
-    free(refs_key);
-    free(rule_key);
-    free(active_choices);
-    tree_prefix_candidates_free(candidates, candidate_count);
-    free(candidates);
 }
 
 void cbm_tree_table_rows_typed(cbm_sb_t *sb, const char *key, int nrows, const char *const *cols,
@@ -1028,6 +1419,7 @@ static bool json_tree_array_is_object_table(yyjson_val *array, yyjson_val **firs
         return false;
     }
     size_t expected = yyjson_obj_size(first);
+    bool has_scalar = false;
     size_t index;
     size_t maximum;
     yyjson_val *item;
@@ -1038,15 +1430,17 @@ static bool json_tree_array_is_object_table(yyjson_val *array, yyjson_val **firs
         size_t key_index;
         size_t key_maximum;
         yyjson_val *key;
-        yyjson_val *unused;
-        yyjson_obj_foreach(first, key_index, key_maximum, key, unused) {
-            if (!yyjson_obj_getn(item, yyjson_get_str(key), yyjson_get_len(key))) {
+        yyjson_val *first_cell;
+        yyjson_obj_foreach(first, key_index, key_maximum, key, first_cell) {
+            yyjson_val *cell = yyjson_obj_getn(item, yyjson_get_str(key), yyjson_get_len(key));
+            if (!cell || yyjson_is_ctn(cell) != yyjson_is_ctn(first_cell)) {
                 return false;
             }
+            has_scalar |= !yyjson_is_ctn(cell);
         }
     }
     *first_out = first;
-    return true;
+    return has_scalar;
 }
 
 static void json_tree_value(cbm_sb_t *sb, const char *key_name, size_t key_len, yyjson_val *value,
@@ -1066,8 +1460,11 @@ static void json_tree_object_table(cbm_sb_t *sb, const char *key_name, size_t ke
     size_t key_index;
     size_t key_maximum;
     yyjson_val *column;
-    yyjson_val *unused;
-    yyjson_obj_foreach(first, key_index, key_maximum, column, unused) {
+    yyjson_val *first_value;
+    yyjson_obj_foreach(first, key_index, key_maximum, column, first_value) {
+        if (yyjson_is_ctn(first_value)) {
+            continue;
+        }
         cbm_sb_append_n(sb, " ", 1);
         append_key_n(sb, yyjson_get_str(column), yyjson_get_len(column));
     }
@@ -1079,7 +1476,10 @@ static void json_tree_object_table(cbm_sb_t *sb, const char *key_name, size_t ke
     yyjson_arr_foreach(array, row_index, row_maximum, row) {
         json_tree_indent(sb, depth + 1);
         bool first_cell = true;
-        yyjson_obj_foreach(first, key_index, key_maximum, column, unused) {
+        yyjson_obj_foreach(first, key_index, key_maximum, column, first_value) {
+            if (yyjson_is_ctn(first_value)) {
+                continue;
+            }
             if (!first_cell) {
                 cbm_sb_append_n(sb, " ", 1);
             }
@@ -1088,6 +1488,15 @@ static void json_tree_object_table(cbm_sb_t *sb, const char *key_name, size_t ke
             first_cell = false;
         }
         cbm_sb_append_n(sb, "\n", 1);
+        /* Child fields stay under their owning row instead of becoming JSON strings. */
+        yyjson_obj_foreach(first, key_index, key_maximum, column, first_value) {
+            if (yyjson_is_ctn(first_value)) {
+                yyjson_val *cell =
+                    yyjson_obj_getn(row, yyjson_get_str(column), yyjson_get_len(column));
+                json_tree_value(sb, yyjson_get_str(column), yyjson_get_len(column), cell,
+                                depth + 2);
+            }
+        }
     }
 }
 

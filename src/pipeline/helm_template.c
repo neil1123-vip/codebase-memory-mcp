@@ -29,6 +29,7 @@
 #include "lang_specs.h"
 
 #include <ctype.h>
+#include <limits.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -544,11 +545,11 @@ static void hy_merge(yyjson_mut_val *obj, yyjson_mut_val *src) {
     if (!yyjson_mut_is_obj(src)) {
         return;
     }
-    size_t idx, max;
-    yyjson_mut_val *k, *v;
-    yyjson_mut_obj_foreach(src, idx, max, k, v) {
+    yyjson_mut_obj_iter iter = yyjson_mut_obj_iter_with(src);
+    for (yyjson_mut_val *k; (k = yyjson_mut_obj_iter_next(&iter)) != NULL;) {
         if (!yyjson_mut_obj_getn(obj, yyjson_mut_get_str(k), yyjson_mut_get_len(k))) {
-            yyjson_mut_obj_add(obj, k, v);
+            /* Detach the pair before relinking it into the target object. */
+            yyjson_mut_obj_add(obj, k, yyjson_mut_obj_iter_remove(&iter));
         }
     }
 }
@@ -572,14 +573,22 @@ static yyjson_mut_val *hy_mapping(hy_t *y, TSNode n, const char *pair_type) {
         }
         size_t kl = 0;
         const char *kt = ts_node_is_null(kn) ? "" : hy_text(y, kn, &kl);
+        int anchors_before = y->nanchors;
         yyjson_mut_val *val = ts_node_is_null(vn) ? yyjson_mut_null(y->doc) : hy_node(y, vn);
         if (!val || y->unknown) {
             y->unknown = true;
             return NULL;
         }
         if (kl == PAIR_LEN && memcmp(kt, "<<", PAIR_LEN) == 0) {
+            /* hy_merge consumes its input. Preserve any anchors defined inside it. */
+            if (y->nanchors != anchors_before) {
+                val = yyjson_mut_val_mut_copy(y->doc, val);
+            }
             merges = merges ? merges : yyjson_mut_arr(y->doc);
-            yyjson_mut_arr_append(merges, val);
+            if (!yyjson_mut_arr_append(merges, val)) {
+                y->unknown = true;
+                return NULL;
+            }
             continue;
         }
         yyjson_mut_val *key = hy_key(y, kn);
@@ -769,9 +778,9 @@ static yyjson_mut_val *hc_merge(yyjson_mut_doc *doc, yyjson_mut_val *dst, yyjson
     if (!yyjson_mut_is_obj(dst) || !yyjson_mut_is_obj(over)) {
         return over ? yyjson_mut_val_mut_copy(doc, over) : dst;
     }
-    size_t idx, max;
-    yyjson_mut_val *k, *v;
-    yyjson_mut_obj_foreach(over, idx, max, k, v) {
+    yyjson_mut_obj_iter iter = yyjson_mut_obj_iter_with(over);
+    for (yyjson_mut_val *k; (k = yyjson_mut_obj_iter_next(&iter)) != NULL;) {
+        yyjson_mut_val *v = yyjson_mut_obj_iter_get_val(k);
         const char *ks = yyjson_mut_get_str(k);
         size_t kl = yyjson_mut_get_len(k);
         if (yyjson_mut_is_null(v)) {
@@ -2191,9 +2200,16 @@ static int hv_items(hst_t *st, const hv_t *v, hv_t **out) {
         return v->l->n;
     }
     if (v->k == HV_JSON && yyjson_mut_is_arr(v->j)) {
-        int n = (int)yyjson_mut_arr_size(v->j);
-        hv_t *items = n ? cbm_arena_alloc(st->a, (size_t)n * sizeof(*items)) : NULL;
-        if (n && !items) {
+        size_t n = yyjson_mut_arr_size(v->j);
+        if (n == 0) {
+            *out = NULL;
+            return 0;
+        }
+        if (n > INT_MAX || n > SIZE_MAX / sizeof(hv_t)) {
+            return -SKIP_ONE;
+        }
+        hv_t *items = cbm_arena_alloc(st->a, n * sizeof(*items));
+        if (!items) {
             return -SKIP_ONE;
         }
         size_t idx, max;
@@ -2203,7 +2219,7 @@ static int hv_items(hst_t *st, const hv_t *v, hv_t **out) {
             items[idx] = hv_json(it, path);
         }
         *out = items;
-        return n;
+        return (int)n;
     }
     if (v->k == HV_NIL) {
         *out = NULL;
@@ -3023,6 +3039,9 @@ static hv_t he_call(hst_t *st, hframe_t *fr, TSNode call, const hv_t *piped) {
     fn[fl] = '\0';
     TSNode args = hn_is(call, "identifier") ? (TSNode){0} : hn_field(call, "arguments");
     uint32_t na = ts_node_is_null(args) ? 0 : ts_node_named_child_count(args);
+    if (na > (uint32_t)INT_MAX - (piped != NULL)) {
+        return HV_UNKNOWN;
+    }
     if (he_mutator(fn, fl)) {
         /* set / unset / merge change a map in place -- not run: the map is
          * poisoned, what it holds UNKNOWN from here on (after a merge, every
@@ -3065,8 +3084,14 @@ static hv_t he_call(hst_t *st, hframe_t *fr, TSNode call, const hv_t *piped) {
         return total ? v : HV_UNKNOWN;
     }
     int n = (int)na + (piped ? SKIP_ONE : 0);
-    hv_t *a = n ? cbm_arena_alloc(st->a, (size_t)n * sizeof(*a)) : NULL;
-    if (n && !a) {
+    if (n == 0) {
+        return he_apply_fn(st, fr, fn, NULL, 0);
+    }
+    if ((size_t)n > SIZE_MAX / sizeof(hv_t)) {
+        return HV_UNKNOWN;
+    }
+    hv_t *a = cbm_arena_alloc(st->a, (size_t)n * sizeof(*a));
+    if (!a) {
         return HV_UNKNOWN;
     }
     for (uint32_t i = 0; i < na; i++) {

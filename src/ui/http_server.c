@@ -21,6 +21,8 @@
 #include "ui/layout3d.h"
 #include "ui/atlas.h"
 #include "mcp/mcp.h"
+#include "mcp/compact_out.h"
+#include "store/runtime_observations.h"
 #include "store/store.h"
 #include "pipeline/pass_cross_repo.h"
 #include "watcher/watcher.h"
@@ -32,6 +34,7 @@
 #include <git2.h> /* git_repository_open, git_remote_lookup, git_remote_url */
 #endif
 /* pipeline.h no longer needed — indexing runs as subprocess */
+#include "foundation/constants.h"
 #include "foundation/log.h"
 #include "foundation/mem_core.h"
 #include "foundation/json_writer.h"
@@ -361,6 +364,7 @@ static void handle_ui_config(cbm_http_conn_t *c, const cbm_http_req_t *req) {
  * job field that buffer is copied to: the job carries the resolved string
  * whole, so the path handed to the daemon is the one the route checked. */
 #define INDEX_JOB_ROOT_CAP 4096
+enum { HTTP_BAD_REQUEST = 400, HTTP_INTERNAL_SERVER_ERROR = 500 };
 #define INDEX_JOB_ERROR_CAP 256
 /* GET /api/index-status sizes its body from the table: per entry the framing
  * below ({"slot":N,"status":"indexing","path":"","error":""} and a separator,
@@ -396,6 +400,8 @@ struct cbm_http_server {
     cbm_http_project_mutation_begin_fn mutation_begin;
     cbm_http_project_mutation_end_fn mutation_end;
     void *mutation_context;
+    cbm_http_project_deleted_fn project_deleted;
+    void *project_deleted_context;
     index_job_t index_jobs[MAX_INDEX_JOBS];
     atomic_int stop_flag;
     atomic_int run_state;
@@ -560,13 +566,11 @@ static void handle_repo_info(cbm_http_conn_t *c, const cbm_http_req_t *req) {
         return;
     }
 
-    char root_path[1024] = {0};
-    cbm_project_t proj;
-    memset(&proj, 0, sizeof(proj));
-    if (cbm_store_get_project(store, project, &proj) == CBM_STORE_OK && proj.root_path) {
-        snprintf(root_path, sizeof(root_path), "%s", proj.root_path);
-    }
-    cbm_project_free_fields(&proj);
+    cbm_project_t proj = {0};
+    const char *root_path =
+        cbm_store_get_project(store, project, &proj) == CBM_STORE_OK && proj.root_path
+            ? proj.root_path
+            : "";
     cbm_store_close(store);
 
     char branch[256] = {0};
@@ -588,19 +592,26 @@ static void handle_repo_info(cbm_http_conn_t *c, const cbm_http_req_t *req) {
         snprintf(blob_base, sizeof(blob_base), "%s/blob/%s", web_base, branch);
     }
 
-    /* JSON-escape the free-form fields. */
-    char esc_root[2048], esc_branch[512], esc_remote[2048], esc_web[2048], esc_blob[2304];
-    cbm_json_escape(esc_root, (int)sizeof(esc_root), root_path);
-    cbm_json_escape(esc_branch, (int)sizeof(esc_branch), branch);
-    cbm_json_escape(esc_remote, (int)sizeof(esc_remote), remote_safe ? remote_safe : "");
-    cbm_json_escape(esc_web, (int)sizeof(esc_web), web_base ? web_base : "");
-    cbm_json_escape(esc_blob, (int)sizeof(esc_blob), blob_base);
-
-    cbm_http_replyf(c, 200, g_cors_json,
-                    "{\"root_path\":\"%s\",\"branch\":\"%s\",\"remote_url\":\"%s\","
-                    "\"web_base\":\"%s\",\"blob_base\":\"%s\"}",
-                    esc_root, esc_branch, esc_remote, esc_web, esc_blob);
-
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *response = doc ? yyjson_mut_obj(doc) : NULL;
+    size_t length = 0;
+    char *json = NULL;
+    if (response && yyjson_mut_obj_add_str(doc, response, "root_path", root_path) &&
+        yyjson_mut_obj_add_str(doc, response, "branch", branch) &&
+        yyjson_mut_obj_add_str(doc, response, "remote_url", remote_safe ? remote_safe : "") &&
+        yyjson_mut_obj_add_str(doc, response, "web_base", web_base ? web_base : "") &&
+        yyjson_mut_obj_add_str(doc, response, "blob_base", blob_base)) {
+        yyjson_mut_doc_set_root(doc, response);
+        json = yyjson_mut_write(doc, 0, &length);
+    }
+    if (json) {
+        cbm_http_reply_buf(c, 200, g_cors_json, json, length);
+        free(json);
+    } else {
+        cbm_http_replyf(c, 500, g_cors_json, "{\"error\":\"JSON serialization failed\"}");
+    }
+    yyjson_mut_doc_free(doc);
+    cbm_project_free_fields(&proj);
     free(remote);
     free(remote_safe);
     cbm_free(CBM_MEM_CLASS_OTHER, web_base);
@@ -651,20 +662,23 @@ static sqlite3 *activity_db_locked(void) {
     char path[CBM_SZ_2K];
     const char *cache = cbm_resolve_cache_dir();
     int n = snprintf(path, sizeof(path), "%s/" CBM_ACTIVITY_DB_FILENAME, cache ? cache : "");
-    if (!cache || !*cache || n < 0 || (size_t)n >= sizeof(path))
+    if (!cache || !*cache || n < 0 || (size_t)n >= sizeof(path)) {
         return NULL;
-    if (strcmp(path, g_activity_path)) {
-        sqlite3_close(g_activity_db);
+    }
+    if (strcmp(path, g_activity_path) != 0) {
+        /* Retire the old connection even if a statement is still outstanding. */
+        sqlite3_close_v2(g_activity_db);
         g_activity_db = NULL;
         snprintf(g_activity_path, sizeof(g_activity_path), "%s", path);
     }
     if (!g_activity_db) {
         cbm_mkdir_p(cache, 0700);
-        g_activity_db = cbm_activity_open(path);
-        if (g_activity_db && !ui_log_import_legacy(g_activity_db, cache)) {
-            sqlite3_close(g_activity_db);
-            g_activity_db = NULL;
+        sqlite3 *db = cbm_activity_open(path);
+        if (db && !ui_log_import_legacy(db, cache)) {
+            sqlite3_close_v2(db);
+            return NULL;
         }
+        g_activity_db = db;
     }
     return g_activity_db;
 }
@@ -1384,9 +1398,9 @@ static void handle_processes(cbm_http_conn_t *c) {
         (double)ru.ru_stime.tv_sec + (double)ru.ru_stime.tv_usec / 1e6,
         self_memory_available ? "true" : "false");
 
-    FILE *fp = popen("LC_ALL=C ps -eo pid,pcpu,rss,etime,comm 2>/dev/null"
-                     " | grep '[c]odebase-memory-mcp'",
-                     "r");
+    FILE *fp = cbm_popen("LC_ALL=C ps -eo pid,pcpu,rss,etime,comm 2>/dev/null"
+                         " | grep '[c]odebase-memory-mcp'",
+                         "r");
     int proc_count = 0;
     if (fp) {
         char line[1024];
@@ -1411,7 +1425,7 @@ static void handle_processes(cbm_http_conn_t *c) {
                 proc_count++;
             }
         }
-        pclose(fp);
+        cbm_pclose(fp);
     }
     http_appendf(buf, sizeof(buf), &pos, "]}");
 #endif
@@ -1829,9 +1843,7 @@ void cbm_http_server_set_binary_path(const char *path) {
  * daemon application that owns its callback context. */
 static void *index_thread_fn(void *arg) {
     index_job_t *job = arg;
-    char *project =
-        cbm_project_name_from_path(job->project_name[0] ? job->project_name : job->root_path);
-    cbm_log_info("ui.index.start", "project", project ? project : "", "path", job->root_path);
+    cbm_log_info("ui.index.start", "project", job->project_name, "path", job->root_path);
     cbm_http_server_t *server = job->server;
     int result = server && server->index_executor
                      ? server->index_executor(server->index_executor_context, job->root_path,
@@ -1844,10 +1856,28 @@ static void *index_thread_fn(void *arg) {
         atomic_store(&job->status, 2);
     }
     cbm_log(result == 0 ? CBM_LOG_INFO : CBM_LOG_ERROR, "ui.index.done", "project",
-            project ? project : "", "path", job->root_path, "rc", result == 0 ? "ok" : "err", NULL);
-    free(project);
-    atomic_store_explicit(&job->completed, 1, memory_order_release);
+            job->project_name, "path", job->root_path, "rc", result == 0 ? "ok" : "err", NULL);
+    atomic_store_explicit(&job->completed, true, memory_order_release);
     return NULL;
+}
+
+/* Normalize before copying so labels that share a long prefix stay distinct. */
+static bool index_job_project(yyjson_val *label, char *out, size_t capacity) {
+    const char *name = yyjson_get_str(label);
+    if (!label || (name && yyjson_get_len(label) == 0)) {
+        out[0] = '\0';
+        return true;
+    }
+    if (!name || yyjson_get_len(label) != strlen(name)) {
+        return false;
+    }
+    char *key = cbm_project_name_for_index(NULL, name);
+    bool fits = key && strlen(key) < capacity;
+    if (fits) {
+        memcpy(out, key, strlen(key) + SKIP_ONE);
+    }
+    cbm_project_name_free(key);
+    return fits;
 }
 
 /* POST /api/index — body: {"root_path": "/abs/path", "project_name": "..."} */
@@ -1876,8 +1906,13 @@ static void handle_index_start(cbm_http_server_t *server, cbm_http_conn_t *c,
         return;
     }
     const char *rpath = yyjson_get_str(v_path);
-    yyjson_val *v_project_name = yyjson_obj_get(root, "project_name");
-    const char *project_name = yyjson_is_str(v_project_name) ? yyjson_get_str(v_project_name) : "";
+    char project_name[sizeof(server->index_jobs[0].project_name)];
+    if (!index_job_project(yyjson_obj_get(root, "project_name"), project_name,
+                           sizeof(project_name))) {
+        yyjson_doc_free(doc);
+        cbm_http_replyf(c, HTTP_BAD_REQUEST, g_cors_json, "{\"error\":\"invalid project_name\"}");
+        return;
+    }
 
     /* Check path exists */
     if (!cbm_is_dir(rpath)) {
@@ -1941,14 +1976,15 @@ static void handle_index_start(cbm_http_server_t *server, cbm_http_conn_t *c,
     index_job_t *job = &server->index_jobs[slot];
     if (job->thread_started) {
         if (cbm_thread_join(&job->thread) != 0) {
+            yyjson_doc_free(doc);
             cbm_http_replyf(c, 503, g_cors_json, "{\"error\":\"index worker unavailable\"}");
             return;
         }
         job->thread_started = false;
     }
     job->server = server;
-    snprintf(job->root_path, sizeof(job->root_path), "%s", canonical_root);
-    snprintf(job->project_name, sizeof(job->project_name), "%s", project_name);
+    memcpy(job->root_path, canonical_root, strlen(canonical_root) + SKIP_ONE);
+    memcpy(job->project_name, project_name, strlen(project_name) + SKIP_ONE);
     job->error_msg[0] = '\0';
     atomic_store(&job->status, 1);
     atomic_store_explicit(&job->completed, 0, memory_order_release);
@@ -2028,12 +2064,14 @@ static void handle_index_status(cbm_http_server_t *server, cbm_http_conn_t *c) {
 }
 
 static void unwatch_project(cbm_http_server_t *srv, const char *name) {
-    if (srv && srv->watcher) {
+    if (srv && srv->project_deleted) {
+        srv->project_deleted(srv->project_deleted_context, name);
+    } else if (srv && srv->watcher) {
         cbm_watcher_unwatch(srv->watcher, name);
     }
 }
 
-/* DELETE /api/project?name=X — deletes the .db file */
+/* DELETE /api/project?name=X — deletes the index and runtime archive. */
 static void handle_delete_project(cbm_http_server_t *srv, cbm_http_conn_t *c,
                                   const cbm_http_req_t *req) {
     char name[256] = {0};
@@ -2058,6 +2096,9 @@ static void handle_delete_project(cbm_http_server_t *srv, cbm_http_conn_t *c,
 
     if (unlink(db_path) != 0) {
         if (errno == ENOENT) {
+            if (cbm_runtime_observations_delete(db_path) != CBM_STORE_OK) {
+                cbm_log_warn("ui.project.runtime_archive_delete_failed", "name", name);
+            }
             unwatch_project(srv, name);
             if (mutation_held) {
                 srv->mutation_end(srv->mutation_context, name);
@@ -2079,12 +2120,17 @@ static void handle_delete_project(cbm_http_server_t *srv, cbm_http_conn_t *c,
     (void)unlink(wal_path);
     (void)unlink(shm_path);
 
+    bool archive_removed = cbm_runtime_observations_delete(db_path) == CBM_STORE_OK;
     unwatch_project(srv, name);
     cbm_log_info("ui.project.deleted", "name", name);
     if (mutation_held) {
         srv->mutation_end(srv->mutation_context, name);
     }
-    cbm_http_replyf(c, 200, g_cors_json, "{\"deleted\":true}");
+    if (archive_removed) {
+        cbm_http_replyf(c, 200, g_cors_json, "{\"deleted\":true}");
+    } else {
+        cbm_http_replyf(c, 500, g_cors_json, "{\"error\":\"failed to delete runtime archive\"}");
+    }
 }
 
 /* GET /api/project-health?name=X — database and live watcher state */
@@ -2616,14 +2662,52 @@ static void atlas_reply_json(cbm_http_conn_t *c, char *json, int missing_status,
     cbm_free(CBM_MEM_CLASS_OTHER, json);
 }
 
+static bool atlas_path_param(const char *query, const char *key, char out[CBM_SZ_4K],
+                             bool encoded) {
+    if (!encoded)
+        return cbm_http_query_param_size(query, key, out, CBM_SZ_4K) >= 0;
+    char text[CBM_SZ_8K + sizeof("@bytes:")];
+    int len = cbm_http_query_param_size(query, key, text, sizeof(text));
+    return len >= 0 && cbm_output_decode_path(text, (size_t)len, out, CBM_SZ_4K);
+}
+
+static int atlas_qualified_name_param(const char *query, const char *key, bool encoded,
+                                      char **out) {
+    /* Each decoding step can only shorten the text. The request head bounds
+     * the allocation independently of the indexed file path length. */
+    size_t cap = strlen(query) + sizeof("");
+    char *value = cbm_alloc(CBM_MEM_CLASS_OTHER, encoded ? PAIR_LEN * cap : cap);
+    if (!value) {
+        return HTTP_INTERNAL_SERVER_ERROR;
+    }
+    char *text = encoded ? value + cap : value;
+    int len = cbm_http_query_param_size(query, key, text, (int)cap);
+    if (len < 0 || (encoded && !cbm_output_decode_path(text, (size_t)len, value, cap))) {
+        cbm_free(CBM_MEM_CLASS_OTHER, value);
+        return HTTP_BAD_REQUEST;
+    }
+    *out = value;
+    return 0;
+}
+
+static bool atlas_path_encoding(const char *query, bool *encoded) {
+    char mode[CBM_SZ_16];
+    int len = cbm_http_query_param_size(query, "path_encoding", mode, sizeof(mode));
+    *encoded = !strcmp(mode, "output");
+    return len == 0 || *encoded;
+}
+
 /* GET /api/tree?project=X&path=src/foo — Modules aggregates. */
 static void handle_atlas_tree(cbm_http_conn_t *c, const cbm_http_req_t *req) {
+    char path[CBM_SZ_4K];
+    if (!atlas_path_param(req->query, "path", path, true) || !cbm_indexed_path_valid(path, true)) {
+        cbm_http_replyf(c, 400, g_cors_json, "{\"error\":\"invalid tree path parameter\"}");
+        return;
+    }
     char project[256] = {0};
     cbm_store_t *store = atlas_open_project(c, req, project, sizeof(project));
     if (!store)
         return;
-    char path[512] = {0};
-    cbm_http_query_param(req->query, "path", path, (int)sizeof(path));
     char *json = cbm_atlas_tree_json(store, project, path);
     cbm_store_close(store);
     atlas_reply_json(c, json, 500, "{\"error\":\"tree computation failed\"}");
@@ -2636,24 +2720,37 @@ static void handle_atlas_symbol(cbm_http_conn_t *c, const cbm_http_req_t *req) {
     if (!store)
         return;
     char id_str[32] = {0};
-    char qn[1024] = {0};
     char limit_str[16] = {0};
     char offset_str[16] = {0};
     int64_t id = -1;
     if (cbm_http_query_param(req->query, "id", id_str, (int)sizeof(id_str)) && id_str[0])
         id = strtoll(id_str, NULL, 10);
-    cbm_http_query_param(req->query, "qn", qn, (int)sizeof(qn));
+    bool encoded;
+    char *qn = NULL;
+    int status = atlas_path_encoding(req->query, &encoded)
+                     ? atlas_qualified_name_param(req->query, "qn", encoded, &qn)
+                     : HTTP_BAD_REQUEST;
+    if (status) {
+        cbm_store_close(store);
+        cbm_http_replyf(c, status, g_cors_json,
+                        status == HTTP_BAD_REQUEST
+                            ? "{\"error\":\"invalid symbol identity\"}"
+                            : "{\"error\":\"cannot allocate symbol identity\"}");
+        return;
+    }
     int limit = 0, offset = 0;
     if (cbm_http_query_param(req->query, "limit", limit_str, (int)sizeof(limit_str)))
         limit = atoi(limit_str);
     if (cbm_http_query_param(req->query, "offset", offset_str, (int)sizeof(offset_str)))
         offset = atoi(offset_str);
     if (id < 0 && qn[0] == '\0') {
+        cbm_free(CBM_MEM_CLASS_OTHER, qn);
         cbm_store_close(store);
         cbm_http_replyf(c, 400, g_cors_json, "{\"error\":\"missing id or qn parameter\"}");
         return;
     }
     char *json = cbm_atlas_symbol_json(store, project, id, qn[0] ? qn : NULL, limit, offset);
+    cbm_free(CBM_MEM_CLASS_OTHER, qn);
     cbm_store_close(store);
     atlas_reply_json(c, json, 404, "{\"error\":\"symbol not found\"}");
 }
@@ -2680,16 +2777,32 @@ static void handle_atlas_repository(cbm_http_conn_t *c, const cbm_http_req_t *re
 }
 
 static void handle_atlas_impact_analysis(cbm_http_conn_t *c, const cbm_http_req_t *req) {
-    char project[256] = {0}, file[CBM_SZ_2K] = {0}, node[CBM_SZ_2K] = {0}, refresh[8] = {0};
-    cbm_store_t *store = atlas_open_project(c, req, project, sizeof(project));
-    if (!store)
+    char project[CBM_SZ_256] = {0};
+    char file[CBM_SZ_4K];
+    char refresh[CBM_SZ_8] = {0};
+    bool encoded;
+    char *node = NULL;
+    int status = atlas_path_encoding(req->query, &encoded) &&
+                         atlas_path_param(req->query, "file", file, encoded)
+                     ? atlas_qualified_name_param(req->query, "node", encoded, &node)
+                     : HTTP_BAD_REQUEST;
+    if (status) {
+        cbm_http_replyf(c, status, g_cors_json,
+                        status == HTTP_BAD_REQUEST
+                            ? "{\"error\":\"invalid impact identity\"}"
+                            : "{\"error\":\"cannot allocate impact identity\"}");
         return;
-    cbm_http_query_param(req->query, "file", file, sizeof(file));
-    cbm_http_query_param(req->query, "node", node, sizeof(node));
+    }
+    cbm_store_t *store = atlas_open_project(c, req, project, sizeof(project));
+    if (!store) {
+        cbm_free(CBM_MEM_CLASS_OTHER, node);
+        return;
+    }
     cbm_http_query_param(req->query, "refresh", refresh, sizeof(refresh));
     int64_t id = node[0] == '#' ? strtoll(node + 1, NULL, 10) : -1;
     char *json = cbm_atlas_impact_analysis_request(
         store, project, file, id, node[0] && node[0] != '#' ? node : NULL, !strcmp(refresh, "1"));
+    cbm_free(CBM_MEM_CLASS_OTHER, node);
     cbm_store_close(store);
     atlas_reply_json(c, json, 500, "{\"error\":\"impact analysis unavailable\"}");
 }
@@ -3187,9 +3300,10 @@ static yyjson_val *json_unique_member(yyjson_val *object, const char *name) {
  * MCP transport, where the daemon's mutation guard applies. CBM Atlas is the
  * human's window on the graph; this list is what that window may see. */
 static const char *const UI_RPC_READ_TOOLS[] = {
-    "list_projects", "get_code_snippet", "get_graph_schema",     "search_graph",
-    "search_code",   "trace_path",       "trace_call_path",      "get_architecture",
-    "query_graph",   "detect_changes",   "check_index_coverage", "index_status",
+    "list_projects",    "get_code_snippet", "get_graph_schema",     "search_graph",
+    "search_code",      "trace_path",       "trace_call_path",      "get_architecture",
+    "query_graph",      "detect_changes",   "check_index_coverage", "index_status",
+    "get_file_outline",
 };
 
 static bool rpc_tool_is_read_only(const char *name) {
@@ -3826,6 +3940,19 @@ void cbm_http_server_set_recv_deadline_ms(cbm_http_server_t *srv, int ms) {
 void cbm_http_server_set_watcher(cbm_http_server_t *srv, struct cbm_watcher *watcher) {
     if (srv) {
         srv->watcher = watcher;
+        /* HTTP API 与 /rpc 共用同一份 watcher 生命周期。 */
+        cbm_mcp_server_set_watcher(srv->mcp, watcher);
+    }
+}
+
+void cbm_http_server_set_project_deleted_callback(cbm_http_server_t *srv,
+                                                  cbm_http_project_deleted_fn callback,
+                                                  void *context) {
+    if (srv) {
+        srv->project_deleted = callback;
+        srv->project_deleted_context = callback ? context : NULL;
+        /* /rpc 的 delete_project 必须通知 daemon，而不是只清理 HTTP API 状态。 */
+        cbm_mcp_server_set_project_deleted_callback(srv->mcp, callback, callback ? context : NULL);
     }
 }
 

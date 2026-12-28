@@ -323,6 +323,46 @@ TEST(pipeline_conventions_serial_roles_qns_and_calls) {
 TEST(pipeline_conventions_parallel_roles_qns_and_calls) {
     ASSERT_EQ(pc_init_status, 0); return pc_configured_case(true);
 }
+TEST(pipeline_conventions_generated_tests_publish_distinct_call_owners) {
+    ASSERT_EQ(pc_init_status, 0);
+    const char config[] =
+        "{\"test_impact\":{\"version\":1,\"tests\":{\"presets\":{\"c-cbm\":true}}}}";
+    const char source[] =
+        "static int left(void) { return 0; }\n"
+        "static int right(void) { return 0; }\n"
+        "#define PAIR(a, b) TEST(a) { return left(); } TEST(b) { return right(); }\n"
+        "PAIR(alpha, beta)\n"
+        "TEST(plain) { return left(); }\n"
+        "SUITE(core) {\n  RUN_TEST(alpha);\n  RUN_TEST(beta);\n  RUN_TEST(plain);\n}\n";
+    pc_env_t env;
+    pc_fixture_t f = {0};
+    bool setup = pc_env_begin(&env, false) && pc_fixture_open(&f, false) &&
+        pc_write(f.config, config) && pc_source_write(&f, "test_unit.c", source);
+    int rc = setup ? pc_run(&f, CBM_MODE_FULL, false, 0, NULL, NULL, NULL) : -999;
+    cbm_store_t *store = rc == 0 ? cbm_store_open_path_query(f.db) : NULL;
+    cbm_node_t alpha = {0}, beta = {0}, plain = {0}, left = {0}, right = {0};
+    bool owners = store &&
+        pc_node(store, PC_PROJECT ".test_unit.TEST_alpha", "TEST_alpha", "test_unit.c", NULL, &alpha) &&
+        pc_node(store, PC_PROJECT ".test_unit.TEST_beta", "TEST_beta", "test_unit.c", NULL, &beta) &&
+        pc_node(store, PC_PROJECT ".test_unit.TEST_plain", "TEST_plain", "test_unit.c", "case", &plain);
+    bool targets = store &&
+        pc_node(store, PC_PROJECT ".test_unit.left", "left", "test_unit.c", NULL, &left) &&
+        pc_node(store, PC_PROJECT ".test_unit.right", "right", "test_unit.c", NULL, &right);
+    bool calls = owners && targets && pc_call(store, plain.id, left.id) &&
+        !pc_call(store, plain.id, right.id) && pc_call(store, alpha.id, left.id) &&
+        pc_call(store, beta.id, right.id) && !pc_call(store, alpha.id, right.id) &&
+        !pc_call(store, beta.id, left.id);
+    cbm_node_free_fields(&alpha); cbm_node_free_fields(&beta);
+    cbm_node_free_fields(&plain);
+    cbm_node_free_fields(&left); cbm_node_free_fields(&right);
+    cbm_store_close(store);
+    bool distinct_names = rc == 0 && pc_missing(f.db, PC_PROJECT ".test_unit.test_alpha") &&
+        pc_missing(f.db, PC_PROJECT ".test_unit.test_beta");
+    bool cleanup = pc_close(&f, &env);
+    ASSERT_TRUE(setup); ASSERT_TRUE(cleanup); ASSERT_EQ(rc, 0);
+    ASSERT_TRUE(owners); ASSERT_TRUE(targets); ASSERT_TRUE(calls); ASSERT_TRUE(distinct_names);
+    PASS();
+}
 TEST(pipeline_conventions_catch2_body_calls_resolve_like_function_body_calls) {
     ASSERT_EQ(pc_init_status, 0);
     for (int parallel = 0; parallel < 2; parallel++) {
@@ -484,6 +524,28 @@ static bool pc_cpp_graph(const char *db) {
     }
     ok = ok && matches == 1 && pc_call(s, owner.id, target);
     cbm_node_free_fields(&owner); cbm_store_free_nodes(nodes, count); cbm_store_close(s); return ok;
+}
+TEST(pipeline_conventions_crosswalk_rejects_stale_partial_owners) {
+    ASSERT_EQ(pc_init_status, 0);
+    const char config[] = "{\"test_impact\":{\"version\":1,\"tests\":{\"presets\":{\"c-cbm\":true}}}}";
+    char source[] = "#define WRAP(id) TEST(id) {}\nTEST(plain) {}\n";
+    cbm_test_declarations_t *decl = cbm_test_declarations_parse(config, strlen(config), false);
+    ASSERT_NOT_NULL(decl);
+    CBMFileResult *r = cbm_extract_file_ex_with_tests(source, (int)strlen(source), CBM_LANG_C,
+        PC_PROJECT, "unit.c", 0, NULL, NULL, NULL, NULL, decl, NULL);
+    cbm_test_declarations_free(decl);
+    ASSERT_NOT_NULL(r);
+    ASSERT_TRUE(r->test_declarations_degraded && r->has_test_definition_owners);
+    cbm_pipeline_ctx_t ctx = {0};
+    ASSERT_TRUE(cbm_pipeline_test_result_ok(&ctx, r));
+    source[0] = ' ';
+    cbm_pxc_run_one(CBM_LANG_C, r, source, (int)strlen(source), r->module_qn,
+                    NULL, 0, NULL, NULL, 0);
+    bool accepted = cbm_pipeline_test_result_ok(&ctx, r);
+    cbm_free_result(r);
+    ASSERT_FALSE(accepted);
+    ASSERT_TRUE(atomic_load(&ctx.test_declarations_failed));
+    PASS();
 }
 TEST(pipeline_conventions_disabled_required_parallel_crosswalk_preserves_generation) {
     ASSERT_EQ(pc_init_status, 0);
@@ -687,6 +749,7 @@ SUITE(pipeline_conventions) {
     pc_init_status = cbm_init();
     RUN_TEST(pipeline_conventions_serial_roles_qns_and_calls);
     RUN_TEST(pipeline_conventions_parallel_roles_qns_and_calls);
+    RUN_TEST(pipeline_conventions_generated_tests_publish_distinct_call_owners);
     RUN_TEST(pipeline_conventions_catch2_body_calls_resolve_like_function_body_calls);
     RUN_TEST(pipeline_conventions_config_only_change_rebuilds_same_source);
     RUN_TEST(pipeline_conventions_absent_and_default_omit_role_properties);
@@ -694,6 +757,7 @@ SUITE(pipeline_conventions) {
     RUN_TEST(pipeline_conventions_typed_failure_incremental_degrades_the_file);
     RUN_TEST(pipeline_conventions_publication_config_mutation_preserves_generation);
     RUN_TEST(pipeline_conventions_published_owners_survive_join_and_config_edit);
+    RUN_TEST(pipeline_conventions_crosswalk_rejects_stale_partial_owners);
     RUN_TEST(pipeline_conventions_disabled_required_parallel_crosswalk_preserves_generation);
     RUN_TEST(pipeline_conventions_configured_null_result_preserves_generation);
     RUN_TEST(pipeline_conventions_required_def_modules_null_preserves_generation);

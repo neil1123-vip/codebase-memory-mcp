@@ -423,8 +423,12 @@ TEST(activation_transaction_explicit_rollback_restores_previous_target) {
         .expect_absent = false,
         .expected_contents = "new",
     };
-    ASSERT_EQ(cbm_activation_transaction_commit(transaction, activation_test_validate, &validation),
-              CBM_ACTIVATION_TRANSACTION_OK);
+    /* A mapped Windows image may reject every MoveFileExW overwrite. */
+    cbm_activation_transaction_rename_failures_set_for_test(64U);
+    cbm_activation_transaction_status_t status =
+        cbm_activation_transaction_commit(transaction, activation_test_validate, &validation);
+    cbm_activation_transaction_rename_failures_set_for_test(0U);
+    ASSERT_EQ(status, CBM_ACTIVATION_TRANSACTION_OK);
     ASSERT_EQ(cbm_activation_transaction_rollback(transaction), CBM_ACTIVATION_TRANSACTION_OK);
     char contents[ACTIVATION_TEST_CONTENT_CAP];
     ASSERT_TRUE(activation_test_read(target, contents));
@@ -433,6 +437,98 @@ TEST(activation_transaction_explicit_rollback_restores_previous_target) {
     ASSERT_EQ(th_rmtree(directory), 0);
     PASS();
 }
+
+#if defined(_WIN32) && defined(CBM_ENABLE_TEST_SEAMS)
+typedef struct {
+    DWORD error;
+    const char *displaced_path;
+    bool competing_target;
+    bool injected;
+} activation_test_replace_failure_t;
+
+static unsigned long activation_test_fail_windows_replace(const char *target_path, void *opaque) {
+    activation_test_replace_failure_t *fault = opaque;
+    switch (fault->error) {
+    case ERROR_UNABLE_TO_REMOVE_REPLACED:
+        fault->injected = true;
+        break;
+    case ERROR_UNABLE_TO_MOVE_REPLACEMENT:
+        fault->injected = cbm_unlink(target_path) == 0;
+        break;
+    default:
+        fault->injected = cbm_rename_noreplace(target_path, fault->displaced_path) == 0;
+        if (fault->injected && fault->competing_target) {
+            fault->injected = activation_test_write(target_path, "competing target");
+        }
+        break;
+    }
+    return fault->injected ? fault->error : ERROR_INVALID_DATA;
+}
+
+static int activation_test_windows_replace_failure(DWORD error, bool competing_target) {
+    char directory[ACTIVATION_TEST_PATH_CAP];
+    char target[ACTIVATION_TEST_PATH_CAP];
+    char displaced[ACTIVATION_TEST_PATH_CAP];
+    ASSERT_TRUE(activation_test_fixture(directory));
+    ASSERT_TRUE(activation_test_path(target, directory, "cbm"));
+    ASSERT_TRUE(activation_test_path(displaced, directory, "displaced"));
+    ASSERT_TRUE(activation_test_write(target, "old"));
+
+    cbm_activation_transaction_t *transaction = NULL;
+    ASSERT_EQ(cbm_activation_transaction_stage_bytes(target, "new", strlen("new"), &transaction),
+              CBM_ACTIVATION_TRANSACTION_OK);
+    activation_test_replace_failure_t fault = {
+        .error = error,
+        .displaced_path = displaced,
+        .competing_target = competing_target,
+    };
+    cbm_activation_transaction_rename_failures_set_for_test(1U);
+    cbm_activation_transaction_set_before_windows_replace_for_test(
+        activation_test_fail_windows_replace, &fault);
+    cbm_activation_transaction_status_t status =
+        cbm_activation_transaction_commit(transaction, NULL, NULL);
+    cbm_activation_transaction_set_before_windows_replace_for_test(NULL, NULL);
+    cbm_activation_transaction_rename_failures_set_for_test(0U);
+    ASSERT_TRUE(fault.injected);
+
+    char contents[ACTIVATION_TEST_CONTENT_CAP];
+    if (competing_target) {
+        ASSERT_EQ(status, CBM_ACTIVATION_TRANSACTION_ROLLBACK_FAILED);
+        ASSERT_TRUE(activation_test_read(target, contents));
+        ASSERT_STR_EQ(contents, "competing target");
+        ASSERT_EQ(cbm_activation_transaction_close(&transaction),
+                  CBM_ACTIVATION_TRANSACTION_ROLLBACK_FAILED);
+        ASSERT_TRUE(
+            activation_test_read(cbm_activation_transaction_backup_path(transaction), contents));
+        ASSERT_STR_EQ(contents, "old");
+        ASSERT_EQ(cbm_unlink(target), 0);
+        ASSERT_EQ(cbm_activation_transaction_rollback(transaction), CBM_ACTIVATION_TRANSACTION_OK);
+    } else {
+        ASSERT_EQ(status, CBM_ACTIVATION_TRANSACTION_IO);
+    }
+    ASSERT_TRUE(activation_test_read(target, contents));
+    ASSERT_STR_EQ(contents, "old");
+    ASSERT_EQ(cbm_activation_transaction_close(&transaction), CBM_ACTIVATION_TRANSACTION_OK);
+    ASSERT_EQ(th_rmtree(directory), 0);
+    PASS();
+}
+
+TEST(activation_transaction_replace_keeps_target_on_remove_failure) {
+    return activation_test_windows_replace_failure(ERROR_UNABLE_TO_REMOVE_REPLACED, false);
+}
+
+TEST(activation_transaction_replace_restores_deleted_target_on_move_failure) {
+    return activation_test_windows_replace_failure(ERROR_UNABLE_TO_MOVE_REPLACEMENT, false);
+}
+
+TEST(activation_transaction_replace_restores_displaced_target_on_move_failure) {
+    return activation_test_windows_replace_failure(ERROR_UNABLE_TO_MOVE_REPLACEMENT_2, false);
+}
+
+TEST(activation_transaction_replace_retry_preserves_competing_target_and_backup) {
+    return activation_test_windows_replace_failure(ERROR_ACCESS_DENIED, true);
+}
+#endif
 
 TEST(activation_transaction_stage_file_installs_new_target) {
     char directory[ACTIVATION_TEST_PATH_CAP];
@@ -1244,6 +1340,12 @@ SUITE(activation_transaction) {
     RUN_TEST(activation_transaction_commit_keeps_backup_until_finalize);
     RUN_TEST(activation_transaction_validation_failure_restores_previous_target);
     RUN_TEST(activation_transaction_explicit_rollback_restores_previous_target);
+#if defined(_WIN32) && defined(CBM_ENABLE_TEST_SEAMS)
+    RUN_TEST(activation_transaction_replace_keeps_target_on_remove_failure);
+    RUN_TEST(activation_transaction_replace_restores_deleted_target_on_move_failure);
+    RUN_TEST(activation_transaction_replace_restores_displaced_target_on_move_failure);
+    RUN_TEST(activation_transaction_replace_retry_preserves_competing_target_and_backup);
+#endif
     RUN_TEST(activation_transaction_stage_file_installs_new_target);
     RUN_TEST(activation_transaction_stage_file_survives_long_target_path);
     RUN_TEST(activation_transaction_removal_can_rollback_or_finalize);

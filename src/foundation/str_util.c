@@ -5,6 +5,9 @@
 #include "arena.h" // CBMArena, cbm_arena_alloc/strdup/strndup
 #include "foundation/constants.h"
 #include <string.h>
+#ifdef __APPLE__
+#include <strings.h>
+#endif
 #include <ctype.h>
 #include <stdio.h>
 
@@ -288,12 +291,30 @@ bool cbm_validate_shell_path_arg(const char *path) {
     return true;
 }
 
+static bool cache_name_equal(const char *a, const char *b) {
+#if defined(_WIN32) || defined(__APPLE__)
+    return strcasecmp(a, b) == 0;
+#else
+    return strcmp(a, b) == 0;
+#endif
+}
+
 bool cbm_validate_project_name(const char *name) {
-    if (!name || !*name)
+    if (!name || !*name) {
         return false;
+    }
+    size_t len = strlen(name);
+    const size_t adr_len = sizeof(".adr") - 1;
+    if (cache_name_equal(name, CBM_CONFIG_DB_STEM) ||
+        cache_name_equal(name, CBM_CROSS_REPO_DB_STEM) ||
+        cache_name_equal(name, CBM_ACTIVITY_DB_STEM) ||
+        (len >= adr_len && cache_name_equal(name + len - adr_len, ".adr"))) {
+        return false;
+    }
     /* Reject directory traversal */
-    if (strcmp(name, "..") == 0 || strstr(name, "..") != NULL)
+    if (strstr(name, "..") != NULL) {
         return false;
+    }
     /* Reject path separators */
     if (strchr(name, '/') || strchr(name, '\\'))
         return false;
@@ -311,9 +332,9 @@ bool cbm_validate_project_name(const char *name) {
 }
 
 bool cbm_is_internal_cache_db(const char *filename) {
-    return filename && (strcmp(filename, CBM_CONFIG_DB_FILENAME) == 0 ||
-                        strcmp(filename, CBM_CROSS_REPO_DB_FILENAME) == 0 ||
-                        strcmp(filename, CBM_ACTIVITY_DB_FILENAME) == 0);
+    return filename && (cache_name_equal(filename, CBM_CONFIG_DB_FILENAME) ||
+                        cache_name_equal(filename, CBM_ACTIVITY_DB_FILENAME) ||
+                        cache_name_equal(filename, CBM_CROSS_REPO_DB_FILENAME));
 }
 
 bool cbm_is_project_index_db(const char *filename) {
@@ -331,7 +352,7 @@ bool cbm_is_project_index_db(const char *filename) {
     /* A per-project ADR sidecar ("<db>.adr.db") ends in ".db" but is not itself
      * an index — exclude it from every index scan/count (MCP loops + the CLI's
      * cbm_list_indexes / count_db_indexes all gate on this helper). */
-    if (len >= adr_len && strcmp(filename + len - adr_len, adr_ext) == 0) {
+    if (len >= adr_len && cache_name_equal(filename + len - adr_len, adr_ext)) {
         return false;
     }
     return !cbm_is_internal_cache_db(filename);

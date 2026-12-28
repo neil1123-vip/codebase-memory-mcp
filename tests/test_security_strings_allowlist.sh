@@ -131,6 +131,7 @@ COMMAND_BLOCKED='BLOCKED: Dangerous commands found in binary:'
 CREDENTIAL_BLOCKED='BLOCKED: Credential patterns found in binary:'
 AUDIT_PASSED='=== Binary string audit passed ==='
 REFERENCES=(
+    'https://cloud.langfuse.com/api/public/otel'
     'https://web.dev/cross-origin-isolation-guide/'
     'https://code.visualstudio.com/docs/editor/codebasics#_multicursor-modifier).'
     'https://developer.mozilla.org/en-US/docs/Web/API/Cache'
@@ -196,8 +197,8 @@ if [[ -n "$UI_BINARY" ]]; then
     fi
     EXPECTED_HASHES=(
         0d9431238bb1665cc08548a02889077577f6a5e2f7f945ccc8c5128cefa7d688
-        91e70ce96dc9392c3091e0e06a838ad43a0c625b007e9e2ff6256a6d4824e9f2
-        6e393242a92967b3d1bd03420d0bdfc42b80f18407ef393652580483d2177633
+        5dbcd2240a732b55883a3ef5e980bf300f4746d6f77533e931f949d6785967cc
+        b33cffac407af94ca123d5ef09d6061da47a7bbb2bd5580f5cbbfd358d838584
     )
     # Extract from the real artifact. An omitted or changed reviewed line is a
     # failure, never a silently absent fixture. This runs only when requested,

@@ -151,9 +151,17 @@ bool cbm_pinned_tree_test_set_read_fault(cbm_pinned_tree_t *tree,
  * processes. Removes only this owner's tracked resources, never unexpected
  * descendants or a replacement object at an owned path. On OK frees owner and
  * sets *tree=NULL. On CLEANUP_REQUIRED retains a disposal-only owner for retry,
- * with bounded cleanup_path. NULL tree-pointer is INVALID; *tree==NULL is OK.
- * No unreported free/destructor exists and no process-global cleanup is used. */
+ * with bounded cleanup_path. NULL tree-pointer is INVALID; *tree==NULL is OK. */
 cbm_pinned_tree_status_t cbm_pinned_tree_close(cbm_pinned_tree_t **tree,
                                                cbm_pinned_tree_error_t *error);
+
+/* Release a disposal-only owner when checked removal cannot finish. Closes
+ * native resources and frees memory on OK, without changing any paths. On
+ * CLEANUP_REQUIRED, reports the native release failure and retains the owner
+ * only if a resource can be retried. A POSIX close with indeterminate outcome
+ * must not be retried, as its descriptor may have been reused.
+ * Requires quiescent consumers and no overlapping owner operation. */
+cbm_pinned_tree_status_t cbm_pinned_tree_release(cbm_pinned_tree_t **tree,
+                                                 cbm_pinned_tree_error_t *error);
 
 #endif

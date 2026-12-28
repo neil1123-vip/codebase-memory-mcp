@@ -185,6 +185,9 @@ typedef enum {
  * for their configuration files only (cbm_discover_config_only_dir). */
 bool cbm_should_skip_dir(const char *dirname, cbm_index_mode_t mode);
 
+/* Match a .tmp or .tmp-* path component using the platform's path syntax. */
+bool cbm_discover_is_temporary_path(const char *path);
+
 /* True for deploy and deployed: walked, but only files whose language passes
  * cbm_language_is_deployment_config are indexed in them, at any depth; their
  * program source is not. Not applied below a JVM source root, and lifted by a
@@ -233,6 +236,13 @@ typedef struct {
     int64_t max_file_size;                              /* 0 = no per-file limit */
     const cbm_index_resource_policy_t *resource_policy; /* NULL = no resource limits */
     cbm_index_resource_violation_t *resource_violation; /* optional exact diagnostic */
+    bool exclude_temporary_dirs;                        /* prune .tmp and .tmp-* subtrees */
+    /* Optional observation of regular package.json files that discovery visits
+     * but omits from its results. Paths are borrowed for the call. False aborts
+     * the walk. The observer does not change discovery's output or file count. */
+    bool (*observe_package_control)(void *context, const char *path, const char *rel_path,
+                                    int64_t size, int64_t mtime_ns);
+    void *package_control_context;
 } cbm_discover_opts_t;
 
 typedef enum {
@@ -253,6 +263,8 @@ void cbm_discover_set_shuffle_for_testing(uint32_t seed);
  * Applies hardcoded filters, gitignore patterns, and language detection.
  * The files come sorted by the bytes of their relative path, so the same tree
  * gives the same list on every machine.
+ * Inside Git repositories, only tracked files (including staged additions)
+ * are eligible. An empty Git index yields no files; Git failures return -1.
  * Returns 0 on success, -1 on error.
  * Caller must call cbm_discover_free() on the results. */
 int cbm_discover(const char *repo_path, const cbm_discover_opts_t *opts, cbm_file_info_t **out,
@@ -266,6 +278,17 @@ int cbm_discover(const char *repo_path, const cbm_discover_opts_t *opts, cbm_fil
 cbm_discover_status_t cbm_discover_count_bounded(const char *repo_path,
                                                  const cbm_discover_opts_t *opts, int max_files,
                                                  uint64_t deadline_ms, int *count_out);
+
+/* Discover Git roots using the directory filters above and excluding temporary
+ * paths. Stop at usable Git roots, including worktrees with a gitfile.
+ * Returns at most 1024 absolute paths, freed with cbm_discover_free_excluded().
+ * deadline_ms is an absolute cbm_now_ms() deadline (zero disables it).
+ * Cancellation, deadline, or incomplete traversal returns ERROR; exceeding
+ * the root cap returns LIMIT_EXCEEDED. Every non-OK result leaves NULL / 0
+ * outputs, so a partial scan cannot replace the caller's previous root set. */
+cbm_discover_status_t cbm_discover_git_roots(const char *root, const cbm_discover_opts_t *opts,
+                                             uint64_t deadline_ms, bool (*cancelled)(void *),
+                                             void *context, char ***roots_out, int *count_out);
 
 /* Like cbm_discover(), but also reports the directory subtrees that were
  * skipped during the walk (hardcoded ALWAYS_SKIP/FAST_SKIP dirs + gitignore
@@ -287,7 +310,7 @@ typedef struct {
     char *rel_path; /* heap-allocated, relative to repo root */
     char *reason;   /* heap-allocated: "gitignore" | "cbmignore" |
                      * "skip-list" | "ignored-suffix" | "fast-pattern" |
-                     * "size-cap" */
+                     * "size-cap" | "git-untracked" */
 } cbm_ignored_file_t;
 
 /* Stored per-file ignore entries are capped (the walk still counts ALL of

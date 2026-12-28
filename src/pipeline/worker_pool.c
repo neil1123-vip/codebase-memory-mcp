@@ -135,7 +135,7 @@ static void run_pthreads_counted(int count, cbm_parallel_fn fn, void *ctx, int n
     }
     uint64_t main_ops = cbm_memev_thread_ops() - main_ops_before;
     for (int i = 0; i < started; i++) {
-        cbm_thread_join(&threads[i]);
+        cbm_thread_join_required(&threads[i]);
     }
     int max_done = main_done;
     uint64_t max_ops = main_ops;
@@ -195,7 +195,7 @@ static void run_pthreads(int count, cbm_parallel_fn fn, void *ctx, int nworkers)
     }
 
     for (int i = 0; i < nworkers; i++) {
-        cbm_thread_join(&threads[i]);
+        cbm_thread_join_required(&threads[i]);
     }
 
     free(threads);

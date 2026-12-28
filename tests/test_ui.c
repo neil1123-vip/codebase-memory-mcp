@@ -13,6 +13,7 @@
 #include "ui/atlas.h"
 #include "cli/cli.h"
 #include "store/store.h"
+#include "foundation/constants.h"
 #include "foundation/subprocess.h"
 #include "foundation/mem_core.h"
 #include "foundation/platform.h"
@@ -643,7 +644,7 @@ TEST(layout_json_memory_core_ownership) {
 }
 
 /* handle_layout re-reads this payload with yyjson_read(..., 0). Malformed
- * UTF-8 has to come back as U+FFFD (EF BF BD); valid text has to decode to
+ * display text uses U+FFFD, paths and QNs round-trip, valid text decodes to
  * the original string. Stack strings are not owned by the result. */
 TEST(layout_json_invalid_utf8_roundtrip) {
     ASSERT_NULL(cbm_layout_to_json(NULL));
@@ -728,8 +729,8 @@ TEST(layout_json_invalid_utf8_roundtrip) {
     ASSERT_NOT_NULL(strstr(json, "\\uD83D\\uDE00"));
     ASSERT_NOT_NULL(strstr(json, "\\uFFFD"));
     ASSERT_NOT_NULL(strstr(json, "q\\\"\\uFFFD"));
-    ASSERT_NOT_NULL(strstr(json, "bs\\\\\\uFFFD"));
-    ASSERT_NOT_NULL(strstr(json, "nl\\n\\uFFFD"));
+    ASSERT_NOT_NULL(strstr(json, "@bytes:62735cff"));
+    ASSERT_NOT_NULL(strstr(json, "@bytes:6e6c0ac2"));
 
     root = yyjson_doc_get_root(doc);
     yyjson_val *nodes_json = yyjson_obj_get(root, "nodes");
@@ -743,8 +744,9 @@ TEST(layout_json_invalid_utf8_roundtrip) {
     ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(n0, "label")), "Section\xEF\xBF\xBD");
     ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(n0, "name")), "Head\xEF\xBF\xBD");
     ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(n0, "qualified_name")),
-                  "doc.md::H\xEF\xBF\xBD\xEF\xBF\xBD");
-    ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(n0, "file_path")), "docs/\xEF\xBF\xBDreadme.md");
+                  "@bytes:646f632e6d643a3a48e4b8");
+    ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(n0, "file_path")),
+                  "@bytes:646f63732fff726561646d652e6d64");
     ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(n0, "status")), "structural");
     ASSERT_EQ((int)yyjson_get_int(yyjson_obj_get(n0, "start_line")), 4);
     ASSERT_EQ((int)yyjson_get_int(yyjson_obj_get(n0, "end_line")), 9);
@@ -759,8 +761,8 @@ TEST(layout_json_invalid_utf8_roundtrip) {
     ASSERT_EQ((int)yyjson_get_int(yyjson_obj_get(n1, "id")), 12);
     ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(n1, "label")), "Section");
     ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(n1, "name")), "q\"\xEF\xBF\xBD");
-    ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(n1, "qualified_name")), "bs\\\xEF\xBF\xBD");
-    ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(n1, "file_path")), "nl\n\xEF\xBF\xBD");
+    ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(n1, "qualified_name")), "@bytes:62735cff");
+    ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(n1, "file_path")), "@bytes:6e6c0ac2");
     ASSERT_NULL(yyjson_obj_get(n1, "status"));
 
     yyjson_val *n2 = yyjson_arr_get(nodes_json, 2);
@@ -2196,9 +2198,17 @@ TEST(atlas_attach_observed_marks_hops) {
     cbm_store_t *store = regions_fixture();
     ASSERT_NOT_NULL(store);
 
-    /* alpha_one → beta_one observed twice in one run; the rest never ran. */
+    /* Legacy browser rows coexist with ordinary QN history. */
     ASSERT_EQ(cbm_store_observed_upsert_pair(store, "regions-test", "regions-test::alpha_one",
                                              "regions-test::beta_one", "pytest", 2),
+              CBM_STORE_OK);
+    static const char browser_label[] =
+        "browser-observation:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    ASSERT_EQ(cbm_store_observed_upsert_pair(store, "regions-test", "regions-test::alpha_one",
+                                             "regions-test::beta_one", browser_label, 5),
+              CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_observed_upsert_pair(store, "regions-test", "regions-test::beta_one",
+                                             "regions-test::beta_three", browser_label, 7),
               CBM_STORE_OK);
 
     char *json = cbm_atlas_trace_json(store, "regions-test", -1, "regions-test::alpha_one", -1,
@@ -2218,7 +2228,7 @@ TEST(atlas_attach_observed_marks_hops) {
     ASSERT_EQ((int)yyjson_get_int(yyjson_obj_get(obs, "count")), 2);
     ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(obs, "label")), "pytest");
     ASSERT_NOT_NULL(yyjson_get_str(yyjson_obj_get(obs, "last_seen")));
-    /* The next hop (beta_one→beta_three) never ran: no marker. */
+    /* The next hop has only the old browser row. */
     yyjson_val *hop2 = yyjson_arr_get(path, 2);
     ASSERT_NULL(yyjson_obj_get(hop2, "observed"));
     yyjson_doc_free(doc);
@@ -2454,6 +2464,47 @@ TEST(atlas_symbol_history_log_l_and_remote) {
     PASS();
 }
 
+TEST(atlas_map_and_layout_share_exact_file_identities) {
+    cbm_store_t *store = cbm_store_open_memory();
+    ASSERT_NOT_NULL(store);
+    ASSERT_EQ(cbm_store_upsert_project(store, "bytes", "/tmp/bytes"), CBM_STORE_OK);
+    const char *raw[] = {"x\x80", "x\x81", "@bytes:7880", "@utf8:@bytes:7880"};
+    const char *encoded[] = {"@bytes:7880", "@bytes:7881", "@utf8:@bytes:7880",
+                             "@utf8:@utf8:@bytes:7880"};
+    cbm_layout_node_t nodes[4] = {0};
+    for (int i = 0; i < 4; i++) {
+        cbm_node_t node = {.project = "bytes",
+                           .label = "File",
+                           .name = raw[i],
+                           .qualified_name = raw[i],
+                           .file_path = raw[i],
+                           .properties_json = "{}"};
+        nodes[i].id = cbm_store_upsert_node(store, &node);
+        ASSERT_GT(nodes[i].id, 0);
+        nodes[i].file_path = nodes[i].qualified_name = raw[i];
+    }
+    cbm_layout_result_t layout = {.nodes = nodes, .node_count = 4, .total_nodes = 4};
+    for (int map = 0; map < 2; map++) {
+        char *json = map ? cbm_atlas_repository_json(store, "bytes") : cbm_layout_to_json(&layout);
+        ASSERT_NOT_NULL(json);
+        yyjson_doc *doc = yyjson_read(json, strlen(json), 0);
+        ASSERT_NOT_NULL(doc);
+        yyjson_val *rows = yyjson_obj_get(yyjson_doc_get_root(doc), "nodes");
+        ASSERT_EQ(yyjson_arr_size(rows), 4);
+        for (int i = 0; i < 4; i++) {
+            yyjson_val *row = yyjson_arr_get(rows, i);
+            int id = yyjson_get_int(yyjson_obj_get(row, "id"));
+            ASSERT_TRUE(id >= 1 && id <= 4);
+            ASSERT_TRUE(yyjson_equals_str(yyjson_obj_get(row, "file_path"), encoded[id - 1]));
+            ASSERT_TRUE(yyjson_equals_str(yyjson_obj_get(row, "qualified_name"), encoded[id - 1]));
+        }
+        yyjson_doc_free(doc);
+        cbm_free(CBM_MEM_CLASS_OTHER, json);
+    }
+    cbm_store_close(store);
+    PASS();
+}
+
 TEST(atlas_repository_map_snapshot_evidence) {
     cbm_store_t *store = regions_fixture();
     ASSERT_NOT_NULL(store);
@@ -2498,12 +2549,26 @@ TEST(atlas_repository_map_snapshot_evidence) {
 TEST(atlas_selection_impact_evidence_and_missing_history) {
     cbm_store_t *store = regions_fixture();
     ASSERT_NOT_NULL(store);
+    ASSERT_EQ(cbm_store_upsert_file_hash(store, "regions-test", "src/beta/b1.c", "fixture", 1, 1),
+              CBM_STORE_OK);
+    cbm_coverage_row_t coverage_rows[] = {
+        {.rel_path = "src/beta/b1.c", .kind = "call_summary", .detail = "{}"},
+        {.rel_path = "src/beta/b1.c", .kind = "parse_partial", .detail = "11-12"},
+        {.rel_path = ".compiler-facts", .kind = "compiler_facts",
+         .detail = "{\"typescript\":{\"status\":\"complete\"}}"},
+    };
+    ASSERT_EQ(cbm_store_coverage_replace(store, "regions-test", coverage_rows, 3), CBM_STORE_OK);
     char *json = cbm_atlas_impact_analysis_json(store, "regions-test", "src/beta/b1.c", -1,
                                                 "regions-test::beta_one");
     ASSERT_NOT_NULL(json);
     yyjson_doc *doc = yyjson_read(json, strlen(json), 0);
     ASSERT_NOT_NULL(doc);
     yyjson_val *root = yyjson_doc_get_root(doc);
+    yyjson_val *coverage = yyjson_obj_get(yyjson_obj_get(root, "snapshot"), "coverage");
+    ASSERT_EQ(yyjson_arr_size(coverage), 1);
+    ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(yyjson_arr_get_first(coverage), "kind")),
+                  "parse_partial");
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(yyjson_arr_get_first(coverage), "count")), 1);
     yyjson_val *graph = yyjson_obj_get(root, "structural");
     ASSERT_TRUE(yyjson_get_bool(yyjson_obj_get(graph, "available")));
     ASSERT_EQ(yyjson_get_int(yyjson_obj_get(graph, "seed_count")), 1);
@@ -2540,6 +2605,47 @@ TEST(atlas_selection_impact_evidence_and_missing_history) {
     yyjson_doc_free(doc);
     cbm_free(CBM_MEM_CLASS_OTHER, json);
     ASSERT_NULL(cbm_atlas_impact_analysis_json(store, "regions-test", "../private.c", -1, NULL));
+    cbm_store_close(store);
+    PASS();
+}
+
+TEST(atlas_impact_retains_exact_dependency_endpoints) {
+    cbm_store_t *store = cbm_store_open_memory();
+    ASSERT_NOT_NULL(store);
+    ASSERT_EQ(cbm_store_upsert_project(store, "impact", "/tmp/impact-missing"), CBM_STORE_OK);
+    char path[CBM_SZ_4K];
+    memset(path, 'a', sizeof(path));
+    path[200] = '\n';
+    path[sizeof(path) - 1] = '\0';
+    cbm_node_t node = {.project = "impact",
+                       .label = "Function",
+                       .name = "target",
+                       .file_path = path,
+                       .qualified_name = path};
+    int64_t target = cbm_store_upsert_node(store, &node);
+    ASSERT_GT(target, 0);
+    node.name = node.qualified_name = "\xff";
+    node.file_path = "@bytes:ff";
+    int64_t source = cbm_store_upsert_node(store, &node);
+    ASSERT_GT(source, 0);
+    cbm_edge_t edge = {
+        .project = "impact", .source_id = source, .target_id = target, .type = "CALLS"};
+    ASSERT_GT(cbm_store_insert_edge(store, &edge), 0);
+    char *json = cbm_atlas_impact_analysis_json(store, "impact", path, -1, path);
+    ASSERT_NOT_NULL(json);
+    yyjson_doc *doc = yyjson_read(json, strlen(json), 0);
+    ASSERT_NOT_NULL(doc);
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    ASSERT_TRUE(yyjson_equals_str(yyjson_obj_get(root, "file_path"), path));
+    yyjson_val *row = yyjson_ptr_get(root, "/structural/findings/0");
+    ASSERT_TRUE(yyjson_equals_str(yyjson_obj_get(row, "name"), "@bytes:ff"));
+    ASSERT_TRUE(
+        yyjson_equals_str(yyjson_ptr_get(row, "/path/0/from/file_path"), "@utf8:@bytes:ff"));
+    ASSERT_TRUE(yyjson_equals_str(yyjson_ptr_get(row, "/path/0/from/qualified_name"), "@bytes:ff"));
+    ASSERT_TRUE(yyjson_equals_str(yyjson_ptr_get(row, "/path/0/to/file_path"), path));
+    ASSERT_TRUE(yyjson_equals_str(yyjson_ptr_get(row, "/path/0/to/qualified_name"), path));
+    yyjson_doc_free(doc);
+    cbm_free(CBM_MEM_CLASS_OTHER, json);
     cbm_store_close(store);
     PASS();
 }
@@ -2796,6 +2902,10 @@ TEST(atlas_selection_impact_git_filters_and_worktree) {
     const char *commit[] = {"commit", "-qm", "explicit impact test fixture", NULL};
     ASSERT_TRUE(impact_test_write(root, "core.c", "int core(void) { return 1; }\n"));
     ASSERT_TRUE(impact_test_write(root, "consumer.c", "int consumer(void) { return 1; }\n"));
+#ifndef _WIN32
+    ASSERT_TRUE(impact_test_write(root, "\xff", "raw"));
+    ASSERT_TRUE(impact_test_write(root, "@bytes:ff", "literal"));
+#endif
     ASSERT_TRUE(impact_test_git(root, add));
     ASSERT_TRUE(impact_test_git(root, commit));
     ASSERT_TRUE(impact_test_write(root, "core.c", "int core(void) { return 2; }\n"));
@@ -2834,7 +2944,13 @@ TEST(atlas_selection_impact_git_filters_and_worktree) {
     ASSERT_TRUE(yyjson_get_bool(yyjson_obj_get(history, "selection_uncommitted")));
     ASSERT_FALSE(yyjson_get_bool(yyjson_obj_get(history, "shallow")));
     yyjson_val *co = yyjson_obj_get(history, "cochanges");
+#ifdef _WIN32
     ASSERT_EQ((int)yyjson_arr_size(co), 1);
+#else
+    ASSERT_EQ((int)yyjson_arr_size(co), 3);
+    ASSERT_TRUE(yyjson_equals_str(yyjson_ptr_get(co, "/1/file_path"), "@utf8:@bytes:ff"));
+    ASSERT_TRUE(yyjson_equals_str(yyjson_ptr_get(co, "/2/file_path"), "@bytes:ff"));
+#endif
     ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(yyjson_arr_get(co, 0), "file_path")), "consumer.c");
     ASSERT_EQ(yyjson_get_int(yyjson_obj_get(yyjson_arr_get(co, 0), "shared_commits")), 2);
     ASSERT_EQ((int)yyjson_arr_size(yyjson_obj_get(yyjson_arr_get(co, 0), "commit_refs")), 2);
@@ -3016,7 +3132,9 @@ SUITE(ui) {
     RUN_TEST(atlas_history_remote_urls_strip_credentials_and_force_https);
     RUN_TEST(atlas_why_extracts_guard_chains);
     RUN_TEST(atlas_selection_impact_evidence_and_missing_history);
+    RUN_TEST(atlas_impact_retains_exact_dependency_endpoints);
     RUN_TEST(atlas_impact_completed_worker_memory_returns_to_caller_baseline);
     RUN_TEST(atlas_selection_impact_git_filters_and_worktree);
     RUN_TEST(atlas_repository_map_snapshot_evidence);
+    RUN_TEST(atlas_map_and_layout_share_exact_file_identities);
 }

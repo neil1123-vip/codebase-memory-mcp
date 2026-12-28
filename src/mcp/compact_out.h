@@ -37,6 +37,14 @@ void cbm_sb_free(cbm_sb_t *sb);
  * begin with the reserved `@bytes:` or `@utf8:` prefixes become
  * `@utf8:<original>`. The caller frees a non-NULL `*encoded`. */
 bool cbm_output_encode_text(const char *data, size_t len, char **encoded, size_t *encoded_len);
+/* Invert the canonical output encoding, rejecting embedded NULs and truncation.
+ * The caller still validates the decoded path against its own root. */
+bool cbm_output_decode_path(const char *text, size_t len, char *out, size_t cap);
+/* An exact indexed path uses '/' only. Directory requests can name the root. */
+bool cbm_indexed_path_valid(const char *path, bool directory);
+/* Use the caller's allocator and matching release for temporary text. */
+bool cbm_output_encode_text_alloc(const char *data, size_t len, char **encoded, size_t *encoded_len,
+                                  void *(*allocate)(void *, size_t), void *context);
 
 /* `key: value` scalar lines (top-level, no indent). */
 void cbm_tree_scalar_str(cbm_sb_t *sb, const char *key, const char *val);
@@ -75,9 +83,29 @@ void cbm_tree_table_rows_profiled(cbm_sb_t *sb, const char *key, int nrows, cons
                                   int ncols, const char *const *cells, const bool *string_cols,
                                   const bool *prefix_cols);
 
+/* A paged table, with the same directory rules as profiled tables.
+ * fits checks the exact size including the caller's continuation metadata. */
+typedef struct {
+    const char *const *columns;
+    const char ***rows;
+    int ncols;
+    int nrows;
+    size_t budget;
+    bool (*prefixable)(const char *column);
+    bool (*fits)(void *ctx, int count, size_t table_bytes);
+    void *ctx;
+    const char *key;         /* NULL uses "rows". */
+    const bool *string_cols; /* NULL means all strings. Other cells hold decimal integers. */
+    /* qsort comparator for the selected prefix of row pointers. */
+    int (*row_compare)(const void *left, const void *right);
+} cbm_tree_page_t;
+
+/* Emit the largest fitting whole-row prefix, returning its count or -1 on failure. */
+int cbm_tree_page_rows(cbm_sb_t *sb, const cbm_tree_page_t *page);
+
 /* Convert an arbitrary JSON value to the compact tree representation used by
- * lean MCP responses. Homogeneous object arrays become header-once tables;
- * nested values remain lossless JSON cells. Returns a heap string. */
+ * lean MCP responses. Homogeneous object arrays share scalar column headers;
+ * nested fields expand below their owning row. Returns a heap string. */
 char *cbm_json_to_tree(const char *json);
 
 #endif /* CBM_MCP_COMPACT_OUT_H */

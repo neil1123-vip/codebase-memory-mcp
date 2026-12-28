@@ -2,7 +2,7 @@
  * system_info_internal.h — Internal helpers exposed for testing.
  *
  * These functions are implementation details of system_info.c; they are
- * declared here only so that test_platform.c can drive them against a
+ * declared here only so that tests can drive them against a
  * fake cgroup filesystem. Production code outside system_info.c should
  * use the public APIs in platform.h instead.
  */
@@ -10,6 +10,7 @@
 #define CBM_FOUNDATION_SYSTEM_INFO_INTERNAL_H
 
 #include <stddef.h>
+#include <stdbool.h>
 
 #ifdef __linux__
 
@@ -38,6 +39,10 @@ int cbm_detect_cgroup_cpus(const char *cgroup_root);
  * is so large it represents the cgroup-v1 "unlimited" sentinel.
  */
 size_t cbm_detect_cgroup_mem(const char *cgroup_root);
+
+/* Cap the host estimate by remaining cgroup memory, including reclaimable
+ * inactive file cache. A missing usage sample still respects the known cap. */
+size_t cbm_cgroup_available_ram(const char *root, size_t available, size_t limit, bool v2);
 
 #endif /* __linux__ */
 

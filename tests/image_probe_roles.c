@@ -363,6 +363,7 @@ int tf_image_probe_dispatch(int argc, char **argv) {
     return -1;
 }
 
+/* Only a test image invoked as Git can opt in with this marker. */
 #define TF_BLOCKING_GIT_MARKER_ENV "CBM_TEST_RUNTIME_BLOCKING_GIT_PID_FILE"
 
 #ifdef _WIN32
@@ -411,8 +412,267 @@ static bool tf_invoked_as_blocking_git(const char *argv0) {
 #endif
 }
 
+static bool tf_record_watcher_git_probe(const char *root, char probe) {
+    char path[PROBE_PATH_CAP];
+    int n = root ? snprintf(path, sizeof(path), "%s/.git/watcher-probes", root) : -1;
+    FILE *file = n > 0 && (size_t)n < sizeof(path) ? cbm_fopen(path, "ab") : NULL;
+    if (!file) {
+        return false;
+    }
+    bool written = fputc(probe, file) != EOF;
+    return fclose(file) == 0 && written;
+}
+
+#define TF_WATCHER_OID "0123456789012345678901234567890123456789"
+
+static bool tf_watcher_hidden_submodule(const char *mode) {
+    return strcmp(mode, "@watcher-large-index-hidden") == 0;
+}
+
+static bool tf_watcher_marker(const char *root, const char *name) {
+    char path[PROBE_PATH_CAP];
+    int n = root ? snprintf(path, sizeof(path), "%s/.git/%s", root, name) : -1;
+    return n > 0 && (size_t)n < sizeof(path) && cbm_file_exists(path);
+}
+
+static const char *tf_watcher_large_index_path(const char *root) {
+    const char *leaf = root ? strrchr(root, '/') : NULL;
+    return leaf && strcmp(leaf, "/with space") == 0 ? "nested" : "with space";
+}
+
+static bool tf_watcher_relative_gitmodules(int argc, char **argv) {
+    for (int i = 1; i + 1 < argc; i++) {
+        if (strcmp(argv[i], "--file") == 0) {
+            return strcmp(argv[i + 1], ".gitmodules") == 0;
+        }
+    }
+    return false;
+}
+
+static int tf_watcher_config_gitlinks(int argc, char **argv, const char *root, bool hidden) {
+    if (!tf_record_watcher_git_probe(root, 'C') || !tf_watcher_relative_gitmodules(argc, argv)) {
+        return 32;
+    }
+    if (!hidden) {
+        return 1;
+    }
+    const char *path = tf_watcher_large_index_path(root);
+    if (tf_watcher_marker(root, "config-unavailable")) {
+        return 128;
+    }
+    if (strcmp(path, "with space") == 0) {
+        static const char other[] = "submodule.other.path\nanother";
+        (void)fwrite(other, 1, sizeof(other), stdout);
+    }
+    (void)printf("submodule.fixture.path\n%s", path);
+    return fputc(0, stdout) == EOF ? 32 : 0;
+}
+
+static int tf_watcher_oversized_output(void) {
+    /* Cross the capture limit without emitting a full index. */
+    return fseek(stdout, 64L * 1024 * 1024, SEEK_SET) != 0 || fputc(0, stdout) == EOF ? 32 : 0;
+}
+
+static int tf_watcher_sparse_paths(int argc, char **argv, const char *root) {
+    if (!tf_watcher_marker(root, "recursive-ready")) {
+        return 1;
+    }
+    /* Once restored/ appears, only literal leaf queries fit. */
+#if defined(_WIN32) || defined(__APPLE__)
+    const char prefix[] = ":(icase,literal)";
+#else
+    const char prefix[] = ":(literal)";
+#endif
+    bool nested = false;
+    bool restored = false;
+    bool leaves = false;
+    for (int i = 1; i < argc; i++) {
+        if (strncmp(argv[i], prefix, strlen(prefix)) != 0) {
+            continue;
+        }
+        nested |= strcmp(argv[i] + strlen(prefix), "with space") == 0;
+        restored |= strcmp(argv[i] + strlen(prefix), "restored") == 0;
+        leaves |= strcmp(argv[i] + strlen(prefix), "with space/nested/quiet.py") == 0;
+    }
+    if (!leaves && (!nested || restored)) {
+        return tf_watcher_oversized_output();
+    }
+    static const char paths[] = "app.py\0with space/nested/quiet.py";
+    static const char extra[] = "restored/file.py";
+    (void)fwrite(paths, 1, sizeof(paths), stdout);
+    if (leaves) {
+        (void)fwrite(extra, 1, sizeof(extra), stdout);
+    }
+    return ferror(stdout) ? 32 : 0;
+}
+
+static int tf_watcher_large_index_probe(int argc, char **argv, const char *root, const char *mode) {
+    bool config = strcmp(argv[0], "config") == 0;
+    bool files = argc >= 2 && strcmp(argv[0], "ls-files") == 0;
+    bool stage = files && strcmp(argv[1], "--stage") == 0;
+    bool hidden = tf_watcher_hidden_submodule(mode);
+    if (hidden && files && !stage && tf_watcher_marker(root, "paths-unavailable")) {
+        return 1;
+    }
+    bool recursive = hidden && files && argc >= 3 && strcmp(argv[2], "--recurse-submodules") == 0;
+    bool overflow = hidden && strcmp(argv[0], "status") == 0 && tf_watcher_marker(root, "overflow");
+    if (!config && !stage && !recursive && !overflow) {
+        return -1;
+    }
+#ifdef _WIN32
+    if (_setmode(_fileno(stdout), _O_BINARY) == -1) {
+        return 32;
+    }
+#endif
+    if (overflow) {
+        return tf_watcher_oversized_output();
+    }
+    if (recursive) {
+        return tf_watcher_sparse_paths(argc, argv, root);
+    }
+    if (config) {
+        return tf_watcher_config_gitlinks(argc, argv, root, hidden);
+    }
+    if (stage && !strcmp(argv[argc - 1], ".") && tf_watcher_marker(root, "unavailable")) {
+        return 128;
+    }
+    if (hidden && strcmp(argv[argc - 1], ".") != 0) {
+        const char *path = tf_watcher_large_index_path(root);
+        char pathspec[PROBE_PATH_CAP];
+        (void)snprintf(pathspec, sizeof(pathspec), ":(top,literal)%s", path);
+        bool siblings = strcmp(path, "with space") == 0;
+        bool batch = !siblings || strcmp(argv[argc - 2], ":(top,literal)another") == 0;
+        if (!tf_record_watcher_git_probe(root, 'T') || !batch ||
+            strcmp(argv[argc - 1], pathspec) != 0) {
+            return 32;
+        }
+        if (siblings) {
+            static const char other[] = "160000 " TF_WATCHER_OID " 0\tanother";
+            (void)fwrite(other, 1, sizeof(other), stdout);
+        }
+        (void)printf("160000 " TF_WATCHER_OID " 0\t%s", path);
+        return fputc(0, stdout) == EOF ? 32 : 0;
+    }
+    return tf_record_watcher_git_probe(root, 'L') ? tf_watcher_oversized_output() : 32;
+}
+
+static void tf_watcher_hidden_submodule_status(const char *root) {
+    static const char headers[] = "# branch.oid " TF_WATCHER_OID "\0# branch.head main";
+    (void)fwrite(headers, 1, sizeof(headers), stdout);
+    char path[PROBE_PATH_CAP];
+    int n = root ? snprintf(path, sizeof(path), "%s/nested.py", root) : -1;
+    if (n > 0 && (size_t)n < sizeof(path) && cbm_file_exists(path)) {
+        static const char dirty[] =
+            "1 .M N... 100644 100644 100644 " TF_WATCHER_OID " " TF_WATCHER_OID " nested.py";
+        (void)fwrite(dirty, 1, sizeof(dirty), stdout);
+    }
+}
+
+static int tf_run_git_warning_probe(int argc, char **argv, const char *mode) {
+    (void)fputs("warning: simulated Git directory warning\n", stderr);
+    const char *root = NULL;
+    bool porcelain_v2 = false;
+    bool no_stash = false;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "-C") == 0 && i + 1 < argc) {
+            root = argv[++i];
+        } else if (strcmp(argv[i], "--porcelain=v2") == 0) {
+            porcelain_v2 = true;
+        } else if (strcmp(argv[i], "status.showStash=false") == 0 && i > 1 &&
+                   strcmp(argv[i - 1], "-c") == 0) {
+            no_stash = true;
+        }
+    }
+    for (int i = 1; i < argc; i++) {
+        if (tf_watcher_hidden_submodule(mode) || strcmp(mode, "@watcher-large-index") == 0) {
+            int result = tf_watcher_large_index_probe(argc - i, argv + i, root, mode);
+            if (result >= 0) {
+                return result;
+            }
+        }
+        if (strcmp(argv[i], "--show-cdup") == 0) {
+            (void)puts("\n");
+            return 0;
+        }
+        if (strcmp(argv[i], "--git-dir") == 0) {
+            (void)puts(".git");
+            return 0;
+        }
+        if (strcmp(argv[i], "symbolic-ref") == 0) {
+            if (!tf_record_watcher_git_probe(root, 'S')) {
+                return 32;
+            }
+            char path[PROBE_PATH_CAP];
+            int n = root ? snprintf(path, sizeof(path), "%s/.git/branch-changed", root) : -1;
+            bool switched = n > 0 && (size_t)n < sizeof(path) && cbm_file_exists(path);
+            (void)puts(switched ? "refs/heads/topic" : "refs/heads/main");
+            return 0;
+        }
+        if (strcmp(argv[i], "HEAD") == 0) {
+            if (!tf_record_watcher_git_probe(root, 'H')) {
+                return 32;
+            }
+            (void)puts(TF_WATCHER_OID);
+            return 0;
+        }
+        if (strcmp(argv[i], "ls-files") == 0) {
+            (void)fwrite("app.py", 1, sizeof("app.py"), stdout);
+            return 0;
+        }
+        if (strcmp(argv[i], "status") == 0) {
+            if (!tf_record_watcher_git_probe(root, porcelain_v2 ? '2' : '1')) {
+                return 32;
+            }
+#ifdef _WIN32
+            if (_setmode(_fileno(stdout), _O_BINARY) == -1) {
+                return 32;
+            }
+#endif
+            bool branch_only = strcmp(mode, "@watcher-legacy-branch") == 0;
+            if (!porcelain_v2 && !branch_only) {
+                (void)fwrite(" M app space.py", 1, sizeof(" M app space.py"), stdout);
+            } else if (!porcelain_v2) {
+                return 0;
+            } else if (!no_stash) {
+                return 32;
+            } else if (branch_only || strcmp(mode, "@watcher-legacy") == 0) {
+                return 129;
+            } else if (tf_watcher_hidden_submodule(mode)) {
+                tf_watcher_hidden_submodule_status(root);
+            } else if (strcmp(mode, "@watcher-truncated") == 0) {
+                static const char partial[] = "# branch.oid " TF_WATCHER_OID "\0? app space.py";
+                (void)fwrite(partial, 1, sizeof(partial) - 1, stdout);
+            } else if (strcmp(mode, "@watcher-long-ref") == 0 ||
+                       strcmp(mode, "@watcher-cut-ref") == 0) {
+                static const char prefix[] = "# branch.oid " TF_WATCHER_OID "\0# branch.head topic";
+                (void)fwrite(prefix, 1, sizeof(prefix) - 1, stdout);
+                for (int j = 0; j < 900; j++) {
+                    (void)fputs("/name", stdout);
+                }
+                if (strcmp(mode, "@watcher-long-ref") == 0) {
+                    static const char tail[] = "\0? app space.py";
+                    (void)fwrite(tail, 1, sizeof(tail), stdout);
+                }
+            } else if (strcmp(mode, "@watcher-empty") != 0) {
+                static const char snapshot[] =
+                    "# branch.oid " TF_WATCHER_OID "\0"
+                    "# branch.head main\0"
+                    "# branch.ab +? -?\0"
+                    "1 .M N... 100644 100644 100644 " TF_WATCHER_OID " " TF_WATCHER_OID
+                    " app space.py\0"
+                    "2 R. N... 100644 100644 100644 " TF_WATCHER_OID " " TF_WATCHER_OID
+                    " R100 new.py\0old.py\0"
+                    "u UU N... 100644 100644 100644 100644 " TF_WATCHER_OID " " TF_WATCHER_OID
+                    " " TF_WATCHER_OID " conflict.py\0? file\nname.py";
+                (void)fwrite(snapshot, 1, sizeof(snapshot), stdout);
+            }
+            return 0;
+        }
+    }
+    return 0;
+}
+
 int tf_maybe_run_blocking_git_probe(int argc, char **argv) {
-    (void)argc;
 #ifdef _WIN32
     bool windows_git_module = tf_invoked_as_windows_git_module();
     if (windows_git_module && !getenv(TF_BLOCKING_GIT_MARKER_ENV)) {
@@ -425,6 +685,9 @@ int tf_maybe_run_blocking_git_probe(int argc, char **argv) {
         return -1;
     }
     const char *marker_path = getenv(TF_BLOCKING_GIT_MARKER_ENV);
+    if (strncmp(marker_path, "@watcher-", sizeof("@watcher-") - 1) == 0) {
+        return tf_run_git_warning_probe(argc, argv, marker_path);
+    }
     errno = 0;
 #ifdef _WIN32
     SetLastError(ERROR_SUCCESS);

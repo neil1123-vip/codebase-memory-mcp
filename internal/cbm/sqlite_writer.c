@@ -20,6 +20,7 @@
 #include "foundation/constants.h"
 #include "foundation/compat_fs.h"
 #include "foundation/compat_thread.h"
+#include "foundation/mem_core.h"
 #include "foundation/profile.h"
 
 #include <stddef.h> // NULL
@@ -29,6 +30,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <errno.h>
+#include <limits.h>
 
 #ifdef _WIN32
 #include <io.h>
@@ -232,7 +234,7 @@ static int varint_len(int64_t value) {
 
 // SQLite serial type for a TEXT value
 static int64_t text_serial_type(int len) {
-    return (len * PAIR_LEN) + TEXT_SERIAL_BASE;
+    return ((int64_t)len * PAIR_LEN) + TEXT_SERIAL_BASE;
 }
 
 // SQLite serial type for an integer value
@@ -313,7 +315,8 @@ typedef struct {
     uint8_t *data;
     int len;
     int cap;
-    bool heap; /* data is malloc-owned; otherwise it is the caller's inline space */
+    bool heap; /* otherwise data points into the caller's inline space */
+    bool failed;
 } DynBuf;
 
 /* Start on caller-provided space (a record builder's stack array). Growth past
@@ -323,17 +326,22 @@ static void dynbuf_init_inline(DynBuf *b, uint8_t *space, int cap) {
     b->len = 0;
     b->cap = cap;
     b->heap = false;
+    b->failed = false;
 }
 
 static bool dynbuf_ensure(DynBuf *b, int needed) {
-    if (b->len + needed <= b->cap) {
+    if (needed > INT_MAX - b->len) {
+        return false;
+    }
+    int required = b->len + needed;
+    if (required <= b->cap) {
         return true;
     }
     int newcap = b->cap < INITIAL_PAGE_CAP ? INITIAL_PAGE_CAP : b->cap;
-    while (newcap < b->len + needed) {
-        newcap *= GROWTH_FACTOR;
+    while (newcap < required) {
+        newcap = newcap > INT_MAX / GROWTH_FACTOR ? required : newcap * GROWTH_FACTOR;
     }
-    uint8_t *p = b->heap ? (uint8_t *)realloc(b->data, newcap) : (uint8_t *)malloc(newcap);
+    uint8_t *p = cbm_realloc(CBM_MEM_CLASS_DUMP, b->heap ? b->data : NULL, (size_t)newcap);
     if (!p) {
         (void)fprintf(stderr, "cbm_write_db: dynbuf realloc failed size=%d\n", newcap);
         return false;
@@ -347,24 +355,20 @@ static bool dynbuf_ensure(DynBuf *b, int needed) {
     return true;
 }
 
-static bool dynbuf_append(DynBuf *b, const void *data, int len) {
-    if (len <= 0) {
-        return true;
-    }
-    if (!data) {
-        return false;
-    }
-    if (!dynbuf_ensure(b, len)) {
-        return false;
+static void dynbuf_append(DynBuf *b, const void *data, int len) {
+    if (b->failed || len == 0)
+        return;
+    if (!data || len < 0 || !dynbuf_ensure(b, len)) {
+        b->failed = true;
+        return;
     }
     memcpy(b->data + b->len, data, len);
     b->len += len;
-    return true;
 }
 
 static void dynbuf_free(DynBuf *b) {
     if (b->heap) {
-        free(b->data);
+        cbm_free(CBM_MEM_CLASS_DUMP, b->data);
     }
     b->data = NULL;
     b->len = b->cap = 0;
@@ -419,7 +423,12 @@ static void rec_add_int(RecordBuilder *r, int64_t val) {
 }
 
 static void rec_add_text(RecordBuilder *r, const char *s) {
-    int slen = s ? (int)strlen(s) : 0;
+    size_t size = s ? strlen(s) : 0;
+    if (size > INT_MAX) {
+        r->body.failed = true;
+        return;
+    }
+    int slen = (int)size;
     int64_t st = text_serial_type(slen);
     uint8_t vbuf[VARINT_MAX_BYTES];
     int vlen = put_varint(vbuf, st);
@@ -430,13 +439,15 @@ static void rec_add_text(RecordBuilder *r, const char *s) {
 }
 
 static void rec_add_blob(RecordBuilder *r, const uint8_t *data, int len) {
-    int64_t st = len > 0 ? ((int64_t)len * BLOB_SERIAL_MUL) + BLOB_SERIAL_BASE : 0;
+    if (len <= 0) {
+        r->body.failed = true;
+        return;
+    }
+    int64_t st = ((int64_t)len * BLOB_SERIAL_MUL) + BLOB_SERIAL_BASE;
     uint8_t vbuf[VARINT_MAX_BYTES];
     int vlen = put_varint(vbuf, st);
     dynbuf_append(&r->header, vbuf, vlen);
-    if (len > 0 && data) {
-        dynbuf_append(&r->body, data, len);
-    }
+    dynbuf_append(&r->body, data, len);
 }
 
 // Finalize: returns the complete record bytes (header_len + header + body).
@@ -455,9 +466,12 @@ static int rec_total_header(const RecordBuilder *r) {
     return total_header;
 }
 
-// Bytes rec_write produces: the record exactly as rec_finalize returns it.
+// All three serialization paths must reject a partial header or body before rec_write.
 static int rec_payload_len(const RecordBuilder *r) {
-    return rec_total_header(r) + r->body.len;
+    if (r->header.failed || r->body.failed)
+        return 0;
+    int header = rec_total_header(r);
+    return r->body.len > INT_MAX - header - VARINT_MAX_BYTES ? 0 : header + r->body.len;
 }
 
 // Write the record (header_len + header + body) at dst; returns its length.
@@ -472,6 +486,8 @@ static int rec_write(const RecordBuilder *r, uint8_t *dst) {
 static uint8_t *rec_finalize(RecordBuilder *r, int *out_len) {
     *out_len = 0;
     int total = rec_payload_len(r);
+    if (!total)
+        return NULL;
     uint8_t *buf = (uint8_t *)malloc(total);
     if (!buf) {
         return NULL;
@@ -508,6 +524,8 @@ static void cells_free(uint8_t *cell) {
 static uint8_t *rec_finalize_index_cell(const RecordBuilder *r, int *out_len) {
     *out_len = 0;
     int payload_len = rec_payload_len(r);
+    if (!payload_len)
+        return NULL;
     int total = varint_len(payload_len) + payload_len;
     uint8_t *cell = cells_alloc((size_t)total);
     if (!cell) {
@@ -523,9 +541,9 @@ static uint8_t *rec_finalize_index_cell(const RecordBuilder *r, int *out_len) {
 // Accumulates cells (records) into B-tree leaf pages.
 
 typedef struct {
-    uint32_t page_num; // page number of this page (1-based)
-    int64_t max_key;   // max rowid on this page (table B-trees)
-    uint8_t *sep_cell; // separator cell content for index interior pages (owned, NULL for table)
+    uint32_t page_num;       // page number of this page (1-based)
+    int64_t max_key;         // max rowid on this page (table B-trees)
+    const uint8_t *sep_cell; // borrowed from the index cells until the tree is built
     int sep_cell_len;
 } PageRef;
 
@@ -570,12 +588,7 @@ static void pb_init(PageBuilder *pb, FILE *fp, uint32_t start_page, bool is_inde
 }
 
 static void pb_free(PageBuilder *pb) {
-    if (pb->leaves) {
-        for (int i = 0; i < pb->leaf_count; i++) {
-            free(pb->leaves[i].sep_cell);
-        }
-        free(pb->leaves);
-    }
+    cbm_free(CBM_MEM_CLASS_DUMP, pb->leaves);
     free(pb->cell_buf);
     pb->cell_buf = NULL;
     pb->cell_cap = 0;
@@ -593,11 +606,14 @@ static uint8_t *pb_cell_scratch(PageBuilder *pb, int len) {
     return pb->cell_buf;
 }
 
-// Flush current leaf page to file
-static void pb_flush_leaf(PageBuilder *pb) {
-    if (pb->cell_count == 0) {
-        return;
-    }
+static bool write_page(FILE *fp, uint32_t pnum, const uint8_t *page) {
+    return pnum && cbm_writer_seek(fp, cbm_writer_page_offset(pnum), SEEK_SET) == 0 &&
+           fwrite(page, SKIP_ONE, CBM_PAGE_SIZE, fp) == CBM_PAGE_SIZE && !ferror(fp);
+}
+
+static bool pb_flush_leaf(PageBuilder *pb) {
+    if (pb->cell_count == 0)
+        return false;
 
     int hdr = pb->page1_offset;
     // Write leaf page header
@@ -610,31 +626,10 @@ static void pb_flush_leaf(PageBuilder *pb) {
     // Write page to file. Skip the pending byte page (SQLite reserved).
     pb->next_page = cbm_skip_pending_byte(pb->next_page);
     uint32_t page_num = pb->next_page;
-    int64_t offset = cbm_writer_page_offset(page_num);
-    (void)cbm_writer_seek(pb->fp, offset, SEEK_SET);
-    (void)fwrite(pb->page, SKIP_ONE, CBM_PAGE_SIZE, pb->fp);
+    if (!write_page(pb->fp, page_num, pb->page))
+        return false;
 
-    // Record this leaf for interior page building
-    if (pb->leaf_count >= pb->leaf_cap) {
-        int old_cap = pb->leaf_cap;
-        pb->leaf_cap = old_cap == 0 ? INITIAL_LEAF_CAP : old_cap * GROWTH_FACTOR;
-        void *tmp = realloc(pb->leaves, (size_t)pb->leaf_cap * sizeof(PageRef));
-        if (!tmp) {
-            /* Leave a CONSISTENT empty state: leaf_count stale at >=1 with a
-             * NULL leaves array walked pb_finalize_* straight into
-             * leaves[0] (null deref, clang-analyzer traced it) whenever the
-             * final cell block was already flushed. Empty state routes every
-             * finalize path to its existing root=0 failure return. */
-            free(pb->leaves);
-            pb->leaves = NULL;
-            pb->leaf_count = 0;
-            pb->leaf_cap = 0;
-            return;
-        }
-        pb->leaves = (PageRef *)tmp;
-        /* Zero-init new slots */
-        memset(&pb->leaves[old_cap], 0, ((size_t)pb->leaf_cap - (size_t)old_cap) * sizeof(PageRef));
-    }
+    /* The caller reserved this slot before storing the key or separator. */
     pb->leaves[pb->leaf_count].page_num = page_num;
     // max_key is set by caller before flush
     pb->leaf_count++;
@@ -646,6 +641,7 @@ static void pb_flush_leaf(PageBuilder *pb) {
     pb->page1_offset = 0;               // only page 1 has the 100-byte header
     pb->ptr_offset = BTREE_HEADER_SIZE; // standard B-tree header size for non-page-1
     memset(pb->page, 0, CBM_PAGE_SIZE);
+    return true;
 }
 
 // Check if a cell of given size fits in the current page
@@ -681,26 +677,6 @@ static void pb_add_cell(PageBuilder *pb, const uint8_t *cell, int cell_len) {
 //   - Lookup: X ≤ K0 → cell[0].left_child, K0 < X ≤ K1 → cell[1].left_child, etc.
 //   - Table keys: varint(rowid)
 //   - Index keys: varint(payload_len) + payload (full index record)
-// Build an interior cell for a child PageRef. Returns cell length.
-// For table B-trees: child_page(4) + varint(rowid).
-// For index B-trees: child_page(4) + separator_cell.
-// cell_buf must be at least 20 bytes for table cells.
-// For index cells, returns malloc'd data via *out_heap (caller frees).
-static int build_interior_cell(const PageRef *child, bool is_index, uint8_t *cell_buf,
-                               uint8_t **out_heap) {
-    *out_heap = NULL;
-    if (!is_index) {
-        put_u32(cell_buf, child->page_num);
-        return BTREE_PTR_SIZE + put_varint(cell_buf + BTREE_PTR_SIZE, child->max_key);
-    }
-    int clen = BTREE_PTR_SIZE + child->sep_cell_len;
-    uint8_t *data = (uint8_t *)malloc(clen);
-    put_u32(data, child->page_num);
-    memcpy(data + 4, child->sep_cell, child->sep_cell_len);
-    *out_heap = data;
-    return clen;
-}
-
 // Write a completed interior page to disk and record it as a parent.
 // Returns updated parent_count, or -1 on allocation failure.
 static int write_interior_page(PageBuilder *pb, uint8_t *page, int cell_count, int content_offset,
@@ -716,44 +692,21 @@ static int write_interior_page(PageBuilder *pb, uint8_t *page, int cell_count, i
     page[HDR_FRAGBYTES_OFF] = 0;
     put_u32(page + HDR_RIGHTCHILD_OFF, right_child_page);
 
-    (void)cbm_writer_seek(pb->fp, cbm_writer_page_offset(pnum), SEEK_SET);
-    (void)fwrite(page, SKIP_ONE, CBM_PAGE_SIZE, pb->fp);
+    if (!write_page(pb->fp, pnum, page))
+        return CBM_NOT_FOUND;
 
     if (parent_count >= *parent_cap) {
         int old_pcap = *parent_cap;
         *parent_cap = old_pcap == 0 ? INITIAL_PARENT_CAP : old_pcap * GROWTH_FACTOR;
-        PageRef *tmp = (PageRef *)realloc(*parents, *parent_cap * sizeof(PageRef));
+        PageRef *tmp = cbm_realloc(CBM_MEM_CLASS_DUMP, *parents, *parent_cap * sizeof(PageRef));
         if (!tmp) {
-            free(*parents);
-            *parents = NULL;
             return CBM_NOT_FOUND;
         }
         *parents = tmp;
-        memset(&(*parents)[old_pcap], 0,
-               ((size_t)*parent_cap - (size_t)old_pcap) * sizeof(PageRef));
     }
+    (*parents)[parent_count] = children[right_child_idx];
     (*parents)[parent_count].page_num = pnum;
-    (*parents)[parent_count].max_key = children[right_child_idx].max_key;
-    if (is_index && children[right_child_idx].sep_cell) {
-        int slen = children[right_child_idx].sep_cell_len;
-        (*parents)[parent_count].sep_cell = (uint8_t *)malloc(slen);
-        memcpy((*parents)[parent_count].sep_cell, children[right_child_idx].sep_cell, slen);
-        (*parents)[parent_count].sep_cell_len = slen;
-    } else {
-        (*parents)[parent_count].sep_cell = NULL;
-        (*parents)[parent_count].sep_cell_len = 0;
-    }
     return parent_count + SKIP_ONE;
-}
-
-// Free a PageRef array (sep_cell allocations), unless it's the original leaves.
-static void free_children(PageRef *children, int child_count, const PageRef *leaves) {
-    if (children != leaves) {
-        for (int j = 0; j < child_count; j++) {
-            free(children[j].sep_cell);
-        }
-        free(children);
-    }
 }
 
 // Take the most recently placed cell back off an interior page (it is always
@@ -777,13 +730,12 @@ static void fill_interior_page(uint8_t *page, const PageRef *children, int child
                                int *ptr_offset) {
     while (*idx < child_count - SKIP_ONE) {
         uint8_t tbuf[INTERIOR_CELL_BUF];
-        uint8_t *heap_cell = NULL;
-        int clen = build_interior_cell(&children[*idx], is_index, tbuf, &heap_cell);
-        uint8_t *cell_data = heap_cell ? heap_cell : tbuf;
+        const PageRef *child = &children[*idx];
+        int key_len = is_index ? child->sep_cell_len : put_varint(tbuf, child->max_key);
+        int clen = BTREE_PTR_SIZE + key_len;
 
         int available = *content_offset - *ptr_offset - CELL_PTR_SIZE;
         if (clen > available && *cell_count > 0) {
-            free(heap_cell);
             /* Full with children[*idx] as this page's right child. If that
              * leaves exactly ONE child (the last), the next page would hold
              * zero cells and only a right-child pointer — SQLite reports
@@ -799,20 +751,21 @@ static void fill_interior_page(uint8_t *page, const PageRef *children, int child
         }
 
         *content_offset -= clen;
-        memcpy(page + *content_offset, cell_data, clen);
+        put_u32(page + *content_offset, child->page_num);
+        memcpy(page + *content_offset + BTREE_PTR_SIZE, is_index ? child->sep_cell : tbuf,
+               (size_t)key_len);
         put_u16(page + *ptr_offset, (uint16_t)*content_offset);
         *ptr_offset += CELL_PTR_SIZE;
         (*cell_count)++;
-        free(heap_cell);
         (*idx)++;
     }
 }
 
 static uint32_t pb_build_interior(PageBuilder *pb, bool is_index) {
-    if (!pb->leaves) {
+    if (!pb->leaves || pb->leaf_count == 0) {
         return 0;
     }
-    if (pb->leaf_count <= SKIP_ONE) {
+    if (pb->leaf_count == SKIP_ONE) {
         return pb->leaves[0].page_num;
     }
 
@@ -850,17 +803,20 @@ static uint32_t pb_build_interior(PageBuilder *pb, bool is_index) {
                                                right_child_page, children, right_child_idx,
                                                is_index, &parents, parent_count, &parent_cap);
             if (parent_count < 0) {
+                cbm_free(CBM_MEM_CLASS_DUMP, parents);
+                parents = NULL;
                 break;
             }
         }
 
-        free_children(children, child_count, pb->leaves);
+        if (children != pb->leaves)
+            cbm_free(CBM_MEM_CLASS_DUMP, children);
         children = parents;
         child_count = parent_count;
     }
 
     uint32_t root = children ? children[0].page_num : 0;
-    free_children(children, child_count, pb->leaves);
+    cbm_free(CBM_MEM_CLASS_DUMP, children);
     return root;
 }
 
@@ -971,49 +927,40 @@ static uint8_t *build_table_cell_overflow(int64_t rowid, const uint8_t *payload,
     return cell;
 }
 
-// --- Overflow page writer ---
-// Writes overflow pages for payload bytes that exceed local storage.
-// Returns the first overflow page number (embedded in the leaf cell).
-// Each overflow page: 4-byte next-page pointer + up to (CBM_PAGE_SIZE-4) bytes of data.
+#ifdef CBM_ENABLE_TEST_SEAMS
+static CBM_TLS int overflow_fault;
+
+int cbm_writer_test_fail_overflow(int nth_page) {
+    int previous = overflow_fault;
+    overflow_fault = nth_page;
+    return previous;
+}
+#endif
+
+/* Each page can name its successor up front, including across the pending byte. */
 static uint32_t write_overflow_pages(FILE *fp, uint32_t *next_page, const uint8_t *data,
                                      int data_len) {
+    uint32_t first = cbm_skip_pending_byte(*next_page);
     int per_page = CBM_PAGE_SIZE - BTREE_PTR_SIZE;
-    uint32_t first_page = 0;
-    int64_t prev_next_ptr_offset = -SKIP_ONE;
-
-    int offset = 0;
-    while (offset < data_len) {
-        uint32_t pnum = (*next_page)++;
-        if (first_page == 0) {
-            first_page = pnum;
+    while (data_len > 0) {
+        uint32_t pnum = cbm_skip_pending_byte(*next_page);
+        *next_page = pnum + SKIP_ONE;
+        int chunk = data_len > per_page ? per_page : data_len;
+        uint8_t page[CBM_PAGE_SIZE] = {0};
+        put_u32(page, data_len > chunk ? cbm_skip_pending_byte(*next_page) : 0);
+        memcpy(page + BTREE_PTR_SIZE, data, (size_t)chunk);
+#ifdef CBM_ENABLE_TEST_SEAMS
+        if (overflow_fault > 0 && --overflow_fault == 0) {
+            errno = EIO;
+            return 0;
         }
-
-        // Backpatch previous overflow page's next-page pointer
-        if (prev_next_ptr_offset >= 0) {
-            uint8_t ptr[BTREE_PTR_SIZE];
-            put_u32(ptr, pnum);
-            (void)cbm_writer_seek(fp, prev_next_ptr_offset, SEEK_SET);
-            (void)fwrite(ptr, SKIP_ONE, BTREE_PTR_SIZE, fp);
-        }
-
-        int chunk = data_len - offset;
-        if (chunk > per_page) {
-            chunk = per_page;
-        }
-
-        uint8_t page[CBM_PAGE_SIZE];
-        memset(page, 0, CBM_PAGE_SIZE);
-        put_u32(page, 0); // next-page pointer — 0 for now, backpatched on next iteration
-        memcpy(page + BTREE_PTR_SIZE, data + offset, chunk);
-
-        int64_t page_offset = cbm_writer_page_offset(pnum);
-        prev_next_ptr_offset = page_offset;
-        (void)cbm_writer_seek(fp, page_offset, SEEK_SET);
-        (void)fwrite(page, SKIP_ONE, CBM_PAGE_SIZE, fp);
-
-        offset += chunk;
+#endif
+        if (!write_page(fp, pnum, page))
+            return 0;
+        data += chunk;
+        data_len -= chunk;
     }
-    return first_page;
+    return first;
 }
 
 // --- Index record builders ---
@@ -1082,20 +1029,16 @@ static uint8_t *build_index_entry_unique_2int_2text_rowid(int64_t v1, int64_t v2
 // Ensure leaves array has capacity for one more entry.
 // Returns false on allocation failure.
 static bool pb_ensure_leaf_cap(PageBuilder *pb) {
-    if (pb->leaf_count < pb->leaf_cap) {
+    if (pb->leaf_count < pb->leaf_cap)
         return true;
-    }
-    pb->leaf_cap = pb->leaf_cap == 0 ? INITIAL_LEAF_CAP : pb->leaf_cap * GROWTH_FACTOR;
-    void *tmp = realloc(pb->leaves, (size_t)pb->leaf_cap * sizeof(PageRef));
-    if (!tmp) {
-        /* Same consistent-empty contract as pb_flush_leaf's growth path. */
-        free(pb->leaves);
-        pb->leaves = NULL;
-        pb->leaf_count = 0;
-        pb->leaf_cap = 0;
+    if (pb->leaf_cap > INT_MAX / GROWTH_FACTOR)
         return false;
-    }
-    pb->leaves = (PageRef *)tmp;
+    int cap = pb->leaf_cap ? pb->leaf_cap * GROWTH_FACTOR : INITIAL_LEAF_CAP;
+    PageRef *grown = cbm_realloc(CBM_MEM_CLASS_DUMP, pb->leaves, (size_t)cap * sizeof(*grown));
+    if (!grown)
+        return false;
+    pb->leaves = grown;
+    pb->leaf_cap = cap;
     return true;
 }
 
@@ -1132,29 +1075,23 @@ static int get_varint(const uint8_t *buf, uint64_t *out) {
 
 // If an index cell's payload exceeds X, rewrite it to spill the tail to
 // overflow pages: varint(payload_len) + payload[0..local) + u32(first_ovfl).
-// Returns the (possibly new, malloc'd) cell; frees the original when replaced.
-static uint8_t *overflowize_index_cell(FILE *fp, uint32_t *next_page, uint8_t *cell,
-                                       int *cell_len) {
+// The overflow pointer fits in the space previously occupied by the tail.
+static bool overflowize_index_cell(FILE *fp, uint32_t *next_page, uint8_t *cell, int *cell_len) {
     uint64_t plen = 0;
     int vlen = get_varint(cell, &plen);
     if ((int64_t)plen <= INDEX_OVERFLOW_MAX_LOCAL) {
-        return cell;
+        return true;
     }
     int64_t per_ovfl = (int64_t)CBM_PAGE_SIZE - BTREE_PTR_SIZE;
     int64_t k = INDEX_OVERFLOW_MIN_LOCAL + (((int64_t)plen - INDEX_OVERFLOW_MIN_LOCAL) % per_ovfl);
     int local = (k <= INDEX_OVERFLOW_MAX_LOCAL) ? (int)k : INDEX_OVERFLOW_MIN_LOCAL;
     uint32_t first_ovfl =
         write_overflow_pages(fp, next_page, cell + vlen + local, (int)plen - local);
-    int nlen = vlen + local + BTREE_PTR_SIZE;
-    uint8_t *data = cells_alloc((size_t)nlen);
-    if (!data) {
-        return cell; /* fall back to the (broken) inline form on OOM */
-    }
-    memcpy(data, cell, (size_t)(vlen + local));
-    put_u32(data + vlen + local, first_ovfl);
-    cells_free(cell);
-    *cell_len = nlen;
-    return data;
+    if (!first_ovfl)
+        return false;
+    put_u32(cell + vlen + local, first_ovfl);
+    *cell_len = vlen + local + BTREE_PTR_SIZE;
+    return true;
 }
 #define TABLE_OVERFLOW_MIN_LOCAL 8199
 
@@ -1168,7 +1105,8 @@ static bool pb_place_table_cell(PageBuilder *pb, const uint8_t *cell, int cell_l
         pb->leaves[pb->leaf_count].max_key = prev_rowid;
         pb->leaves[pb->leaf_count].sep_cell = NULL;
         pb->leaves[pb->leaf_count].sep_cell_len = 0;
-        pb_flush_leaf(pb);
+        if (!pb_flush_leaf(pb))
+            return false;
     }
     pb_add_cell(pb, cell, cell_len);
     return true;
@@ -1177,7 +1115,7 @@ static bool pb_place_table_cell(PageBuilder *pb, const uint8_t *cell, int cell_l
 // Add a table cell to the PageBuilder, flushing leaf pages as needed.
 // If the payload exceeds max_local, overflow pages are written and only the
 // local portion plus a 4-byte overflow page pointer is stored in the leaf cell.
-static void pb_add_table_cell_with_flush(PageBuilder *pb, int64_t rowid, const uint8_t *payload,
+static bool pb_add_table_cell_with_flush(PageBuilder *pb, int64_t rowid, const uint8_t *payload,
                                          int payload_len, int64_t prev_rowid) {
     int cell_len = 0;
     uint8_t *cell = NULL;
@@ -1195,7 +1133,7 @@ static void pb_add_table_cell_with_flush(PageBuilder *pb, int64_t rowid, const u
         uint32_t overflow_page = write_overflow_pages(pb->fp, &pb->next_page, payload + local_len,
                                                       payload_len - local_len);
         if (overflow_page == 0) {
-            return; // overflow write failed
+            return false;
         }
 
         cell = build_table_cell_overflow(rowid, payload, payload_len, local_len, overflow_page,
@@ -1204,30 +1142,32 @@ static void pb_add_table_cell_with_flush(PageBuilder *pb, int64_t rowid, const u
         cell = build_table_cell(rowid, payload, payload_len, &cell_len);
     }
 
-    if (!cell) {
-        return;
-    }
-    (void)pb_place_table_cell(pb, cell, cell_len, prev_rowid);
+    if (!cell)
+        return false;
+    bool placed = pb_place_table_cell(pb, cell, cell_len, prev_rowid);
     free(cell);
+    return placed;
 }
 
 // A table record written straight into the page builder's cell buffer: the
 // record builder's bytes go to the cell once, where rec_finalize +
 // build_table_cell allocated the record, allocated the cell, copied, and freed
 // both for every row. Same bytes; a record too large for the page takes the
-// overflow path unchanged. False only on allocation failure.
+// overflow path unchanged. False on allocation or write failure.
 static bool pb_add_table_record_with_flush(PageBuilder *pb, int64_t rowid, const RecordBuilder *r,
                                            int64_t prev_rowid) {
     int payload_len = rec_payload_len(r);
+    if (!payload_len)
+        return false;
     if (payload_len > TABLE_OVERFLOW_MAX_LOCAL) {
         int rec_len = 0;
         uint8_t *rec = rec_finalize((RecordBuilder *)r, &rec_len);
         if (!rec) {
             return false;
         }
-        pb_add_table_cell_with_flush(pb, rowid, rec, rec_len, prev_rowid);
+        bool placed = pb_add_table_cell_with_flush(pb, rowid, rec, rec_len, prev_rowid);
         free(rec);
-        return true;
+        return placed;
     }
     int total = varint_len(payload_len) + varint_len(rowid) + payload_len;
     uint8_t *cell = pb_cell_scratch(pb, total);
@@ -1243,15 +1183,17 @@ static bool pb_add_table_record_with_flush(PageBuilder *pb, int64_t rowid, const
 // Finalize a table PageBuilder: flush last leaf and build interior pages.
 static uint32_t pb_finalize_table(PageBuilder *pb, uint32_t *next_page, int64_t last_rowid) {
     if (pb->cell_count > 0) {
-        pb_ensure_leaf_cap(pb);
-        if (!pb->leaves) {
+        if (!pb_ensure_leaf_cap(pb)) {
             pb_free(pb);
             return 0;
         }
         pb->leaves[pb->leaf_count].max_key = last_rowid;
         pb->leaves[pb->leaf_count].sep_cell = NULL;
         pb->leaves[pb->leaf_count].sep_cell_len = 0;
-        pb_flush_leaf(pb);
+        if (!pb_flush_leaf(pb)) {
+            pb_free(pb);
+            return 0;
+        }
     }
 
     *next_page = pb->next_page;
@@ -1285,9 +1227,7 @@ static uint32_t write_table_btree(FILE *fp, uint32_t *next_page, const uint8_t *
         put_u16(page + hdr + HDR_CELLCOUNT_OFF, 0);                     // 0 cells
         put_u16(page + hdr + HDR_CONTENT_OFF, (uint16_t)CBM_PAGE_SIZE); // content at end of page
         page[hdr + HDR_FRAGBYTES_OFF] = 0;                              // 0 fragmented bytes
-        (void)cbm_writer_seek(fp, cbm_writer_page_offset(pnum), SEEK_SET);
-        (void)fwrite(page, SKIP_ONE, CBM_PAGE_SIZE, fp);
-        return pnum;
+        return write_page(fp, pnum, page) ? pnum : 0;
     }
 
     PageBuilder pb;
@@ -1296,8 +1236,11 @@ static uint32_t write_table_btree(FILE *fp, uint32_t *next_page, const uint8_t *
     pb.ptr_offset = pb.page1_offset + BTREE_HEADER_SIZE;
 
     for (int i = 0; i < count; i++) {
-        pb_add_table_cell_with_flush(&pb, rowids[i], records[i], record_lens[i],
-                                     i > 0 ? rowids[i - SKIP_ONE] : 0);
+        if (!records[i] || !pb_add_table_cell_with_flush(&pb, rowids[i], records[i], record_lens[i],
+                                                         i > 0 ? rowids[i - 1] : 0)) {
+            pb_free(&pb);
+            return 0;
+        }
     }
 
     return pb_finalize_table(&pb, next_page, rowids[count - SKIP_ONE]);
@@ -1309,8 +1252,7 @@ static bool pb_promote_and_flush(PageBuilder *pb, uint8_t **cells, int *cell_len
         return false;
     }
     pb->leaves[pb->leaf_count].max_key = 0;
-    pb->leaves[pb->leaf_count].sep_cell = (uint8_t *)malloc(cell_lens[prev_idx]);
-    memcpy(pb->leaves[pb->leaf_count].sep_cell, cells[prev_idx], cell_lens[prev_idx]);
+    pb->leaves[pb->leaf_count].sep_cell = cells[prev_idx];
     pb->leaves[pb->leaf_count].sep_cell_len = cell_lens[prev_idx];
 
     // Un-add the last cell — it's promoted to the interior separator.
@@ -1320,8 +1262,7 @@ static bool pb_promote_and_flush(PageBuilder *pb, uint8_t **cells, int *cell_len
     pb->content_offset += cell_lens[prev_idx];
     pb->ptr_offset -= CELL_PTR_SIZE;
 
-    pb_flush_leaf(pb);
-    return true;
+    return pb_flush_leaf(pb);
 }
 
 // Write an empty index leaf page.
@@ -1335,9 +1276,7 @@ static uint32_t write_empty_index_leaf(FILE *fp, uint32_t *next_page) {
     put_u16(page + HDR_CELLCOUNT_OFF, 0);
     put_u16(page + HDR_CONTENT_OFF, (uint16_t)CBM_PAGE_SIZE);
     page[HDR_FRAGBYTES_OFF] = 0;
-    (void)cbm_writer_seek(fp, cbm_writer_page_offset(pnum), SEEK_SET);
-    (void)fwrite(page, SKIP_ONE, CBM_PAGE_SIZE, fp);
-    return pnum;
+    return write_page(fp, pnum, page) ? pnum : 0;
 }
 
 // Write leaf pages for an index, returns root page.
@@ -1352,7 +1291,8 @@ static uint32_t write_index_btree(FILE *fp, uint32_t *next_page, uint8_t **cells
      * INDEX_OVERFLOW_MAX_LOCAL). Overflow pages are allocated from *next_page
      * ahead of the leaf pages, which is fine — page order is arbitrary. */
     for (int i = 0; i < count; i++) {
-        cells[i] = overflowize_index_cell(fp, next_page, cells[i], &cell_lens[i]);
+        if (!overflowize_index_cell(fp, next_page, cells[i], &cell_lens[i]))
+            return 0;
     }
 
     PageBuilder pb;
@@ -1362,6 +1302,7 @@ static uint32_t write_index_btree(FILE *fp, uint32_t *next_page, uint8_t **cells
         if (!pb_cell_fits(&pb, cell_lens[i])) {
             if (pb.cell_count > 0) {
                 if (!pb_promote_and_flush(&pb, cells, cell_lens, i - SKIP_ONE)) {
+                    pb_free(&pb);
                     return 0;
                 }
             }
@@ -1378,14 +1319,17 @@ static uint32_t write_index_btree(FILE *fp, uint32_t *next_page, uint8_t **cells
 
     if (pb.cell_count > 0) {
         if (!pb_ensure_leaf_cap(&pb)) {
+            pb_free(&pb);
             return 0;
         }
         pb.leaves[pb.leaf_count].max_key = 0;
         int last = count - SKIP_ONE;
-        pb.leaves[pb.leaf_count].sep_cell = (uint8_t *)malloc(cell_lens[last]);
-        memcpy(pb.leaves[pb.leaf_count].sep_cell, cells[last], cell_lens[last]);
+        pb.leaves[pb.leaf_count].sep_cell = cells[last];
         pb.leaves[pb.leaf_count].sep_cell_len = cell_lens[last];
-        pb_flush_leaf(&pb);
+        if (!pb_flush_leaf(&pb)) {
+            pb_free(&pb);
+            return 0;
+        }
     }
 
     *next_page = pb.next_page;
@@ -1888,7 +1832,7 @@ static int write_one_table(write_db_ctx_t *w, uint32_t *root, const void *items,
         }
     }
     *root = pb_finalize_table(&pb, &w->next_page, get_id(items, count - SKIP_ONE));
-    return 0;
+    return *root ? 0 : ERR_WRITE_FAILED;
 }
 
 /* Adapter functions for write_one_table (nodes are written via the streaming
@@ -1916,7 +1860,8 @@ static int64_t adapt_token_vec_id(const void *items, int i) {
 static void write_metadata_tables(write_db_ctx_t *w, uint32_t *projects_root,
                                   uint32_t *file_hashes_root, uint32_t *summaries_root,
                                   uint32_t *sqlite_seq_root) {
-    int proj_rec_len;
+    CBM_PROF_START(t_meta);
+    int proj_rec_len = 0;
     uint8_t *proj_rec =
         build_project_record(w->project, w->indexed_at, w->root_path, &proj_rec_len);
     const uint8_t *proj_recs[] = {proj_rec};
@@ -1934,14 +1879,14 @@ static void write_metadata_tables(write_db_ctx_t *w, uint32_t *projects_root,
     rec_init(&r1);
     rec_add_text(&r1, "nodes");
     rec_add_int(&r1, w->node_count > 0 ? w->nodes[w->node_count - SKIP_ONE].id : 0);
-    int seq1_len;
+    int seq1_len = 0;
     uint8_t *seq1 = rec_finalize(&r1, &seq1_len);
     rec_free(&r1);
 
     rec_init(&r2);
     rec_add_text(&r2, "edges");
     rec_add_int(&r2, w->edge_count > 0 ? w->edges[w->edge_count - SKIP_ONE].id : 0);
-    int seq2_len;
+    int seq2_len = 0;
     uint8_t *seq2 = rec_finalize(&r2, &seq2_len);
     rec_free(&r2);
 
@@ -1952,6 +1897,7 @@ static void write_metadata_tables(write_db_ctx_t *w, uint32_t *projects_root,
         write_table_btree(w->fp, &w->next_page, seq_recs, seq_lens, seq_rowids, PAIR_LEN, false);
     free(seq1);
     free(seq2);
+    CBM_PROF_END("write_db", "2_metadata_tables", t_meta);
 }
 
 /* Write the SQLite file header on page 1 with master entries. */
@@ -1983,14 +1929,6 @@ static void write_sqlite_file_header(uint8_t *page1, uint32_t total_pages) {
 
 /* Build master records, write page 1 B-tree + file header. */
 static int write_master_page1(FILE *fp, MasterEntry *master, int master_count, uint32_t next_page) {
-    const uint8_t **master_records = (const uint8_t **)malloc(master_count * sizeof(uint8_t *));
-    int *master_lens = (int *)malloc(master_count * sizeof(int));
-    int64_t *master_rowids = (int64_t *)malloc(master_count * sizeof(int64_t));
-    for (int i = 0; i < master_count; i++) {
-        master_rowids[i] = i + SKIP_ONE;
-        master_records[i] = build_master_record(&master[i], &master_lens[i]);
-    }
-
     uint8_t page1[CBM_PAGE_SIZE];
     memset(page1, 0, CBM_PAGE_SIZE);
     int hdr = SQLITE_HEADER_SIZE;
@@ -2000,18 +1938,18 @@ static int write_master_page1(FILE *fp, MasterEntry *master, int master_count, u
     int mcell_count = 0;
 
     for (int i = 0; i < master_count; i++) {
+        if (!master[i].rootpage)
+            return ERR_WRITE_FAILED;
+        int len = 0;
+        uint8_t *record = build_master_record(&master[i], &len);
+        if (!record)
+            return ERR_WRITE_FAILED;
         int cell_len = 0;
-        uint8_t *cell =
-            build_table_cell(master_rowids[i], master_records[i], master_lens[i], &cell_len);
+        uint8_t *cell = build_table_cell(i + SKIP_ONE, record, len, &cell_len);
+        free(record);
         int available = content_off - ptr_off - CELL_PTR_SIZE;
         if (!cell || cell_len > available) {
             free(cell);
-            for (int j = 0; j < master_count; j++) {
-                free((void *)master_records[j]);
-            }
-            free(master_records);
-            free(master_lens);
-            free(master_rowids);
             return ERR_MASTER_OVERFLOW;
         }
         content_off -= cell_len;
@@ -2029,28 +1967,10 @@ static int write_master_page1(FILE *fp, MasterEntry *master, int master_count, u
 
     write_sqlite_file_header(page1, next_page - SKIP_ONE);
 
-    (void)cbm_writer_seek(fp, 0, SEEK_SET);
-    (void)fwrite(page1, SKIP_ONE, CBM_PAGE_SIZE, fp);
-
-    for (int i = 0; i < master_count; i++) {
-        free((void *)master_records[i]);
-    }
-    free(master_records);
-    free(master_lens);
-    free(master_rowids);
-    return 0;
-}
-
-/* Pad file to exact page boundary. */
-static void pad_file_to_page_boundary(FILE *fp, uint32_t next_page) {
-    (void)cbm_writer_seek(fp, 0, SEEK_END);
-    int64_t file_size = cbm_writer_tell(fp);
-    int64_t expected_size = cbm_writer_page_offset(next_page);
-    if (file_size < expected_size) {
-        uint8_t zero = 0;
-        (void)cbm_writer_seek(fp, expected_size - SKIP_ONE, SEEK_SET);
-        (void)fwrite(&zero, SKIP_ONE, SKIP_ONE, fp);
-    }
+    if (!write_page(fp, 1, page1) || cbm_writer_seek(fp, 0, SEEK_END) != 0)
+        return ERR_WRITE_FAILED;
+    // Every allocated page was written in full. Never pad a short database.
+    return cbm_writer_tell(fp) == cbm_writer_page_offset(next_page) ? 0 : ERR_WRITE_FAILED;
 }
 
 /* Build all 4 node index B-trees. Returns 0 on success, ERR_SORT_FAILED on failure. */
@@ -2101,18 +2021,20 @@ static int build_edge_indexes(FILE *fp, uint32_t *next_page, CBMDumpEdge *edges,
 static void parallel_sort_indexes(SortJob *nsorts, int n_node, SortJob *esorts, int n_edge) {
     cbm_thread_t st[TOTAL_SORT_THREADS];
     int nt = 0;
-    for (int i = 0; i < n_node; i++) {
-        if (nsorts[i].count > 0) {
-            cbm_thread_create(&st[nt++], 0, sort_worker, &nsorts[i]);
+    for (int i = 0; i < n_node + n_edge; i++) {
+        SortJob *job = i < n_node ? &nsorts[i] : &esorts[i - n_node];
+        if (job->count <= 0) {
+            continue;
         }
-    }
-    for (int i = 0; i < n_edge; i++) {
-        if (esorts[i].count > 0) {
-            cbm_thread_create(&st[nt++], 0, sort_worker, &esorts[i]);
+        if (cbm_thread_create(&st[nt], 0, sort_worker, job) == 0) {
+            nt++;
+        } else {
+            /* Keep this permutation and never join an uninitialized slot. */
+            (void)sort_worker(job);
         }
     }
     for (int i = 0; i < nt; i++) {
-        cbm_thread_join(&st[i]);
+        cbm_thread_join_required(&st[i]);
     }
 }
 
@@ -2150,14 +2072,12 @@ static int write_db_after_nodes(write_db_ctx_t *w, uint32_t nodes_root) {
     CBM_PROF_END_N("write_db", "1_data_tables", t_data, node_count + edge_count);
 
     // Phase 2: Metadata tables (projects, file_hashes, summaries, sqlite_sequence)
-    CBM_PROF_START(t_meta);
     uint32_t projects_root;
     uint32_t file_hashes_root;
     uint32_t summaries_root;
     uint32_t sqlite_seq_root;
     write_metadata_tables(w, &projects_root, &file_hashes_root, &summaries_root, &sqlite_seq_root);
     uint32_t next_page = w->next_page;
-    CBM_PROF_END("write_db", "2_metadata_tables", t_meta);
 
     // --- Build indexes (all sorted by key columns before writing) ---
 
@@ -2198,6 +2118,8 @@ static int write_db_after_nodes(write_db_ctx_t *w, uint32_t nodes_root) {
                                  &idx_nodes_name_root, &idx_nodes_file_root, &autoindex_nodes_root);
     CBM_PROF_END_N("write_db", "4_node_indexes_seq", t_node_idx, node_count * NODE_SORT_THREADS);
     if (nrc != 0) {
+        for (int i = 0; i < EDGE_SORT_THREADS; i++)
+            free(esorts[i].perm);
         return discard_writer_output(w, nrc);
     }
 
@@ -2226,19 +2148,15 @@ static int write_db_after_nodes(write_db_ctx_t *w, uint32_t nodes_root) {
         rec_init(&r);
         rec_add_text(&r, w->project);
         rec_add_int(&r, FIRST_ROWID); /* rowid */
-        int plen = 0;
-        uint8_t *payload = rec_finalize(&r, &plen);
+        int total = 0;
+        uint8_t *cell = rec_finalize_index_cell(&r, &total);
         rec_free(&r);
-        int vl = varint_len(plen);
-        int total = vl + plen;
-        uint8_t *cell = (uint8_t *)malloc(total);
-        int pos = put_varint(cell, plen);
-        memcpy(cell + pos, payload, plen);
-        free(payload);
+        if (!cell)
+            return discard_writer_output(w, ERR_WRITE_FAILED);
         uint8_t *cells_arr[] = {cell};
         int lens_arr[] = {total};
         autoindex_projects_root = write_index_btree(fp, &next_page, cells_arr, lens_arr, SKIP_ONE);
-        free(cell);
+        cells_free(cell);
     }
 
     // Autoindex for file_hashes(project, rel_path PK) — empty (0 rows)
@@ -2328,7 +2246,6 @@ static int write_db_after_nodes(write_db_ctx_t *w, uint32_t nodes_root) {
     if (rc2 != 0) {
         return discard_writer_output(w, rc2);
     }
-    pad_file_to_page_boundary(fp, next_page);
     return publish_writer_output(w);
 }
 
@@ -2343,7 +2260,7 @@ struct cbm_db_writer {
 };
 
 cbm_db_writer_t *cbm_writer_open(const char *path) {
-    cbm_db_writer_t *w = (cbm_db_writer_t *)calloc(CBM_ALLOC_ONE, sizeof(*w));
+    cbm_db_writer_t *w = cbm_calloc(CBM_MEM_CLASS_DUMP, sizeof(*w));
     if (!w) {
         return NULL;
     }
@@ -2352,7 +2269,7 @@ cbm_db_writer_t *cbm_writer_open(const char *path) {
         make_writer_temp_path(path, w, w->wc.temp_path, sizeof(w->wc.temp_path)) != 0) {
         /* Both conditions are truncation and neither sets errno; name the
          * reason rather than let the caller report a stale one. */
-        free(w);
+        cbm_free(CBM_MEM_CLASS_DUMP, w);
         errno = ENAMETOOLONG;
         return NULL;
     }
@@ -2364,7 +2281,7 @@ cbm_db_writer_t *cbm_writer_open(const char *path) {
          * That is the #1620 case, so carry the open's reason across it. */
         int open_errno = errno;
         (void)cbm_unlink(w->wc.temp_path);
-        free(w);
+        cbm_free(CBM_MEM_CLASS_DUMP, w);
         errno = open_errno;
         return NULL;
     }
@@ -2401,6 +2318,14 @@ int cbm_writer_append_nodes(cbm_db_writer_t *w, const CBMDumpNode *nodes, int co
     return 0;
 }
 
+void cbm_writer_abort(cbm_db_writer_t *w) {
+    if (!w)
+        return;
+    pb_free(&w->nodes_pb);
+    (void)discard_writer_output(&w->wc, ERR_WRITE_FAILED);
+    cbm_free(CBM_MEM_CLASS_DUMP, w);
+}
+
 int cbm_writer_finalize(cbm_db_writer_t *w, const char *project, const char *root_path,
                         const char *indexed_at, CBMDumpNode *nodes, int node_count,
                         CBMDumpEdge *edges, int edge_count, CBMDumpVector *vectors,
@@ -2408,15 +2333,18 @@ int cbm_writer_finalize(cbm_db_writer_t *w, const char *project, const char *roo
     if (!w) {
         return CBM_NOT_FOUND;
     }
-    int err = w->err;
-    uint32_t nodes_root = 0;
-    if (err == 0) {
-        if (w->node_rows_written == 0) {
-            pb_free(&w->nodes_pb);
-            nodes_root = write_table_btree(w->wc.fp, &w->wc.next_page, NULL, NULL, NULL, 0, false);
-        } else {
-            nodes_root = pb_finalize_table(&w->nodes_pb, &w->wc.next_page, w->last_node_rowid);
-        }
+    if (w->err) {
+        int err = w->err;
+        cbm_writer_abort(w);
+        errno = 0; /* An earlier append failed, not the publish. */
+        return err;
+    }
+    uint32_t nodes_root;
+    if (w->node_rows_written == 0) {
+        pb_free(&w->nodes_pb);
+        nodes_root = write_table_btree(w->wc.fp, &w->wc.next_page, NULL, NULL, NULL, 0, false);
+    } else {
+        nodes_root = pb_finalize_table(&w->nodes_pb, &w->wc.next_page, w->last_node_rowid);
     }
     w->wc.project = project;
     w->wc.root_path = root_path;
@@ -2430,15 +2358,10 @@ int cbm_writer_finalize(cbm_db_writer_t *w, const char *project, const char *roo
     w->wc.token_vecs = token_vecs;
     w->wc.token_vec_count = token_vec_count;
 
-    write_db_ctx_t wc = w->wc; /* value copy survives free(w) */
-    free(w);
-    if (err != 0) {
-        /* A sticky append failure: errno belongs to whatever call failed
-         * many calls ago, not to the publish. Clear it so the caller does
-         * not attach a reason this path does not have. */
-        errno = 0;
-        return discard_writer_output(&wc, err);
-    }
+    write_db_ctx_t wc = w->wc;
+    cbm_free(CBM_MEM_CLASS_DUMP, w);
+    if (!nodes_root)
+        return discard_writer_output(&wc, ERR_WRITE_FAILED);
     return write_db_after_nodes(&wc, nodes_root);
 }
 

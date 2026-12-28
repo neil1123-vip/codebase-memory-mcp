@@ -32,6 +32,7 @@
 #include "ui/layout3d.h"
 #include <yyjson/yyjson.h>
 #include "ui/http_server.h"
+#include <pipeline/pipeline.h>
 #include <store/store.h>
 #include <watcher/watcher.h>
 #include <yyjson/yyjson.h> /* the index replies are asserted as parsed JSON */
@@ -384,6 +385,31 @@ TEST(httpd_parse_rejects_oversized_head) {
     PASS();
 }
 
+TEST(httpd_impact_accepts_two_full_length_url_encoded_identities) {
+    char encoded[3 * (CBM_SZ_4K - 1) + 1];
+    for (size_t i = 0; i < sizeof(encoded) - 1; i += 9)
+        memcpy(encoded + i, "%E4%B8%AD", 9);
+    encoded[sizeof(encoded) - 1] = '\0';
+    char raw[CBM_HTTP_MAX_HEAD];
+    int len =
+        snprintf(raw, sizeof(raw),
+                 "GET /api/impact-analysis?file=%s&node=%s&path_encoding=output HTTP/1.1\r\n\r\n",
+                 encoded, encoded);
+    ASSERT_GT(len, CBM_HTTP_DEFAULT_HEAD);
+    ASSERT_TRUE((size_t)len < sizeof(raw));
+    cbm_http_req_t req;
+    size_t offset, body;
+    ASSERT_EQ(cbm_http_parse_head(raw, (size_t)len, &req, &offset, &body), 0);
+    char decoded[CBM_SZ_4K];
+    ASSERT_EQ(cbm_http_query_param_size(req.query, "file", decoded, sizeof(decoded)),
+              CBM_SZ_4K - 1);
+    ASSERT_EQ(cbm_http_query_param_size(req.query, "node", decoded, sizeof(decoded)),
+              CBM_SZ_4K - 1);
+    raw[5] = 'x';
+    ASSERT_EQ(cbm_http_parse_head(raw, (size_t)len, &req, &offset, &body), 431);
+    PASS();
+}
+
 TEST(httpd_query_param_decode) {
     char buf[64];
     ASSERT_TRUE(cbm_http_query_param("a=hello+world&b=%2Ffoo%2F", "a", buf, (int)sizeof(buf)));
@@ -582,10 +608,16 @@ TEST(httpd_close_refuses_while_connection_owns_listener) {
     cbm_http_conn_t *connection = cbm_httpd_accept(listener, 1000);
     ASSERT_NOT_NULL(connection);
 
+#if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS && !defined(_WIN32)
+    bool socket_flags_set = cbm_httpd_socket_flags_for_test(listener, connection);
+#endif
     ASSERT_FALSE(cbm_httpd_close(listener));
     cbm_httpd_conn_close(connection);
     th_sock_close(client);
     ASSERT_TRUE(cbm_httpd_close(listener));
+#if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS && !defined(_WIN32)
+    ASSERT_TRUE(socket_flags_set);
+#endif
     PASS();
 }
 
@@ -870,6 +902,22 @@ static bool ui_adr_equals(const ui_delete_fixture_t *fx, const char *project,
         cbm_store_adr_free(&adr);
     cbm_store_close(store);
     return equal;
+}
+
+typedef struct {
+    cbm_watcher_t *watcher;
+    const char *db_path;
+    int calls;
+    bool database_deleted;
+    char project[256];
+} ui_delete_callback_ctx_t;
+
+static void ui_delete_project_callback(void *opaque, const char *project) {
+    ui_delete_callback_ctx_t *ctx = opaque;
+    ctx->calls++;
+    (void)snprintf(ctx->project, sizeof(ctx->project), "%s", project);
+    ctx->database_deleted = !cbm_file_exists(ctx->db_path);
+    cbm_watcher_unwatch(ctx->watcher, project);
 }
 
 TEST(ui_server_readiness_proof_is_exact_and_generation_bound) {
@@ -1551,6 +1599,142 @@ TEST(ui_log_legacy_import_is_once_and_preserves_unknown_provenance_and_time) {
     PASS();
 }
 
+typedef struct {
+    sqlite3 *pending;
+    sqlite3_stmt *statement;
+} activity_close_probe_t;
+
+static _Thread_local activity_close_probe_t *activity_close_probe;
+
+static void activity_close_probe_retired(void *context) {
+    activity_close_probe_t *probe = context;
+    probe->pending = NULL;
+}
+
+static int activity_close_probe_extension(sqlite3 *db, char **error,
+                                          const sqlite3_api_routines *api) {
+    (void)error;
+    (void)api;
+    activity_close_probe_t *probe = activity_close_probe;
+    const char *path = sqlite3_db_filename(db, "main");
+    size_t len = path ? strlen(path) : 0;
+    static const char basename[] = "activity.db";
+    if (!probe || probe->statement || len < sizeof(basename) ||
+        strcmp(path + len - (sizeof(basename) - 1), basename) != 0) {
+        return SQLITE_OK;
+    }
+
+    int rc = sqlite3_prepare_v2(db, "SELECT 1", -1, &probe->statement, NULL);
+    if (rc == SQLITE_OK) {
+        rc = sqlite3_set_clientdata(db, "cbm.activity_close_probe", probe,
+                                   activity_close_probe_retired);
+    }
+    if (rc == SQLITE_OK) {
+        probe->pending = db;
+    } else {
+        sqlite3_finalize(probe->statement);
+        probe->statement = NULL;
+    }
+    return rc;
+}
+
+static int activity_append_with_close_probe(activity_close_probe_t *probe, const char *message) {
+    int rc = sqlite3_auto_extension((void (*)(void))activity_close_probe_extension);
+    if (rc != SQLITE_OK) {
+        return rc;
+    }
+    activity_close_probe = probe;
+    cbm_ui_log_append(message);
+    activity_close_probe = NULL;
+    (void)sqlite3_cancel_auto_extension((void (*)(void))activity_close_probe_extension);
+    return SQLITE_OK;
+}
+
+static bool activity_finish_close_probe(activity_close_probe_t *probe) {
+    /* A successful handoff accepts the close even before the statement finishes. */
+    bool retired = probe->statement && !probe->pending;
+    int rc = sqlite3_finalize(probe->statement);
+    cbm_ui_log_close();
+    /* Keep a failing test from holding the abandoned connection open. */
+    sqlite3_close(probe->pending);
+    return retired && rc == SQLITE_OK;
+}
+
+static bool activity_contains_message(const char *cache, const char *message) {
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/activity.db", cache);
+    sqlite3 *db = cbm_activity_open(path);
+    char *json = cbm_activity_logs(db, -1, 20, 0);
+    bool found = json && strstr(json, message);
+    cbm_free(CBM_MEM_CLASS_OTHER, json);
+    sqlite3_close(db);
+    return found;
+}
+
+TEST(activity_log_cache_switch_retires_busy_database) {
+    ui_delete_fixture_t fx;
+    ASSERT_EQ(ui_delete_fixture_init(&fx), 0);
+    cbm_ui_log_close();
+    activity_close_probe_t probe = {0};
+    int appended = activity_append_with_close_probe(&probe, "level=info msg=activity.old_cache");
+    cbm_ui_log_close();
+    bool explicit_close_retained = probe.pending != NULL;
+    int switched = cbm_setenv("CBM_CACHE_DIR", fx.root_dir, 1);
+    if (switched == 0)
+        cbm_ui_log_append("level=info msg=activity.new_cache");
+    bool retired = activity_finish_close_probe(&probe);
+    bool wrote_new = activity_contains_message(fx.root_dir, "activity.new_cache");
+    bool preserved_old = activity_contains_message(fx.cache_dir, "activity.old_cache");
+    bool wrote_wrong_cache = activity_contains_message(fx.cache_dir, "activity.new_cache");
+    ui_delete_fixture_cleanup(&fx);
+
+    ASSERT_EQ(appended, SQLITE_OK);
+    ASSERT_TRUE(explicit_close_retained);
+    ASSERT_EQ(switched, 0);
+    ASSERT_TRUE(retired);
+    ASSERT_TRUE(wrote_new);
+    ASSERT_TRUE(preserved_old);
+    ASSERT_FALSE(wrote_wrong_cache);
+    PASS();
+}
+
+TEST(activity_log_failed_import_retires_busy_database) {
+    ui_delete_fixture_t fx;
+    ASSERT_EQ(ui_delete_fixture_init(&fx), 0);
+    cbm_ui_log_close();
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/activity.db", fx.cache_dir);
+    sqlite3 *db = cbm_activity_open(path);
+    ASSERT_NOT_NULL(db);
+    int setup = sqlite3_exec(db,
+                             "CREATE TRIGGER reject_import BEFORE INSERT ON activity_meta "
+                             "WHEN new.key='ui_legacy_import' BEGIN "
+                             "SELECT raise(ABORT, 'forced import failure'); END",
+                             NULL, NULL, NULL);
+    sqlite3_close(db);
+    ASSERT_EQ(setup, SQLITE_OK);
+
+    activity_close_probe_t probe = {0};
+    int appended = activity_append_with_close_probe(&probe, "level=info msg=activity.failed_import");
+    bool retired = activity_finish_close_probe(&probe);
+    db = cbm_activity_open(path);
+    ASSERT_NOT_NULL(db);
+    int removed = sqlite3_exec(db, "DROP TRIGGER reject_import", NULL, NULL, NULL);
+    sqlite3_close(db);
+    cbm_ui_log_append("level=info msg=activity.retried_import");
+    cbm_ui_log_close();
+    bool wrote_after_retry = activity_contains_message(fx.cache_dir, "activity.retried_import");
+    bool wrote_on_failure = activity_contains_message(fx.cache_dir, "activity.failed_import");
+    ui_delete_fixture_cleanup(&fx);
+
+    ASSERT_EQ(appended, SQLITE_OK);
+    ASSERT_TRUE(retired);
+    ASSERT_EQ(removed, SQLITE_OK);
+    ASSERT_TRUE(wrote_after_retry);
+    ASSERT_FALSE(wrote_on_failure);
+    PASS();
+}
+
 TEST(activity_journal_reopen_cursor_dedup_and_project_isolation) {
     char *dir = th_mktempdir("cbm_activity");
     ASSERT_NOT_NULL(dir);
@@ -1955,6 +2139,50 @@ static void th_ui_index_probe(th_ui_index_probe_t *probe, const char *root_path,
              "GET /api/index-status HTTP/1.1\r\nHost: 127.0.0.1:%d\r\n\r\n", port);
     (void)th_http(port, status_request, probe->index_status, sizeof(probe->index_status));
     th_server_stop(&ts);
+}
+
+TEST(ui_server_index_start_normalizes_full_project_label) {
+    char *root = th_mktempdir("cbm_httpd_index_label");
+    ASSERT_NOT_NULL(root);
+    cbm_normalize_path_sep(root);
+    char long_label[321];
+    memset(long_label, 'a', sizeof(long_label) - 1);
+    long_label[190] = '-';
+    long_label[sizeof(long_label) - 1] = '\0';
+    char *first_key = cbm_project_name_for_index(root, long_label);
+
+    th_allowed_root_saved_t saved;
+    th_allowed_root_set(&saved, root);
+    th_ui_index_probe_t special, first, second, unnamed, invalid;
+    th_ui_index_probe(&special, root, "./workspace @name");
+    th_ui_index_probe(&first, root, long_label);
+    /* Two labels that only differ beyond the old slot's copy limit. */
+    long_label[sizeof(long_label) - 2] = 'b';
+    char *second_key = cbm_project_name_for_index(root, long_label);
+    th_ui_index_probe(&second, root, long_label);
+    th_ui_index_probe(&unnamed, root, "");
+    th_ui_index_probe(&invalid, root, "prefix\\u0000tail");
+    th_allowed_root_restore(&saved);
+    th_cleanup(root);
+
+    bool first_matches = first_key && strcmp(first.executor.project_name, first_key) == 0;
+    bool second_matches = second_key && strcmp(second.executor.project_name, second_key) == 0;
+    char *reused = cbm_project_name_for_index(root, first.executor.project_name);
+    bool stable = reused && first_key && strstr(first_key, "--") && strcmp(reused, first_key) == 0;
+    cbm_project_name_free(reused);
+    cbm_project_name_free(first_key);
+    cbm_project_name_free(second_key);
+
+    ASSERT_TRUE(special.status == 202 && special.executor_called &&
+                strcmp(special.executor.project_name, "workspace-name") == 0);
+    ASSERT_TRUE(first.status == 202 && second.status == 202 && first.executor_called &&
+                second.executor_called && first_matches && second_matches && stable &&
+                strcmp(first.executor.project_name, second.executor.project_name) != 0);
+    ASSERT_TRUE(unnamed.status == 202 && unnamed.executor_called &&
+                !unnamed.executor.project_name[0]);
+    ASSERT_TRUE(invalid.status == 400 && atomic_load(&invalid.executor.calls) == 0 &&
+                strcmp(th_response_body(invalid.index_status), "[]") == 0);
+    PASS();
 }
 
 TEST(ui_server_index_start_refuses_root_outside_allowed) {
@@ -2396,9 +2624,10 @@ TEST(ui_server_rpc_allows_only_ui_read_tools) {
      * "allowed and dispatched" — tool-level argument errors still ride inside
      * a 200 JSON-RPC envelope. */
     static const char *allowed_tools[] = {
-        "list_projects", "get_code_snippet", "get_graph_schema",     "search_graph",
-        "search_code",   "trace_path",       "trace_call_path",      "get_architecture",
-        "query_graph",   "detect_changes",   "check_index_coverage", "index_status",
+        "list_projects",    "get_code_snippet", "get_graph_schema",     "search_graph",
+        "search_code",      "trace_path",       "trace_call_path",      "get_architecture",
+        "query_graph",      "detect_changes",   "check_index_coverage", "index_status",
+        "get_file_outline",
     };
     char req[1024];
     char resp[8192];
@@ -2496,9 +2725,10 @@ TEST(ui_server_atlas_routes_are_wired) {
      * falls through to the static handler's 404. This pins the /api/flow
      * (singular) route, which once used a "?*" pattern that never matched
      * because req->path carries no query string. */
-    static const char *const routes[] = {
-        "/api/tree",  "/api/symbol",  "/api/flows", "/api/flow",    "/api/metrics", "/api/trace",
-        "/api/scent", "/api/bridges", "/api/blast", "/api/handout", "/api/why"};
+    static const char *const routes[] = {"/api/tree",    "/api/symbol",  "/api/flows",
+                                         "/api/flow",    "/api/metrics", "/api/trace",
+                                         "/api/scent",   "/api/bridges", "/api/blast",
+                                         "/api/handout", "/api/why",     "/api/impact-analysis"};
     char req[256];
     char resp[4096];
     for (size_t i = 0; i < sizeof(routes) / sizeof(routes[0]); i++) {
@@ -2508,6 +2738,377 @@ TEST(ui_server_atlas_routes_are_wired) {
         ASSERT_EQ(th_status(resp), 400);
     }
     th_server_stop(&ts);
+    PASS();
+}
+
+static int atlas_test_request(th_server_t *ts, const char *target, const char *query,
+                              char *response, size_t response_cap) {
+    char request[CBM_HTTP_MAX_HEAD];
+    int len = snprintf(request, sizeof(request), "GET %s%s HTTP/1.1\r\n\r\n", target, query);
+    if (len < 0 || (size_t)len >= sizeof(request) ||
+        th_http(cbm_http_server_port(ts->srv), request, response, response_cap) <= 0)
+        return 0;
+    return th_status(response);
+}
+
+static yyjson_doc *atlas_test_document(th_server_t *ts, const char *target, const char *query) {
+    char response[CBM_SZ_32K];
+    if (atlas_test_request(ts, target, query, response, sizeof(response)) != 200)
+        return NULL;
+    const char *body = strstr(response, "\r\n\r\n");
+    return body ? yyjson_read(body + 4, strlen(body + 4), 0) : NULL;
+}
+
+#define ATLAS_TREE_TARGET "/api/tree?project=tree-paths"
+
+static yyjson_doc *atlas_tree_document(th_server_t *ts, const char *path_query) {
+    return atlas_test_document(ts, ATLAS_TREE_TARGET, path_query);
+}
+
+static bool atlas_tree_has_path(yyjson_val *root, const char *name, const char *path) {
+    size_t i, n;
+    yyjson_val *child;
+    yyjson_arr_foreach(yyjson_obj_get(root, "children"), i, n, child) {
+        if (yyjson_equals_str(yyjson_obj_get(child, "name"), name) &&
+            yyjson_equals_str(yyjson_obj_get(child, "path"), path))
+            return true;
+    }
+    return false;
+}
+
+static const struct {
+    const char *indexed;
+    const char *root_name;
+    const char *query;
+    const char *child_name;
+    const char *child_path;
+} atlas_tree_cases[] = {
+    {"bad\xFF/a.c", "@bytes:626164ff", "&path=%40bytes%3A626164ff", "a.c",
+     "@bytes:626164ff2f612e63"},
+    {"bad\xFE/b.c", "@bytes:626164fe", "&path=%40bytes%3A626164fe", "b.c",
+     "@bytes:626164fe2f622e63"},
+    {"@bytes:626164ff/c.c", "@utf8:@bytes:626164ff", "&path=%40utf8%3A%40bytes%3A626164ff", "c.c",
+     "@utf8:@bytes:626164ff/c.c"},
+    {"@utf8:literal/d.c", "@utf8:@utf8:literal", "&path=%40utf8%3A%40utf8%3Aliteral", "d.c",
+     "@utf8:@utf8:literal/d.c"},
+    {"\xC3\xA9\t\n/e.c", "\xC3\xA9\t\n", "&path=%C3%A9%09%0A", "e.c", "\xC3\xA9\t\n/e.c"},
+};
+
+static bool atlas_tree_add_file(cbm_store_t *store, const char *name, const char *path) {
+    cbm_node_t file = {.project = "tree-paths",
+                       .label = "File",
+                       .name = name,
+                       .qualified_name = name,
+                       .file_path = path};
+    return cbm_store_upsert_node(store, &file) > 0;
+}
+
+static bool atlas_tree_seed(const ui_delete_fixture_t *fixture, const char *long_file) {
+    char db_path[1024];
+    ui_delete_db_path(fixture, "tree-paths", db_path, sizeof(db_path));
+    cbm_store_t *store = cbm_store_open_path(db_path);
+    if (!store)
+        return false;
+    bool ok = cbm_store_upsert_project(store, "tree-paths", fixture->root_dir) == CBM_STORE_OK &&
+              atlas_tree_add_file(store, "long.c", long_file);
+    for (size_t i = 0; ok && i < sizeof(atlas_tree_cases) / sizeof(*atlas_tree_cases); i++)
+        ok =
+            atlas_tree_add_file(store, atlas_tree_cases[i].child_name, atlas_tree_cases[i].indexed);
+    cbm_store_close(store);
+    return ok;
+}
+
+static bool atlas_tree_matches(th_server_t *ts, const char *query, const char *folder,
+                               const char *name, const char *file) {
+    yyjson_doc *doc = atlas_tree_document(ts, query);
+    yyjson_val *level = yyjson_doc_get_root(doc);
+    bool ok = yyjson_equals_str(yyjson_obj_get(level, "path"), folder) &&
+              yyjson_arr_size(yyjson_obj_get(level, "children")) == 1 &&
+              atlas_tree_has_path(level, name, file);
+    yyjson_doc_free(doc);
+    return ok;
+}
+
+static bool atlas_tree_check_cases(th_server_t *ts) {
+    yyjson_doc *doc = atlas_tree_document(ts, "&path=");
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    bool ok = yyjson_equals_str(yyjson_obj_get(root, "path"), "");
+    for (size_t i = 0; ok && i < sizeof(atlas_tree_cases) / sizeof(*atlas_tree_cases); i++) {
+        const char *name = atlas_tree_cases[i].root_name;
+        ok = atlas_tree_has_path(root, name, name) &&
+             atlas_tree_matches(ts, atlas_tree_cases[i].query, name, atlas_tree_cases[i].child_name,
+                                atlas_tree_cases[i].child_path);
+    }
+    yyjson_doc_free(doc);
+    return ok;
+}
+
+TEST(ui_server_atlas_tree_round_trips_indexed_paths) {
+    char long_dir[3000];
+    memset(long_dir, 'x', sizeof(long_dir) - 1);
+    for (size_t i = 80; i < sizeof(long_dir) - 1; i += 81)
+        long_dir[i] = '/';
+    long_dir[sizeof(long_dir) - 1] = '\0';
+    char long_file[sizeof(long_dir) + sizeof("/long.c")];
+    snprintf(long_file, sizeof(long_file), "%s/long.c", long_dir);
+    ui_delete_fixture_t fixture;
+    ASSERT_EQ(ui_delete_fixture_init(&fixture), 0);
+    ASSERT_TRUE(atlas_tree_seed(&fixture, long_file));
+
+    th_server_t ts;
+    ASSERT_EQ(th_server_start(&ts), 0);
+    bool cases_ok = atlas_tree_check_cases(&ts);
+    char query[sizeof(long_dir) + sizeof("&path=")];
+    snprintf(query, sizeof(query), "&path=%s", long_dir);
+    bool long_ok = atlas_tree_matches(&ts, query, long_dir, "long.c", long_file);
+    th_server_stop(&ts);
+    ui_delete_fixture_cleanup(&fixture);
+    ASSERT_TRUE(cases_ok);
+    ASSERT_TRUE(long_ok);
+    PASS();
+}
+
+TEST(ui_server_atlas_tree_rejects_invalid_paths) {
+    th_server_t ts;
+    ASSERT_EQ(th_server_start(&ts), 0);
+    const char *const invalid[] = {"&path",
+                                   "&path=a%2",
+                                   "&path=a%00",
+                                   "&path=%40bytes%3Aff00",
+                                   "&path=%40bytes%3Afg",
+                                   "&path=%40utf8%3Aa",
+                                   "&path=%2Fa",
+                                   "&path=a%2F..",
+                                   "&path=C%3Afoo",
+                                   "&path=%5C%5Cshare"};
+    char response[4096];
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(*invalid); i++)
+        ASSERT_EQ(
+            atlas_test_request(&ts, ATLAS_TREE_TARGET, invalid[i], response, sizeof(response)),
+            400);
+    char too_long[CBM_SZ_4K + sizeof("&path=")];
+    memcpy(too_long, "&path=", sizeof("&path=") - 1);
+    memset(too_long + sizeof("&path=") - 1, 'a', CBM_SZ_4K);
+    too_long[sizeof(too_long) - 1] = '\0';
+    ASSERT_EQ(atlas_test_request(&ts, ATLAS_TREE_TARGET, too_long, response, sizeof(response)),
+              400);
+    th_server_stop(&ts);
+    PASS();
+}
+
+static bool atlas_identity_seed(const ui_delete_fixture_t *fixture) {
+    char db_path[1024];
+    ui_delete_db_path(fixture, "identities", db_path, sizeof(db_path));
+    cbm_store_t *store = cbm_store_open_path(db_path);
+    if (!store)
+        return false;
+    cbm_node_t node = {.project = "identities",
+                       .label = "Function",
+                       .name = "raw",
+                       .qualified_name = "\xff",
+                       .file_path = "\xff"};
+    bool ok = cbm_store_upsert_project(store, node.project, fixture->root_dir) == CBM_STORE_OK &&
+              cbm_store_upsert_node(store, &node) > 0;
+    node.name = "literal";
+    node.qualified_name = "@bytes:ff";
+    node.file_path = "@bytes:ff";
+    ok = ok && cbm_store_upsert_node(store, &node) > 0;
+    cbm_store_close(store);
+    return ok;
+}
+
+static bool atlas_symbol_matches(th_server_t *ts, const char *query, const char *name,
+                                 const char *identity, const char *path) {
+    yyjson_doc *doc = atlas_test_document(ts, "/api/symbol?project=identities", query);
+    yyjson_val *node = yyjson_obj_get(yyjson_doc_get_root(doc), "node");
+    bool ok = yyjson_equals_str(yyjson_obj_get(node, "name"), name) &&
+              yyjson_equals_str(yyjson_obj_get(node, "qualified_name"), identity) &&
+              yyjson_equals_str(yyjson_obj_get(node, "file_path"), path);
+    yyjson_doc_free(doc);
+    return ok;
+}
+
+static bool atlas_impact_matches(th_server_t *ts, const char *query, const char *path,
+                                 const char *identity) {
+    uint64_t deadline = cbm_now_ms() + 5000;
+    do {
+        yyjson_doc *doc = atlas_test_document(ts, "/api/impact-analysis?project=identities", query);
+        yyjson_val *root = yyjson_doc_get_root(doc);
+        yyjson_val *status = yyjson_obj_get(root, "status");
+        bool waiting = yyjson_equals_str(status, "pending") || yyjson_equals_str(status, "busy");
+        bool ok = yyjson_equals_str(status, "ready") &&
+                  yyjson_equals_str(yyjson_obj_get(root, "file_path"), path) &&
+                  yyjson_equals_str(yyjson_obj_get(root, "scope"), "symbol") &&
+                  yyjson_get_int(yyjson_ptr_get(root, "/structural/seed_count")) == 1;
+        if (ok && identity)
+            ok = yyjson_equals_str(
+                yyjson_ptr_get(root, "/structural/findings/0/path/0/to/qualified_name"), identity);
+        yyjson_doc_free(doc);
+        if (!waiting)
+            return ok;
+        cbm_usleep(10000);
+    } while (cbm_now_ms() < deadline);
+    return false;
+}
+
+TEST(ui_server_atlas_symbol_and_impact_round_trip_indexed_identities) {
+    ui_delete_fixture_t fixture;
+    ASSERT_EQ(ui_delete_fixture_init(&fixture), 0);
+    ASSERT_TRUE(atlas_identity_seed(&fixture));
+    th_server_t ts;
+    ASSERT_EQ(th_server_start(&ts), 0);
+
+    bool raw = atlas_symbol_matches(&ts, "&qn=%40bytes%3Aff&path_encoding=output", "raw",
+                                    "@bytes:ff", "@bytes:ff");
+    bool escaped = atlas_symbol_matches(&ts, "&qn=%40utf8%3A%40bytes%3Aff&path_encoding=output",
+                                        "literal", "@utf8:@bytes:ff", "@utf8:@bytes:ff");
+    bool legacy = atlas_symbol_matches(&ts, "&qn=%40bytes%3Aff", "literal", "@utf8:@bytes:ff",
+                                       "@utf8:@bytes:ff");
+    bool impact_raw = atlas_impact_matches(
+        &ts, "&file=%40bytes%3Aff&node=%40bytes%3Aff&path_encoding=output", "@bytes:ff", NULL);
+    bool impact_literal = atlas_impact_matches(
+        &ts, "&file=%40utf8%3A%40bytes%3Aff&node=%40utf8%3A%40bytes%3Aff&path_encoding=output",
+        "@utf8:@bytes:ff", NULL);
+
+    th_server_stop(&ts);
+    ui_delete_fixture_cleanup(&fixture);
+    ASSERT_TRUE(raw);
+    ASSERT_TRUE(escaped);
+    ASSERT_TRUE(legacy);
+    ASSERT_TRUE(impact_raw);
+    ASSERT_TRUE(impact_literal);
+    PASS();
+}
+
+#define ATLAS_LONG_IDENTITY_FILE "long-identities.c"
+
+typedef struct {
+    const char *name;
+    const char *qualified_name;
+    const char *output;
+} atlas_identity_case_t;
+
+static bool atlas_long_identity_seed(const ui_delete_fixture_t *fixture,
+                                     const atlas_identity_case_t *cases, size_t count) {
+    char db_path[1024];
+    ui_delete_db_path(fixture, "identities", db_path, sizeof(db_path));
+    cbm_store_t *store = cbm_store_open_path(db_path);
+    if (!store)
+        return false;
+    const cbm_node_t caller = {.project = "identities",
+                               .label = "Function",
+                               .name = "caller",
+                               .file_path = "caller.c",
+                               .qualified_name = "identities.caller"};
+    bool ok = cbm_store_upsert_project(store, caller.project, fixture->root_dir) == CBM_STORE_OK;
+    int64_t caller_id = ok ? cbm_store_upsert_node(store, &caller) : -1;
+    ok = caller_id > 0;
+    for (size_t i = 0; ok && i < count; i++) {
+        cbm_node_t target = {.project = caller.project,
+                             .label = "Function",
+                             .name = cases[i].name,
+                             .file_path = ATLAS_LONG_IDENTITY_FILE,
+                             .qualified_name = cases[i].qualified_name};
+        int64_t target_id = cbm_store_upsert_node(store, &target);
+        cbm_edge_t edge = {.project = caller.project,
+                           .source_id = caller_id,
+                           .target_id = target_id,
+                           .type = "CALLS"};
+        ok = target_id > 0 && cbm_store_insert_edge(store, &edge) > 0;
+    }
+    cbm_store_close(store);
+    return ok;
+}
+
+static void atlas_long_identity_query(char *query, const char *prefix, const char *value,
+                                      const char *suffix) {
+    static const char hex[] = "0123456789ABCDEF";
+    size_t offset = strlen(prefix);
+    memcpy(query, prefix, offset);
+    for (const unsigned char *p = (const unsigned char *)value; *p; p++) {
+        query[offset++] = '%';
+        query[offset++] = hex[*p >> 4];
+        query[offset++] = hex[*p & 0x0F];
+    }
+    memcpy(query + offset, suffix, strlen(suffix) + 1);
+}
+
+TEST(ui_server_atlas_round_trips_long_qualified_names) {
+    char raw[CBM_SZ_4K + 2], sibling[sizeof(raw)];
+    memset(raw, 'q', CBM_SZ_4K);
+    memcpy(raw + CBM_SZ_4K, "\xff", 2);
+    memcpy(sibling, raw, sizeof(raw));
+    sibling[CBM_SZ_4K] = (char)0xfe;
+
+    char output[sizeof("@bytes:") + 2 * (sizeof(raw) - 1)];
+    char sibling_output[sizeof(output)], literal_output[sizeof(output) + sizeof("@utf8:") - 1];
+    memcpy(output, "@bytes:", sizeof("@bytes:") - 1);
+    for (size_t i = sizeof("@bytes:") - 1; i < sizeof(output) - 3; i += 2)
+        memcpy(output + i, "71", 2);
+    memcpy(output + sizeof(output) - 3, "ff", 3);
+    memcpy(sibling_output, output, sizeof(output));
+    sibling_output[sizeof(output) - 2] = 'e';
+    snprintf(literal_output, sizeof(literal_output), "@utf8:%s", output);
+    const atlas_identity_case_t cases[] = {{"raw", raw, output},
+                                           {"sibling", sibling, sibling_output},
+                                           {"literal", output, literal_output}};
+    const size_t count = sizeof(cases) / sizeof(*cases);
+
+    ui_delete_fixture_t fixture;
+    ASSERT_EQ(ui_delete_fixture_init(&fixture), 0);
+    ASSERT_TRUE(atlas_long_identity_seed(&fixture, cases, count));
+    th_server_t ts;
+    ASSERT_EQ(th_server_start(&ts), 0);
+
+    char query[CBM_HTTP_MAX_HEAD];
+    int symbol_matches = 0, impact_matches = 0;
+    for (size_t i = 0; i < count; i++) {
+        atlas_long_identity_query(query, "&qn=", cases[i].output, "&path_encoding=output");
+        symbol_matches += atlas_symbol_matches(&ts, query, cases[i].name, cases[i].output,
+                                               ATLAS_LONG_IDENTITY_FILE);
+        atlas_long_identity_query(query,
+                                  "&file=" ATLAS_LONG_IDENTITY_FILE "&node=", cases[i].output,
+                                  "&path_encoding=output");
+        impact_matches +=
+            atlas_impact_matches(&ts, query, ATLAS_LONG_IDENTITY_FILE, cases[i].output);
+    }
+    char response[4096];
+    int other = atlas_test_request(&ts, "/api/symbol-history?project=identities", query, response,
+                                   sizeof(response));
+    atlas_long_identity_query(query, "&file=", output, "");
+    int long_file = atlas_test_request(&ts, "/api/impact-analysis?project=identities", query,
+                                       response, sizeof(response));
+    atlas_long_identity_query(query, "&qn=", output, "");
+    bool legacy =
+        atlas_symbol_matches(&ts, query, "literal", literal_output, ATLAS_LONG_IDENTITY_FILE);
+
+    th_server_stop(&ts);
+    ui_delete_fixture_cleanup(&fixture);
+    ASSERT_EQ(symbol_matches, count);
+    ASSERT_EQ(impact_matches, count);
+    ASSERT_EQ(other, 431);
+    ASSERT_EQ(long_file, 400);
+    ASSERT_TRUE(legacy);
+    PASS();
+}
+
+TEST(ui_server_atlas_symbol_and_impact_reject_invalid_identity_encoding) {
+    ui_delete_fixture_t fixture;
+    ASSERT_EQ(ui_delete_fixture_init(&fixture), 0);
+    ASSERT_TRUE(atlas_identity_seed(&fixture));
+    th_server_t ts;
+    ASSERT_EQ(th_server_start(&ts), 0);
+    char response[4096];
+    int symbol =
+        atlas_test_request(&ts, "/api/symbol?project=identities",
+                           "&qn=%40bytes%3Aff00&path_encoding=output", response, sizeof(response));
+    int impact = atlas_test_request(&ts, "/api/impact-analysis?project=identities",
+                                    "&file=sample.c&node=%40utf8%3Aplain&path_encoding=output",
+                                    response, sizeof(response));
+    th_server_stop(&ts);
+    ui_delete_fixture_cleanup(&fixture);
+    ASSERT_EQ(symbol, 400);
+    ASSERT_EQ(impact, 400);
     PASS();
 }
 
@@ -2769,24 +3370,43 @@ TEST(ui_server_delete_project_unwatches_after_delete) {
     ASSERT_EQ(ui_delete_fixture_init(&fx), 0);
     ASSERT_EQ(ui_delete_make_db_file(&fx, "ui-delete-watch"), 0);
     ASSERT_EQ(ui_delete_make_sidecars(&fx, "ui-delete-watch"), 0);
+    char db[1024], archive[1080], journal[1100];
+    ui_delete_db_path(&fx, "ui-delete-watch", db, sizeof(db));
+    snprintf(archive, sizeof(archive), "%s.runtime.sqlite", db);
+    snprintf(journal, sizeof(journal), "%s-journal", archive);
+    FILE *archive_file = fopen(archive, "wb");
+    FILE *journal_file = fopen(journal, "wb");
+    ASSERT_NOT_NULL(archive_file);
+    ASSERT_NOT_NULL(journal_file);
+    ASSERT_EQ(fclose(archive_file), 0);
+    ASSERT_EQ(fclose(journal_file), 0);
     cbm_watcher_watch(fx.watcher, "ui-delete-watch", fx.root_dir);
     ASSERT_EQ(cbm_watcher_watch_count(fx.watcher), 1);
 
     th_server_t ts;
     ASSERT_EQ(th_server_start_with_watcher(&ts, fx.watcher), 0);
+    ui_delete_callback_ctx_t callback = {.watcher = fx.watcher};
+    char callback_db[1024];
+    ui_delete_db_path(&fx, "ui-delete-watch", callback_db, sizeof(callback_db));
+    callback.db_path = callback_db;
+    cbm_http_server_set_project_deleted_callback(ts.srv, ui_delete_project_callback, &callback);
     char resp[4096];
     int n = ui_delete_request(&ts, "/api/project?name=ui-delete-watch", resp, sizeof(resp));
     ASSERT_GT(n, 0);
     ASSERT_EQ(th_status(resp), 200);
     ASSERT_NOT_NULL(strstr(resp, "{\"deleted\":true}"));
 
-    char db[1024], wal[1040], shm[1040];
-    ui_delete_db_path(&fx, "ui-delete-watch", db, sizeof(db));
+    char wal[1040], shm[1040];
     snprintf(wal, sizeof(wal), "%s-wal", db);
     snprintf(shm, sizeof(shm), "%s-shm", db);
     ASSERT_FALSE(cbm_file_exists(db));
     ASSERT_FALSE(cbm_file_exists(wal));
     ASSERT_FALSE(cbm_file_exists(shm));
+    ASSERT_FALSE(cbm_file_exists(archive));
+    ASSERT_FALSE(cbm_file_exists(journal));
+    ASSERT_EQ(callback.calls, 1);
+    ASSERT_STR_EQ(callback.project, "ui-delete-watch");
+    ASSERT_TRUE(callback.database_deleted);
     ASSERT_EQ(cbm_watcher_watch_count(fx.watcher), 0);
 
     th_server_stop(&ts);
@@ -2797,6 +3417,12 @@ TEST(ui_server_delete_project_unwatches_after_delete) {
 TEST(ui_server_delete_project_unwatches_missing_db) {
     ui_delete_fixture_t fx;
     ASSERT_EQ(ui_delete_fixture_init(&fx), 0);
+    char db[1024], archive[1080];
+    ui_delete_db_path(&fx, "ui-delete-missing", db, sizeof(db));
+    snprintf(archive, sizeof(archive), "%s.runtime.sqlite", db);
+    FILE *archive_file = fopen(archive, "wb");
+    ASSERT_NOT_NULL(archive_file);
+    ASSERT_EQ(fclose(archive_file), 0);
     cbm_watcher_watch(fx.watcher, "ui-delete-missing", fx.root_dir);
     ASSERT_EQ(cbm_watcher_watch_count(fx.watcher), 1);
 
@@ -2807,6 +3433,7 @@ TEST(ui_server_delete_project_unwatches_missing_db) {
     ASSERT_GT(n, 0);
     ASSERT_EQ(th_status(resp), 404);
     ASSERT_NOT_NULL(strstr(resp, "{\"error\":\"project not found\"}"));
+    ASSERT_FALSE(cbm_file_exists(archive));
     ASSERT_EQ(cbm_watcher_watch_count(fx.watcher), 0);
 
     th_server_stop(&ts);
@@ -3546,6 +4173,55 @@ TEST(ui_server_stop_interrupts_partial_request_within_one_second) {
 
 /* ── /api/repo-info git-remote URL helpers (distilled from PR #789) ── */
 
+TEST(repo_info_preserves_long_indexed_root) {
+    ui_delete_fixture_t fx;
+    ASSERT_EQ(ui_delete_fixture_init(&fx), 0);
+    char db_path[1024];
+    ui_delete_db_path(&fx, "repo-info-long-root", db_path, sizeof(db_path));
+    cbm_store_t *store = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(store);
+    /* Simulate an indexed root beyond the previous response buffer without
+     * relying on the host's filesystem limit for paths in the test. */
+    char root_path[3072];
+    int prefix = snprintf(root_path, sizeof(root_path), "%s/", fx.root_dir);
+    ASSERT_GT(prefix, 0);
+    ASSERT_LT(prefix, 1024);
+    static const char tail[] = "/repo-\xe9\x9b\x86";
+    size_t tail_start = sizeof(root_path) - sizeof(tail);
+    for (size_t i = (size_t)prefix; i < tail_start; i++) {
+        root_path[i] = i % 60 == 0 ? '/' : 'r';
+    }
+    memcpy(root_path + tail_start, tail, sizeof(tail));
+    ASSERT_EQ(cbm_store_upsert_project(store, "repo-info-long-root", root_path), CBM_STORE_OK);
+    cbm_store_close(store);
+
+    th_server_t server;
+    ASSERT_EQ(th_server_start(&server), 0);
+    char response[8192];
+    int n = th_http(cbm_http_server_port(server.srv),
+                    "GET /api/repo-info?project=repo-info-long-root HTTP/1.1\r\n\r\n", response,
+                    sizeof(response));
+    th_server_stop(&server);
+    ui_delete_fixture_cleanup(&fx);
+    ASSERT_GT(n, 0);
+    ASSERT_EQ(th_status(response), 200);
+    const char *body = strstr(response, "\r\n\r\n");
+    ASSERT_NOT_NULL(body);
+    body += 4;
+    yyjson_doc *doc = yyjson_read(body, strlen(body), 0);
+    ASSERT_NOT_NULL(doc);
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    bool exact_path = yyjson_equals_str(yyjson_obj_get(root, "root_path"), root_path);
+    bool empty_git_fields = yyjson_equals_str(yyjson_obj_get(root, "branch"), "") &&
+                            yyjson_equals_str(yyjson_obj_get(root, "remote_url"), "") &&
+                            yyjson_equals_str(yyjson_obj_get(root, "web_base"), "") &&
+                            yyjson_equals_str(yyjson_obj_get(root, "blob_base"), "");
+    yyjson_doc_free(doc);
+    ASSERT_TRUE(exact_path);
+    ASSERT_TRUE(empty_git_fields);
+    PASS();
+}
+
 /* The web base must always be https (deep-links can't be downgraded) and must
  * never carry embedded credentials, across scp / ssh / https remote shapes. */
 TEST(repo_info_web_base_normalizes_to_https) {
@@ -4200,8 +4876,7 @@ TEST(ui_server_index_status_long_paths_no_overflow) {
 
 TEST(ui_server_configuration_is_atomic_and_origin_protected) {
     char directory[256];
-    snprintf(directory, sizeof(directory), "%s/cbm-http-settings-XXXXXX", cbm_tmpdir());
-    ASSERT_NOT_NULL(cbm_mkdtemp(directory));
+    ASSERT_TRUE(th_secure_runtime_parent_new(directory, sizeof(directory), "http-settings"));
     char *previous = getenv("CBM_CACHE_DIR") ? strdup(getenv("CBM_CACHE_DIR")) : NULL;
     ASSERT_EQ(cbm_setenv("CBM_CACHE_DIR", directory, 1), 0);
     th_server_t server;
@@ -4450,11 +5125,13 @@ SUITE(httpd) {
     RUN_TEST(httpd_parse_incomplete_head_needs_more);
     RUN_TEST(httpd_parse_rejects_missing_version);
     RUN_TEST(httpd_parse_rejects_oversized_head);
+    RUN_TEST(httpd_impact_accepts_two_full_length_url_encoded_identities);
     RUN_TEST(httpd_query_param_decode);
     RUN_TEST(httpd_query_param_edge_cases);
     RUN_TEST(httpd_path_match_matrix);
     RUN_TEST(httpd_resolves_bare_binary_path_from_path);
     RUN_TEST(httpd_deleted_self_spawn_path_follows_platform_ruling);
+    RUN_TEST(repo_info_preserves_long_indexed_root);
     RUN_TEST(repo_info_web_base_normalizes_to_https);
     RUN_TEST(repo_info_strips_credentials_from_remote);
     RUN_TEST(ui_detect_lang_accept_language_matrix);
@@ -4483,6 +5160,8 @@ SUITE(httpd) {
     RUN_TEST(ui_log_retention_prevents_expired_retry_and_preserves_full_json);
     RUN_TEST(ui_log_journal_is_canonical_for_info_retry_and_restart);
     RUN_TEST(ui_log_legacy_import_is_once_and_preserves_unknown_provenance_and_time);
+    RUN_TEST(activity_log_cache_switch_retires_busy_database);
+    RUN_TEST(activity_log_failed_import_retires_busy_database);
     RUN_TEST(activity_journal_reopen_cursor_dedup_and_project_isolation);
     RUN_TEST(activity_errors_survive_routine_log_retention_and_reopen);
     RUN_TEST(ui_agent_events_and_errors_use_daemon_port_and_survive_restart);
@@ -4492,6 +5171,7 @@ SUITE(httpd) {
     RUN_TEST(ui_server_index_start_refuses_root_outside_allowed);
     RUN_TEST(ui_server_index_start_reads_allowed_root_via_safe_getenv);
     RUN_TEST(ui_server_index_start_stores_resolved_root);
+    RUN_TEST(ui_server_index_start_normalizes_full_project_label);
     RUN_TEST(ui_server_index_start_long_root_not_truncated);
     RUN_TEST(ui_server_index_start_reply_escapes_path);
     RUN_TEST(ui_server_root_without_embedded_assets_is_not_found);
@@ -4501,6 +5181,11 @@ SUITE(httpd) {
     RUN_TEST(ui_server_rpc_rejects_duplicate_adr_arguments);
     RUN_TEST(ui_server_rpc_allows_only_ui_read_tools);
     RUN_TEST(ui_server_atlas_routes_are_wired);
+    RUN_TEST(ui_server_atlas_tree_round_trips_indexed_paths);
+    RUN_TEST(ui_server_atlas_tree_rejects_invalid_paths);
+    RUN_TEST(ui_server_atlas_symbol_and_impact_round_trip_indexed_identities);
+    RUN_TEST(ui_server_atlas_round_trips_long_qualified_names);
+    RUN_TEST(ui_server_atlas_symbol_and_impact_reject_invalid_identity_encoding);
     RUN_TEST(ui_server_retained_cache_memory_is_flushed_before_thread_exit);
     RUN_TEST(ui_server_oversized_body_rejected);
     RUN_TEST(ui_server_encoded_slash_not_routed);

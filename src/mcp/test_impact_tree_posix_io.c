@@ -97,7 +97,7 @@ bool tpt_native_enumerate(tpt_context *c, size_t directory) {
     }
 }
 
-bool tpt_native_release(tpt_context *c) {
+bool tpt_native_release_auxiliary(tpt_context *c) {
     cbm_pinned_tree_t *t = c->tree;
     bool ok = tpt_directory_close(c);
     if (!tpt_native_close(c, &t->enumeration_fd))
@@ -112,17 +112,6 @@ bool tpt_native_release(tpt_context *c) {
         }
     }
 #endif
-    bool owned = false;
-    for (size_t i = 0; t->objects && i < t->object_count; i++) {
-        tpt_object *o = &t->objects[i];
-        if (!o->created)
-            continue;
-        owned = true;
-        if (!o->directory && !tpt_native_close(c, &o->handle))
-            ok = false;
-    }
-    if (!owned && !tpt_native_close(c, &t->parent.handle))
-        ok = false;
     if (t->close_uncertain) {
         tpt_fail(c, CBM_PINNED_TREE_IO, "a native close remains indeterminate");
         ok = false;

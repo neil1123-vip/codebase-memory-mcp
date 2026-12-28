@@ -13,15 +13,17 @@
 #include "foundation/compat_thread.h"
 #include "foundation/platform.h"
 #include "foundation/sanitized.h"
+#include "mcp/mcp.h"
+#include "yyjson/yyjson.h"
 
 #include <stdint.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 
+#include <fcntl.h>
 #ifndef _WIN32
 #include <errno.h>
-#include <fcntl.h>
 #include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -130,7 +132,8 @@ static uint64_t frontend_test_process_id(void) {
 #endif
 }
 
-static bool frontend_idle_fixture_start(frontend_idle_fixture_t *fixture) {
+static bool frontend_idle_fixture_start(frontend_idle_fixture_t *fixture,
+                                        cbm_daemon_application_t *application) {
     static const char cache[] = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
     memset(fixture, 0, sizeof(*fixture));
     if (!frontend_maintenance_fixture_start(&fixture->maintenance, "idle-observer")) {
@@ -168,7 +171,8 @@ static bool frontend_idle_fixture_start(frontend_idle_fixture_t *fixture) {
         .lease_timeout_ms = 5000,
         .request_timeout_ms = 30000,
         .shutdown_timeout_ms = 30000,
-        .application = callbacks,
+        .application = application ? cbm_daemon_application_runtime_callbacks(application)
+                                   : callbacks,
     };
     fixture->service = cbm_daemon_runtime_service_start(&config);
     cbm_daemon_runtime_connect_result_t connect_result = {0};
@@ -262,6 +266,9 @@ typedef enum {
     FRONTEND_RECOVERY_CANCEL = 1,
     FRONTEND_RECOVERY_CLEAN_EOF = 2,
     FRONTEND_RECOVERY_IDLE_EVICTION = 3,
+    FRONTEND_RECOVERY_INTERRUPTED = 4,
+    FRONTEND_RECOVERY_CONTEXT_REJECTED = 5,
+    FRONTEND_RECOVERY_TOKEN_UNAVAILABLE = 6,
 } frontend_recovery_mode_t;
 
 typedef struct {
@@ -271,6 +278,7 @@ typedef struct {
     atomic_int first_session_cancels;
     atomic_int second_session_cancels;
     atomic_bool block_first_request;
+    atomic_bool reject_first_context;
     atomic_bool first_request_started;
     /* Overflow mode: set by the writer AFTER stdin is fully pumped and closed,
      * releasing the deliberately-held first request. The hold is what forces
@@ -296,11 +304,12 @@ typedef struct {
     bool overflow;
     frontend_recovery_mode_t recovery_mode;
     frontend_eof_application_context_t *application;
+    struct frontend_eof_fixture *fixture;
     atomic_bool finished;
     atomic_bool succeeded;
 } frontend_eof_writer_t;
 
-typedef struct {
+typedef struct frontend_eof_fixture {
     char conflict_log[FRONTEND_TEST_PATH_CAP];
     char build_fingerprint[CBM_DAEMON_BUILD_FINGERPRINT_SIZE];
     cbm_daemon_ipc_endpoint_t *endpoint;
@@ -310,6 +319,8 @@ typedef struct {
     cbm_daemon_runtime_client_t *client;
     frontend_eof_application_context_t application;
 } frontend_eof_fixture_t;
+
+static bool frontend_eof_fixture_restart_service(frontend_eof_fixture_t *fixture);
 
 #if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS
 static int frontend_eviction_replay_child_run(const char *parent);
@@ -372,6 +383,11 @@ static cbm_daemon_runtime_application_status_t frontend_eof_application_request(
     *response_out = NULL;
     *response_length_out = 0;
     int request_index = atomic_fetch_add_explicit(&context->requests, 1, memory_order_relaxed);
+    if (request_index == 0 && request_length > 0 &&
+        request[0] == CBM_DAEMON_APPLICATION_REQUEST_SET_CONTEXT &&
+        atomic_load_explicit(&context->reject_first_context, memory_order_acquire)) {
+        return CBM_DAEMON_RUNTIME_APPLICATION_REJECTED;
+    }
     if (request_index == 0 &&
         atomic_load_explicit(&context->block_first_request, memory_order_acquire)) {
         atomic_store_explicit(&context->first_request_started, true, memory_order_release);
@@ -539,20 +555,58 @@ static void *frontend_eof_writer(void *opaque) {
 
 static const char frontend_recovery_request[] =
     "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}\n";
+static const char frontend_recovery_error_request[] =
+    "{\"jsonrpc\":\"2.0\",\"id\":\"lost-request\",\"method\":\"test/block\",\"params\":{}}";
+static const char frontend_recovery_followup[] =
+    "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}\n";
 #if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS
 static const char frontend_recovery_cancel[] =
     "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\","
     "\"params\":{\"requestId\":1}}\n";
-static const char frontend_recovery_followup[] =
-    "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}\n";
 #endif
+
+static bool frontend_recovery_reports_transport_error(frontend_recovery_mode_t mode) {
+    return mode == FRONTEND_RECOVERY_INTERRUPTED || mode == FRONTEND_RECOVERY_CONTEXT_REJECTED;
+}
+
+static bool frontend_recovery_blocks_first_request(frontend_recovery_mode_t mode) {
+    return mode == FRONTEND_RECOVERY_INTERRUPTED || mode == FRONTEND_RECOVERY_CANCEL ||
+           mode == FRONTEND_RECOVERY_CLEAN_EOF;
+}
+
+static bool frontend_recovery_send_first(frontend_eof_writer_t *writer) {
+    if (frontend_recovery_reports_transport_error(writer->recovery_mode)) {
+        char header[64];
+        size_t length = sizeof(frontend_recovery_error_request) - 1U;
+        int written = snprintf(header, sizeof(header), "Content-Length: %zu\r\n\r\n", length);
+        return written > 0 && (size_t)written < sizeof(header) &&
+               frontend_eof_write_all(writer->fd, header, (size_t)written) &&
+               frontend_eof_write_all(writer->fd, frontend_recovery_error_request, length);
+    }
+    return frontend_eof_write_all(writer->fd, frontend_recovery_request,
+                                  sizeof(frontend_recovery_request) - 1U);
+}
+
+static int frontend_recovery_expected_requests(frontend_recovery_mode_t mode) {
+    switch (mode) {
+    case FRONTEND_RECOVERY_CLEAN_EOF:
+        return 1;
+    case FRONTEND_RECOVERY_INTERRUPTED:
+        /* Accepted request on the original connection, replacement context, followup. */
+        return 3;
+    case FRONTEND_RECOVERY_CONTEXT_REJECTED:
+        /* Rejected context on the first attempt, successful context, followup. */
+        return 3;
+    default:
+        return 2;
+    }
+}
 
 static void *frontend_recovery_writer(void *opaque) {
     frontend_eof_writer_t *writer = opaque;
-    bool ok = frontend_eof_write_all(writer->fd, frontend_recovery_request,
-                                     sizeof(frontend_recovery_request) - 1U);
+    bool ok = frontend_recovery_send_first(writer);
     uint64_t deadline = cbm_now_ms() + FRONTEND_EOF_TEST_REQUEST_TIMEOUT_MS;
-    if (writer->recovery_mode != FRONTEND_RECOVERY_RETRY) {
+    if (frontend_recovery_blocks_first_request(writer->recovery_mode)) {
         while (ok &&
                !atomic_load_explicit(&writer->application->first_request_started,
                                      memory_order_acquire) &&
@@ -579,6 +633,16 @@ static void *frontend_recovery_writer(void *opaque) {
                                           sizeof(frontend_recovery_followup) - 1U);
     }
 #endif
+    if (writer->recovery_mode == FRONTEND_RECOVERY_INTERRUPTED) {
+        /* The callback has received the request and is holding its response.
+         * Stop interrupts its IPC connection before the replacement can accept work. */
+        ok = ok && frontend_eof_fixture_restart_service(writer->fixture);
+        deadline = cbm_now_ms() + FRONTEND_EOF_TEST_REQUEST_TIMEOUT_MS;
+    }
+    if (frontend_recovery_reports_transport_error(writer->recovery_mode)) {
+        ok = ok && frontend_eof_write_all(writer->fd, frontend_recovery_followup,
+                                          sizeof(frontend_recovery_followup) - 1U);
+    }
     if (writer->recovery_mode == FRONTEND_RECOVERY_CLEAN_EOF) {
         ok = close(writer->fd) == 0 && ok;
         writer->fd = -1;
@@ -586,7 +650,7 @@ static void *frontend_recovery_writer(void *opaque) {
         atomic_store_explicit(&writer->application->release_first_request, true,
                               memory_order_release);
     }
-    int expected_requests = writer->recovery_mode == FRONTEND_RECOVERY_CLEAN_EOF ? 1 : 2;
+    int expected_requests = frontend_recovery_expected_requests(writer->recovery_mode);
     while (ok &&
            atomic_load_explicit(&writer->application->requests, memory_order_acquire) <
                expected_requests &&
@@ -639,6 +703,7 @@ static bool frontend_eof_fixture_start(frontend_eof_fixture_t *fixture, const ch
     atomic_init(&fixture->application.first_session_cancels, 0);
     atomic_init(&fixture->application.second_session_cancels, 0);
     atomic_init(&fixture->application.block_first_request, true);
+    atomic_init(&fixture->application.reject_first_context, false);
     atomic_init(&fixture->application.first_request_started, false);
     atomic_init(&fixture->application.release_first_request, false);
     atomic_init(&fixture->application.stdio_protocol, false);
@@ -710,6 +775,15 @@ static bool frontend_eof_fixture_finish(frontend_eof_fixture_t *fixture) {
     return ok;
 }
 
+static bool frontend_eof_wait_for_session_cancel(frontend_eof_application_context_t *application) {
+    uint64_t deadline = cbm_now_ms() + FRONTEND_EOF_TEST_REQUEST_TIMEOUT_MS;
+    while (atomic_load_explicit(&application->session_cancels, memory_order_acquire) == 0 &&
+           cbm_now_ms() < deadline) {
+        cbm_usleep(1000);
+    }
+    return atomic_load_explicit(&application->session_cancels, memory_order_acquire) > 0;
+}
+
 static int frontend_eof_child_run(const char *parent, bool overflow) {
     frontend_eof_fixture_t fixture;
     if (!frontend_eof_fixture_start(&fixture, parent, false)) {
@@ -769,14 +843,11 @@ static int frontend_eof_child_run(const char *parent, bool overflow) {
                      atomic_load_explicit(&writer.succeeded, memory_order_acquire);
     bool request_started =
         atomic_load_explicit(&fixture.application.first_request_started, memory_order_acquire);
-    bool session_cancelled =
-        atomic_load_explicit(&fixture.application.session_cancels, memory_order_acquire) > 0;
     int requests_observed =
         atomic_load_explicit(&fixture.application.requests, memory_order_acquire);
     bool input_closed = fclose(input) == 0;
     bool output_closed = fclose(output) == 0;
     bool streams_closed = input_closed && output_closed;
-    bool fixture_closed = frontend_eof_fixture_finish(&fixture);
     bool result_matches_contract;
     if (overflow) {
         /* Over-capacity pipelined input is a client going FAST, not a client
@@ -792,12 +863,22 @@ static int frontend_eof_child_run(const char *parent, bool overflow) {
         result_matches_contract =
             result == 0 && requests_observed == 1 + FRONTEND_EOF_TEST_OVERFLOW_MESSAGES;
     } else {
-        result_matches_contract = result == 0 && session_cancelled;
+        /* Closing the frontend handle can complete before the daemon worker
+         * delivers the callback. Observe it before stopping the test service. */
+        result_matches_contract = result == 0 && request_started &&
+                                  frontend_eof_wait_for_session_cancel(&fixture.application);
     }
-    return result_matches_contract && joined && writer_ok && request_started && streams_closed &&
-                   fixture_closed
-               ? 0
-               : 73;
+    bool fixture_closed = frontend_eof_fixture_finish(&fixture);
+    if (!result_matches_contract || !joined || !writer_ok || !request_started || !streams_closed ||
+        !fixture_closed) {
+        (void)fprintf(stderr,
+                      "frontend EOF contract=%d result=%d requests=%d writer=%d started=%d "
+                      "joined=%d streams=%d fixture=%d\n",
+                      result_matches_contract, result, requests_observed, writer_ok,
+                      request_started, joined, streams_closed, fixture_closed);
+        return 73;
+    }
+    return 0;
 }
 
 static bool frontend_eof_run_isolated(const char *tag, bool overflow) {
@@ -844,6 +925,67 @@ static bool frontend_eof_run_isolated(const char *tag, bool overflow) {
     return child_ok && cleaned;
 }
 
+static bool frontend_recovery_error_response(const char *response, size_t length,
+                                             const char *expected_execution) {
+    static const char prefix[] = "Content-Length: ";
+    const char *body = strstr(response, "\r\n\r\n");
+    if (!body || strncmp(response, prefix, sizeof(prefix) - 1U) != 0) {
+        return false;
+    }
+    char *header_end = NULL;
+    unsigned long body_length = strtoul(response + sizeof(prefix) - 1U, &header_end, 10);
+    if (header_end != body) {
+        return false;
+    }
+    body += 4;
+    if (body_length > length - (size_t)(body - response)) {
+        return false;
+    }
+    size_t followup_length = length - (size_t)(body - response) - body_length;
+    yyjson_doc *document = yyjson_read(body, body_length, 0);
+    yyjson_val *root = yyjson_doc_get_root(document);
+    yyjson_val *error = yyjson_obj_get(root, "error");
+    yyjson_val *data = yyjson_obj_get(error, "data");
+    yyjson_val *replayed = yyjson_obj_get(data, "replayed");
+    bool exact = yyjson_equals_str(yyjson_obj_get(root, "jsonrpc"), "2.0") &&
+                 yyjson_equals_str(yyjson_obj_get(root, "id"), "lost-request") &&
+                 yyjson_get_int(yyjson_obj_get(error, "code")) == -32001 &&
+                 yyjson_equals_str(yyjson_obj_get(data, "execution"), expected_execution) &&
+                 yyjson_is_false(replayed) &&
+                 followup_length == sizeof(frontend_recovery_followup) - 1U &&
+                 memcmp(body + body_length, frontend_recovery_followup, followup_length) == 0;
+    yyjson_doc_free(document);
+    return exact;
+}
+
+static bool frontend_recovery_prepare_connection(frontend_eof_fixture_t *fixture,
+                                                 cbm_daemon_runtime_client_t *original_client,
+                                                 frontend_recovery_mode_t mode) {
+    if (mode == FRONTEND_RECOVERY_INTERRUPTED) {
+        return true;
+    }
+    if (mode == FRONTEND_RECOVERY_TOKEN_UNAVAILABLE) {
+        /* Reserve without dispatching so the next reservation fails on this
+         * real connection. The frontend has not sent any application work. */
+        cbm_daemon_runtime_application_token_t unused_token;
+        if (!cbm_daemon_runtime_client_application_token_reserve(original_client, &unused_token)) {
+            return false;
+        }
+    } else if (!frontend_eof_fixture_restart_service(fixture)) {
+        return false;
+    }
+    if (mode != FRONTEND_RECOVERY_CONTEXT_REJECTED && mode != FRONTEND_RECOVERY_TOKEN_UNAVAILABLE) {
+        return true;
+    }
+    /* Keep the service alive when recovery disconnects one client.
+     * The sentinel connects but sends no application requests. */
+    cbm_daemon_runtime_connect_result_t sentinel_result = {0};
+    fixture->client =
+        cbm_daemon_runtime_client_connect(fixture->endpoint, &fixture->identity,
+                                          FRONTEND_EOF_TEST_REQUEST_TIMEOUT_MS, &sentinel_result);
+    return fixture->client && sentinel_result.status == CBM_DAEMON_RUNTIME_CONNECT_ACCEPTED;
+}
+
 static int frontend_recovery_child_run(const char *parent, frontend_recovery_mode_t recovery_mode) {
     (void)alarm(FRONTEND_RECOVERY_TEST_CATASTROPHIC_TIMEOUT_S);
 #if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS
@@ -856,19 +998,28 @@ static int frontend_recovery_child_run(const char *parent, frontend_recovery_mod
         (void)frontend_eof_fixture_finish(&fixture);
         return 73;
     }
+    bool reject_context = recovery_mode == FRONTEND_RECOVERY_CONTEXT_REJECTED;
     atomic_store_explicit(&fixture.application.block_first_request,
-                          recovery_mode != FRONTEND_RECOVERY_RETRY, memory_order_release);
-    cbm_daemon_runtime_client_t *stale_client = fixture.client;
+                          frontend_recovery_blocks_first_request(recovery_mode),
+                          memory_order_release);
+    atomic_store_explicit(&fixture.application.reject_first_context, reject_context,
+                          memory_order_release);
+    cbm_daemon_runtime_client_t *original_client = fixture.client;
     fixture.client = NULL;
-    bool replacement_ready = frontend_eof_fixture_restart_service(&fixture);
+    bool connection_ready =
+        frontend_recovery_prepare_connection(&fixture, original_client, recovery_mode);
     int input_pipe[2] = {-1, -1};
-    bool pipe_ready = replacement_ready && pipe(input_pipe) == 0;
+    bool pipe_ready = connection_ready && pipe(input_pipe) == 0;
     FILE *input = pipe_ready ? fdopen(input_pipe[0], "rb") : NULL;
+    if (pipe_ready && !input) {
+        (void)close(input_pipe[0]);
+    }
     FILE *output = input ? tmpfile() : NULL;
     frontend_eof_writer_t writer = {
         .fd = input_pipe[1],
         .recovery_mode = recovery_mode,
         .application = &fixture.application,
+        .fixture = &fixture,
     };
     atomic_init(&writer.finished, false);
     atomic_init(&writer.succeeded, false);
@@ -877,9 +1028,7 @@ static int frontend_recovery_child_run(const char *parent, frontend_recovery_mod
         output && cbm_thread_create(&writer_thread, 0, frontend_recovery_writer, &writer) == 0;
     if (!writer_started && input_pipe[1] >= 0) {
         (void)close(input_pipe[1]);
-        input_pipe[1] = -1;
     }
-    bool request_ready = writer_started;
     cbm_daemon_frontend_session_config_t session = {
         .bootstrap =
             {
@@ -893,10 +1042,14 @@ static int frontend_recovery_child_run(const char *parent, frontend_recovery_mod
         .session_root = parent,
         .tool_profile = CBM_MCP_TOOL_PROFILE_ALL,
     };
-    int result = request_ready ? cbm_daemon_frontend_mcp_run(stale_client, fixture.manager,
-                                                             &session, input, output)
-                               : -1;
-    stale_client = NULL; /* the frontend consumes the stale or replacement handle */
+    int result = -1;
+    if (writer_started) {
+        result =
+            cbm_daemon_frontend_mcp_run(original_client, fixture.manager, &session, input, output);
+    } else {
+        (void)cbm_daemon_runtime_client_close(original_client,
+                                              FRONTEND_EOF_TEST_REQUEST_TIMEOUT_MS);
+    }
     bool writer_joined = writer_started && cbm_thread_join(&writer_thread) == 0;
     bool writer_ok = writer_joined &&
                      atomic_load_explicit(&writer.finished, memory_order_acquire) &&
@@ -911,13 +1064,16 @@ static int frontend_recovery_child_run(const char *parent, frontend_recovery_mod
                          strstr(response, frontend_recovery_followup);
     } else if (recovery_mode == FRONTEND_RECOVERY_CLEAN_EOF) {
         response_exact = response_length == 0;
+    } else if (frontend_recovery_reports_transport_error(recovery_mode)) {
+        response_exact = frontend_recovery_error_response(
+            response, response_length, reject_context ? "not_started" : "unknown");
     } else {
         response_exact = response_length == sizeof(frontend_recovery_request) - 1U &&
                          memcmp(response, frontend_recovery_request,
                                 sizeof(frontend_recovery_request) - 1U) == 0;
     }
     int requests = atomic_load_explicit(&fixture.application.requests, memory_order_acquire);
-    int expected_requests = recovery_mode == FRONTEND_RECOVERY_CLEAN_EOF ? 1 : 2;
+    int expected_requests = frontend_recovery_expected_requests(recovery_mode);
     bool input_closed = input && fclose(input) == 0;
     bool output_closed = output && fclose(output) == 0;
     bool fixture_closed = frontend_eof_fixture_finish(&fixture);
@@ -929,9 +1085,8 @@ static int frontend_recovery_child_run(const char *parent, frontend_recovery_mod
         return 75;
     }
 #endif
-    return replacement_ready && request_ready && result == 0 && response_exact &&
-                   requests == expected_requests && writer_ok && input_closed && output_closed &&
-                   fixture_closed
+    return result == 0 && response_exact && requests == expected_requests && writer_ok &&
+                   input_closed && output_closed && fixture_closed
                ? 0
                : 74;
 }
@@ -1058,6 +1213,7 @@ static int frontend_eviction_replay_child_run(const char *parent) {
     atomic_store_explicit(&fixture.application.block_first_request, false, memory_order_release);
     atomic_store_explicit(&fixture.application.stdio_protocol, true, memory_order_release);
     uint64_t idle_evictions_before = cbm_daemon_frontend_test_idle_evictions();
+    uint64_t waits_before = cbm_daemon_frontend_test_detached_waits();
     int input_pipe[2] = {-1, -1};
     int output_pipe[2] = {-1, -1};
     bool pipes_ready = pipe(input_pipe) == 0 && pipe(output_pipe) == 0;
@@ -1148,14 +1304,14 @@ static int frontend_eviction_replay_child_run(const char *parent) {
     bool old_session_evicted =
         cbm_daemon_frontend_test_idle_evictions() == idle_evictions_before + 1U &&
         atomic_load_explicit(&fixture.application.session_cancels, memory_order_acquire) == 1;
-    uint64_t idle_cycles = cbm_daemon_frontend_test_worker_idle_cycles();
+    /* The detached worker can enter its indefinite wait before we observe eviction. */
     idle_deadline = cbm_now_ms() + FRONTEND_EOF_TEST_REQUEST_TIMEOUT_MS;
-    while (old_session_evicted && cbm_daemon_frontend_test_worker_idle_cycles() == idle_cycles &&
+    while (old_session_evicted && cbm_daemon_frontend_test_detached_waits() == waits_before &&
            cbm_now_ms() < idle_deadline) {
         cbm_usleep(1000);
     }
     bool no_idle_reconnect =
-        cbm_daemon_frontend_test_worker_idle_cycles() > idle_cycles &&
+        cbm_daemon_frontend_test_detached_waits() > waits_before &&
         atomic_load_explicit(&fixture.application.sessions_opened, memory_order_acquire) == 2 &&
         atomic_load_explicit(&fixture.application.session_cancels, memory_order_acquire) == 1 &&
         atomic_load_explicit(&fixture.application.initialize_requests, memory_order_acquire) == 1;
@@ -1265,6 +1421,7 @@ static int frontend_backpressure_daemon_run(const char *parent, int ready_fd, in
     atomic_init(&application.first_session_cancels, 0);
     atomic_init(&application.second_session_cancels, 0);
     atomic_init(&application.block_first_request, false);
+    atomic_init(&application.reject_first_context, false);
     atomic_init(&application.first_request_started, false);
     atomic_init(&application.release_first_request, false);
     application.request_observed_fd = ready_fd;
@@ -1741,6 +1898,59 @@ TEST(daemon_frontend_recognizes_exact_cancellation_notification) {
     PASS();
 }
 
+TEST(daemon_frontend_parses_only_request_identity_and_cancellation_params) {
+    cbm_jsonrpc_request_t request;
+    bool cancellation;
+    ASSERT_EQ(cbm_jsonrpc_parse_frontend("{\"method\":\"initialize\",\"id\":1}",
+                                         &request, &cancellation), 0);
+    ASSERT_TRUE(request.initialize);
+    ASSERT_FALSE(cancellation);
+    cbm_jsonrpc_request_free(&request);
+    ASSERT_EQ(cbm_jsonrpc_parse_frontend("{\"method\":\"initialize\"}",
+                                         &request, &cancellation), 0);
+    ASSERT_FALSE(request.initialize);
+    cbm_jsonrpc_request_free(&request);
+    ASSERT_EQ(cbm_jsonrpc_parse_frontend(
+                  "{\"method\":\"ping\",\"id\":\"call-\\u0037\",\"params\":{\"requestId\":7}}",
+                  &request, &cancellation),
+              0);
+    ASSERT_FALSE(cancellation);
+    ASSERT_TRUE(request.has_id);
+    ASSERT_STR_EQ(request.id_str, "call-7");
+    ASSERT_FALSE(request.initialize);
+    ASSERT_NULL(request.params_raw);
+    cbm_jsonrpc_request_free(&request);
+
+    ASSERT_TRUE(cbm_daemon_frontend_cancellation_matches_request(
+        "{\"method\":\"notifications\\u002fcancelled\",\"params\":{\"requestId\":\"call-7\"}}", -1,
+        "call-7"));
+    ASSERT_FALSE(cbm_daemon_frontend_is_cancellation_notification(
+        "{\"method\":\"notifications/cancelled\",\"id\":null,\"params\":{\"requestId\":7}}"));
+
+    char padded_notification[512];
+    int length = snprintf(padded_notification, sizeof(padded_notification),
+                          "{\"method\":\"notifications/cancelled\"}%300s", "");
+    ASSERT_TRUE(length > 300 && (size_t)length < sizeof(padded_notification));
+    ASSERT_TRUE(cbm_daemon_frontend_is_cancellation_notification(padded_notification));
+    padded_notification[length - 1] = 'x';
+    ASSERT_FALSE(cbm_daemon_frontend_is_cancellation_notification(padded_notification));
+
+    char dense[512];
+    length = snprintf(dense, sizeof(dense),
+                      "{\"method\":\"ping\",\"params\":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16],"
+                      "\"id\":77}%300s", "");
+    ASSERT_TRUE(length > 300 && (size_t)length < sizeof(dense));
+    ASSERT_EQ(cbm_jsonrpc_parse_frontend(dense, &request, &cancellation), 0);
+    ASSERT_FALSE(cancellation);
+    ASSERT_EQ(request.id, 77);
+    ASSERT_NULL(request.params_raw);
+    cbm_jsonrpc_request_free(&request);
+    dense[length - 1] = 'x';
+    ASSERT_TRUE(cbm_jsonrpc_parse_frontend(dense, &request, &cancellation) != 0);
+    cbm_jsonrpc_request_free(&request);
+    PASS();
+}
+
 /* RED on the whole-session cancellation shortcut: merely recognizing the
  * notification method is not authority to close a session.  The requestId
  * must match the exact numeric/string identity currently being executed. */
@@ -1822,13 +2032,82 @@ TEST(daemon_frontend_rejects_non_notification_cancellation_shapes) {
 }
 
 #if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS
+TEST(daemon_frontend_notifications_emit_no_stdout_frame) {
+    static const char notification[] =
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}";
+    static const char line_ping[] = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}";
+    static const char framed_ping[] = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}";
+    static const char line_reply[] = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}";
+    static const char framed_reply[] = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}";
+    cbm_daemon_application_t *application = cbm_daemon_application_new(NULL);
+    ASSERT_NOT_NULL(application);
+    frontend_idle_fixture_t fixture;
+    bool fixture_ready = frontend_idle_fixture_start(&fixture, application);
+    FILE *input = fixture_ready ? tmpfile() : NULL;
+    FILE *output = input ? tmpfile() : NULL;
+    bool streams_ready = output != NULL;
+#ifdef _WIN32
+    streams_ready = streams_ready && _setmode(_fileno(input), _O_BINARY) != -1 &&
+                    _setmode(_fileno(output), _O_BINARY) != -1;
+#endif
+    bool input_ready = streams_ready &&
+        fprintf(input, "%s\n%s\nContent-Length: %zu\r\n\r\n%sContent-Length: %zu\r\n\r\n%s",
+                notification, line_ping, sizeof(notification) - 1, notification,
+                sizeof(framed_ping) - 1, framed_ping) > 0 && fflush(input) == 0;
+    const char *root = fixture.maintenance.parent;
+    cbm_daemon_frontend_session_config_t session = {
+        .bootstrap = {.role = CBM_DAEMON_PROCESS_MCP_CLIENT,
+                      .endpoint = fixture.maintenance.endpoint,
+                      .identity = &fixture.identity,
+                      .executable_path = "unused",
+                      .connect_timeout_ms = 30000,
+                      .startup_timeout_ms = 30000},
+        .session_root = root,
+        .tool_profile = CBM_MCP_TOOL_PROFILE_ALL,
+    };
+    bool context_ready = input_ready && cbm_daemon_application_client_set_context(
+        fixture.client, root, NULL, session.tool_profile, NULL, NULL, 30000) ==
+        CBM_DAEMON_RUNTIME_APPLICATION_OK;
+    int run_result = -1;
+    char actual[256] = {0};
+    size_t actual_size = 0;
+    if (context_ready) {
+        rewind(input);
+        cbm_daemon_runtime_client_t *client = fixture.client;
+        fixture.client = NULL; /* cbm_daemon_frontend_mcp_run consumes it. */
+        run_result = cbm_daemon_frontend_mcp_run(client, fixture.maintenance.manager,
+                                                &session, input, output);
+        rewind(output);
+        actual_size = fread(actual, 1, sizeof(actual) - 1, output);
+    }
+    if (input) {
+        fclose(input);
+    }
+    if (output) {
+        fclose(output);
+    }
+    bool fixture_closed = frontend_idle_fixture_finish(&fixture);
+    bool application_closed = cbm_daemon_application_free(application);
+
+    ASSERT_TRUE(context_ready);
+    ASSERT_EQ(run_result, 0);
+    ASSERT_TRUE(fixture_closed);
+    ASSERT_TRUE(application_closed);
+    char expected[256];
+    int expected_size = snprintf(expected, sizeof(expected), "%s\nContent-Length: %zu\r\n\r\n%s",
+                                 line_reply, sizeof(framed_reply) - 1, framed_reply);
+    ASSERT_STR_EQ(actual, expected);
+    ASSERT_EQ(actual_size, (size_t)expected_size);
+    PASS();
+}
+
 /* An idle frontend has one independent maintenance observer. Hold that
  * observer before its first secure presence read, then require the real worker
  * to complete an idle cycle. Any worker-side presence read is therefore an
  * exact duplicate, independent of elapsed time or scheduler cadence. */
 TEST(daemon_frontend_idle_uses_one_maintenance_observer) {
     frontend_idle_fixture_t fixture;
-    bool fixture_ready = frontend_idle_fixture_start(&fixture);
+    bool fixture_ready = frontend_idle_fixture_start(&fixture, NULL);
     int input_pipe[2] = {-1, -1};
     bool pipe_ready = fixture_ready && cbm_pipe(input_pipe) == 0;
     FILE *input = pipe_ready ? frontend_test_fdopen_read(input_pipe[0]) : NULL;
@@ -1869,6 +2148,13 @@ TEST(daemon_frontend_idle_uses_one_maintenance_observer) {
     uint64_t worker_observations = cbm_daemon_frontend_test_worker_observations();
     uint64_t idle_cycles = cbm_daemon_frontend_test_worker_idle_cycles();
     cbm_daemon_frontend_test_observer_release();
+    /* Close the input only after the independent monitor has armed its
+     * idle wait. EOF must still wake the queue and let the monitor join. */
+    while (thread_started && cbm_now_ms() < deadline &&
+           cbm_daemon_frontend_test_monitor_idle_sleep_ms() == 0) {
+        cbm_usleep(1000);
+    }
+    uint32_t idle_ms = cbm_daemon_frontend_test_monitor_idle_sleep_ms();
     bool input_closed = !pipe_ready || frontend_test_close_fd(input_pipe[1]) == 0;
     bool joined = thread_started && cbm_thread_join(&frontend_thread) == 0;
     bool input_stream_closed = !input || fclose(input) == 0;
@@ -1881,6 +2167,11 @@ TEST(daemon_frontend_idle_uses_one_maintenance_observer) {
     ASSERT_TRUE(monitor_waiting);
     ASSERT_EQ(monitor_observations, 1);
     ASSERT_TRUE(idle_cycles > 0);
+#ifdef _WIN32
+    ASSERT_EQ(idle_ms, 5000);
+#else
+    ASSERT_EQ(idle_ms, 250);
+#endif
     ASSERT_EQ(worker_observations, 0);
     ASSERT_TRUE(input_closed);
     ASSERT_TRUE(joined);
@@ -2214,6 +2505,21 @@ TEST(daemon_frontend_recovers_one_unsent_request_after_daemon_replacement) {
     PASS();
 }
 
+TEST(daemon_frontend_recovers_after_losing_a_sent_request_response) {
+    ASSERT_TRUE(frontend_recovery_run_isolated(FRONTEND_RECOVERY_INTERRUPTED));
+    PASS();
+}
+
+TEST(daemon_frontend_recovers_after_a_failed_safe_reconnect) {
+    ASSERT_TRUE(frontend_recovery_run_isolated(FRONTEND_RECOVERY_CONTEXT_REJECTED));
+    PASS();
+}
+
+TEST(daemon_frontend_recovers_when_request_token_is_unavailable) {
+    ASSERT_TRUE(frontend_recovery_run_isolated(FRONTEND_RECOVERY_TOKEN_UNAVAILABLE));
+    PASS();
+}
+
 #if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS
 TEST(daemon_frontend_idle_eviction_replays_initialize_on_next_request) {
     ASSERT_TRUE(frontend_recovery_run_isolated(FRONTEND_RECOVERY_IDLE_EVICTION));
@@ -2290,11 +2596,13 @@ SUITE(daemon_frontend) {
     cbm_daemon_runtime_fingerprint_cache_set_hash_stub_for_testing(frontend_stub_digest);
 #endif
     RUN_TEST(daemon_frontend_recognizes_exact_cancellation_notification);
+    RUN_TEST(daemon_frontend_parses_only_request_identity_and_cancellation_params);
     RUN_TEST(daemon_frontend_correlates_cancellation_to_exact_request);
     RUN_TEST(daemon_frontend_cancelled_index_reply_offers_async_issue2144);
     RUN_TEST(daemon_frontend_ignores_cancellation_text_in_string_content);
     RUN_TEST(daemon_frontend_rejects_non_notification_cancellation_shapes);
 #if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS
+    RUN_TEST(daemon_frontend_notifications_emit_no_stdout_frame);
     RUN_TEST(daemon_frontend_idle_uses_one_maintenance_observer);
     RUN_TEST(daemon_frontend_idle_maintenance_probe_is_bounded);
 #endif
@@ -2304,6 +2612,9 @@ SUITE(daemon_frontend) {
     RUN_TEST(daemon_local_participant_monitor_allows_supervisor_containment_window);
     RUN_TEST(daemon_frontend_over_capacity_input_backpressures_without_loss);
     RUN_TEST(daemon_frontend_recovers_one_unsent_request_after_daemon_replacement);
+    RUN_TEST(daemon_frontend_recovers_after_losing_a_sent_request_response);
+    RUN_TEST(daemon_frontend_recovers_after_a_failed_safe_reconnect);
+    RUN_TEST(daemon_frontend_recovers_when_request_token_is_unavailable);
 #if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS
     RUN_TEST(daemon_frontend_idle_eviction_replays_initialize_on_next_request);
 #endif

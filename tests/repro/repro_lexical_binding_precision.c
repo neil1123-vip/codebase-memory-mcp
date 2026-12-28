@@ -1,17 +1,23 @@
 /*
  * repro_lexical_binding_precision.c — exact lexical-shadowing contracts.
  *
- * These tests inspect raw CBMUsage rows rather than graph edges.  A local
+ * These tests inspect raw binding rows and the resulting graph edges. A local
  * binding must block semantic promotion only for the identifier occurrence
  * whose language scope actually contains that binding.  The exact byte span
  * keeps a declaration, label, or same-spelled occurrence from satisfying the
  * assertion accidentally.
  */
+#include "foundation/compat.h"
 #include "test_framework.h"
+#include "test_helpers.h"
 #include "cbm.h"
+#include <pipeline/pipeline.h>
+#include <store/store.h>
+#include <sqlite3.h>
 
 #include <stdio.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 typedef struct {
@@ -1077,6 +1083,160 @@ TEST(repro_go_function_literal_parameter_does_not_leak) {
     PASS();
 }
 
+static const char lb_go_callback_source[] =
+    "package sample\n"
+    "func fits(value any) bool { return true }\n"
+    "func take() int { return 10 }\n"
+    "func ordinary() int { return 1 }\n"
+    "func callback(fits func(any) bool) bool { return fits(1) }\n"
+    "func closure() int {\n"
+    "    take := func() int { return 2 }\n"
+    "    return take()\n"
+    "}\n"
+    "func alias() int {\n"
+    "    take := ordinary\n"
+    "    return take()\n"
+    "}\n"
+    "func crossAlias() int {\n"
+    "    take := crossFile\n"
+    "    return take()\n"
+    "}\n"
+    "func direct() int { return take() + ordinary() + crossFile() }\n";
+
+TEST(repro_go_lexical_callback_calls_require_semantics) {
+    CBMFileResult *result = lb_extract(lb_go_callback_source, CBM_LANG_GO, "callback.go");
+    ASSERT_NOT_NULL(result);
+    ASSERT_FALSE(result->has_error || result->parse_incomplete);
+    int blocked = 0, direct = 0, alias = 0, pending_alias = 0, diagnostics = 0;
+    for (int i = 0; i < result->calls.count; i++) {
+        CBMCall *call = &result->calls.items[i];
+        if (lb_qn_ends_with(call->enclosing_func_qn, ".callback") ||
+            lb_qn_ends_with(call->enclosing_func_qn, ".closure")) {
+            blocked += call->requires_lsp_resolution;
+        } else if (lb_qn_ends_with(call->enclosing_func_qn, ".direct")) {
+            direct += !call->requires_lsp_resolution;
+        } else if (lb_qn_ends_with(call->enclosing_func_qn, ".alias")) {
+            alias += !call->requires_lsp_resolution;
+        } else if (lb_qn_ends_with(call->enclosing_func_qn, ".crossAlias")) {
+            pending_alias += call->requires_lsp_resolution;
+        }
+    }
+    for (int i = 0; i < result->resolved_calls.count; i++) {
+        CBMResolvedCall *resolved = &result->resolved_calls.items[i];
+        diagnostics += resolved->reason &&
+                       strcmp(resolved->reason, "lexical_value_not_exact_callable") == 0 &&
+                       resolved->site_end_byte > resolved->site_start_byte;
+    }
+    cbm_free_result(result);
+    ASSERT_EQ(blocked, 2);
+    ASSERT_EQ(diagnostics, 3);
+    ASSERT_EQ(direct, 3);
+    ASSERT_EQ(alias, 1);
+    ASSERT_EQ(pending_alias, 1);
+    PASS();
+}
+
+static int lb_call_exists(cbm_store_t *store, const char *project, const char *caller,
+                           const char *callee) {
+    sqlite3_stmt *stmt = NULL;
+    const char *sql =
+        "SELECT 1 FROM edges e "
+        "JOIN nodes s ON s.id=e.source_id JOIN nodes t ON t.id=e.target_id "
+        "WHERE e.project=?1 AND e.type='CALLS' AND s.name=?2 AND t.name=?3 LIMIT 1";
+    if (sqlite3_prepare_v2(cbm_store_get_db(store), sql, -1, &stmt, NULL) != SQLITE_OK)
+        return -1;
+    sqlite3_bind_text(stmt, 1, project, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, caller, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 3, callee, -1, SQLITE_TRANSIENT);
+    int step = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+    return step == SQLITE_ROW ? 1 : step == SQLITE_DONE ? 0 : -1;
+}
+
+static int lb_go_callback_graph(int parallel) {
+    char root[256] = "/tmp/cbm_go_callback_XXXXXX";
+    if (!cbm_mkdtemp(root))
+        return -1;
+    int rc = -1;
+    cbm_pipeline_t *pipeline = NULL;
+    cbm_store_t *store = NULL;
+    if (th_write_file(TH_PATH(root, "callback.go"), lb_go_callback_source) != 0 ||
+        th_write_file(TH_PATH(root, "other.go"),
+                      "package sample\nfunc crossFile() int { return 3 }\n") != 0)
+        goto cleanup;
+    if (parallel) {
+        for (int i = 0; i < 52; i++) {
+            char name[64], source[128];
+            snprintf(name, sizeof(name), "filler%d.go", i);
+            snprintf(source, sizeof(source),
+                     "package sample\nfunc filler%d() int { return %d }\n", i, i);
+            if (th_write_file(TH_PATH(root, name), source) != 0)
+                goto cleanup;
+        }
+    }
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/callback.db", root);
+    pipeline = cbm_pipeline_new(root, db_path, CBM_MODE_FULL);
+    if (!pipeline || cbm_pipeline_run(pipeline) != 0)
+        goto cleanup;
+    store = cbm_store_open_path(db_path);
+    if (!store)
+        goto cleanup;
+    const char *project = cbm_pipeline_project_name(pipeline);
+    static const struct {
+        const char *caller;
+        const char *callee;
+        int expected;
+    } edges[] = {
+        {"callback", "fits", 0},      {"closure", "take", 0},
+        {"alias", "ordinary", 1},     {"crossAlias", "crossFile", 1},
+        {"direct", "take", 1},        {"direct", "ordinary", 1},
+        {"direct", "crossFile", 1},
+    };
+    rc = 0;
+    for (size_t i = 0; i < sizeof(edges) / sizeof(edges[0]); i++) {
+        int actual = lb_call_exists(store, project, edges[i].caller, edges[i].callee);
+        if (actual != edges[i].expected) {
+            printf("  %s: %s -> %s = %d, expected %d\n", parallel ? "parallel" : "sequential",
+                   edges[i].caller, edges[i].callee, actual, edges[i].expected);
+            rc = -1;
+        }
+    }
+cleanup:
+    if (store)
+        cbm_store_close(store);
+    if (pipeline)
+        cbm_pipeline_free(pipeline);
+    th_rmtree(root);
+    return rc;
+}
+
+TEST(repro_go_lexical_callbacks_do_not_bind_name_collisions) {
+    const char *workers = getenv("CBM_WORKERS");
+    char *saved_workers = workers ? strdup(workers) : NULL;
+    const char *single = getenv("CBM_INDEX_SINGLE_THREAD");
+    char *saved_single = single ? strdup(single) : NULL;
+    cbm_setenv("CBM_WORKERS", "4", 1);
+    cbm_unsetenv("CBM_INDEX_SINGLE_THREAD");
+    int sequential = lb_go_callback_graph(0);
+    int parallel = lb_go_callback_graph(1);
+    if (saved_workers) {
+        cbm_setenv("CBM_WORKERS", saved_workers, 1);
+        free(saved_workers);
+    } else {
+        cbm_unsetenv("CBM_WORKERS");
+    }
+    if (saved_single) {
+        cbm_setenv("CBM_INDEX_SINGLE_THREAD", saved_single, 1);
+        free(saved_single);
+    } else {
+        cbm_unsetenv("CBM_INDEX_SINGLE_THREAD");
+    }
+    ASSERT_EQ(sequential, 0);
+    ASSERT_EQ(parallel, 0);
+    PASS();
+}
+
 /* Dart: the read of `identifier` inside `marker` is shadowed by a local
  * binding (1) or an ordinary reference nothing blocks (0); -1 when there is
  * not exactly one usage there, -2 when the marker is missing, -3 otherwise. */
@@ -1463,6 +1623,8 @@ SUITE(repro_lexical_binding_precision) {
     RUN_TEST(repro_python_scope_directives_bind_the_named_scope);
     RUN_TEST(repro_python_module_assignment_blocks_callable_fallback);
     RUN_TEST(repro_go_function_literal_parameter_does_not_leak);
+    RUN_TEST(repro_go_lexical_callback_calls_require_semantics);
+    RUN_TEST(repro_go_lexical_callbacks_do_not_bind_name_collisions);
     RUN_TEST(repro_dart_local_variable_binds_its_block);
     RUN_TEST(repro_dart_local_function_binds_enclosing_block);
     RUN_TEST(repro_dart_for_variables_bind_their_loop);

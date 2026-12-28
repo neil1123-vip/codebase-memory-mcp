@@ -1,7 +1,7 @@
 /*
  * pass_githistory.c — Analyze git log to find change coupling.
  *
- * Runs `git log --name-only --since=6 months ago` and computes
+ * Runs `git log --name-only -z --since="1 year ago"` and computes
  * file pairs that change together frequently. Creates FILE_CHANGES_WITH
  * edges between File nodes with coupling_score properties.
  *
@@ -12,7 +12,7 @@
  */
 #include "foundation/constants.h"
 
-enum { GH_RING = 4, GH_RING_MASK = 3, GH_INIT_CAP = 16, GH_MIN_COMMITS = 3, GH_MAX_FILES = 20 };
+enum { GH_RING = 4, GH_RING_MASK = 3, GH_MIN_COMMITS = 3, GH_MAX_FILES = 20 };
 
 #define SLEN(s) (sizeof(s) - 1)
 #include "pipeline/pipeline.h"
@@ -83,376 +83,301 @@ bool cbm_is_trackable_file(const char *path) {
     return true;
 }
 
-/* ── Commit parsing ───────────────────────────────────────────────── */
-
-typedef struct {
-    char **files;
-    int count;
-    int cap;
-    long long timestamp; /* unix epoch of this commit; 0 when unknown */
-} commit_t;
-
-static void commit_add_file(commit_t *c, const char *file) {
-    if (c->count >= c->cap) {
-        c->cap = c->cap ? c->cap * PAIR_LEN : GH_INIT_CAP;
-        c->files = safe_realloc(c->files, c->cap * sizeof(char *));
-    }
-    c->files[c->count++] = strdup(file);
-}
-
-static void commit_free(commit_t *c) {
-    for (int i = 0; i < c->count; i++) {
-        free(c->files[i]);
-    }
-    free(c->files);
-}
-
-/* ── git log parsing (popen "git log") ────────────────────────────── */
-
-static int parse_git_log(const char *repo_path, commit_t **out, int *out_count) {
-    *out = NULL;
-    *out_count = 0;
-
+/* The supervised Git capture is a seekable file capped at 32 MiB. Keep one
+ * copy of the NUL-delimited records so both result arrays can borrow paths. */
+static char *read_git_log(const char *repo_path, CBMArena *scratch, size_t *size) {
     if (!cbm_validate_shell_path_arg(repo_path)) {
-        return CBM_NOT_FOUND;
+        return NULL;
     }
-
-    char cmd[CBM_SZ_1K];
 #ifdef _WIN32
-    /* cmd.exe does not recognize single quotes, and '/dev/null' is a POSIX path. */
     const char *null_dev = "NUL";
 #else
     const char *null_dev = "/dev/null";
 #endif
-    /* git -C "<path>" works on both cmd.exe and POSIX shells. Double quotes are
-     * safe here because cbm_validate_shell_arg (above) rejects ", $, `, \ and the
-     * other shell metacharacters that would otherwise be active inside them. */
-    snprintf(cmd, sizeof(cmd),
-             "git -C \"%s\" log --name-only --pretty=format:COMMIT:%%H:%%ct "
-             "--since=\"1 year ago\" --max-count=10000 2>%s",
-             repo_path, null_dev);
-
-    FILE *fp = cbm_popen_git(cmd);
+    char *cmd =
+        cbm_arena_sprintf(scratch,
+                          "git -C \"%s\" log --name-only -z --format=%%x00%%ct --no-show-signature "
+                          "--since=\"1 year ago\" --max-count=10000 2>%s",
+                          repo_path, null_dev);
+    FILE *fp = cmd ? cbm_popen_git(cmd) : NULL;
     if (!fp) {
-        return CBM_NOT_FOUND;
+        return NULL;
     }
-
-    int cap = CBM_SZ_64;
-    commit_t *commits = malloc(cap * sizeof(commit_t));
-    int count = 0;
-    commit_t current = {0};
-
-    char line[CBM_SZ_1K];
-    while (fgets(line, sizeof(line), fp)) {
-        size_t len = strlen(line);
-        while (len > 0 && (line[len - SKIP_ONE] == '\n' || line[len - SKIP_ONE] == '\r')) {
-            line[--len] = '\0';
-        }
-        if (len == 0) {
-            continue;
-        }
-
-        if (strncmp(line, "COMMIT:", SLEN("COMMIT:")) == 0) {
-            if (current.count > 0) {
-                if (count >= cap) {
-                    cap *= PAIR_LEN;
-                    commits = safe_realloc(commits, cap * sizeof(commit_t));
-                }
-                commits[count++] = current;
-                memset(&current, 0, sizeof(current));
-            }
-            /* Parse the unix timestamp from "COMMIT:<hash>:<unix_epoch>".
-             * Older callers / stripped-down git output without %ct land on 0. */
-            const char *hash_end = strchr(line + SLEN("COMMIT:"), ':');
-            if (hash_end) {
-                current.timestamp = strtoll(hash_end + 1, NULL, 10);
-            }
-            continue;
-        }
-
-        if (cbm_is_trackable_file(line)) {
-            commit_add_file(&current, line);
-        }
+    long len = fseek(fp, 0, SEEK_END) == 0 ? ftell(fp) : -1;
+    char *data = len > 0 ? cbm_alloc(CBM_MEM_CLASS_OTHER, (size_t)len) : NULL;
+    bool ok = data && fseek(fp, 0, SEEK_SET) == 0 &&
+              fread(data, 1, (size_t)len, fp) == (size_t)len && !data[len - 1];
+    if (cbm_pclose(fp) != 0 || !ok) {
+        cbm_free(CBM_MEM_CLASS_OTHER, data);
+        return NULL;
     }
-    if (current.count > 0) {
-        if (count >= cap) {
-            cap *= PAIR_LEN;
-            commits = safe_realloc(commits, cap * sizeof(commit_t));
-        }
-        commits[count++] = current;
-    } else {
-        commit_free(&current);
-    }
-
-    cbm_pclose(fp);
-    *out = commits;
-    *out_count = count;
-    return 0;
+    *size = (size_t)len;
+    return data;
 }
 
-/* Callback to free hash table entries. */
-static void free_counter(const char *key, void *val, void *ud) {
-    (void)ud;
-    safe_str_free(&key);
-    free(val);
-}
+enum { MAX_COUPLINGS = 8192, MAX_FILE_TEMPORAL = 16384 };
 
-/* ── Standalone coupling computation (testable) ──────────────────── */
-
-/* Context for collect_coupling_result callback. */
 typedef struct {
-    CBMHashTable *file_counts;
-    CBMHashTable *pair_timestamps; /* pair_key → long long*: max commit ts */
+    cbm_file_temporal_t stats;
+    uint32_t id;
+} history_file_t;
+
+typedef struct {
+    history_file_t *a;
+    history_file_t *b;
+    int count;
+    long long last;
+} history_pair_t;
+
+typedef struct {
+    CBMArena scratch;
+    CBMHashTable *files;
+    CBMHashTable *pairs;
+} history_t;
+
+static history_file_t *count_file(history_t *h, const char *path, long long timestamp) {
+    history_file_t *file = cbm_ht_get(h->files, path);
+    if (!file) {
+        file = cbm_arena_calloc(&h->scratch, sizeof(*file));
+        if (!file) {
+            return NULL;
+        }
+        file->stats.file_path = path;
+        file->id = cbm_ht_count(h->files);
+        cbm_ht_set(h->files, path, file);
+        if (cbm_ht_count(h->files) == file->id) {
+            return NULL;
+        }
+    }
+    file->stats.change_count++;
+    if (timestamp > file->stats.last_modified) {
+        file->stats.last_modified = timestamp;
+    }
+    return file;
+}
+
+static bool count_pair(history_t *h, history_file_t *a, history_file_t *b, long long timestamp) {
+    if (strcmp(a->stats.file_path, b->stats.file_path) > 0) {
+        history_file_t *tmp = a;
+        a = b;
+        b = tmp;
+    }
+    const char *left = a->stats.file_path;
+    const char *right = b->stats.file_path;
+    char key[CBM_SZ_1K];
+    /* Keep legacy hash order for capped results. A leading SOH reserves a
+     * disjoint key space for pairs that cannot use the original encoding. */
+    if (*left && !strchr(left, '\x01') && !strchr(right, '\x01') &&
+        strlen(left) + strlen(right) + 2 <= sizeof(key)) {
+        snprintf(key, sizeof(key), "%s\001%s", left, right);
+    } else {
+        snprintf(key, sizeof(key), "\001%u:%u", a->id, b->id);
+    }
+
+    history_pair_t *pair = cbm_ht_get(h->pairs, key);
+    if (!pair) {
+        char *owned = cbm_arena_strdup(&h->scratch, key);
+        pair = cbm_arena_alloc(&h->scratch, sizeof(*pair));
+        if (!owned || !pair) {
+            return false;
+        }
+        *pair = (history_pair_t){.a = a, .b = b, .last = timestamp};
+        cbm_ht_set(h->pairs, owned, pair);
+        if (cbm_ht_get(h->pairs, key) != pair) {
+            return false;
+        }
+    }
+    pair->count++;
+    if (timestamp > pair->last) {
+        pair->last = timestamp;
+    }
+    return true;
+}
+
+static bool count_commit(history_t *h, const cbm_commit_files_t *commit) {
+    if (commit->count > GH_MAX_FILES) {
+        return true;
+    }
+    history_file_t *files[GH_MAX_FILES];
+    for (int i = 0; i < commit->count; i++) {
+        files[i] = count_file(h, commit->files[i], commit->timestamp);
+        if (!files[i]) {
+            return false;
+        }
+    }
+    for (int i = 0; i < commit->count; i++) {
+        for (int j = i + 1; j < commit->count; j++) {
+            if (!count_pair(h, files[i], files[j], commit->timestamp)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static bool parse_git_log(history_t *h, cbm_githistory_result_t *result, size_t size) {
+    char *record = result->log_data;
+    char *end = record + size;
+    while (record < end) {
+        /* Each commit begins with an empty record, then a decimal timestamp. */
+        if (*record || ++record == end) {
+            return false;
+        }
+        char *tail;
+        long long timestamp = strtoll(record, &tail, 10);
+        if (tail == record || *tail) {
+            return false;
+        }
+        record = tail + 1;
+        char *paths[GH_MAX_FILES];
+        cbm_commit_files_t commit = {.files = paths, .timestamp = timestamp};
+        if (record < end && *record == '\n') {
+            record++; /* Git adds one LF before the first path. */
+        }
+        while (record < end && *record) {
+            if (commit.count <= GH_MAX_FILES && cbm_is_trackable_file(record)) {
+                if (commit.count < GH_MAX_FILES) {
+                    paths[commit.count] = record;
+                }
+                commit.count++;
+            }
+            record += strlen(record) + 1;
+        }
+        if (!count_commit(h, &commit)) {
+            return false;
+        }
+        result->commit_count += commit.count > 0;
+    }
+    return true;
+}
+
+typedef struct {
     cbm_change_coupling_t *out;
-    int out_count;
     int max_out;
-} collect_coupling_ctx_t;
+    int count;
+} coupling_output_t;
 
-static void collect_coupling_cb(const char *pair_key, void *val, void *ud) {
-    collect_coupling_ctx_t *cctx = ud;
-    int co_count = *(int *)val;
-    if (co_count < GH_MIN_COMMITS) {
+/* cbm_ht_iter_fn takes a mutable value even when the visitor only reads it. */
+// cppcheck-suppress constParameterCallback
+static void collect_coupling_cb(const char *key, void *val, void *ud) {
+    (void)key;
+    coupling_output_t *out = ud;
+    const history_pair_t *pair = val;
+    if (pair->count < GH_MIN_COMMITS || out->count >= out->max_out) {
         return;
     }
-    if (cctx->out_count >= cctx->max_out) {
-        return;
+    const cbm_file_temporal_t *a = &pair->a->stats;
+    const cbm_file_temporal_t *b = &pair->b->stats;
+    int min_total = a->change_count < b->change_count ? a->change_count : b->change_count;
+    double score = (double)pair->count / min_total;
+    if (score >= MIN_COUPLING_SCORE) {
+        out->out[out->count++] = (cbm_change_coupling_t){.file_a = a->file_path,
+                                                         .file_b = b->file_path,
+                                                         .co_change_count = pair->count,
+                                                         .coupling_score = score,
+                                                         .last_co_change = pair->last};
     }
+}
 
-    const char *sep = strchr(pair_key, '\x01');
-    if (!sep) {
-        return;
+/* Same cbm_ht_iter_fn signature as collect_coupling_cb. */
+// cppcheck-suppress constParameterCallback
+static void collect_file_cb(const char *key, void *val, void *ud) {
+    (void)key;
+    const history_file_t *file = val;
+    if (file->id < MAX_FILE_TEMPORAL) {
+        cbm_file_temporal_t *out = ud;
+        out[file->id] = file->stats;
     }
-    size_t la = sep - pair_key;
-    const char *file_b = sep + SKIP_ONE;
+}
 
-    char file_a_buf[CBM_SZ_512];
-    if (la >= sizeof(file_a_buf)) {
-        return;
-    }
-    memcpy(file_a_buf, pair_key, la);
-    file_a_buf[la] = '\0';
+static void history_init(history_t *h) {
+    cbm_arena_init_lazy(&h->scratch, CBM_ARENA_DEFAULT_BLOCK_SIZE);
+    h->files = cbm_ht_create(CBM_SZ_1K);
+    h->pairs = cbm_ht_create(CBM_SZ_2K);
+}
 
-    int *count_a = cbm_ht_get(cctx->file_counts, file_a_buf);
-    int *count_b = cbm_ht_get(cctx->file_counts, file_b);
-    if (!count_a || !count_b) {
-        return;
-    }
-
-    int min_total = *count_a < *count_b ? *count_a : *count_b;
-    if (min_total == 0) {
-        return;
-    }
-
-    double score = (double)co_count / (double)min_total;
-    if (score < MIN_COUPLING_SCORE) {
-        return;
-    }
-
-    cbm_change_coupling_t *cc = &cctx->out[cctx->out_count++];
-    snprintf(cc->file_a, sizeof(cc->file_a), "%s", file_a_buf);
-    snprintf(cc->file_b, sizeof(cc->file_b), "%s", file_b);
-    cc->co_change_count = co_count;
-    cc->coupling_score = score;
-    long long *ts = cbm_ht_get(cctx->pair_timestamps, pair_key);
-    cc->last_co_change = ts ? *ts : 0;
+static void history_destroy(history_t *h) {
+    cbm_ht_free(h->files);
+    cbm_ht_free(h->pairs);
+    cbm_arena_destroy(&h->scratch);
 }
 
 int cbm_compute_change_coupling(const cbm_commit_files_t *commits, int commit_count,
                                 cbm_change_coupling_t *out, int max_out) {
-    CBMHashTable *file_counts = cbm_ht_create(CBM_SZ_1K);
-    CBMHashTable *pair_counts = cbm_ht_create(CBM_SZ_2K);
-    /* Parallel table mapping pair_key → max commit timestamp seen for that
-     * pair, so the resulting edge can carry last_co_change. The pair_counts
-     * table consumes its key on insert; pair_timestamps gets its own copy. */
-    CBMHashTable *pair_timestamps = cbm_ht_create(CBM_SZ_2K);
-
-    for (int c = 0; c < commit_count; c++) {
-        if (commits[c].count > GH_MAX_FILES) {
-            continue;
-        }
-
-        for (int i = 0; i < commits[c].count; i++) {
-            int *val = cbm_ht_get(file_counts, commits[c].files[i]);
-            if (val) {
-                (*val)++;
-            } else {
-                int *nv = malloc(sizeof(int));
-                *nv = SKIP_ONE;
-                cbm_ht_set(file_counts, strdup(commits[c].files[i]), nv);
-            }
-        }
-
-        for (int i = 0; i < commits[c].count; i++) {
-            for (int j = i + SKIP_ONE; j < commits[c].count; j++) {
-                const char *a = commits[c].files[i];
-                const char *b = commits[c].files[j];
-                if (strcmp(a, b) > 0) {
-                    const char *t = a;
-                    a = b;
-                    b = t;
-                }
-                size_t la = strlen(a);
-                size_t lb = strlen(b);
-                size_t pk_len = la + SKIP_ONE + lb + SKIP_ONE;
-                char *pk = malloc(pk_len);
-                memcpy(pk, a, la);
-                pk[la] = '\x01';
-                memcpy(pk + la + SKIP_ONE, b, lb + SKIP_ONE);
-
-                int *val = cbm_ht_get(pair_counts, pk);
-                if (val) {
-                    (*val)++;
-                    long long *ts = cbm_ht_get(pair_timestamps, pk);
-                    if (ts && commits[c].timestamp > *ts) {
-                        *ts = commits[c].timestamp;
-                    }
-                    free(pk);
-                } else {
-                    int *nv = malloc(sizeof(int));
-                    *nv = SKIP_ONE;
-                    /* pair_counts takes ownership of pk; pair_timestamps
-                     * needs its own copy. */
-                    char *pk2 = malloc(pk_len);
-                    memcpy(pk2, pk, pk_len);
-                    cbm_ht_set(pair_counts, pk, nv);
-                    long long *nts = malloc(sizeof(long long));
-                    *nts = commits[c].timestamp;
-                    cbm_ht_set(pair_timestamps, pk2, nts);
-                }
-            }
-        }
+    history_t h;
+    history_init(&h);
+    bool ok = h.files && h.pairs;
+    for (int c = 0; ok && c < commit_count; c++) {
+        ok = count_commit(&h, &commits[c]);
     }
-
-    collect_coupling_ctx_t cctx = {
-        .file_counts = file_counts,
-        .pair_timestamps = pair_timestamps,
-        .out = out,
-        .out_count = 0,
-        .max_out = max_out,
-    };
-    cbm_ht_foreach(pair_counts, collect_coupling_cb, &cctx);
-
-    cbm_ht_foreach(pair_counts, free_counter, NULL);
-    cbm_ht_free(pair_counts);
-    cbm_ht_foreach(pair_timestamps, free_counter, NULL);
-    cbm_ht_free(pair_timestamps);
-    cbm_ht_foreach(file_counts, free_counter, NULL);
-    cbm_ht_free(file_counts);
-
-    return cctx.out_count;
+    coupling_output_t output = {.out = out, .max_out = max_out};
+    if (ok) {
+        cbm_ht_foreach(h.pairs, collect_coupling_cb, &output);
+    }
+    history_destroy(&h);
+    return output.count;
 }
 
-/* ── Split pass: compute (I/O-bound) + apply (gbuf writes) ───────── */
+void cbm_pipeline_githistory_free(cbm_githistory_result_t *result) {
+    cbm_free(CBM_MEM_CLASS_OTHER, result->couplings);
+    cbm_free(CBM_MEM_CLASS_OTHER, result->file_temporal);
+    cbm_free(CBM_MEM_CLASS_OTHER, result->log_data);
+    *result = (cbm_githistory_result_t){0};
+}
 
-/* Pre-computed coupling result buffer for fused post-pass parallelism. */
-#define MAX_COUPLINGS 8192
-#define MAX_FILE_TEMPORAL 16384
+static bool collect_history(history_t *h, cbm_githistory_result_t *result) {
+    uint32_t files = cbm_ht_count(h->files);
+    uint32_t pairs = cbm_ht_count(h->pairs);
+    if (files > MAX_FILE_TEMPORAL) {
+        files = MAX_FILE_TEMPORAL;
+    }
+    if (pairs > MAX_COUPLINGS) {
+        pairs = MAX_COUPLINGS;
+    }
+    if (files) {
+        result->file_temporal =
+            cbm_alloc(CBM_MEM_CLASS_OTHER, files * sizeof(*result->file_temporal));
+        if (!result->file_temporal) {
+            return false;
+        }
+        cbm_ht_foreach(h->files, collect_file_cb, result->file_temporal);
+        result->file_temporal_count = (int)files;
+    }
+    if (pairs) {
+        result->couplings = cbm_alloc(CBM_MEM_CLASS_OTHER, pairs * sizeof(*result->couplings));
+        if (!result->couplings) {
+            return false;
+        }
+        coupling_output_t output = {.out = result->couplings, .max_out = (int)pairs};
+        cbm_ht_foreach(h->pairs, collect_coupling_cb, &output);
+        result->count = output.count;
+    }
+    return true;
+}
 
-/* Compute change couplings without touching the graph buffer.
- * Can run on a separate thread while other passes use the gbuf. */
 int cbm_pipeline_githistory_compute(const char *repo_path, cbm_githistory_result_t *result) {
-    result->couplings = NULL;
-    result->count = 0;
-    result->commit_count = 0;
-    result->file_temporal = NULL;
-    result->file_temporal_count = 0;
-
-    commit_t *commits = NULL;
-    int commit_count = 0;
-    int rc = parse_git_log(repo_path, &commits, &commit_count);
-    if (rc != 0 || commit_count == 0) {
-        free(commits);
-        return 0;
+    *result = (cbm_githistory_result_t){0};
+    history_t h;
+    history_init(&h);
+    size_t size = 0;
+    if (h.files && h.pairs) {
+        result->log_data = read_git_log(repo_path, &h.scratch, &size);
     }
-
-    result->commit_count = commit_count;
-
-    /* Convert to testable format */
-    cbm_commit_files_t *cf = calloc((size_t)commit_count, sizeof(cbm_commit_files_t));
-    if (!cf) {
-        for (int c = 0; c < commit_count; c++) {
-            commit_free(&commits[c]);
-        }
-        free(commits);
-        return 0;
+    if (result->log_data && (!parse_git_log(&h, result, size) || !collect_history(&h, result))) {
+        cbm_pipeline_githistory_free(result);
     }
-    for (int c = 0; c < commit_count; c++) {
-        cf[c].files = commits[c].files;
-        cf[c].count = commits[c].count;
-        cf[c].timestamp = commits[c].timestamp;
-    }
-
-    cbm_change_coupling_t *couplings = malloc(MAX_COUPLINGS * sizeof(cbm_change_coupling_t));
-    int coupling_count = cbm_compute_change_coupling(cf, commit_count, couplings, MAX_COUPLINGS);
-
-    /* Per-file temporal aggregation: change_count + last_modified.
-     * Single hash-table pass over the same commit set used for coupling so
-     * we don't re-scan history. NULL on OOM is fine — the caller still
-     * gets the couplings. */
-    cbm_file_temporal_t *ft_arr =
-        calloc(MAX_FILE_TEMPORAL, sizeof(cbm_file_temporal_t)); /* defined reads
-        even under the analyzer's cross-iteration view of the index map */
-    if (ft_arr) {
-        int ft_count = 0;
-        CBMHashTable *file_idx = cbm_ht_create(CBM_SZ_1K);
-        for (int c = 0; c < commit_count; c++) {
-            if (cf[c].count > GH_MAX_FILES) {
-                continue;
-            }
-            for (int f = 0; f < cf[c].count; f++) {
-                const char *fp = cf[c].files[f];
-                int *idx = cbm_ht_get(file_idx, fp);
-                if (idx) {
-                    ft_arr[*idx].change_count++;
-                    if (cf[c].timestamp > ft_arr[*idx].last_modified) {
-                        ft_arr[*idx].last_modified = cf[c].timestamp;
-                    }
-                } else if (ft_count < MAX_FILE_TEMPORAL) {
-                    /* Allocate the index cell and key BEFORE claiming a slot:
-                     * the previous unchecked malloc dereferenced NULL on
-                     * allocation failure, and a failed strdup would have
-                     * leaked the cell. */
-                    int *nidx = malloc(sizeof(int));
-                    char *key = nidx ? strdup(fp) : NULL;
-                    if (!nidx || !key) {
-                        free(nidx);
-                        continue;
-                    }
-                    int new_idx = ft_count++;
-                    snprintf(ft_arr[new_idx].file_path, sizeof(ft_arr[new_idx].file_path), "%s",
-                             fp);
-                    ft_arr[new_idx].change_count = 1;
-                    ft_arr[new_idx].last_modified = cf[c].timestamp;
-                    *nidx = new_idx;
-                    cbm_ht_set(file_idx, key, nidx);
-                }
-            }
-        }
-        cbm_ht_foreach(file_idx, free_counter, NULL);
-        cbm_ht_free(file_idx);
-        result->file_temporal = ft_arr;
-        result->file_temporal_count = ft_count;
-    }
-
-    free(cf);
-    for (int c = 0; c < commit_count; c++) {
-        commit_free(&commits[c]);
-    }
-    free(commits);
-
-    result->couplings = couplings;
-    result->count = coupling_count;
+    history_destroy(&h);
     return 0;
 }
 
 /* Return `props` (a JSON object) with last_modified and change_count set,
  * and extension added when absent; every other key is kept. Caller frees.
- * NULL when `props` is missing or not an object. The result is released with
+ * NULL on allocation failure or invalid JSON. The result is released with
  * cbm_free(CBM_MEM_CLASS_OTHER, ...). */
 static char *githistory_merge_file_props(const char *props, const char *ext,
                                          long long last_modified, int change_count) {
-    if (!props) {
-        return NULL;
+    if (!props || !*props) {
+        props = "{}";
     }
     yyjson_doc *doc = yyjson_read(props, strlen(props), 0);
     yyjson_mut_doc *mdoc = doc ? yyjson_doc_mut_copy(doc, NULL) : NULL;
@@ -474,6 +399,18 @@ static char *githistory_merge_file_props(const char *props, const char *ext,
     return out;
 }
 
+/* A dotted File QN can also name a different path that still exists. */
+static const cbm_gbuf_node_t *history_file_node(cbm_pipeline_ctx_t *ctx, const char *path) {
+    char *qn = cbm_pipeline_fqn_file(ctx->project_name, path);
+    const cbm_gbuf_node_t *node = cbm_gbuf_find_by_qn(ctx->gbuf, qn);
+    free(qn);
+    if (!node || !node->file_path || strcmp(node->file_path, path) != 0 || !node->label ||
+        strcmp(node->label, "File") != 0) {
+        return NULL;
+    }
+    return node;
+}
+
 /* Apply pre-computed couplings to the graph buffer (must be on main thread). */
 int cbm_pipeline_githistory_apply(cbm_pipeline_ctx_t *ctx, const cbm_githistory_result_t *result) {
     int edge_count = 0;
@@ -481,14 +418,8 @@ int cbm_pipeline_githistory_apply(cbm_pipeline_ctx_t *ctx, const cbm_githistory_
     for (int i = 0; i < result->count; i++) {
         const cbm_change_coupling_t *cc = &result->couplings[i];
 
-        char *qn_a = cbm_pipeline_fqn_compute(ctx->project_name, cc->file_a, "__file__");
-        char *qn_b = cbm_pipeline_fqn_compute(ctx->project_name, cc->file_b, "__file__");
-
-        const cbm_gbuf_node_t *node_a = cbm_gbuf_find_by_qn(ctx->gbuf, qn_a);
-        const cbm_gbuf_node_t *node_b = cbm_gbuf_find_by_qn(ctx->gbuf, qn_b);
-
-        free(qn_a);
-        free(qn_b);
+        const cbm_gbuf_node_t *node_a = history_file_node(ctx, cc->file_a);
+        const cbm_gbuf_node_t *node_b = history_file_node(ctx, cc->file_b);
 
         if (!node_a || !node_b || node_a->id == node_b->id) {
             continue;
@@ -499,8 +430,10 @@ int cbm_pipeline_githistory_apply(cbm_pipeline_ctx_t *ctx, const cbm_githistory_
                  "{\"co_changes\":%d,\"coupling_score\":%.2f,\"last_co_change\":%lld}",
                  cc->co_change_count, cc->coupling_score, cc->last_co_change);
 
-        cbm_gbuf_insert_edge(ctx->gbuf, node_a->id, node_b->id, "FILE_CHANGES_WITH", props);
-        edge_count++;
+        if (cbm_gbuf_insert_edge(ctx->gbuf, node_a->id, node_b->id, "FILE_CHANGES_WITH", props) >
+            0) {
+            edge_count++;
+        }
     }
 
     /* Apply per-file temporal metadata to existing File nodes so callers
@@ -509,9 +442,7 @@ int cbm_pipeline_githistory_apply(cbm_pipeline_ctx_t *ctx, const cbm_githistory_
      * well-formed even for paths with quotes or backslashes. */
     for (int i = 0; i < result->file_temporal_count; i++) {
         const cbm_file_temporal_t *ft = &result->file_temporal[i];
-        char *qn = cbm_pipeline_fqn_compute(ctx->project_name, ft->file_path, "__file__");
-        const cbm_gbuf_node_t *node = cbm_gbuf_find_by_qn(ctx->gbuf, qn);
-        free(qn);
+        const cbm_gbuf_node_t *node = history_file_node(ctx, ft->file_path);
         if (!node) {
             continue;
         }
@@ -528,19 +459,7 @@ int cbm_pipeline_githistory_apply(cbm_pipeline_ctx_t *ctx, const cbm_githistory_
         if (merged) {
             (void)cbm_gbuf_node_set_properties_json(ctx->gbuf, (cbm_gbuf_node_t *)node, merged);
             cbm_free(CBM_MEM_CLASS_OTHER, merged);
-            continue;
         }
-
-        char ext_escaped[CBM_SZ_64];
-        cbm_json_escape(ext_escaped, (int)sizeof(ext_escaped), ext ? ext : "");
-
-        char props[CBM_SZ_256];
-        snprintf(props, sizeof(props),
-                 "{\"extension\":\"%s\",\"last_modified\":%lld,\"change_count\":%d}", ext_escaped,
-                 ft->last_modified, ft->change_count);
-
-        cbm_gbuf_upsert_node(ctx->gbuf, node->label, node->name, node->qualified_name,
-                             node->file_path, node->start_line, node->end_line, props);
     }
 
     return edge_count;
@@ -559,10 +478,8 @@ int cbm_pipeline_pass_githistory(cbm_pipeline_ctx_t *ctx) {
         edge_count = cbm_pipeline_githistory_apply(ctx, &result);
     }
 
-    free(result.couplings);
-    free(result.file_temporal);
-
     cbm_log_info("pass.done", "pass", "githistory", "commits", itoa_log(result.commit_count),
                  "edges", itoa_log(edge_count));
+    cbm_pipeline_githistory_free(&result);
     return 0;
 }

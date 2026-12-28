@@ -87,11 +87,13 @@ static inline const char *tf_reset(void) {
 
 #define PASS() return 0
 
+enum { TF_TEST_SKIPPED = -1 };
+
 #define SKIP(reason)                                             \
     do {                                                         \
         printf("%sSKIP%s (%s)\n", tf_dim(), tf_reset(), reason); \
         tf_skip_count++;                                         \
-        return -1;                                               \
+        return TF_TEST_SKIPPED;                                  \
     } while (0)
 
 /* Hard failure with a message — for setup/environment failures that must NOT be
@@ -112,7 +114,7 @@ static inline const char *tf_reset(void) {
     do {                                                                   \
         printf("%sSKIP%s (platform: %s)\n", tf_dim(), tf_reset(), reason); \
         tf_skip_count++;                                                   \
-        return -1;                                                         \
+        return TF_TEST_SKIPPED;                                            \
     } while (0)
 
 /* ── Assertions ────────────────────────────────────────────────── */
@@ -250,24 +252,39 @@ static inline const char *tf_reset(void) {
 
 /* ── Test runner ───────────────────────────────────────────────── */
 
-#define RUN_TEST(name)                                    \
-    do {                                                  \
-        if (!tf_test_selected(#name)) {                   \
-            break;                                        \
-        }                                                 \
-        printf("  %-55s", #name);                         \
-        fflush(stdout);                                   \
-        TF_COVERAGE_TEST_BEGIN(#name);                    \
-        int _result = test_##name();                      \
-        TF_COVERAGE_TEST_END(#name);                      \
-        if (_result == 0) {                               \
-            printf("%sPASS%s\n", tf_green(), tf_reset()); \
-            tf_pass_count++;                              \
-        } else if (_result == -1) {                       \
-            /* skip — already printed */                  \
-        } else {                                          \
-            tf_fail_count++;                              \
-        }                                                 \
+static inline bool tf_begin_test(const char *name) {
+    if (!tf_test_selected(name)) {
+        return false;
+    }
+    printf("  %-55s", name);
+    (void)fflush(stdout);
+    return true;
+}
+
+static inline void tf_finish_test(int result) {
+    if (result == 0) {
+        printf("%sPASS%s\n", tf_green(), tf_reset());
+        tf_pass_count++;
+    } else if (result != TF_TEST_SKIPPED) {
+        tf_fail_count++;
+    }
+}
+
+/* Generated tests require a direct call in the registration expansion. */
+#define TF_RUN_SELECTED_TEST(label, fn) \
+    {                                   \
+        TF_COVERAGE_TEST_BEGIN(label);  \
+        int _result = fn();             \
+        TF_COVERAGE_TEST_END(label);    \
+        tf_finish_test(_result);        \
+    }
+
+#define RUN_TEST(name)                           \
+    do {                                         \
+        if (!tf_begin_test(#name)) {             \
+            break;                               \
+        }                                        \
+        TF_RUN_SELECTED_TEST(#name, test_##name) \
     } while (0)
 
 /* ── Suite grouping ────────────────────────────────────────────── */

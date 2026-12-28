@@ -94,8 +94,8 @@ bool cbm_sem_is_enabled(void);
 enum { CBM_SEM_MAX_TOKENS = 512 };
 
 /* Split a name into tokens: camelCase, snake_case, dot.separated.
- * Writes up to max_out tokens into out. Returns token count.
- * Tokens are lowercased. Caller must free each token. */
+ * Returns the number of lowercase tokens written, or -1 on allocation failure.
+ * The caller frees the returned tokens. On failure no tokens are retained. */
 int cbm_sem_tokenize(const char *name, char **out, int max_out);
 
 /* ── Dense vectors ───────────────────────────────────────────────── */
@@ -114,8 +114,8 @@ void cbm_sem_random_index(const char *token, cbm_sem_vec_t *out);
 
 /* Eagerly initialize the pretrained token lookup map.
  * Call this BEFORE dispatching parallel work that invokes cbm_sem_random_index,
- * so the lazy init races are avoided entirely on the hot path. */
-void cbm_sem_ensure_ready(void);
+ * so the hot path can use the completed map. Returns false on allocation failure. */
+bool cbm_sem_ensure_ready(void);
 
 /* Normalize a vector to unit length in-place. */
 void cbm_sem_normalize(cbm_sem_vec_t *v);
@@ -172,11 +172,12 @@ typedef struct {
 /* Opaque corpus handle for IDF and Random Indexing state. */
 typedef struct cbm_sem_corpus cbm_sem_corpus_t;
 
-/* Create a new corpus from function data. */
+/* Create a new corpus from function data. Returns NULL on allocation failure. */
 cbm_sem_corpus_t *cbm_sem_corpus_new(void);
 
-/* Register a function's tokens in the corpus (for IDF counting). */
-void cbm_sem_corpus_add_doc(cbm_sem_corpus_t *corpus, const char **tokens, int count);
+/* Register a function's tokens in the corpus (for IDF counting).
+ * If adding or finalizing fails, discard the corpus with cbm_sem_corpus_free. */
+bool cbm_sem_corpus_add_doc(cbm_sem_corpus_t *corpus, const char **tokens, int count);
 
 /* Batch-build the corpus from pre-tokenized documents (PARALLEL variant).
  * Document f's tokens are all_tokens[offsets[f] .. offsets[f] + token_counts[f]).
@@ -184,11 +185,11 @@ void cbm_sem_corpus_add_doc(cbm_sem_corpus_t *corpus, const char **tokens, int c
  * was 4 KB per function up front -- 7.4 GB on the kernel for tokens that
  * average a few dozen per function.
  * This replaces a loop of cbm_sem_corpus_add_doc() calls. */
-void cbm_sem_corpus_add_docs_batch(cbm_sem_corpus_t *corpus, char **all_tokens,
+bool cbm_sem_corpus_add_docs_batch(cbm_sem_corpus_t *corpus, char **all_tokens,
                                    const size_t *offsets, const int *token_counts, int doc_count);
 
 /* Finalize: compute IDF, build enriched token vectors via co-occurrence. */
-void cbm_sem_corpus_finalize(cbm_sem_corpus_t *corpus);
+bool cbm_sem_corpus_finalize(cbm_sem_corpus_t *corpus);
 
 /* Get IDF weight for a token. Returns 0.0 for unknown tokens. */
 float cbm_sem_corpus_idf(const cbm_sem_corpus_t *corpus, const char *token);

@@ -251,7 +251,7 @@ typedef struct {
     const char *label;        /* NULL = any label */
     const char *name_pattern; /* regex on name, NULL = any */
     const char *qn_pattern;   /* regex on qualified_name, NULL = any */
-    const char *file_pattern; /* glob on file_path, NULL = any */
+    const char *file_pattern; /* glob or literal substring on file_path, NULL = any */
     const char *relationship; /* edge type filter, NULL = any */
     const char *direction;    /* "inbound" / "outbound" / "any", NULL = any */
     int min_degree;           /* -1 = no filter (default), 0+ = minimum */
@@ -270,6 +270,8 @@ typedef struct {
      * other labels last. Use (name, id) within each tier, even without other
      * filters. Off by default, so existing callers retain plain name order. */
     bool prefer_definitions;
+    /* Only id, qualified_name and file_path are needed for identifier pages. */
+    bool ids_only;
 } cbm_search_params_t;
 
 typedef struct {
@@ -522,6 +524,9 @@ int cbm_store_rollback(cbm_store_t *s);
  * write, transaction or read scope on the same store. Close ends it. */
 bool cbm_store_read_batch_begin(cbm_store_t *s);
 void cbm_store_read_batch_end(cbm_store_t *s);
+/* Identity and commit state of a published file under a pinned read lock.
+ * False for WAL, a missing snapshot or a VFS without reliable identity. */
+bool cbm_store_read_image(cbm_store_t *s, char *out, size_t out_sz);
 /* Test seam: make an open read batch due for renewal at its next statement. */
 void cbm_store_read_batch_expire_for_test(cbm_store_t *s);
 
@@ -639,6 +644,9 @@ int cbm_store_find_node_by_id(cbm_store_t *s, int64_t id, cbm_node_t *out);
 
 /* Find node by project + qualified_name. */
 int cbm_store_find_node_by_qn(cbm_store_t *s, const char *project, const char *qn, cbm_node_t *out);
+/* Whole-file source owner, preferring Module over File at the exact indexed path. */
+int cbm_store_find_source_node(cbm_store_t *s, const char *project, const char *path,
+                               cbm_node_t *out);
 
 /* Find node by qualified_name only (no project filter — QNs are globally unique). */
 int cbm_store_find_node_by_qn_any(cbm_store_t *s, const char *qn, cbm_node_t *out);
@@ -757,6 +765,10 @@ int cbm_store_insert_edge_batch(cbm_store_t *s, const cbm_edge_t *edges, int cou
  * CBM_STORE_OK (or _ERR); *count is the number returned. */
 int cbm_store_fetch_call_edges(cbm_store_t *s, const char *project, int max_edges,
                                int64_t **out_src, int64_t **out_tgt, int *count, bool *truncated);
+/* Both endpoints must be inside the normalized architecture scope, or NULL for all. */
+int cbm_store_fetch_call_edges_scoped(cbm_store_t *s, const char *project, const char *scope,
+                                      int max_edges, int64_t **out_src, int64_t **out_tgt,
+                                      int *count, bool *truncated);
 
 /* Free the (source_id, target_id) arrays returned by cbm_store_fetch_call_edges. */
 void cbm_store_free_call_edges(int64_t *src, int64_t *tgt);
@@ -790,8 +802,12 @@ int cbm_store_delete_edges_by_project(cbm_store_t *s, const char *project);
 
 /* Delete edges by type. */
 int cbm_store_delete_edges_by_type(cbm_store_t *s, const char *project, const char *type);
+int cbm_store_delete_node_builtin_imports(cbm_store_t *s, const char *project, int *removed);
 
 /* ── File hash CRUD ─────────────────────────────────────────────── */
+
+/* Count indexed file hashes for a project. Returns count or CBM_STORE_ERR. */
+int64_t cbm_store_count_file_hashes(cbm_store_t *s, const char *project);
 
 int cbm_store_upsert_file_hash(cbm_store_t *s, const char *project, const char *rel_path,
                                const char *sha256, int64_t mtime_ns, int64_t size);
@@ -816,6 +832,7 @@ int cbm_store_delete_file_hashes(cbm_store_t *s, const char *project);
 /* One best-effort coverage row: a file the indexer could not fully cover.
  * kind "parse_partial" = indexed but the parse tree had ERROR/MISSING regions
  * (detail = 1-based line ranges "12-40,88-90"); skip kinds "read"/"extract"/
+ * "call_summary" holds complete per-file invocation counters and is not a gap.
  * "oversized" = not indexed at all (detail = reason). "unresolved_calls" is
  * indexed source whose invocation targets were not resolved (detail = JSON
  * array of caller, leaf, source byte span, and reason). Stored in the separate
@@ -877,10 +894,27 @@ int cbm_store_coverage_get(cbm_store_t *s, const char *project, cbm_coverage_row
 int cbm_store_coverage_get_path(cbm_store_t *s, const char *project, const char *rel_path,
                                 cbm_coverage_row_t **out, int *count);
 
+/* Fetch partial and unusable parse diagnostics for one exact file, ordered by kind. */
+int cbm_store_coverage_get_parse_path(cbm_store_t *s, const char *project, const char *rel_path,
+                                      cbm_coverage_row_t **out, int *count);
+
 /* Fetch coverage rows at/below a directory scope, plus a not_indexed_dir
  * ancestor that covers the scope. Prefix matching is segment-boundary safe. */
 int cbm_store_coverage_get_scope(cbm_store_t *s, const char *project, const char *scope,
                                  cbm_coverage_row_t **out, int *count);
+
+/* Return every call_summary for scope-wide counts, but only the requested
+ * slice of gaps. Neither call_summary nor compiler_facts consumes a page slot.
+ * total counts gaps before paging. Free the count rows with cbm_store_free_coverage. */
+int cbm_store_coverage_get_scope_page(cbm_store_t *s, const char *project, const char *scope,
+                                      int offset, int limit, cbm_coverage_row_t **out, int *count,
+                                      int *total);
+
+/* Check for a file hash or coverage row at a nonempty path, optionally below it.
+ * Returns CBM_STORE_OK, CBM_STORE_NOT_FOUND or CBM_STORE_ERR. */
+int cbm_store_coverage_has_path(cbm_store_t *s, const char *project, const char *scope,
+                                bool descendants);
+
 /* Fetch bounded unresolved invocation diagnostics for one exact caller file. */
 int cbm_store_coverage_get_unresolved_path(cbm_store_t *s, const char *project,
                                            const char *rel_path, cbm_coverage_row_t **out,
@@ -897,6 +931,7 @@ int cbm_store_coverage_meta_get(cbm_store_t *s, const char *project, cbm_coverag
  * Separate from the graph tables and keyed by qualified name: node ids are
  * reassigned on reindex, names survive. A "label" identifies one run
  * (e.g. "pytest 2026-08-27"); counts accumulate per (pair, label). */
+bool cbm_store_observed_is_browser_label(const char *label);
 int cbm_store_observed_upsert_pair(cbm_store_t *s, const char *project, const char *caller_qn,
                                    const char *callee_qn, const char *label, long long count);
 int cbm_store_observed_upsert_path(cbm_store_t *s, const char *project, const char *path_json,
@@ -1038,14 +1073,34 @@ int cbm_store_bfs_with_edge_limit(cbm_store_t *s, int64_t start_id, const char *
                                   const char **edge_types, int edge_type_count, int max_depth,
                                   int max_results, int max_edges, cbm_traverse_result_t *out);
 
-/* Multi-source BFS from ALL seed ids at once (one CTE, temp-table anchored).
- * Seeds are EXCLUDED from the result (impact semantics); MIN(hop) across the
- * seed set; canonical (hop,id) order; *truncated set when the max_results
- * memory-safety ceiling was hit (counting is otherwise uncapped). */
+/* Trace in BFS order. Visited node properties retain only a positive is_test
+ * marker. Set max_edges to 0 to skip edge collection. The path filter runs
+ * after counting against the raw BFS limit and before collecting edges
+ * between retained nodes. */
+int cbm_store_trace_bfs(cbm_store_t *s, int64_t start_id, const char *direction,
+                        const char **edge_types, int edge_type_count, int max_depth,
+                        int max_results, int max_edges, bool (*exclude_path)(const char *),
+                        cbm_traverse_result_t *out);
+
+/* Equivalent to a depth-1 trace without edge collection. */
+int cbm_store_trace_neighbors(cbm_store_t *s, int64_t start_id, const char *direction,
+                              const char **edge_types, int edge_type_count, int max_results,
+                              bool (*exclude_path)(const char *), cbm_traverse_result_t *out);
+
+/* Multi-source BFS. "both" joins two independently directed walks before
+ * taking the minimum hop, excluding seeds and sorting by (hop, id).
+ * *truncated is set when more than max_results nodes were reached. */
 int cbm_store_bfs_multi(cbm_store_t *s, const int64_t *seed_ids, int seed_count,
                         const char *direction, const char **edge_types, int edge_type_count,
                         int max_depth, int max_results, cbm_traverse_result_t *out,
                         bool *truncated);
+
+/* Cancellable variant. A cancelled walk returns CBM_STORE_CANCELLED and an empty result. */
+int cbm_store_bfs_multi_cancellable(cbm_store_t *s, const int64_t *seed_ids, int seed_count,
+                                    const char *direction, const char **edge_types,
+                                    int edge_type_count, int max_depth, int max_results,
+                                    cbm_traverse_result_t *out, bool *truncated,
+                                    cbm_store_cancel_fn cancel, void *context);
 
 /* Free a traverse result's allocated memory. */
 void cbm_store_traverse_free(cbm_traverse_result_t *out);
@@ -1321,11 +1376,14 @@ int cbm_adr_validate_section_name(const char *name, char *errbuf, int errbuf_siz
 
 /* ── Search helpers (exposed for testing) ───────────────────────── */
 
-/* Convert a glob pattern to SQL LIKE pattern. Caller must free result. */
+/* Convert a glob to a pattern for LIKE ? ESCAPE '\'. Caller frees the result. */
 char *cbm_glob_to_like(const char *pattern);
 
-/* Extract literal substrings (>= 3 chars) from a regex pattern for LIKE pre-filtering.
- * Bails on alternation (|). Returns count of hints written to out[].
+/* Like cbm_glob_to_like, with substring matching for paths without glob wildcards. */
+char *cbm_search_file_like(const char *pattern);
+
+/* Extract required literal substrings (>= 3 chars) for LIKE pre-filtering.
+ * Returns zero when the pattern cannot be safely narrowed.
  * Each out[i] is malloc'd — caller must free each string. */
 int cbm_extract_like_hints(const char *pattern, char **out, int max_out);
 

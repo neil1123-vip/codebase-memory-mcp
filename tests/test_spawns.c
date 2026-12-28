@@ -315,7 +315,15 @@ static const sp_file_t SP_FILES[] = {
     {"deploy.go", "package main\n\nimport \"os/exec\"\n\n"
                   "func deploy() { exec.Command(\"kubectl\", \"apply\").Run() }\n"},
     {"launch.js", "const { spawn } = require(\"child_process\");\n"
-                  "function start() { spawn(\"node\", [\"server.js\"]); }\n"},
+                  "const { execFile: runFile } = require(\"node:child_process\");\n"
+                  "function start() { spawn(\"node\", [\"server.js\"]); }\n"
+                  "function useAlias() { runFile(\"python\"); }\n"
+                  "function useParam(spawn) { spawn(\"param-shadow\"); }\n"
+                  "function useLate() { spawn(\"lexical-shadow\"); const spawn = () => {}; }\n"
+                  "function useVar() { spawn(\"var-shadow\"); if (false) { var spawn; } }\n"},
+    {"own.js", "const { spawn } = require(\"child_process\");\n"
+               "function require(name) { return {}; }\n"
+               "function useOwnLoader() { spawn(\"loader-shadow\"); }\n"},
 };
 #define SP_FILE_COUNT ((int)(sizeof(SP_FILES) / sizeof(SP_FILES[0])))
 
@@ -327,6 +335,11 @@ TEST(spawns_in_the_graph) {
     ASSERT_EQ(sp_spawns(&p, "clean", "rm"), 1);
     ASSERT_EQ(sp_spawns(&p, "deploy", "kubectl"), 1);
     ASSERT_EQ(sp_spawns(&p, "start", "node"), 1);
+    ASSERT_EQ(sp_spawns(&p, "useAlias", "python"), 1);
+    ASSERT_EQ(sp_spawns(&p, "useParam", "param-shadow"), 0);
+    ASSERT_EQ(sp_spawns(&p, "useLate", "lexical-shadow"), 0);
+    ASSERT_EQ(sp_spawns(&p, "useVar", "var-shadow"), 0);
+    ASSERT_EQ(sp_spawns(&p, "useOwnLoader", "loader-shadow"), 0);
     /* The spawn replaces the CALLS edge a guess would have made. */
     ASSERT_EQ(sp_calls(&p, "build", "run"), 0);
     /* A project-defined system() is code, not a process. */

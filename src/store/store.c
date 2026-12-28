@@ -55,18 +55,18 @@ enum {
     ST_GLOB_MIN_LEN = 3,
     ST_GLOB_SKIP = 2,
     ST_MAX_LANG = 10,
-    ST_SEARCH_MAX_BINDS = 48,   /* LIKE pre-filters + anchored-name range bounds add binds */
-    ST_LIKE_POOL_MAX = 12,      /* max malloc'd LIKE strings alive during one search */
-    ST_LIKE_HINT_MAX = 2,       /* max LIKE hints extracted per regex pattern */
-    ST_NAME_RANGE_PREFIX = 64,  /* longest anchored name prefix seeked on */
-    ST_NAME_RANGE_LETTERS = 3,  /* case-insensitive: letters expanded into case variants */
-    ST_NAME_RANGE_MAX = 8,      /* 2^ST_NAME_RANGE_LETTERS name ranges (UNION ALL arms) */
+    ST_SEARCH_MAX_BINDS = 48,  /* filters, including LIKE pre-filters */
+    ST_LIKE_POOL_MAX = 12,     /* max malloc'd LIKE strings alive during one search */
+    ST_LIKE_HINT_MAX = 2,      /* max LIKE hints extracted per regex pattern */
+    ST_NAME_RANGE_PREFIX = 64, /* longest anchored name prefix seeked on */
+    ST_NAME_RANGE_LETTERS = 3, /* case-insensitive: letters expanded into case variants */
+    ST_NAME_RANGE_MAX = 32,    /* four distinct prefixes at eight case variants each */
+    ST_SEARCH_RANGE_BINDS = ST_SEARCH_MAX_BINDS + 2 * ST_NAME_RANGE_MAX,
     ST_NAME_RANGE_ARM_SQL = 96, /* per-arm SQL beyond the select list and WHERE */
     ST_MAX_PKGS = 64,
     ST_INIT_CAP_4 = 4,
     ST_HEADER_PREFIX = 3,
     ST_MIN_INDEGREE = 3,
-    ST_MAX_PATH_DEPTH = 3,
     ST_MAX_ITERATIONS = 10,
     ST_MAX_SECTIONS = 16,
     ST_METHOD_PROP_LEN = 8,
@@ -97,6 +97,7 @@ enum {
 #include "foundation/log.h"
 #include "foundation/mem_core.h"
 #include "foundation/compat_regex.h"
+#include "foundation/json_writer.h"
 #include "callable_sig.h"        /* cbm_qn_callable_base_len: base-match tier */
 #include "foundation/mem_core.h" /* cbm_alloc: pattern buffers */
 #include "foundation/str_util.h"
@@ -141,7 +142,7 @@ struct cbm_store {
     uint64_t read_batch_started_ms; /* when it was last (re)begun */
     /* In-memory adjacency (graph_mem.h). Only a read-only query store of a
      * sealed (rollback-journal) DB qualifies, keyed by its generation and
-     * file state (store_rollback_file_state). Acquired on the first walk,
+     * file state (cbm_store_read_image). Acquired on the first walk,
      * released at close. */
     bool query_store;
     bool graph_mem_tried;
@@ -152,6 +153,7 @@ struct cbm_store {
     sqlite3_stmt *stmt_upsert_node;
     sqlite3_stmt *stmt_find_node_by_id;
     sqlite3_stmt *stmt_find_node_by_qn;
+    sqlite3_stmt *stmt_find_source_node;
     sqlite3_stmt *stmt_find_node_by_qn_any; /* QN lookup without project filter */
     sqlite3_stmt *stmt_find_nodes;
     sqlite3_stmt *stmt_find_nodes_by_name;
@@ -181,6 +183,8 @@ struct cbm_store {
 
     sqlite3_stmt *stmt_upsert_file_hash;
     sqlite3_stmt *stmt_get_file_hashes;
+    sqlite3_stmt *stmt_count_file_hashes;
+    sqlite3_stmt *stmt_coverage_path;
     sqlite3_stmt *stmt_delete_file_hash;
     sqlite3_stmt *stmt_delete_file_hashes;
 
@@ -298,11 +302,7 @@ static void read_batch_renew(cbm_store_t *s) {
     (void)cbm_store_read_batch_begin(s);
 }
 
-static sqlite3_stmt *prepare_cached(cbm_store_t *s, sqlite3_stmt **slot, const char *sql) {
-    if (!s || !s->db) {
-        return NULL;
-    }
-    read_batch_renew(s);
+static sqlite3_stmt *prepare_in_snapshot(cbm_store_t *s, sqlite3_stmt **slot, const char *sql) {
     if (*slot) {
         sqlite3_reset(*slot);
         sqlite3_clear_bindings(*slot);
@@ -314,6 +314,14 @@ static sqlite3_stmt *prepare_cached(cbm_store_t *s, sqlite3_stmt **slot, const c
         return NULL;
     }
     return *slot;
+}
+
+static sqlite3_stmt *prepare_cached(cbm_store_t *s, sqlite3_stmt **slot, const char *sql) {
+    if (!s || !s->db) {
+        return NULL;
+    }
+    read_batch_renew(s);
+    return prepare_in_snapshot(s, slot, sql);
 }
 
 /* Get ISO-8601 timestamp. */
@@ -926,71 +934,151 @@ static void regex_free_cb(void *p) {
 /* Cache the compiled regex on argument slot 0 for the lifetime of the statement.
  * sqlite3_get_auxdata returns the cached pointer on subsequent rows (same parameter
  * value), so cbm_regcomp is called exactly once per statement instead of once per row. */
+static void sqlite_regex_match(sqlite3_context *ctx, sqlite3_value **argv, int flags) {
+    const char *pattern = (const char *)sqlite3_value_text(argv[0]);
+    const char *text = (const char *)sqlite3_value_text(argv[SKIP_ONE]);
+    if (!pattern || !text) {
+        sqlite3_result_int(ctx, 0);
+        return;
+    }
+
+    cbm_regex_t *re = (cbm_regex_t *)sqlite3_get_auxdata(ctx, 0);
+    bool cached = re != NULL;
+    if (!cached) {
+        re = malloc(sizeof(cbm_regex_t));
+        if (!re) {
+            sqlite3_result_error_nomem(ctx);
+            return;
+        }
+        int rc = cbm_regcomp(re, pattern, CBM_REG_EXTENDED | CBM_REG_NOSUB | flags);
+        if (rc != 0) {
+            free(re);
+            sqlite3_result_error(ctx,
+                                 rc == CBM_REG_ETOOBIG ? CBM_REG_ETOOBIG_REASON : "invalid regex",
+                                 CBM_NOT_FOUND);
+            return;
+        }
+    }
+
+    sqlite3_result_int(ctx, cbm_regexec(re, text, 0, NULL, 0) == 0 ? SKIP_ONE : 0);
+    /* SQLite can call the destructor before set_auxdata returns. */
+    if (!cached)
+        sqlite3_set_auxdata(ctx, 0, re, regex_free_cb);
+}
+
 static void sqlite_regexp(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
     (void)argc;
-    const char *pattern = (const char *)sqlite3_value_text(argv[0]);
-    const char *text = (const char *)sqlite3_value_text(argv[SKIP_ONE]);
-    if (!pattern || !text) {
-        sqlite3_result_int(ctx, 0);
-        return;
-    }
-
-    cbm_regex_t *re = (cbm_regex_t *)sqlite3_get_auxdata(ctx, 0);
-    if (!re) {
-        re = malloc(sizeof(cbm_regex_t));
-        if (!re) {
-            sqlite3_result_error_nomem(ctx);
-            return;
-        }
-        int rc = cbm_regcomp(re, pattern, CBM_REG_EXTENDED | CBM_REG_NOSUB);
-        if (rc != 0) {
-            free(re);
-            sqlite3_result_error(ctx,
-                                 rc == CBM_REG_ETOOBIG ? CBM_REG_ETOOBIG_REASON : "invalid regex",
-                                 CBM_NOT_FOUND);
-            return;
-        }
-        sqlite3_set_auxdata(ctx, 0, re, regex_free_cb);
-    }
-
-    sqlite3_result_int(ctx, cbm_regexec(re, text, 0, NULL, 0) == 0 ? SKIP_ONE : 0);
+    sqlite_regex_match(ctx, argv, 0);
 }
 
-/* Case-insensitive REGEXP variant — same auxdata caching strategy. */
 static void sqlite_iregexp(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
     (void)argc;
-    const char *pattern = (const char *)sqlite3_value_text(argv[0]);
-    const char *text = (const char *)sqlite3_value_text(argv[SKIP_ONE]);
-    if (!pattern || !text) {
-        sqlite3_result_int(ctx, 0);
+    sqlite_regex_match(ctx, argv, CBM_REG_ICASE);
+}
+
+/* Follow SQLite's UTF-8 reader even for non-Unicode filenames on Unix. */
+static unsigned file_like_char(const unsigned char **p) {
+    unsigned c = *(*p)++;
+    if (c < 0xc0)
+        return c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c;
+    if (c < 0xe0)
+        c &= 0x1f;
+    else if (c < 0xf0)
+        c &= 0x0f;
+    else if (c < 0xf8)
+        c &= 0x07;
+    else if (c < 0xfc)
+        c &= 0x03;
+    else
+        c &= c < 0xfe ? 1u : 0u;
+    while ((**p & 0xc0) == 0x80)
+        c = (c << 6) | (*(*p)++ & 0x3f);
+    if (c < 0x80 || (c >= 0xd800 && c <= 0xdfff) || c == 0xfffe || c == 0xffff)
+        return 0xfffd;
+    return c;
+}
+
+/* A long escaped pattern can exceed SQLite's LIKE limit. Use one retry
+ * point instead of recursive LIKE and stop when the suffix no longer fits. */
+static bool long_file_match(const unsigned char *pat, const unsigned char *path, size_t len,
+                            size_t minimum) {
+    const unsigned char *end = path + len;
+    const unsigned char *star = NULL;
+    const unsigned char *retry = NULL;
+    size_t star_min = 0;
+    while (minimum <= (size_t)(end - path)) {
+        if (*pat == '%') {
+            if (!pat[1])
+                return true;
+            star = ++pat;
+            retry = path;
+            star_min = minimum;
+        } else if (!*path) {
+            return !*pat;
+        } else {
+            bool any = *pat == '_';
+            if (*pat == '\\')
+                pat++;
+            if (*pat && (file_like_char(&pat) == file_like_char(&path) || any)) {
+                minimum--;
+            } else if (star && *retry) {
+                (void)file_like_char(&retry);
+                path = retry;
+                pat = star;
+                minimum = star_min;
+            } else {
+                return false;
+            }
+        }
+    }
+    return false;
+}
+
+static void sqlite_long_file_like(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
+    (void)argc;
+    const unsigned char *pat = sqlite3_value_text(argv[0]);
+    const unsigned char *path = sqlite3_value_text(argv[1]);
+    if (!pat || !path) {
+        if (sqlite3_errcode(sqlite3_context_db_handle(ctx)) == SQLITE_NOMEM)
+            sqlite3_result_error_nomem(ctx);
         return;
     }
-
-    cbm_regex_t *re = (cbm_regex_t *)sqlite3_get_auxdata(ctx, 0);
-    if (!re) {
-        re = malloc(sizeof(cbm_regex_t));
-        if (!re) {
+    size_t *minimum = sqlite3_get_auxdata(ctx, 0);
+    bool cached = minimum != NULL;
+    if (!cached) {
+        minimum = sqlite3_malloc(sizeof(*minimum));
+        if (!minimum) {
             sqlite3_result_error_nomem(ctx);
             return;
         }
-        int rc = cbm_regcomp(re, pattern, CBM_REG_EXTENDED | CBM_REG_NOSUB | CBM_REG_ICASE);
-        if (rc != 0) {
-            free(re);
-            sqlite3_result_error(ctx,
-                                 rc == CBM_REG_ETOOBIG ? CBM_REG_ETOOBIG_REASON : "invalid regex",
-                                 CBM_NOT_FOUND);
-            return;
+        *minimum = 0;
+        for (const unsigned char *p = pat; *p;) {
+            if (*p != '%')
+                (*minimum)++;
+            if (*p == '\\' && p[1])
+                p++;
+            (void)file_like_char(&p);
         }
-        sqlite3_set_auxdata(ctx, 0, re, regex_free_cb);
     }
-
-    sqlite3_result_int(ctx, cbm_regexec(re, text, 0, NULL, 0) == 0 ? SKIP_ONE : 0);
+    sqlite3_result_int(ctx,
+                       long_file_match(pat, path, (size_t)sqlite3_value_bytes(argv[1]), *minimum));
+    if (!cached)
+        sqlite3_set_auxdata(ctx, 0, minimum, sqlite3_free);
 }
 
-/* Cosine similarity between two int8 BLOB vectors.
- * Returns float in [-1, 1].  Used for vector search at query time. */
+typedef struct vs_query vs_query_t;
+static double vs_min_cosine_score(const int8_t *node_vec, int node_vec_len,
+                                  const vs_query_t *query);
+
+/* Search binds the prepared keywords once. Keep the two-BLOB SQL form too. */
 static void sqlite_cosine_i8(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
     (void)argc;
+    const vs_query_t *query = sqlite3_value_pointer(argv[SKIP_ONE], "cbm.vs_query");
+    if (query) {
+        const int8_t *vec = sqlite3_value_blob(argv[0]);
+        sqlite3_result_double(ctx, vs_min_cosine_score(vec, sqlite3_value_bytes(argv[0]), query));
+        return;
+    }
     if (sqlite3_value_type(argv[0]) != SQLITE_BLOB ||
         sqlite3_value_type(argv[SKIP_ONE]) != SQLITE_BLOB) {
         sqlite3_result_double(ctx, 0.0);
@@ -1077,6 +1165,9 @@ static cbm_store_t *store_open_internal(const char *path, bool in_memory, bool c
     /* Case-insensitive variant for search with case_sensitive=false */
     sqlite3_create_function(s->db, "iregexp", ST_COL_2, SQLITE_UTF8 | SQLITE_DETERMINISTIC, NULL,
                             sqlite_iregexp, NULL, NULL);
+    sqlite3_create_function(s->db, "cbm_long_file_like", ST_COL_2,
+                            SQLITE_UTF8 | SQLITE_DETERMINISTIC, NULL, sqlite_long_file_like, NULL,
+                            NULL);
     /* Int8 cosine similarity for vector search */
     sqlite3_create_function(s->db, "cbm_cosine_i8", ST_COL_2, SQLITE_UTF8 | SQLITE_DETERMINISTIC,
                             NULL, sqlite_cosine_i8, NULL, NULL);
@@ -1371,6 +1462,9 @@ cbm_store_t *cbm_store_open_path_query(const char *db_path) {
                             sqlite_regexp, NULL, NULL);
     sqlite3_create_function(s->db, "iregexp", ST_COL_2, SQLITE_UTF8 | SQLITE_DETERMINISTIC, NULL,
                             sqlite_iregexp, NULL, NULL);
+    sqlite3_create_function(s->db, "cbm_long_file_like", ST_COL_2,
+                            SQLITE_UTF8 | SQLITE_DETERMINISTIC, NULL, sqlite_long_file_like, NULL,
+                            NULL);
     sqlite3_create_function(s->db, "cbm_cosine_i8", ST_COL_2, SQLITE_UTF8 | SQLITE_DETERMINISTIC,
                             NULL, sqlite_cosine_i8, NULL, NULL);
     sqlite3_create_function(s->db, "cbm_camel_split", SKIP_ONE, SQLITE_UTF8 | SQLITE_DETERMINISTIC,
@@ -1595,9 +1689,10 @@ void cbm_store_close(cbm_store_t *s) {
     }
     cbm_store_read_batch_end(s);
 
-    /* Checkpoint WAL before close to prevent orphan WAL accumulation.
-     * Best-effort — silently skips if concurrent reader holds a lock. */
-    if (s->db && s->db_path) {
+    /* A read-only query handle cannot write a checkpoint. Trying anyway
+     * contends with live writers (notably activity.db during catalog scans).
+     * Keep the best-effort checkpoint for writable stores. */
+    if (s->db && s->db_path && !s->query_store) {
         (void)sqlite3_wal_checkpoint_v2(s->db, NULL, SQLITE_CHECKPOINT_PASSIVE, NULL, NULL);
     }
 
@@ -1605,6 +1700,7 @@ void cbm_store_close(cbm_store_t *s) {
     finalize_stmt(&s->stmt_upsert_node);
     finalize_stmt(&s->stmt_find_node_by_id);
     finalize_stmt(&s->stmt_find_node_by_qn);
+    finalize_stmt(&s->stmt_find_source_node);
     finalize_stmt(&s->stmt_find_node_by_qn_any);
     finalize_stmt(&s->stmt_find_nodes);
     finalize_stmt(&s->stmt_find_nodes_by_name);
@@ -1634,6 +1730,8 @@ void cbm_store_close(cbm_store_t *s) {
 
     finalize_stmt(&s->stmt_upsert_file_hash);
     finalize_stmt(&s->stmt_get_file_hashes);
+    finalize_stmt(&s->stmt_count_file_hashes);
+    finalize_stmt(&s->stmt_coverage_path);
     finalize_stmt(&s->stmt_delete_file_hash);
     finalize_stmt(&s->stmt_delete_file_hashes);
 
@@ -2737,6 +2835,7 @@ int cbm_store_dump_to_file(cbm_store_t *s, const char *dest_path) {
     sqlite3 *dest_db = NULL;
     int rc = sqlite3_open_v2(tmp_api, &dest_db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, NULL);
     if (rc != SQLITE_OK) {
+        sqlite3_close(dest_db);
         store_set_error(s, "dump: cannot open temp file");
         return CBM_STORE_ERR;
     }
@@ -3095,11 +3194,11 @@ int cbm_store_meta_put(cbm_store_t *s, const char *key, const char *value) {
         sqlite3_finalize(set);
         return rollback_savepoint_preserving_error(s, rollback, release);
     }
-    bind_text(set, SKIP_ONE, key);
-    bind_text(set, ST_COL_2, value);
-    int rc = sqlite3_step(set);
+    bool written = bind_text(set, SKIP_ONE, key) == SQLITE_OK &&
+                   bind_text(set, ST_COL_2, value) == SQLITE_OK &&
+                   sqlite3_step(set) == SQLITE_DONE && sqlite3_changes(s->db) == SKIP_ONE;
     sqlite3_finalize(set);
-    if (rc != SQLITE_DONE) {
+    if (!written) {
         store_set_error_sqlite(s, "store_meta put");
         return rollback_savepoint_preserving_error(s, rollback, release);
     }
@@ -3281,8 +3380,8 @@ int64_t cbm_store_upsert_node(cbm_store_t *s, const cbm_node_t *n) {
     return CBM_STORE_ERR;
 }
 
-/* Scan a node from current row of stmt. Heap-allocates strings. */
-static void scan_node(sqlite3_stmt *stmt, cbm_node_t *n) {
+/* Scan the shared node fields. Heap-allocates strings. */
+static void scan_node_identity(sqlite3_stmt *stmt, cbm_node_t *n) {
     n->id = sqlite3_column_int64(stmt, 0);
     n->project = heap_strdup((const char *)sqlite3_column_text(stmt, SKIP_ONE));
     n->label = heap_strdup((const char *)sqlite3_column_text(stmt, CBM_SZ_2));
@@ -3291,6 +3390,10 @@ static void scan_node(sqlite3_stmt *stmt, cbm_node_t *n) {
     n->file_path = heap_strdup((const char *)sqlite3_column_text(stmt, CBM_SZ_5));
     n->start_line = sqlite3_column_int(stmt, CBM_SZ_6);
     n->end_line = sqlite3_column_int(stmt, CBM_SZ_7);
+}
+
+static void scan_node(sqlite3_stmt *stmt, cbm_node_t *n) {
+    scan_node_identity(stmt, n);
     n->properties_json = heap_strdup((const char *)sqlite3_column_text(stmt, ST_COL_8));
 }
 
@@ -3315,22 +3418,14 @@ int cbm_store_find_node_by_id(cbm_store_t *s, int64_t id, cbm_node_t *out) {
     return CBM_STORE_NOT_FOUND;
 }
 
-int cbm_store_find_node_by_qn(cbm_store_t *s, const char *project, const char *qn,
-                              cbm_node_t *out) {
-    if (!s || !s->db) {
-        return CBM_STORE_ERR;
-    }
-    sqlite3_stmt *stmt =
-        prepare_cached(s, &s->stmt_find_node_by_qn,
-                       "SELECT id, project, label, name, qualified_name, file_path, "
-                       "start_line, end_line, properties FROM nodes "
-                       "WHERE project = ?1 AND qualified_name = ?2;");
+static int find_project_node(sqlite3_stmt *stmt, const char *project, const char *key,
+                             cbm_node_t *out) {
     if (!stmt) {
         return CBM_STORE_ERR;
     }
 
     bind_text(stmt, SKIP_ONE, project);
-    bind_text(stmt, ST_COL_2, qn);
+    bind_text(stmt, ST_COL_2, key);
     int rc = sqlite3_step(stmt);
     if (rc == SQLITE_ROW) {
         scan_node(stmt, out);
@@ -3338,7 +3433,33 @@ int cbm_store_find_node_by_qn(cbm_store_t *s, const char *project, const char *q
         return CBM_STORE_OK;
     }
     sqlite3_reset(stmt);
-    return CBM_STORE_NOT_FOUND;
+    return rc == SQLITE_DONE ? CBM_STORE_NOT_FOUND : CBM_STORE_ERR;
+}
+
+int cbm_store_find_node_by_qn(cbm_store_t *s, const char *project, const char *qn,
+                              cbm_node_t *out) {
+    if (!s || !s->db)
+        return CBM_STORE_ERR;
+    sqlite3_stmt *stmt =
+        prepare_cached(s, &s->stmt_find_node_by_qn,
+                       "SELECT id, project, label, name, qualified_name, file_path, "
+                       "start_line, end_line, properties FROM nodes "
+                       "WHERE project = ?1 AND qualified_name = ?2;");
+    return find_project_node(stmt, project, qn, out);
+}
+
+int cbm_store_find_source_node(cbm_store_t *s, const char *project, const char *path,
+                               cbm_node_t *out) {
+    if (!s || !s->db || !project || !path || !out)
+        return CBM_STORE_ERR;
+    sqlite3_stmt *stmt =
+        prepare_cached(s, &s->stmt_find_source_node,
+                       "SELECT id, project, label, name, qualified_name, file_path, "
+                       "start_line, end_line, properties FROM nodes "
+                       "WHERE project = ?1 AND file_path = ?2 AND label IN ('Module','File') "
+                       "ORDER BY label = 'Module' AND start_line = 1 DESC, label = 'File' DESC, "
+                       "end_line DESC, id LIMIT 1;");
+    return find_project_node(stmt, project, path, out);
 }
 
 int cbm_store_find_node_by_qn_any(cbm_store_t *s, const char *qn, cbm_node_t *out) {
@@ -3818,62 +3939,58 @@ static bool file_outline_cancelled(const file_outline_cancel_guard_t *guard) {
 }
 
 static int file_outline_progress_cancel(void *context) {
-    return file_outline_cancelled((const file_outline_cancel_guard_t *)context) ? 1 : 0;
+    return file_outline_cancelled((const file_outline_cancel_guard_t *)context);
 }
 
-static bool file_outline_build_sql(char *sql, size_t sql_size, bool count_only, int label_count) {
-    int written =
-        snprintf(sql, sql_size,
-                 count_only ? "SELECT COUNT(*) FROM nodes WHERE project = ?1 AND file_path = ?2 "
-                              "AND label NOT IN ('Module','Package','File','Folder','Project')"
-                            : "SELECT name, label, qualified_name, start_line, end_line FROM nodes "
-                              "WHERE project = ?1 AND file_path = ?2 "
-                              "AND label NOT IN ('Module','Package','File','Folder','Project')");
-    if (written < 0 || (size_t)written >= sql_size) {
-        return false;
-    }
-    size_t used = (size_t)written;
-    if (label_count > 0) {
-        written = snprintf(sql + used, sql_size - used, " AND label IN (");
-        if (written < 0 || (size_t)written >= sql_size - used) {
-            return false;
-        }
-        used += (size_t)written;
-        for (int i = 0; i < label_count; i++) {
-            written = snprintf(sql + used, sql_size - used, "%s?%d", i > 0 ? "," : "", i + 3);
-            if (written < 0 || (size_t)written >= sql_size - used) {
-                return false;
-            }
-            used += (size_t)written;
-        }
-        written = snprintf(sql + used, sql_size - used, ")");
-        if (written < 0 || (size_t)written >= sql_size - used) {
-            return false;
-        }
-        used += (size_t)written;
-    }
-    if (!count_only) {
-        int limit_bind = label_count + 3;
-        int offset_bind = limit_bind + 1;
-        written = snprintf(sql + used, sql_size - used,
-                           " ORDER BY start_line, end_line, label COLLATE BINARY, "
-                           "name COLLATE BINARY, qualified_name COLLATE BINARY, id "
-                           "LIMIT ?%d OFFSET ?%d",
-                           limit_bind, offset_bind);
-        if (written < 0 || (size_t)written >= sql_size - used) {
-            return false;
-        }
-    }
-    return true;
-}
+static bool search_sql_append(char *buf, size_t cap, size_t *len, const char *fmt, ...);
 
-static void file_outline_bind_common(sqlite3_stmt *stmt, const char *project, const char *file_path,
-                                     const char *const *labels, int label_count) {
-    bind_text(stmt, ST_COL_1, project);
-    bind_text(stmt, ST_COL_2, file_path);
+static int file_outline_prepare(cbm_store_t *s, const char *project, const char *file_path,
+                                const char *const *labels, int label_count, int limit, int offset,
+                                bool sort_all, sqlite3_stmt **out) {
+    bool count_only = limit == 0;
+    char sql[CBM_SZ_1K];
+    size_t len = 0;
+    const char *columns =
+        count_only ? "COUNT(*)" : "name, label, qualified_name, start_line, end_line";
+    if (!search_sql_append(sql, sizeof(sql), &len,
+                           "SELECT %s FROM nodes WHERE project = ? AND file_path = ? "
+                           "AND label <> 'Module' AND label <> 'Package' AND label <> 'File' "
+                           "AND label <> 'Folder' AND label <> 'Project'",
+                           columns)) {
+        return SQLITE_ERROR;
+    }
     for (int i = 0; i < label_count; i++) {
-        bind_text(stmt, i + 3, labels[i]);
+        if (!search_sql_append(sql, sizeof(sql), &len, "%s?%s", i ? "," : " AND label IN (",
+                               i + SKIP_ONE == label_count ? ")" : "")) {
+            return SQLITE_ERROR;
+        }
     }
+    if (!count_only &&
+        !search_sql_append(sql, sizeof(sql), &len,
+                           " ORDER BY start_line, end_line, label COLLATE BINARY, "
+                           "name COLLATE BINARY, qualified_name COLLATE BINARY, id%s",
+                           sort_all ? "" : " LIMIT ? OFFSET ?")) {
+        return SQLITE_ERROR;
+    }
+    sqlite3_stmt *stmt = NULL;
+    int rc = sqlite3_prepare_v2(s->db, sql, CBM_NOT_FOUND, &stmt, NULL);
+    if (rc == SQLITE_OK) {
+        rc = bind_text(stmt, ST_COL_1, project);
+    }
+    if (rc == SQLITE_OK) {
+        rc = bind_text(stmt, ST_COL_2, file_path);
+    }
+    for (int i = 0; rc == SQLITE_OK && i < label_count; i++) {
+        rc = bind_text(stmt, i + ST_COL_3, labels[i]);
+    }
+    if (rc == SQLITE_OK && !count_only && !sort_all) {
+        rc = sqlite3_bind_int(stmt, label_count + ST_COL_3, limit);
+        if (rc == SQLITE_OK) {
+            rc = sqlite3_bind_int(stmt, label_count + ST_COL_4, offset);
+        }
+    }
+    *out = stmt;
+    return rc;
 }
 
 void cbm_store_free_file_outline(cbm_file_outline_row_t *rows, int count) {
@@ -3881,11 +3998,95 @@ void cbm_store_free_file_outline(cbm_file_outline_row_t *rows, int count) {
         return;
     }
     for (int i = 0; i < count; i++) {
-        free((char *)rows[i].name);
-        free((char *)rows[i].label);
-        free((char *)rows[i].qualified_name);
+        /* Each name owns the three adjacent strings. */
+        cbm_free(CBM_MEM_CLASS_STORE, (char *)rows[i].name);
     }
-    free(rows);
+    cbm_free(CBM_MEM_CLASS_STORE, rows);
+}
+
+static int file_outline_copy_row(sqlite3_stmt *stmt, cbm_file_outline_row_t *row,
+                                 size_t *remaining) {
+    const char *name = (const char *)sqlite3_column_text(stmt, 0);
+    const char *label = (const char *)sqlite3_column_text(stmt, ST_COL_1);
+    const char *qn = (const char *)sqlite3_column_text(stmt, ST_COL_2);
+    if (!name || !label || !qn) {
+        return CBM_STORE_ERR;
+    }
+    size_t name_len = (size_t)sqlite3_column_bytes(stmt, 0) + SKIP_ONE;
+    size_t label_len = (size_t)sqlite3_column_bytes(stmt, ST_COL_1) + SKIP_ONE;
+    size_t qn_len = (size_t)sqlite3_column_bytes(stmt, ST_COL_2) + SKIP_ONE;
+    size_t bytes = name_len + label_len + qn_len;
+    if (bytes > *remaining) {
+        return CBM_STORE_SCAN_LIMIT;
+    }
+    char *text = cbm_alloc(CBM_MEM_CLASS_STORE, bytes);
+    if (!text) {
+        return CBM_STORE_ERR;
+    }
+    row->name = memcpy(text, name, name_len);
+    row->label = memcpy(text + name_len, label, label_len);
+    row->qualified_name = memcpy(text + name_len + label_len, qn, qn_len);
+    row->start_line = sqlite3_column_int(stmt, ST_COL_3);
+    row->end_line = sqlite3_column_int(stmt, ST_COL_4);
+    *remaining -= bytes;
+    return CBM_STORE_OK;
+}
+
+static int file_outline_read_page(sqlite3_stmt *stmt, const file_outline_cancel_guard_t *guard,
+                                  cbm_file_outline_row_t *rows, int count, int skip) {
+    size_t remaining = (size_t)CBM_STORE_FILE_OUTLINE_MAX_TEXT_BYTES;
+    for (int i = -skip; i < count; i++) {
+        if (file_outline_cancelled(guard)) {
+            return CBM_STORE_CANCELLED;
+        }
+        int rc = sqlite3_step(stmt);
+        if (rc != SQLITE_ROW) {
+            return rc == SQLITE_INTERRUPT ? CBM_STORE_CANCELLED : CBM_STORE_ERR;
+        }
+        if (i < 0) {
+            continue;
+        }
+        rc = file_outline_copy_row(stmt, &rows[i], &remaining);
+        if (rc != CBM_STORE_OK) {
+            return rc;
+        }
+    }
+    int rc = sqlite3_step(stmt);
+    if (rc == SQLITE_INTERRUPT || file_outline_cancelled(guard)) {
+        return CBM_STORE_CANCELLED;
+    }
+    return rc == SQLITE_DONE ? CBM_STORE_OK : CBM_STORE_ERR;
+}
+
+static int file_outline_count(cbm_store_t *s, const char *project, const char *file_path,
+                              const char *const *labels, int label_count,
+                              const file_outline_cancel_guard_t *guard, sqlite3_stmt **counter,
+                              int *total) {
+    int rc = file_outline_prepare(s, project, file_path, labels, label_count, 0, 0, false, counter);
+    if (rc == SQLITE_OK) {
+        rc = sqlite3_step(*counter);
+    }
+    if (rc == SQLITE_INTERRUPT || file_outline_cancelled(guard)) {
+        return CBM_STORE_CANCELLED;
+    }
+    if (rc != SQLITE_ROW || sqlite3_column_int64(*counter, 0) > INT_MAX) {
+        store_set_error_sqlite(s, "file outline count");
+        return CBM_STORE_ERR;
+    }
+    *total = sqlite3_column_int(*counter, 0);
+    return CBM_STORE_OK;
+}
+
+static bool file_outline_valid_labels(const char *const *labels, int count) {
+    if (count < 0 || count > CBM_STORE_FILE_OUTLINE_MAX_LABELS || (count && !labels)) {
+        return false;
+    }
+    for (int i = 0; i < count; i++) {
+        if (!labels[i] || !labels[i][0]) {
+            return false;
+        }
+    }
+    return true;
 }
 
 int cbm_store_get_file_outline(cbm_store_t *s, const char *project, const char *file_path,
@@ -3902,15 +4103,9 @@ int cbm_store_get_file_outline(cbm_store_t *s, const char *project, const char *
         *total = 0;
     }
     if (!s || !s->db || !project || !project[0] || !file_path || !file_path[0] || !out || !count ||
-        !total || label_count < 0 || label_count > CBM_STORE_FILE_OUTLINE_MAX_LABELS ||
-        (label_count > 0 && !labels) || limit < 1 || limit > CBM_STORE_FILE_OUTLINE_MAX_LIMIT ||
-        offset < 0) {
+        !total || !file_outline_valid_labels(labels, label_count) || limit <= 0 ||
+        limit > CBM_STORE_FILE_OUTLINE_MAX_LIMIT || offset < 0) {
         return CBM_STORE_ERR;
-    }
-    for (int i = 0; i < label_count; i++) {
-        if (!labels[i] || !labels[i][0]) {
-            return CBM_STORE_ERR;
-        }
     }
 
     file_outline_cancel_guard_t guard = {.cancel = cancel, .context = cancel_context};
@@ -3919,119 +4114,57 @@ int cbm_store_get_file_outline(cbm_store_t *s, const char *project, const char *
     }
     /* Even a NULL cancellation callback must claim ownership: otherwise
      * this operation's cleanup could remove a surrounding scope's handler. */
-    if (!store_progress_acquire(s, &guard, 1000, file_outline_progress_cancel, &guard)) {
+    enum { OUTLINE_PROGRESS_INTERVAL = 1000 };
+    if (!store_progress_acquire(s, &guard, OUTLINE_PROGRESS_INTERVAL, file_outline_progress_cancel,
+                                &guard)) {
         return CBM_STORE_ERR;
     }
 
-    char sql[ST_SQL_BUF];
-    if (!file_outline_build_sql(sql, sizeof(sql), true, label_count)) {
-        store_progress_release(s, &guard);
-        return CBM_STORE_ERR;
-    }
-    sqlite3_stmt *stmt = NULL;
-    int rc = sqlite3_prepare_v2(s->db, sql, CBM_NOT_FOUND, &stmt, NULL);
-    if (rc != SQLITE_OK) {
-        store_set_error_sqlite(s, "file outline count prepare");
-        store_progress_release(s, &guard);
-        return CBM_STORE_ERR;
-    }
-    file_outline_bind_common(stmt, project, file_path, labels, label_count);
-    rc = sqlite3_step(stmt);
-    if (rc == SQLITE_ROW) {
-        *total = sqlite3_column_int(stmt, 0);
-    }
-    sqlite3_finalize(stmt);
-    if (rc == SQLITE_INTERRUPT || file_outline_cancelled(&guard)) {
-        store_progress_release(s, &guard);
-        *total = 0;
-        return CBM_STORE_CANCELLED;
-    }
-    if (rc != SQLITE_ROW) {
-        store_set_error_sqlite(s, "file outline count");
-        store_progress_release(s, &guard);
-        *total = 0;
-        return CBM_STORE_ERR;
+    /* Keep COUNT active so the page uses the same snapshot even in autocommit. */
+    sqlite3_stmt *counter = NULL;
+    sqlite3_stmt *page = NULL;
+    cbm_file_outline_row_t *rows = NULL;
+    int n = 0;
+    int result =
+        file_outline_count(s, project, file_path, labels, label_count, &guard, &counter, total);
+    if (result != CBM_STORE_OK || offset >= *total) {
+        goto done;
     }
 
-    if (!file_outline_build_sql(sql, sizeof(sql), false, label_count)) {
-        store_progress_release(s, &guard);
-        *total = 0;
-        return CBM_STORE_ERR;
+    /* A last-page LIMIT maintains a top-N tree for the whole file. Bound the
+     * alternative sort because SQLite cannot poll cancellation mid-merge. */
+    enum { OUTLINE_MAX_SORT_ROWS = 4096 };
+    n = limit < *total - offset ? limit : *total - offset;
+    bool sort_all = *total <= OUTLINE_MAX_SORT_ROWS && n == *total - offset;
+    int rc = file_outline_prepare(s, project, file_path, labels, label_count, n, offset, sort_all,
+                                  &page);
+    if (rc == SQLITE_INTERRUPT) {
+        result = CBM_STORE_CANCELLED;
+        goto done;
     }
-    stmt = NULL;
-    rc = sqlite3_prepare_v2(s->db, sql, CBM_NOT_FOUND, &stmt, NULL);
     if (rc != SQLITE_OK) {
         store_set_error_sqlite(s, "file outline prepare");
-        store_progress_release(s, &guard);
-        *total = 0;
-        return CBM_STORE_ERR;
+        result = CBM_STORE_ERR;
+        goto done;
     }
-    file_outline_bind_common(stmt, project, file_path, labels, label_count);
-    sqlite3_bind_int(stmt, label_count + 3, limit);
-    sqlite3_bind_int(stmt, label_count + 4, offset);
-
-    cbm_file_outline_row_t *rows = calloc((size_t)limit, sizeof(*rows));
+    rows = cbm_calloc_array(CBM_MEM_CLASS_STORE, (size_t)n, sizeof(*rows));
     if (!rows) {
-        sqlite3_finalize(stmt);
-        store_progress_release(s, &guard);
-        *total = 0;
-        return CBM_STORE_ERR;
+        result = CBM_STORE_ERR;
+        goto done;
     }
-    size_t text_bytes = 0U;
-    int n = 0;
-    bool was_cancelled = false;
-    for (;;) {
-        if (file_outline_cancelled(&guard)) {
-            was_cancelled = true;
-            break;
-        }
-        rc = sqlite3_step(stmt);
-        if (rc != SQLITE_ROW) {
-            break;
-        }
-        const char *name = (const char *)sqlite3_column_text(stmt, 0);
-        const char *label = (const char *)sqlite3_column_text(stmt, 1);
-        const char *qn = (const char *)sqlite3_column_text(stmt, 2);
-        size_t row_bytes = (size_t)sqlite3_column_bytes(stmt, 0) +
-                           (size_t)sqlite3_column_bytes(stmt, 1) +
-                           (size_t)sqlite3_column_bytes(stmt, 2) + 3U;
-        if (row_bytes > CBM_STORE_FILE_OUTLINE_MAX_TEXT_BYTES - text_bytes) {
-            sqlite3_finalize(stmt);
-            store_progress_release(s, &guard);
-            cbm_store_free_file_outline(rows, n);
-            *total = 0;
-            return CBM_STORE_SCAN_LIMIT;
-        }
-        rows[n].name = heap_strdup(name ? name : "");
-        rows[n].label = heap_strdup(label ? label : "");
-        rows[n].qualified_name = heap_strdup(qn ? qn : "");
-        rows[n].start_line = sqlite3_column_int(stmt, 3);
-        rows[n].end_line = sqlite3_column_int(stmt, 4);
-        if (!rows[n].name || !rows[n].label || !rows[n].qualified_name) {
-            sqlite3_finalize(stmt);
-            store_progress_release(s, &guard);
-            cbm_store_free_file_outline(rows, n + 1);
-            *total = 0;
-            return CBM_STORE_ERR;
-        }
-        text_bytes += row_bytes;
-        n++;
-    }
-    was_cancelled = was_cancelled || rc == SQLITE_INTERRUPT || file_outline_cancelled(&guard);
-    sqlite3_finalize(stmt);
-    store_progress_release(s, &guard);
-    if (was_cancelled) {
-        cbm_store_free_file_outline(rows, n);
-        *total = 0;
-        return CBM_STORE_CANCELLED;
-    }
-    if (rc != SQLITE_DONE) {
+    result = file_outline_read_page(page, &guard, rows, n, sort_all ? offset : 0);
+    if (result == CBM_STORE_ERR) {
         store_set_error_sqlite(s, "file outline rows");
+    }
+done:
+    sqlite3_finalize(page);
+    sqlite3_finalize(counter);
+    store_progress_release(s, &guard);
+    if (result != CBM_STORE_OK) {
         cbm_store_free_file_outline(rows, n);
         *total = 0;
-        return CBM_STORE_ERR;
+        return result;
     }
-
     *out = rows;
     *count = n;
     return CBM_STORE_OK;
@@ -4147,11 +4280,14 @@ int64_t cbm_store_insert_edge(cbm_store_t *s, const cbm_edge_t *e) {
         return CBM_STORE_ERR;
     }
 
-    bind_text(stmt, SKIP_ONE, safe_str(e->project));
-    sqlite3_bind_int64(stmt, PAIR_LEN, e->source_id);
-    sqlite3_bind_int64(stmt, CBM_SZ_3, e->target_id);
-    bind_text(stmt, ST_COL_4, safe_str(e->type));
-    bind_text(stmt, ST_COL_5, safe_props(e->properties_json));
+    if (bind_text(stmt, SKIP_ONE, safe_str(e->project)) != SQLITE_OK ||
+        sqlite3_bind_int64(stmt, PAIR_LEN, e->source_id) != SQLITE_OK ||
+        sqlite3_bind_int64(stmt, CBM_SZ_3, e->target_id) != SQLITE_OK ||
+        bind_text(stmt, ST_COL_4, safe_str(e->type)) != SQLITE_OK ||
+        bind_text(stmt, ST_COL_5, safe_props(e->properties_json)) != SQLITE_OK) {
+        store_set_error_sqlite(s, "insert_edge");
+        return CBM_STORE_ERR;
+    }
 
     int rc = sqlite3_step(stmt);
     if (rc == SQLITE_ROW) {
@@ -4246,8 +4382,74 @@ static void bind_proj_and_type(sqlite3_stmt *stmt, const void *data) {
     bind_text(stmt, ST_COL_2, b->type);
 }
 
+/* '/' and '0' are adjacent bytes. Match descendants literally, preserving
+ * SQLite LIKE's ASCII case folding, and keep the exact file match binary. */
+#define ARCH_PATH_SQL                                              \
+    " AND (file_path = ?2 OR (file_path >= ?2||'/' COLLATE NOCASE" \
+    " AND file_path < ?2||'0' COLLATE NOCASE))"
+#define ARCH_SCOPED_NODES \
+    "WITH scoped AS MATERIALIZED (SELECT id FROM nodes WHERE project=?1" ARCH_PATH_SQL ") "
+#define ARCH_SCOPED_EDGES "project=?1 AND source_id IN scoped AND target_id IN scoped"
+
 int cbm_store_fetch_call_edges(cbm_store_t *s, const char *project, int max_edges,
                                int64_t **out_src, int64_t **out_tgt, int *count, bool *truncated) {
+    return cbm_store_fetch_call_edges_scoped(s, project, NULL, max_edges, out_src, out_tgt, count,
+                                             truncated);
+}
+
+static bool grow_call_edges(int64_t **src, int64_t **tgt, int *cap) {
+    if (*cap > INT_MAX / ST_GROWTH || (size_t)*cap > SIZE_MAX / sizeof(**src) / ST_GROWTH) {
+        return false;
+    }
+    size_t bytes = (size_t)*cap * ST_GROWTH * sizeof(**src);
+    int64_t *grown_src = cbm_realloc(CBM_MEM_CLASS_STORE, *src, bytes);
+    if (!grown_src) {
+        return false;
+    }
+    *src = grown_src;
+    int64_t *grown_tgt = cbm_realloc(CBM_MEM_CLASS_STORE, *tgt, bytes);
+    if (!grown_tgt) {
+        return false;
+    }
+    *tgt = grown_tgt;
+    *cap *= ST_GROWTH;
+    return true;
+}
+
+static sqlite3_stmt *prepare_call_edges(cbm_store_t *s, const char *project, const char *scope,
+                                        int max_edges) {
+    /* CALLS edges whose BOTH endpoints are callable defs — the call graph the
+     * SCC pass condenses. Ordered for determinism. LIMIT max_edges + 1 so a
+     * full result is distinguishable from a truncated one. */
+    sqlite3_stmt *stmt = NULL;
+    const char *sql =
+        scope ? "WITH scoped AS MATERIALIZED (SELECT id FROM nodes WHERE project=?1" ARCH_PATH_SQL
+                " AND label IN ('Function','Method')) "
+                "SELECT source_id, target_id FROM edges WHERE " ARCH_SCOPED_EDGES
+                " AND type='CALLS' ORDER BY source_id, target_id LIMIT ?3;"
+              : "SELECT e.source_id, e.target_id FROM edges e "
+                "JOIN nodes ns ON ns.id = e.source_id "
+                "JOIN nodes nt ON nt.id = e.target_id "
+                "WHERE e.project = ?1 AND e.type = 'CALLS' "
+                "  AND ns.label IN ('Function','Method') "
+                "  AND nt.label IN ('Function','Method') "
+                "ORDER BY e.source_id, e.target_id LIMIT ?2;";
+    if (sqlite3_prepare_v2(s->db, sql, CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK ||
+        bind_text(stmt, ST_COL_1, project) != SQLITE_OK ||
+        (scope && bind_text(stmt, ST_COL_2, scope) != SQLITE_OK) ||
+        sqlite3_bind_int64(stmt, scope ? ST_COL_3 : ST_COL_2,
+                           max_edges > 0 ? (int64_t)max_edges + SKIP_ONE : CBM_NOT_FOUND) !=
+            SQLITE_OK) {
+        store_set_error_sqlite(s, "fetch_call_edges prepare");
+        sqlite3_finalize(stmt);
+        return NULL;
+    }
+    return stmt;
+}
+
+int cbm_store_fetch_call_edges_scoped(cbm_store_t *s, const char *project, const char *scope,
+                                      int max_edges, int64_t **out_src, int64_t **out_tgt,
+                                      int *count, bool *truncated) {
     if (out_src) {
         *out_src = NULL;
     }
@@ -4263,24 +4465,10 @@ int cbm_store_fetch_call_edges(cbm_store_t *s, const char *project, int max_edge
     if (!s || !s->db || !project || !out_src || !out_tgt || !count) {
         return CBM_STORE_ERR;
     }
-    /* CALLS edges whose BOTH endpoints are callable defs — the call graph the
-     * SCC pass condenses. Ordered for determinism. LIMIT max_edges + 1 so a
-     * full result is distinguishable from a truncated one. */
-    sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(s->db,
-                           "SELECT e.source_id, e.target_id FROM edges e "
-                           "JOIN nodes ns ON ns.id = e.source_id "
-                           "JOIN nodes nt ON nt.id = e.target_id "
-                           "WHERE e.project = ?1 AND e.type = 'CALLS' "
-                           "  AND ns.label IN ('Function','Method') "
-                           "  AND nt.label IN ('Function','Method') "
-                           "ORDER BY e.source_id, e.target_id LIMIT ?2;",
-                           CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK) {
-        store_set_error_sqlite(s, "fetch_call_edges prepare");
+    sqlite3_stmt *stmt = prepare_call_edges(s, project, scope, max_edges);
+    if (!stmt) {
         return CBM_STORE_ERR;
     }
-    bind_text(stmt, SKIP_ONE, project);
-    sqlite3_bind_int(stmt, 2, max_edges > 0 ? max_edges + SKIP_ONE : CBM_NOT_FOUND);
 
     /* Both arrays are STORE-class memory-core blocks: the caller releases them
      * with cbm_store_free_call_edges, the only free that matches. */
@@ -4302,24 +4490,11 @@ int cbm_store_fetch_call_edges(cbm_store_t *s, const char *project, int max_edge
             }
             break;
         }
-        if (n >= cap) {
-            size_t grown_bytes = (size_t)cap * ST_GROWTH * sizeof(int64_t);
-            int64_t *grown_src = cbm_realloc(CBM_MEM_CLASS_STORE, src, grown_bytes);
-            if (grown_src) {
-                src = grown_src;
-            }
-            int64_t *grown_tgt =
-                grown_src ? cbm_realloc(CBM_MEM_CLASS_STORE, tgt, grown_bytes) : NULL;
-            if (grown_tgt) {
-                tgt = grown_tgt;
-            }
-            if (!grown_src || !grown_tgt) {
-                sqlite3_finalize(stmt);
-                cbm_store_free_call_edges(src, tgt);
-                store_set_error(s, "fetch_call_edges: out of memory");
-                return CBM_STORE_ERR;
-            }
-            cap *= ST_GROWTH;
+        if (n >= cap && !grow_call_edges(&src, &tgt, &cap)) {
+            sqlite3_finalize(stmt);
+            cbm_store_free_call_edges(src, tgt);
+            store_set_error(s, "fetch_call_edges: out of memory");
+            return CBM_STORE_ERR;
         }
         src[n] = sqlite3_column_int64(stmt, 0);
         tgt[n] = sqlite3_column_int64(stmt, 1);
@@ -4449,13 +4624,27 @@ int cbm_store_delete_edges_by_type(cbm_store_t *s, const char *project, const ch
         return CBM_STORE_ERR;
     }
 
-    bind_text(stmt, SKIP_ONE, project);
-    bind_text(stmt, ST_COL_2, type);
-    if (sqlite3_step(stmt) != SQLITE_DONE) {
+    if (bind_text(stmt, SKIP_ONE, project) != SQLITE_OK ||
+        bind_text(stmt, ST_COL_2, type) != SQLITE_OK || sqlite3_step(stmt) != SQLITE_DONE) {
         store_set_error_sqlite(s, "delete_edges_by_type");
         return CBM_STORE_ERR;
     }
     return CBM_STORE_OK;
+}
+
+int cbm_store_delete_node_builtin_imports(cbm_store_t *s, const char *project, int *removed) {
+    sqlite3_stmt *stmt = NULL;
+    const char *sql = "DELETE FROM edges WHERE project=?1 AND type='IMPORTS' "
+                      "AND json_type(properties, '$.node_builtin_compat')='true';";
+    bool ok = sqlite3_prepare_v2(s->db, sql, CBM_NOT_FOUND, &stmt, NULL) == SQLITE_OK &&
+              bind_text(stmt, 1, project) == SQLITE_OK && sqlite3_step(stmt) == SQLITE_DONE;
+    if (ok) {
+        *removed = sqlite3_changes(s->db);
+    } else {
+        store_set_error_sqlite(s, "delete_node_builtin_imports");
+    }
+    sqlite3_finalize(stmt);
+    return ok ? CBM_STORE_OK : CBM_STORE_ERR;
 }
 
 /* ── Edge batch ─────────────────────────────────────────────────── */
@@ -4543,6 +4732,25 @@ int cbm_store_get_file_hashes(cbm_store_t *s, const char *project, cbm_file_hash
     *out = arr;
     *count = n;
     return CBM_STORE_OK;
+}
+
+int64_t cbm_store_count_file_hashes(cbm_store_t *s, const char *project) {
+    if (!s || !s->db) {
+        return CBM_STORE_ERR;
+    }
+    sqlite3_stmt *stmt = prepare_cached(s, &s->stmt_count_file_hashes,
+                                        "SELECT COUNT(*) FROM file_hashes WHERE project = ?1;");
+    if (!stmt) {
+        return CBM_STORE_ERR;
+    }
+    int64_t count = CBM_STORE_ERR;
+    if (bind_text(stmt, SKIP_ONE, project) == SQLITE_OK && sqlite3_step(stmt) == SQLITE_ROW) {
+        count = sqlite3_column_int64(stmt, 0);
+    } else {
+        store_set_error_sqlite(s, "count_file_hashes");
+    }
+    sqlite3_reset(stmt);
+    return count;
 }
 
 void cbm_store_clear_file_hash(cbm_file_hash_t *hash) {
@@ -4653,41 +4861,22 @@ static void cov_json_escape(char *dst, size_t dstsz, const char *src) {
     dst[o] = '\0';
 }
 
-/* Rebuild the derived miss-GRAPH view under the shadow project
- * "<project>::missed": ONLY the not-fully-indexed files, laid out as the
- * file structure (Project → Folder chain → File), each File carrying
- * {kind, detail}. Queryable via query_graph(graph="missed") with zero
- * cypher-engine changes; the real project's graph gains no rows. Derived
- * data — rebuilt from the authoritative (post-prune) table contents. */
-/* Coverage kinds that never materialize in the miss graph. not_indexed_*
- * rows are by-design exclusions, not failures. unresolved_calls rows (#2265)
- * describe files that WERE indexed; their call evidence is reported by
- * check_index_coverage and trace_path, and as a File row it would also
- * replace a parse_partial row for the same path (rows arrive ordered by
- * rel_path, kind, and the File upsert keeps the last one). */
-static bool cov_kind_outside_miss_graph(const char *kind) {
-    static const char by_design_prefix[] = "not_indexed";
-    return strncmp(kind, by_design_prefix, sizeof(by_design_prefix) - 1) == 0 ||
-           strcmp(kind, "unresolved_calls") == 0;
-}
+static int cov_read_shadow_rows(cbm_store_t *s, const char *project, cbm_coverage_row_t **out,
+                                int *count);
 
 /* Fingerprint of the FAILURE rows the shadow graph derives from. When the
  * set is unchanged since the last rebuild, the wipe-and-rebuild (tens of
  * thousands of node/edge upserts probing the full-size nodes index -- a
  * measured 23s at kernel scale) is provably a no-op and is skipped. The
- * fingerprint lives in store_meta keyed per project and is cleared
- * implicitly by any rebuild from a different row set. */
+ * fingerprint lives in store_meta keyed per project. */
 static void cov_failure_fingerprint(const cbm_coverage_row_t *rows, int count,
                                     char out[CBM_SHA256_HEX_LEN + 1]) {
     cbm_sha256_ctx sha;
     cbm_sha256_init(&sha);
     for (int i = 0; i < count; i++) {
-        if (!rows[i].kind || cov_kind_outside_miss_graph(rows[i].kind)) {
-            continue;
-        }
-        const char *rel = rows[i].rel_path ? rows[i].rel_path : "";
+        const char *rel = rows[i].rel_path;
         const char *kind = rows[i].kind;
-        const char *detail = rows[i].detail ? rows[i].detail : "";
+        const char *detail = rows[i].detail;
         cbm_sha256_update(&sha, rel, strlen(rel) + 1);
         cbm_sha256_update(&sha, kind, strlen(kind) + 1);
         cbm_sha256_update(&sha, detail, strlen(detail) + 1);
@@ -4703,9 +4892,9 @@ static void cov_failure_fingerprint(const cbm_coverage_row_t *rows, int count,
 }
 
 static void cov_dir_ids_free_entry(const char *key, void *val, void *ud) {
+    (void)key;
     (void)ud;
-    free((char *)key);
-    free(val);
+    cbm_free(CBM_MEM_CLASS_STORE, val);
 }
 
 static void cov_dir_ids_free(CBMHashTable *ht) {
@@ -4716,42 +4905,22 @@ static void cov_dir_ids_free(CBMHashTable *ht) {
     cbm_ht_free(ht);
 }
 
-static int cov_rebuild_shadow_graph(cbm_store_t *s, const char *project) {
-    char covproj[CBM_SZ_512];
-    cbm_store_coverage_shadow_project(covproj, sizeof(covproj), project);
+static bool cov_shadow_current(cbm_store_t *s, const char *key, const char *fp,
+                               const char *expected_root) {
+    /* Older stores could retain the old fingerprint after clearing the graph. */
+    static const char sql[] = "SELECT 1 FROM store_meta WHERE k = ?1 AND v = ?2 "
+                              "AND (?3 IS NULL OR EXISTS(SELECT 1 FROM nodes "
+                              "WHERE project = ?3 AND qualified_name = ?3));";
+    sqlite3_stmt *stmt = NULL;
+    bool current =
+        sqlite3_prepare_v2(s->db, sql, CBM_NOT_FOUND, &stmt, NULL) == SQLITE_OK &&
+        bind_text(stmt, SKIP_ONE, key) == SQLITE_OK && bind_text(stmt, ST_COL_2, fp) == SQLITE_OK &&
+        bind_text(stmt, ST_COL_3, expected_root) == SQLITE_OK && sqlite3_step(stmt) == SQLITE_ROW;
+    sqlite3_finalize(stmt);
+    return current;
+}
 
-    /* Fingerprint gate: rows first, so an unchanged failure set skips the
-     * wipe entirely and the existing shadow stays byte-identical. */
-    cbm_coverage_row_t *fp_rows = NULL;
-    int fp_count = 0;
-    if (cbm_store_coverage_get(s, project, &fp_rows, &fp_count) != CBM_STORE_OK) {
-        cbm_store_free_coverage(fp_rows, fp_count);
-        return CBM_STORE_ERR;
-    }
-    char fp[CBM_SHA256_HEX_LEN + 1];
-    cov_failure_fingerprint(fp_rows, fp_count, fp);
-    cbm_store_free_coverage(fp_rows, fp_count);
-    char fp_key[CBM_SZ_512];
-    snprintf(fp_key, sizeof(fp_key), "coverage_shadow_fp:%s", project);
-    char prev_fp[CBM_SHA256_HEX_LEN + 1] = {0};
-    {
-        sqlite3_stmt *get = NULL;
-        if (sqlite3_prepare_v2(s->db, "SELECT v FROM store_meta WHERE k = ?1;", CBM_NOT_FOUND, &get,
-                               NULL) == SQLITE_OK) {
-            bind_text(get, SKIP_ONE, fp_key);
-            if (sqlite3_step(get) == SQLITE_ROW) {
-                const char *v = (const char *)sqlite3_column_text(get, 0);
-                if (v) {
-                    snprintf(prev_fp, sizeof(prev_fp), "%s", v);
-                }
-            }
-            sqlite3_finalize(get);
-        }
-    }
-    if (prev_fp[0] && strcmp(prev_fp, fp) == 0) {
-        return CBM_STORE_OK;
-    }
-
+static int cov_wipe_shadow_graph(cbm_store_t *s, const char *covproj) {
     /* Wipe the previous view (edges first: no FK pragma guarantee). */
     static const char *wipes[] = {"DELETE FROM edges WHERE project = ?1;",
                                   "DELETE FROM nodes WHERE project = ?1;"};
@@ -4769,28 +4938,59 @@ static int cov_rebuild_shadow_graph(cbm_store_t *s, const char *project) {
             return CBM_STORE_ERR;
         }
     }
+    return CBM_STORE_OK;
+}
 
-    cbm_coverage_row_t *rows = NULL;
-    int count = 0;
-    if (cbm_store_coverage_get(s, project, &rows, &count) != CBM_STORE_OK) {
-        cbm_store_free_coverage(rows, count);
+static int64_t cov_shadow_folder_id(cbm_store_t *s, const char *covproj, const char *path,
+                                    int64_t parent, CBMHashTable *dir_ids) {
+    int64_t *cached = dir_ids ? (int64_t *)cbm_ht_get(dir_ids, path) : NULL;
+    if (cached) {
+        return *cached;
+    }
+    const char *seg = strrchr(path, '/');
+    cbm_node_t folder = {.project = covproj,
+                         .label = "Folder",
+                         .name = seg ? seg + SKIP_ONE : path,
+                         .qualified_name = path,
+                         .file_path = path,
+                         .properties_json = "{}"};
+    int64_t id = cbm_store_upsert_node(s, &folder);
+    if (id <= 0) {
+        return CBM_STORE_ERR;
+    }
+    cbm_edge_t edge = {.project = covproj,
+                       .source_id = parent,
+                       .target_id = id,
+                       .type = "CONTAINS_FOLDER",
+                       .properties_json = "{}"};
+    if (cbm_store_insert_edge(s, &edge) <= 0) {
+        return CBM_STORE_ERR;
+    }
+    if (dir_ids) {
+        /* The directory ID and its key live for the same rebuild. */
+        size_t length = strlen(path);
+        int64_t *value = cbm_alloc(CBM_MEM_CLASS_STORE, sizeof(*value) + length + SKIP_ONE);
+        if (value) {
+            *value = id;
+            char *key = (char *)(value + SKIP_ONE);
+            memcpy(key, path, length + SKIP_ONE);
+            uint32_t before = cbm_ht_count(dir_ids);
+            cbm_ht_set(dir_ids, key, value);
+            if (cbm_ht_count(dir_ids) == before) {
+                cbm_free(CBM_MEM_CLASS_STORE, value);
+            }
+        }
+    }
+    return id;
+}
+
+/* Replace the derived file tree with the post-prune failure rows. */
+static int cov_materialize_shadow_graph(cbm_store_t *s, const char *project, const char *covproj,
+                                        const cbm_coverage_row_t *rows, int count) {
+    if (cov_wipe_shadow_graph(s, covproj) != CBM_STORE_OK) {
         return CBM_STORE_ERR;
     }
     if (count == 0) {
-        cbm_store_free_coverage(rows, count);
-        return CBM_STORE_OK;
-    }
-    /* Only FAILURE rows materialize in the miss graph; a project whose only
-     * coverage rows are by-design not_indexed_* entries or unresolved_calls
-     * evidence gets NO graph (not even a bare root node). */
-    int failure_count = 0;
-    for (int i = 0; i < count; i++) {
-        if (!rows[i].kind || !cov_kind_outside_miss_graph(rows[i].kind)) {
-            failure_count++;
-        }
-    }
-    if (failure_count == 0) {
-        cbm_store_free_coverage(rows, count);
         return CBM_STORE_OK;
     }
 
@@ -4798,7 +4998,6 @@ static int cov_rebuild_shadow_graph(cbm_store_t *s, const char *project) {
      * so the shadow project needs its row. Invisible to list_projects, which
      * scans the cache directory for .db files, not this table. */
     if (cbm_store_upsert_project(s, covproj, "") != CBM_STORE_OK) {
-        cbm_store_free_coverage(rows, count);
         return CBM_STORE_ERR;
     }
 
@@ -4809,7 +5008,6 @@ static int cov_rebuild_shadow_graph(cbm_store_t *s, const char *project) {
                        .properties_json = "{}"};
     int64_t root_id = cbm_store_upsert_node(s, &root);
     if (root_id <= 0) {
-        cbm_store_free_coverage(rows, count);
         return CBM_STORE_ERR;
     }
 
@@ -4824,14 +5022,6 @@ static int cov_rebuild_shadow_graph(cbm_store_t *s, const char *project) {
         if (!rel || !rel[0]) {
             continue;
         }
-        /* The missed graph shows FAILURES ("we did not manage") only —
-         * by-design not_indexed_* rows stay out of it, so the UI's
-         * report-an-edge-case callout never fires for gitignored paths, and
-         * unresolved_calls rows stay out so a parse_partial row for the same
-         * file keeps its File node. */
-        if (rows[i].kind && cov_kind_outside_miss_graph(rows[i].kind)) {
-            continue;
-        }
         char pathbuf[CBM_SZ_1K];
         snprintf(pathbuf, sizeof(pathbuf), "%s", rel);
 
@@ -4843,59 +5033,24 @@ static int cov_rebuild_shadow_graph(cbm_store_t *s, const char *project) {
             /* Truncate at this slash → pathbuf is the directory prefix; the
              * upsert binds copies, so restore the slash right after. */
             *p = '\0';
-            int64_t *cached = dir_ids ? (int64_t *)cbm_ht_get(dir_ids, pathbuf) : NULL;
-            if (cached) {
-                parent = *cached;
-                *p = '/';
-                continue;
-            }
-            const char *seg = strrchr(pathbuf, '/');
-            cbm_node_t folder = {.project = covproj,
-                                 .label = "Folder",
-                                 .name = seg ? seg + 1 : pathbuf,
-                                 .qualified_name = pathbuf,
-                                 .file_path = pathbuf,
-                                 .properties_json = "{}"};
-            int64_t fid = cbm_store_upsert_node(s, &folder);
-            if (fid <= 0) {
-                *p = '/';
-                cov_dir_ids_free(dir_ids);
-                cbm_store_free_coverage(rows, count);
-                return CBM_STORE_ERR;
-            }
-            cbm_edge_t e = {.project = covproj,
-                            .source_id = parent,
-                            .target_id = fid,
-                            .type = "CONTAINS_FOLDER",
-                            .properties_json = "{}"};
-            if (cbm_store_insert_edge(s, &e) <= 0) {
-                *p = '/';
-                cov_dir_ids_free(dir_ids);
-                cbm_store_free_coverage(rows, count);
-                return CBM_STORE_ERR;
-            }
-            if (dir_ids) {
-                int64_t *idv = (int64_t *)malloc(sizeof(*idv));
-                if (idv) {
-                    *idv = fid;
-                    char *kdup = strdup(pathbuf);
-                    if (kdup) {
-                        cbm_ht_set(dir_ids, kdup, idv);
-                    } else {
-                        free(idv);
-                    }
-                }
-            }
+            parent = cov_shadow_folder_id(s, covproj, pathbuf, parent, dir_ids);
             *p = '/';
-            parent = fid;
+            if (parent <= 0) {
+                cov_dir_ids_free(dir_ids);
+                return CBM_STORE_ERR;
+            }
         }
 
         const char *base = strrchr(rel, '/');
         char props[CBM_SZ_2K];
         char detail_esc[CBM_SZ_1K];
-        cov_json_escape(detail_esc, sizeof(detail_esc), rows[i].detail ? rows[i].detail : "");
-        snprintf(props, sizeof(props), "{\"kind\":\"%s\",\"detail\":\"%s\"}",
-                 rows[i].kind ? rows[i].kind : "", detail_esc);
+        cov_json_escape(detail_esc, sizeof(detail_esc), rows[i].detail);
+        int len = snprintf(props, sizeof(props), "{\"kind\":\"%s\",\"detail\":\"%s\"}",
+                           rows[i].kind, detail_esc);
+        if (len < 0 || (size_t)len >= sizeof(props)) {
+            cov_dir_ids_free(dir_ids);
+            return CBM_STORE_ERR;
+        }
         cbm_node_t file = {.project = covproj,
                            .label = "File",
                            .name = base ? base + 1 : rel,
@@ -4905,7 +5060,6 @@ static int cov_rebuild_shadow_graph(cbm_store_t *s, const char *project) {
         int64_t file_id = cbm_store_upsert_node(s, &file);
         if (file_id <= 0) {
             cov_dir_ids_free(dir_ids);
-            cbm_store_free_coverage(rows, count);
             return CBM_STORE_ERR;
         }
         cbm_edge_t e = {.project = covproj,
@@ -4915,23 +5069,39 @@ static int cov_rebuild_shadow_graph(cbm_store_t *s, const char *project) {
                         .properties_json = "{}"};
         if (cbm_store_insert_edge(s, &e) <= 0) {
             cov_dir_ids_free(dir_ids);
-            cbm_store_free_coverage(rows, count);
             return CBM_STORE_ERR;
         }
     }
     cov_dir_ids_free(dir_ids);
-    cbm_store_free_coverage(rows, count);
-    {
-        sqlite3_stmt *set = NULL;
-        if (sqlite3_prepare_v2(s->db, "INSERT OR REPLACE INTO store_meta (k, v) VALUES (?1, ?2);",
-                               CBM_NOT_FOUND, &set, NULL) == SQLITE_OK) {
-            bind_text(set, SKIP_ONE, fp_key);
-            bind_text(set, ST_COL_2, fp);
-            (void)sqlite3_step(set);
-            sqlite3_finalize(set);
+    return CBM_STORE_OK;
+}
+
+static int cov_rebuild_shadow_graph(cbm_store_t *s, const char *project) {
+    char key[CBM_SZ_512];
+    int len = snprintf(key, sizeof(key), "coverage_shadow_fp:%s", project);
+    if (len < 0 || (size_t)len >= sizeof(key)) {
+        return CBM_STORE_ERR;
+    }
+    cbm_coverage_row_t *rows = NULL;
+    int count = 0;
+    if (cov_read_shadow_rows(s, project, &rows, &count) != CBM_STORE_OK) {
+        return CBM_STORE_ERR;
+    }
+
+    char covproj[CBM_SZ_512];
+    cbm_store_coverage_shadow_project(covproj, sizeof(covproj), project);
+    char fp[CBM_SHA256_HEX_LEN + SKIP_ONE];
+    cov_failure_fingerprint(rows, count, fp);
+
+    int rc = CBM_STORE_OK;
+    if (!cov_shadow_current(s, key, fp, count > 0 ? covproj : NULL)) {
+        rc = cov_materialize_shadow_graph(s, project, covproj, rows, count);
+        if (rc == CBM_STORE_OK) {
+            rc = cbm_store_meta_put(s, key, fp);
         }
     }
-    return CBM_STORE_OK;
+    cbm_store_free_coverage(rows, count);
+    return rc;
 }
 
 /* Record (or, with no sha, clear) the checkout a project's index was built
@@ -5143,11 +5313,13 @@ int cbm_store_coverage_replace_ex(cbm_store_t *s, const char *project,
      * the repo): file_hashes is the authoritative live-file set after
      * persist. By-design not_indexed_* rows are exempt — deliberately
      * unindexed paths never have hash rows (discovery rewrites them fresh
-     * every run instead). */
+     * every run instead). compiler_facts describes the run's analysis context,
+     * so its synthetic path also has no file hash. */
     sqlite3_stmt *prune = NULL;
     if (sqlite3_prepare_v2(s->db,
                            "DELETE FROM index_coverage WHERE project = ?1 "
-                           "AND kind NOT LIKE 'not_indexed%' AND rel_path NOT IN "
+                           "AND kind NOT LIKE 'not_indexed%' AND kind != 'compiler_facts' "
+                           "AND rel_path NOT IN "
                            "(SELECT rel_path FROM file_hashes WHERE project = ?1);",
                            CBM_NOT_FOUND, &prune, NULL) != SQLITE_OK) {
         store_set_error_sqlite(s, "coverage prune prepare");
@@ -5217,83 +5389,203 @@ int cbm_store_coverage_replace(cbm_store_t *s, const char *project, const cbm_co
     return cbm_store_coverage_replace_ex(s, project, rows, count, NULL);
 }
 
-static int coverage_query_rows(cbm_store_t *s, const char *project, const char *selector,
-                               const char *sql, cbm_coverage_row_t **out, int *count) {
-    if (!out || !count) {
-        return CBM_STORE_ERR;
-    }
-    *out = NULL;
-    *count = 0;
-    if (!s || !s->db || !project || !selector || !sql) {
-        return CBM_STORE_ERR;
-    }
+/* Seek each directory at a slash in the selector. CROSS JOIN keeps the short
+ * list of ancestors on the outside of the composite primary-key lookup.
+ * Byte offsets keep malformed UTF-8 from moving a slash to a sibling path. */
+#define COVERAGE_ANCESTORS                                                           \
+    "WITH RECURSIVE slash(pos) AS (SELECT instr(CAST(?2 AS BLOB), x'2f') UNION ALL " \
+    "SELECT pos + instr(substr(CAST(?2 AS BLOB), pos + 1), x'2f') FROM slash "       \
+    "WHERE pos > 0 AND instr(substr(CAST(?2 AS BLOB), pos + 1), x'2f') > 0) "
+#define COVERAGE_ANCESTOR_ROWS(column)                                                            \
+    "SELECT rel_path, kind, " column " FROM slash CROSS JOIN index_coverage "                     \
+    "WHERE pos > 0 AND project = ?1 AND rel_path = CAST(substr(CAST(?2 AS BLOB), 1, pos - 1) AS " \
+    "TEXT) "                                                                                      \
+    "AND kind = 'not_indexed_dir' "
 
-    sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(s->db, sql, CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK) {
-        store_set_error_sqlite(s, "coverage targeted prepare");
-        return CBM_STORE_ERR;
-    }
-    bind_text(stmt, SKIP_ONE, project);
-    bind_text(stmt, ST_COL_2, selector);
+typedef struct {
+    int offset;
+    int limit;
+    int total;
+} coverage_gap_page_t;
 
-    int cap = ST_INIT_CAP_16;
-    int n = 0;
-    cbm_coverage_row_t *arr = malloc((size_t)cap * sizeof(*arr));
-    if (!arr) {
-        sqlite3_finalize(stmt);
-        return CBM_STORE_ERR;
-    }
-    int scan_rc;
+static bool coverage_page_includes(coverage_gap_page_t *page, const char *kind) {
+    if (!page || strcmp(kind, "call_summary") == 0)
+        return true;
+    if (strcmp(kind, "compiler_facts") == 0)
+        return false;
+    int index = page->total++;
+    return index >= page->offset && index - page->offset < page->limit;
+}
+
+/* Keep the ordered key scan open while fetching details by rowid. Both
+ * statements see one SQLite snapshot, including on a concurrent publication. */
+static const char *coverage_read_detail(sqlite3_stmt *lookup, sqlite3_stmt *keys) {
+    if (!lookup)
+        return (const char *)sqlite3_column_text(keys, ST_COL_2);
+    sqlite3_reset(lookup);
+    if (sqlite3_bind_int64(lookup, SKIP_ONE, sqlite3_column_int64(keys, ST_COL_2)) != SQLITE_OK ||
+        sqlite3_step(lookup) != SQLITE_ROW)
+        return NULL;
+    return (const char *)sqlite3_column_text(lookup, 0);
+}
+
+static int coverage_collect_rows(cbm_store_t *s, sqlite3_stmt *stmt, sqlite3_stmt *lookup,
+                                 cbm_coverage_row_t **out, int *count, coverage_gap_page_t *page) {
+    cbm_coverage_row_t *arr = NULL;
+    size_t cap = 0;
+    int n = 0, scan_rc;
     while ((scan_rc = sqlite3_step(stmt)) == SQLITE_ROW) {
-        if (n >= cap) {
-            cap *= ST_GROWTH;
-            arr = safe_realloc(arr, (size_t)cap * sizeof(*arr));
+        const char *kind = (const char *)sqlite3_column_text(stmt, SKIP_ONE);
+        if (!kind || (page && page->total == INT_MAX))
+            goto fail;
+        if (!coverage_page_includes(page, kind))
+            continue;
+        if ((size_t)n == cap) {
+            cap = cap ? cap * ST_GROWTH : ST_INIT_CAP_16;
+            if (cap > INT_MAX || cap > SIZE_MAX / sizeof(*arr))
+                goto fail;
+            cbm_coverage_row_t *grown = realloc(arr, cap * sizeof(*arr));
+            if (!grown)
+                goto fail;
+            arr = grown;
         }
-        memset(&arr[n], 0, sizeof(arr[n]));
-        arr[n].rel_path = heap_strdup((const char *)sqlite3_column_text(stmt, 0));
-        arr[n].kind = heap_strdup((const char *)sqlite3_column_text(stmt, SKIP_ONE));
-        arr[n].detail = heap_strdup((const char *)sqlite3_column_text(stmt, ST_COL_2));
-        if (!arr[n].rel_path || !arr[n].kind || !arr[n].detail) {
-            sqlite3_finalize(stmt);
-            cbm_store_free_coverage(arr, n + 1);
-            return CBM_STORE_ERR;
-        }
-        n++;
+        cbm_coverage_row_t *row = &arr[n++];
+        row->rel_path = heap_strdup((const char *)sqlite3_column_text(stmt, 0));
+        row->kind = heap_strdup(kind);
+        row->detail = heap_strdup(coverage_read_detail(lookup, stmt));
+        if (!row->rel_path || !row->kind || !row->detail)
+            goto fail;
     }
-    sqlite3_finalize(stmt);
-    if (scan_rc != SQLITE_DONE) {
-        store_set_error_sqlite(s, "coverage targeted scan");
-        cbm_store_free_coverage(arr, n);
-        return CBM_STORE_ERR;
-    }
+    if (scan_rc != SQLITE_DONE)
+        goto fail;
     *out = arr;
     *count = n;
     return CBM_STORE_OK;
+
+fail:
+    store_set_error_sqlite(s, "coverage targeted scan");
+    cbm_store_free_coverage(arr, n);
+    return CBM_STORE_ERR;
+}
+
+static int coverage_query_rows(cbm_store_t *s, const char *project, const char *selector,
+                               const char *sql, cbm_coverage_row_t **out, int *count,
+                               coverage_gap_page_t *page, sqlite3_stmt **cached) {
+    if (!out || !count)
+        return CBM_STORE_ERR;
+    *out = NULL;
+    *count = 0;
+    if (!s || !s->db || !project || !selector)
+        return CBM_STORE_ERR;
+
+    sqlite3_stmt *local = NULL, *lookup = NULL;
+    /* Keep the snapshot used for the report's generation and coverage metadata. */
+    sqlite3_stmt *stmt = prepare_in_snapshot(s, cached ? cached : &local, sql);
+    int rc = CBM_STORE_ERR;
+    if (!stmt || bind_text(stmt, SKIP_ONE, project) != SQLITE_OK ||
+        bind_text(stmt, ST_COL_2, selector) != SQLITE_OK ||
+        (page && sqlite3_prepare_v2(s->db, "SELECT detail FROM index_coverage WHERE rowid = ?1",
+                                    CBM_NOT_FOUND, &lookup, NULL) != SQLITE_OK)) {
+        store_set_error_sqlite(s, "coverage targeted prepare");
+    } else {
+        rc = coverage_collect_rows(s, stmt, lookup, out, count, page);
+    }
+    sqlite3_finalize(lookup);
+    if (cached && stmt)
+        sqlite3_reset(stmt);
+    else
+        sqlite3_finalize(local);
+    return rc;
+}
+
+static int cov_read_shadow_rows(cbm_store_t *s, const char *project, cbm_coverage_row_t **out,
+                                int *count) {
+    /* Keep the original order for fingerprints and for files with two failures. */
+    static const char sql[] =
+        "SELECT rel_path, kind, coalesce(detail, '') FROM index_coverage "
+        "WHERE project = ?1 AND kind NOT GLOB ?2 "
+        "AND kind NOT IN ('unresolved_calls', 'call_summary', 'compiler_facts') "
+        "ORDER BY rel_path, kind;";
+    return coverage_query_rows(s, project, "not_indexed*", sql, out, count, NULL, NULL);
 }
 
 int cbm_store_coverage_get_path(cbm_store_t *s, const char *project, const char *rel_path,
                                 cbm_coverage_row_t **out, int *count) {
-    static const char sql[] = "SELECT rel_path, kind, detail FROM index_coverage "
-                              "WHERE project = ?1 AND (rel_path = ?2 OR "
-                              " (kind = 'not_indexed_dir' AND length(rel_path) < length(?2) "
-                              "  AND substr(?2, 1, length(rel_path)) = rel_path "
-                              "  AND substr(?2, length(rel_path) + 1, 1) = '/')) "
-                              "ORDER BY length(rel_path) DESC, rel_path, kind;";
-    return coverage_query_rows(s, project, rel_path, sql, out, count);
+    static const char sql[] = COVERAGE_ANCESTORS
+        "SELECT rel_path, kind, detail FROM ("
+        "SELECT rel_path, kind, detail FROM index_coverage WHERE project = ?1 AND rel_path = ?2 "
+        "UNION ALL " COVERAGE_ANCESTOR_ROWS(
+            "detail") ") ORDER BY length(rel_path) DESC, rel_path, kind;";
+    return coverage_query_rows(s, project, rel_path, sql, out, count, NULL,
+                               s ? &s->stmt_coverage_path : NULL);
 }
+
+int cbm_store_coverage_get_parse_path(cbm_store_t *s, const char *project, const char *rel_path,
+                                      cbm_coverage_row_t **out, int *count) {
+    static const char sql[] = "SELECT rel_path, kind, detail FROM index_coverage "
+                              "WHERE project = ?1 AND rel_path = ?2 "
+                              "AND kind IN ('parse_partial', 'parse_unusable') ORDER BY kind;";
+    return coverage_query_rows(s, project, rel_path, sql, out, count, NULL, NULL);
+}
+
+/* The binary prefix interval [scope + '/', scope + '0') includes descendants
+ * only. Exact and ancestor matches use separate seeks, even for literal % or _. */
+#define COVERAGE_SCOPE_DESCENDANTS \
+    "WHERE project = ?1 AND rel_path >= ?2 || '/' AND rel_path < ?2 || '0' "
+#define COVERAGE_SCOPE_ROWS(column)                                                               \
+    COVERAGE_ANCESTORS                                                                            \
+    "SELECT rel_path, kind, " column " FROM index_coverage WHERE project = ?1 AND rel_path = ?2 " \
+    "UNION ALL SELECT rel_path, kind, " column " FROM index_coverage " COVERAGE_SCOPE_DESCENDANTS \
+    "UNION ALL " COVERAGE_ANCESTOR_ROWS(column) "ORDER BY rel_path, kind;"
 
 int cbm_store_coverage_get_scope(cbm_store_t *s, const char *project, const char *scope,
                                  cbm_coverage_row_t **out, int *count) {
-    static const char sql[] = "SELECT rel_path, kind, detail FROM index_coverage "
-                              "WHERE project = ?1 AND (length(?2) = 0 OR rel_path = ?2 OR "
-                              " (length(rel_path) > length(?2) "
-                              "  AND substr(rel_path, 1, length(?2)) = ?2 "
-                              "  AND substr(rel_path, length(?2) + 1, 1) = '/') OR "
-                              " (kind = 'not_indexed_dir' AND length(rel_path) < length(?2) "
-                              "  AND substr(?2, 1, length(rel_path)) = rel_path "
-                              "  AND substr(?2, length(rel_path) + 1, 1) = '/')) "
-                              "ORDER BY rel_path, kind;";
-    return coverage_query_rows(s, project, scope, sql, out, count);
+    static const char root[] = "SELECT rel_path, kind, detail FROM index_coverage "
+                               "WHERE project = ?1 AND ?2 = '' ORDER BY rel_path, kind;";
+    const char *sql = scope && !scope[0] ? root : COVERAGE_SCOPE_ROWS("detail");
+    return coverage_query_rows(s, project, scope, sql, out, count, NULL, NULL);
+}
+
+int cbm_store_coverage_get_scope_page(cbm_store_t *s, const char *project, const char *scope,
+                                      int offset, int limit, cbm_coverage_row_t **out, int *count,
+                                      int *total) {
+    if (!total || offset < 0 || limit < 0)
+        return CBM_STORE_ERR;
+    *total = 0;
+    static const char root[] = "SELECT rel_path, kind, rowid FROM index_coverage "
+                               "WHERE project = ?1 AND ?2 = '' ORDER BY rel_path, kind;";
+    const char *sql = scope && !scope[0] ? root : COVERAGE_SCOPE_ROWS("index_coverage.rowid");
+    coverage_gap_page_t page = {.offset = offset, .limit = limit};
+    int rc = coverage_query_rows(s, project, scope, sql, out, count, &page, NULL);
+    if (rc == CBM_STORE_OK)
+        *total = page.total;
+    return rc;
+}
+
+int cbm_store_coverage_has_path(cbm_store_t *s, const char *project, const char *scope,
+                                bool descendants) {
+    if (!s || !s->db || !project || !scope || !scope[0])
+        return CBM_STORE_ERR;
+    static const char sql[] =
+        "SELECT 1 FROM file_hashes WHERE project = ?1 AND rel_path = ?2 "
+        "UNION ALL SELECT 1 FROM index_coverage WHERE project = ?1 AND rel_path = ?2 "
+        "UNION ALL SELECT 1 FROM file_hashes " COVERAGE_SCOPE_DESCENDANTS "AND ?3 "
+        "UNION ALL SELECT 1 FROM index_coverage " COVERAGE_SCOPE_DESCENDANTS "AND ?3 LIMIT 1;";
+    sqlite3_stmt *stmt = NULL;
+    int rc = CBM_STORE_ERR;
+    if (prepare_in_snapshot(s, &stmt, sql) && bind_text(stmt, ST_COL_1, project) == SQLITE_OK &&
+        bind_text(stmt, ST_COL_2, scope) == SQLITE_OK &&
+        sqlite3_bind_int(stmt, ST_COL_3, descendants) == SQLITE_OK) {
+        int step = sqlite3_step(stmt);
+        if (step == SQLITE_ROW)
+            rc = CBM_STORE_OK;
+        else if (step == SQLITE_DONE)
+            rc = CBM_STORE_NOT_FOUND;
+    }
+    if (rc == CBM_STORE_ERR)
+        store_set_error_sqlite(s, "coverage scope existence");
+    sqlite3_finalize(stmt);
+    return rc;
 }
 
 int cbm_store_coverage_get_unresolved_path(cbm_store_t *s, const char *project,
@@ -5302,7 +5594,7 @@ int cbm_store_coverage_get_unresolved_path(cbm_store_t *s, const char *project,
     static const char sql[] = "SELECT rel_path, kind, detail FROM index_coverage "
                               "WHERE project = ?1 AND rel_path = ?2 "
                               "AND kind = 'unresolved_calls';";
-    return coverage_query_rows(s, project, rel_path, sql, out, count);
+    return coverage_query_rows(s, project, rel_path, sql, out, count, NULL, NULL);
 }
 
 int cbm_store_coverage_has_unresolved_candidate(cbm_store_t *s, const char *project,
@@ -6163,16 +6455,18 @@ int cbm_store_find_nodes_by_qn_suffix(cbm_store_t *s, const char *project, const
         return CBM_STORE_ERR;
     }
 
-    const char *sql_with_project =
-        "SELECT id, project, label, name, qualified_name, file_path, "
-        "start_line, end_line, properties FROM nodes "
-        "WHERE project = ?1 AND (REPLACE(qualified_name, '::', '.') LIKE REPLACE(?2, '::', '.') "
-        "ESCAPE '\\' OR REPLACE(qualified_name, '::', '.') = REPLACE(?3, '::', '.'))";
-    const char *sql_any =
-        "SELECT id, project, label, name, qualified_name, file_path, "
-        "start_line, end_line, properties FROM nodes "
-        "WHERE (REPLACE(qualified_name, '::', '.') LIKE REPLACE(?1, '::', '.') "
-        "ESCAPE '\\' OR REPLACE(qualified_name, '::', '.') = REPLACE(?2, '::', '.'))";
+    /* Dotted suffixes must still see all candidates after a File QN switches to ./path. */
+#define QN_SUFFIX_SQL                                                                            \
+    "SELECT id, project, label, name, qualified_name, file_path, start_line, end_line, "         \
+    "properties "                                                                                \
+    "FROM (SELECT *, REPLACE(CASE WHEN label='File' AND instr(qualified_name, './') "            \
+    "AND NOT instr(?2, '/') THEN project || '.' || replace(file_path, '/', '.') || '.__file__' " \
+    "ELSE qualified_name END, '::', '.') AS dotted_qn FROM nodes) "                              \
+    "WHERE (dotted_qn LIKE REPLACE(?1, '::', '.') ESCAPE '\\' OR dotted_qn = REPLACE(?2, '::', " \
+    "'.'))"
+    const char *sql_with_project = QN_SUFFIX_SQL " AND project = ?3";
+    const char *sql_any = QN_SUFFIX_SQL;
+#undef QN_SUFFIX_SQL
 
     sqlite3_stmt *stmt = NULL;
     int rc =
@@ -6183,14 +6477,10 @@ int cbm_store_find_nodes_by_qn_suffix(cbm_store_t *s, const char *project, const
         return CBM_STORE_ERR;
     }
 
-    if (project) {
-        bind_text(stmt, SKIP_ONE, project);
-        bind_text(stmt, ST_COL_2, like_pattern);
-        bind_text(stmt, ST_COL_3, suffix);
-    } else {
-        bind_text(stmt, SKIP_ONE, like_pattern);
-        bind_text(stmt, ST_COL_2, suffix);
-    }
+    bind_text(stmt, SKIP_ONE, like_pattern);
+    bind_text(stmt, ST_COL_2, suffix);
+    if (project)
+        bind_text(stmt, ST_COL_3, project);
     rc = store_collect_nodes(s, stmt, NULL, NULL, out, count);
     cbm_free(CBM_MEM_CLASS_STORE, like_pattern);
     return rc;
@@ -6365,35 +6655,53 @@ int cbm_store_list_files(cbm_store_t *s, const char *project, char ***out, int *
      * Legacy/manual stores without File nodes retain their previous node-path
      * fallback (minus Folder directories). Missing canonical paths stay in
      * the list so search_code still fails closed on a stale snapshot. */
-    const char *sql = "SELECT DISTINCT file_path FROM nodes "
-                      "WHERE project = ?1 AND label != 'Folder' "
-                      "AND file_path IS NOT NULL AND file_path != '' "
-                      "AND (label = 'File' OR NOT EXISTS ("
-                      "SELECT 1 FROM nodes WHERE project = ?1 AND label = 'File')) "
+    /* Select by label before sorting paths. A NULL project key skips the
+     * legacy scan whenever a File node exists, even one without a path. */
+    const char *sql = "WITH file_nodes AS MATERIALIZED ("
+                      "SELECT file_path FROM nodes WHERE project = ?1 AND label = 'File') "
+                      "SELECT DISTINCT file_path FROM file_nodes "
+                      "WHERE file_path IS NOT NULL AND file_path != '' "
+                      "UNION ALL SELECT DISTINCT file_path FROM nodes "
+                      "WHERE project = CASE WHEN NOT EXISTS (SELECT 1 FROM file_nodes) THEN ?1 END "
+                      "AND label != 'Folder' AND file_path IS NOT NULL AND file_path != '' "
                       "ORDER BY file_path";
     sqlite3_stmt *stmt = NULL;
     if (sqlite3_prepare_v2(s->db, sql, CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK) {
         return CBM_STORE_ERR;
     }
-    sqlite3_bind_text(stmt, SKIP_ONE, project, CBM_NOT_FOUND, SQLITE_STATIC);
+    if (sqlite3_bind_text(stmt, SKIP_ONE, project, CBM_NOT_FOUND, SQLITE_STATIC) != SQLITE_OK) {
+        sqlite3_finalize(stmt);
+        return CBM_STORE_ERR;
+    }
 
-    int cap = CBM_SZ_64;
+    size_t cap = 0;
     int n = 0;
-    char **files = malloc(cap * sizeof(char *));
+    char **files = NULL;
     int scan_rc9;
     while ((scan_rc9 = sqlite3_step(stmt)) == SQLITE_ROW) {
-        const char *fp = (const char *)sqlite3_column_text(stmt, 0);
-        if (!fp) {
-            continue;
+        if ((size_t)n == cap) {
+            if (cap > INT_MAX / ST_GROWTH || cap > SIZE_MAX / sizeof(*files) / ST_GROWTH) {
+                break;
+            }
+            cap = cap ? cap * ST_GROWTH : CBM_SZ_64;
+            char **grown = realloc(files, cap * sizeof(*files));
+            if (!grown) {
+                break;
+            }
+            files = grown;
         }
-        if (n >= cap) {
-            cap *= ST_GROWTH;
-            files = safe_realloc(files, cap * sizeof(char *));
+        files[n] = heap_strdup((const char *)sqlite3_column_text(stmt, 0));
+        if (!files[n]) {
+            break;
         }
-        files[n++] = heap_strdup(fp);
+        n++;
     }
     if (scan_rc9 != SQLITE_DONE) { /* SCANCHK:9:stmt */
-        store_set_error_sqlite(s, "row scan aborted");
+        if (scan_rc9 == SQLITE_ROW) {
+            store_set_error(s, "file list allocation failed");
+        } else {
+            store_set_error_sqlite(s, "row scan aborted");
+        }
         sqlite3_finalize(stmt);
         for (int fi = 0; fi < n; fi++) {
             free(files[fi]);
@@ -7110,7 +7418,18 @@ static uint32_t st_be32(const unsigned char *p) {
  * WAL-mode file is refused — a WAL commit need not touch the header — which
  * is the state of a published DB after any in-place writer switched it to
  * WAL; it keeps the SQL path until the next publish seals it again. */
-static bool store_rollback_file_state(cbm_store_t *s, char *out, size_t out_sz) {
+bool cbm_store_read_image(cbm_store_t *s, char *out, size_t out_sz) {
+    if (!s || !s->query_store || !s->db || !s->db_path || !out || !out_sz ||
+        sqlite3_get_autocommit(s->db) || sqlite3_txn_state(s->db, "main") != SQLITE_TXN_READ) {
+        return false;
+    }
+    /* The immutable fallback can report a read transaction without locking
+     * the file. Only a VFS-confirmed shared lock pins a rollback image. */
+    int lock = SQLITE_LOCK_NONE;
+    if (sqlite3_file_control(s->db, "main", SQLITE_FCNTL_LOCKSTATE, &lock) != SQLITE_OK ||
+        lock != SQLITE_LOCK_SHARED) {
+        return false;
+    }
     sqlite3_file *file = NULL;
     unsigned char hdr[ST_DB_HEADER_LEN];
     if (sqlite3_file_control(s->db, "main", SQLITE_FCNTL_FILE_POINTER, (void *)&file) !=
@@ -7123,9 +7442,43 @@ static bool store_rollback_file_state(cbm_store_t *s, char *out, size_t out_sz) 
         hdr[ST_HDR_READ_VERSION] != ST_HDR_ROLLBACK) {
         return false;
     }
-    snprintf(out, out_sz, "c%u.p%u", st_be32(hdr + ST_HDR_CHANGE_COUNTER),
-             st_be32(hdr + ST_HDR_PAGE_COUNT));
-    return true;
+    /* A replacement can preserve generation, change counter and page count.
+     * Bind the file SQLite actually opened. Never close a second descriptor
+     * on Unix: that could release SQLite's process-wide locks. */
+    uint64_t device, id, changed;
+#ifdef _WIN32
+    HANDLE handle = INVALID_HANDLE_VALUE;
+    BY_HANDLE_FILE_INFORMATION info;
+    FILE_BASIC_INFO basic;
+    if (sqlite3_file_control(s->db, "main", SQLITE_FCNTL_WIN32_GET_HANDLE, &handle) != SQLITE_OK ||
+        !GetFileInformationByHandle(handle, &info) || info.nNumberOfLinks != 1 ||
+        !GetFileInformationByHandleEx(handle, FileBasicInfo, &basic, sizeof(basic))) {
+        return false;
+    }
+    device = info.dwVolumeSerialNumber;
+    id = ((uint64_t)info.nFileIndexHigh << 32) | info.nFileIndexLow;
+    changed = (uint64_t)basic.ChangeTime.QuadPart;
+#else
+    struct stat st;
+    int moved = 1;
+    const char *path = sqlite3_db_filename(s->db, "main");
+    if (!path || lstat(path, &st) || !S_ISREG(st.st_mode) || st.st_nlink != 1 ||
+        sqlite3_file_control(s->db, "main", SQLITE_FCNTL_HAS_MOVED, &moved) != SQLITE_OK || moved) {
+        return false;
+    }
+    device = (uint64_t)st.st_dev;
+    id = (uint64_t)st.st_ino;
+#ifdef __APPLE__
+    struct timespec when = st.st_ctimespec;
+#else
+    struct timespec when = st.st_ctim;
+#endif
+    changed = (uint64_t)when.tv_sec * UINT64_C(1000000000) + when.tv_nsec;
+#endif
+    int n = snprintf(out, out_sz, "%llx.%llx.%llx.%x.%x", (unsigned long long)device,
+                     (unsigned long long)id, (unsigned long long)changed,
+                     st_be32(hdr + ST_HDR_CHANGE_COUNTER), st_be32(hdr + ST_HDR_PAGE_COUNT));
+    return id && changed && n > 0 && (size_t)n < out_sz;
 }
 
 /* This store's adjacency layer, or NULL for the SQL path; tried once per
@@ -7145,12 +7498,12 @@ static cbm_graph_mem_t *store_graph_mem(cbm_store_t *s) {
         return NULL;
     }
     char generation[CBM_SZ_128];
-    char state[CBM_SZ_64];
+    char state[CBM_SZ_128];
     char version[CBM_SZ_256];
     /* The generation read is the transaction's first read: the SHARED lock
      * the file-state read relies on is held from here on. */
     if (cbm_store_generation(s, generation, sizeof(generation)) == CBM_STORE_OK &&
-        strcmp(generation, "legacy") != 0 && store_rollback_file_state(s, state, sizeof(state))) {
+        strcmp(generation, "legacy") != 0 && cbm_store_read_image(s, state, sizeof(state))) {
         snprintf(version, sizeof(version), "%s/%s", generation, state);
         s->graph_mem = cbm_graph_mem_acquire(s->db, s->db_path, version);
     }
@@ -7174,14 +7527,24 @@ static cbm_graph_mem_t *store_graph_mem(cbm_store_t *s) {
 
 /* ── Search ─────────────────────────────────────────────────────── */
 
-/* Convert a glob pattern to SQL LIKE pattern. */
-char *cbm_glob_to_like(const char *pattern) {
+static char *store_file_pattern_to_like(const char *pattern, bool match_literal_substring) {
     if (!pattern) {
         return NULL;
     }
+    bool substring = match_literal_substring && !strpbrk(pattern, "*?");
     size_t len = strlen(pattern);
-    char *out = malloc((len * ST_GROWTH) + SKIP_ONE);
+    /* Each byte may need an escape, plus '%' at both ends and the NUL. */
+    if (len > (SIZE_MAX - sizeof("%%")) / 2) {
+        return NULL;
+    }
+    char *out = malloc((2 * len) + sizeof("%%"));
+    if (!out) {
+        return NULL;
+    }
     size_t j = 0;
+    if (substring) {
+        out[j++] = '%';
+    }
 
     for (size_t i = 0; i < len; i++) {
         if (pattern[i] == '*' && i + SKIP_ONE < len && pattern[i + SKIP_ONE] == '*') {
@@ -7199,11 +7562,25 @@ char *cbm_glob_to_like(const char *pattern) {
         } else if (pattern[i] == '?') {
             out[j++] = '_';
         } else {
+            if (strchr("%_\\", pattern[i])) {
+                out[j++] = '\\';
+            }
             out[j++] = pattern[i];
         }
     }
+    if (substring) {
+        out[j++] = '%';
+    }
     out[j] = '\0';
     return out;
+}
+
+char *cbm_glob_to_like(const char *pattern) {
+    return store_file_pattern_to_like(pattern, false);
+}
+
+char *cbm_search_file_like(const char *pattern) {
+    return store_file_pattern_to_like(pattern, true);
 }
 
 /* ── extractLikeHints ─────────────────────────────────────────── */
@@ -7213,9 +7590,13 @@ int cbm_extract_like_hints(const char *pattern, char **out, int max_out) {
         return 0;
     }
 
-    /* Bail on alternation — can't convert OR regex to AND LIKE */
+    /* Only required literals can narrow a regex. Keep .* and escaped dots. */
     for (const char *p = pattern; *p; p++) {
-        if (*p == '|') {
+        if (*p == '\\') {
+            if (p[1] != '.' || p[2] == '*')
+                return 0;
+            p++;
+        } else if (strchr("|[?{", *p) || (*p == '*' && (p == pattern || p[-1] != '.'))) {
             return 0;
         }
     }
@@ -7346,6 +7727,7 @@ typedef struct {
 typedef struct {
     char *ptrs[ST_LIKE_POOL_MAX];
     int count;
+    size_t pattern_limit;
 } search_like_pool_t;
 
 static void like_pool_add(search_like_pool_t *pool, char *ptr) {
@@ -7365,6 +7747,8 @@ static void like_pool_free(search_like_pool_t *pool) {
 
 /* Wrap a literal string in % for use as a LIKE pattern (%literal%). */
 static char *make_like_hint(const char *literal) {
+    if (!literal)
+        return NULL;
     size_t len = strlen(literal);
     char *buf = malloc(len + 3); /* % + literal + % + NUL */
     if (buf) {
@@ -7412,24 +7796,37 @@ static void where_bind_text(search_bind_t *binds, int *bind_idx, const char *val
     (*bind_idx)++;
 }
 
+/* Append to buf[0..cap) at *len; false (nothing written past cap) when it
+ * does not fit. */
+static bool search_sql_append(char *buf, size_t cap, size_t *len, const char *fmt, ...) {
+    if (*len >= cap) {
+        return false;
+    }
+    va_list args;
+    va_start(args, fmt);
+    int wrote = vsnprintf(buf + *len, cap - *len, fmt, args);
+    va_end(args);
+    if (wrote < 0 || (size_t)wrote >= cap - *len) {
+        return false;
+    }
+    *len += (size_t)wrote;
+    return true;
+}
+
 /* Build exclude-labels NOT IN clause with bind placeholders. */
-static void search_build_exclude_labels(const char **labels, search_bind_t *binds, int *bind_idx,
-                                        char *clause, int clause_sz) {
-    int elen = snprintf(clause, clause_sz, "n.label NOT IN (");
+static bool search_build_exclude_labels(const char **labels, search_bind_t *binds, int *bind_idx,
+                                        char *clause, size_t clause_sz) {
+    size_t len = 0;
+    if (!search_sql_append(clause, clause_sz, &len, "n.label NOT IN ("))
+        return false;
     for (int i = 0; labels[i]; i++) {
-        if (i > 0) {
-            elen += snprintf(clause + elen, clause_sz - elen, ",");
-            if (elen >= clause_sz) {
-                elen = clause_sz - SKIP_ONE;
-            }
-        }
-        elen += snprintf(clause + elen, clause_sz - elen, "?%d", *bind_idx + SKIP_ONE);
-        if (elen >= clause_sz) {
-            elen = clause_sz - SKIP_ONE;
-        }
+        if (*bind_idx >= ST_SEARCH_MAX_BINDS ||
+            !search_sql_append(clause, clause_sz, &len, "%s?%d", i ? "," : "",
+                               *bind_idx + SKIP_ONE))
+            return false;
         where_bind_text(binds, bind_idx, labels[i]);
     }
-    snprintf(clause + elen, clause_sz - elen, ")");
+    return search_sql_append(clause, clause_sz, &len, ")");
 }
 
 /* Append a regex WHERE clause for a column (case-sensitive or insensitive). */
@@ -7532,30 +7929,18 @@ static int search_where_basic(const cbm_search_params_t *params, char *where, in
                         params->qn_pattern, params->case_sensitive);
     }
     if (params->file_pattern) {
-        char *lp = cbm_glob_to_like(params->file_pattern);
-        /* A file_pattern with no glob wildcards is treated as a path-substring
-         * match (issue #200): file_pattern="offer-server" should match
-         * "src/offer-server/x.js", not only a path equal to "offer-server".
-         * Patterns that DO contain * / ? keep their explicit glob semantics. */
-        if (lp && !strchr(params->file_pattern, '*') && !strchr(params->file_pattern, '?')) {
-            size_t lplen = strlen(lp);
-            char *contains = malloc(lplen + 3);
-            if (contains) {
-                contains[0] = '%';
-                memcpy(contains + 1, lp, lplen);
-                contains[lplen + 1] = '%';
-                contains[lplen + 2] = '\0';
-                free(lp);
-                lp = contains;
-            }
-        }
-        int pool_was_full = (pool->count >= ST_LIKE_POOL_MAX);
+        if (pool->count >= ST_LIKE_POOL_MAX)
+            return CBM_STORE_ERR;
+        char *lp = cbm_search_file_like(params->file_pattern);
+        if (!lp)
+            return CBM_STORE_ERR;
         like_pool_add(pool, lp);
-        if (!pool_was_full && lp) {
-            snprintf(bind_buf, sizeof(bind_buf), "n.file_path LIKE ?%d", *bind_idx + SKIP_ONE);
-            *wlen = where_append(where, where_sz, *wlen, nparams, bind_buf);
-            where_bind_text(binds, bind_idx, lp);
-        }
+        const char *clause = strlen(lp) > pool->pattern_limit
+                                 ? "cbm_long_file_like(?%d,n.file_path)"
+                                 : "n.file_path LIKE ?%d ESCAPE '\\'";
+        snprintf(bind_buf, sizeof(bind_buf), clause, *bind_idx + SKIP_ONE);
+        *wlen = where_append(where, where_sz, *wlen, nparams, bind_buf);
+        where_bind_text(binds, bind_idx, lp);
     }
     search_where_infra(params, where, where_sz, wlen, nparams, binds, bind_idx);
     return *nparams;
@@ -7566,10 +7951,12 @@ static void search_where_advanced(const cbm_search_params_t *params, char *where
                                   int *wlen, int *nparams, search_bind_t *binds, int *bind_idx) {
     if (params->relationship) {
         char rel_clause[CBM_SZ_256];
+        int type_param = *bind_idx + SKIP_ONE;
+        /* Each probe can use its (endpoint, type) index and stop at the first match. */
         snprintf(rel_clause, sizeof(rel_clause),
-                 "EXISTS(SELECT 1 FROM edges e WHERE "
-                 "(e.source_id = n.id OR e.target_id = n.id) AND e.type = ?%d)",
-                 *bind_idx + SKIP_ONE);
+                 "(EXISTS(SELECT 1 FROM edges e WHERE e.source_id = n.id AND e.type = ?%d) "
+                 "OR EXISTS(SELECT 1 FROM edges e WHERE e.target_id = n.id AND e.type = ?%d))",
+                 type_param, type_param);
         *wlen = where_append(where, where_sz, *wlen, nparams, rel_clause);
         where_bind_text(binds, bind_idx, params->relationship);
     }
@@ -7584,8 +7971,11 @@ static void search_where_advanced(const cbm_search_params_t *params, char *where
     }
     if (params->exclude_labels) {
         char excl_clause[CBM_SZ_512];
-        search_build_exclude_labels(params->exclude_labels, binds, bind_idx, excl_clause,
-                                    (int)sizeof(excl_clause));
+        if (!search_build_exclude_labels(params->exclude_labels, binds, bind_idx, excl_clause,
+                                         sizeof(excl_clause))) {
+            *nparams = CBM_NOT_FOUND;
+            return;
+        }
         (void)where_append(where, where_sz, *wlen, nparams, excl_clause);
     }
 }
@@ -7595,7 +7985,8 @@ static int search_build_where(const cbm_search_params_t *params, char *where, in
     int wlen = 0;
     int nparams = 0;
 
-    search_where_basic(params, where, where_sz, &wlen, &nparams, binds, bind_idx, pool);
+    if (search_where_basic(params, where, where_sz, &wlen, &nparams, binds, bind_idx, pool) < 0)
+        return CBM_STORE_ERR;
     search_where_advanced(params, where, where_sz, &wlen, &nparams, binds, bind_idx);
 
     return nparams;
@@ -7629,28 +8020,10 @@ static char name_range_case(char c, bool lower) {
     return c;
 }
 
-static int search_name_ranges(const cbm_search_params_t *p, search_name_ranges_t *r) {
-    r->count = 0;
-    /* Without the project the index cannot seek the name; degree filters wrap
-     * the query in a subselect this rewrite leaves alone. */
-    if (!p->project || !p->name_pattern || p->min_degree >= 0 || p->max_degree >= 0) {
-        return 0;
-    }
-    char prefix[ST_NAME_RANGE_PREFIX];
-    int len = cbm_regex_anchored_prefix(p->name_pattern, prefix, (int)sizeof(prefix));
-    if (len == 0) {
-        return 0;
-    }
-    /* A pattern the regex function rejects fails the plain query once a row
-     * reaches the regex; fewer rows reach it here, so it keeps the plain query. */
-    int flags = CBM_REG_EXTENDED | CBM_REG_NOSUB | (p->case_sensitive ? 0 : CBM_REG_ICASE);
-    cbm_regex_t re;
-    if (cbm_regcomp(&re, p->name_pattern, flags) != 0) {
-        return 0;
-    }
-    cbm_regfree(&re);
+static bool search_add_prefix(search_name_ranges_t *r, const char *prefix, int len,
+                              bool case_sensitive) {
     int letters = 0;
-    if (!p->case_sensitive) {
+    if (!case_sensitive) {
         int k = 0;
         for (; k < len; k++) {
             if (name_range_letter(prefix[k])) {
@@ -7663,41 +8036,77 @@ static int search_name_ranges(const cbm_search_params_t *p, search_name_ranges_t
         len = k;
     }
     int variants = SKIP_ONE << letters;
+    if (r->count + variants > ST_NAME_RANGE_MAX) {
+        return false;
+    }
     for (int v = 0; v < variants; v++) {
+        int idx = r->count + v;
         int bit = letters - SKIP_ONE;
         for (int i = 0; i < len; i++) {
             char c = prefix[i];
-            if (!p->case_sensitive && name_range_letter(c)) {
+            if (!case_sensitive && name_range_letter(c)) {
                 /* Variant 0 is all upper case: ranges in ascending byte order. */
                 c = name_range_case(c, ((v >> bit) & SKIP_ONE) != 0);
                 bit--;
             }
-            r->lo[v][i] = c;
-            r->hi[v][i] = c;
+            r->lo[idx][i] = c;
+            r->hi[idx][i] = c;
         }
-        r->lo[v][len] = '\0';
-        r->hi[v][len] = '\0';
-        r->hi[v][len - SKIP_ONE]++; /* printable ASCII: never wraps */
+        r->lo[idx][len] = '\0';
+        r->hi[idx][len] = '\0';
+        r->hi[idx][len - SKIP_ONE]++; /* printable ASCII: never wraps */
+        /* Equal-width branches are either identical or disjoint. A match
+         * for variant zero means the entire set was already added. */
+        if (v == 0) {
+            for (int prior = 0; prior < r->count; prior++) {
+                if (strcmp(r->lo[prior], r->lo[idx]) == 0)
+                    return true;
+            }
+        }
     }
-    r->count = variants;
-    return variants;
+    r->count += variants;
+    return true;
 }
 
-/* Append to buf[0..cap) at *len; false (nothing written past cap) when it
- * does not fit. */
-static bool search_sql_append(char *buf, size_t cap, size_t *len, const char *fmt, ...) {
-    if (*len >= cap) {
-        return false;
+static int search_name_ranges(const cbm_search_params_t *p, search_name_ranges_t *r) {
+    r->count = 0;
+    const char *pattern = p->name_pattern;
+    if (!p->project || !pattern || p->min_degree >= 0 || p->max_degree >= 0) {
+        return 0;
     }
-    va_list args;
-    va_start(args, fmt);
-    int wrote = vsnprintf(buf + *len, cap - *len, fmt, args);
-    va_end(args);
-    if (wrote < 0 || (size_t)wrote >= cap - *len) {
-        return false;
+    char prefix[ST_NAME_RANGE_PREFIX];
+    int len = cbm_regex_anchored_prefix(pattern, prefix, (int)sizeof(prefix));
+    if (len > 0) {
+        search_add_prefix(r, prefix, len, p->case_sensitive);
+    } else if (strncmp(pattern, "^(", 2) == 0) {
+        /* Only ^(identifier|identifier|...)$. The regex still checks every
+         * candidate. Short, nested or unbounded branches keep the plain scan. */
+        const char *branch = pattern + 2;
+        for (;;) {
+            size_t n = strspn(branch, "abcdefghijklmnopqrstuvwxyz"
+                                      "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_");
+            if (n < ST_NAME_RANGE_LETTERS ||
+                !search_add_prefix(r, branch, ST_NAME_RANGE_LETTERS, p->case_sensitive)) {
+                return 0;
+            }
+            if (strcmp(branch + n, ")$") == 0)
+                break;
+            if (branch[n] != '|')
+                return 0;
+            branch += n + 1;
+        }
+    } else {
+        return 0;
     }
-    *len += (size_t)wrote;
-    return true;
+    /* A pattern the regex function rejects fails the plain query once a row
+     * reaches the regex; fewer rows reach it here, so it keeps the plain query. */
+    int flags = CBM_REG_EXTENDED | CBM_REG_NOSUB | (p->case_sensitive ? 0 : CBM_REG_ICASE);
+    cbm_regex_t re;
+    if (cbm_regcomp(&re, pattern, flags) != 0) {
+        return 0;
+    }
+    cbm_regfree(&re);
+    return r->count;
 }
 
 /* The disjoint ranges retain the full regex WHERE and sum counts per range.
@@ -7707,7 +8116,7 @@ static bool search_build_ranged_sql(const char *select_cols, const char *where,
                                     const search_name_ranges_t *r, int limit, int offset,
                                     search_bind_t *binds, int *bind_idx, char **out_sql,
                                     char **out_count_sql, bool rank_ids) {
-    if (*bind_idx + (r->count * ST_COL_2) > ST_SEARCH_MAX_BINDS) {
+    if (*bind_idx + (r->count * ST_COL_2) > ST_SEARCH_RANGE_BINDS) {
         return false;
     }
     const char *from_nodes = rank_ids ? "nodes n INDEXED BY idx_nodes_name" : "nodes n";
@@ -7743,6 +8152,52 @@ static bool search_build_ranged_sql(const char *select_cols, const char *where,
     *out_sql = sql;
     *out_count_sql = cnt;
     return true;
+}
+
+static int search_prepare(cbm_store_t *s, const char *sql, const search_bind_t *binds, int count,
+                          sqlite3_stmt **stmt) {
+    int rc = sqlite3_prepare_v2(s->db, sql, CBM_NOT_FOUND, stmt, NULL);
+    for (int i = 0; rc == SQLITE_OK && i < count; i++) {
+        rc = bind_text(*stmt, i + SKIP_ONE, binds[i].text);
+    }
+    return rc;
+}
+
+static int search_count(cbm_store_t *s, const char *sql, const search_bind_t *binds, int count,
+                        int *total) {
+    sqlite3_stmt *stmt = NULL;
+    int rc = search_prepare(s, sql, binds, count, &stmt);
+    if (rc == SQLITE_OK) {
+        rc = sqlite3_step(stmt);
+        if (rc == SQLITE_ROW) {
+            int result = sqlite3_column_int(stmt, 0);
+            rc = sqlite3_step(stmt);
+            if (rc == SQLITE_DONE) {
+                *total = result;
+                rc = SQLITE_OK;
+            } else if (rc == SQLITE_ROW) {
+                rc = SQLITE_ERROR;
+            }
+        } else if (rc == SQLITE_DONE) {
+            rc = SQLITE_ERROR;
+        }
+    }
+    if (rc != SQLITE_OK) {
+        store_set_error_sqlite(s, "search count");
+    }
+    sqlite3_finalize(stmt);
+    return rc;
+}
+
+static int search_page_total(cbm_store_t *s, const char *sql, const search_bind_t *binds,
+                             int bind_count, int offset, int limit, int count, int *total) {
+    /* A short page reached the end. An empty page at a positive offset may
+     * have overshot it, so only COUNT can give the exact total there. */
+    if (count < limit && (count || !offset) && offset <= INT_MAX - count) {
+        *total = offset + count;
+        return SQLITE_OK;
+    }
+    return search_count(s, sql, binds, bind_count, total);
 }
 
 enum { ST_TIER_PAGE_MIN_MULTIPLE = 3, ST_RANK_PREFIX_MAX_LIMIT = 16 };
@@ -7807,11 +8262,9 @@ static bool search_rank_prefix(cbm_store_t *s, const char *where, const search_b
         return false;
     }
     sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(s->db, sql, CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK) {
+    if (search_prepare(s, sql, binds, bind_idx, &stmt) != SQLITE_OK) {
+        sqlite3_finalize(stmt);
         return false; /* including a missing idx_nodes_name: use the ordinary queries */
-    }
-    for (int i = 0; i < bind_idx; i++) {
-        bind_text(stmt, i + SKIP_ONE, binds[i].text);
     }
     int rc;
     int total = CBM_NOT_FOUND;
@@ -7834,6 +8287,31 @@ static bool search_rank_prefix(cbm_store_t *s, const char *where, const search_b
     return true;
 }
 
+static const char *search_select_columns(cbm_store_t *s, bool ids_only, bool has_degree_filter) {
+    if (ids_only && !has_degree_filter) {
+        /* Keep name in column 4 for the ranged UNION's ORDER BY. */
+        return "SELECT n.id, NULL, NULL, n.name, n.qualified_name, n.file_path, "
+               "0, 0, NULL, 0, 0 ";
+    }
+    /* A degree filter evaluates both counts for EVERY candidate row (787k
+     * Functions on the kernel: two B-tree seeks each, 1.9 s per pass). The
+     * adjacency layer answers them from RAM; the query is otherwise the same,
+     * so filter, order, page and total are unchanged. */
+    if (has_degree_filter && store_graph_mem(s)) {
+        return "SELECT n.id, n.project, n.label, n.name, n.qualified_name, "
+               "n.file_path, n.start_line, n.end_line, n.properties, "
+               "cbm_adj_degree(n.id, 1) AS in_deg, cbm_adj_degree(n.id, 0) AS out_deg ";
+    }
+    return "SELECT n.id, n.project, n.label, n.name, n.qualified_name, "
+           "n.file_path, n.start_line, n.end_line, n.properties, "
+           "(SELECT COUNT(*) FROM edges e WHERE e.target_id = n.id AND "
+           "e.type IN ('CALLS', 'USAGE', 'CALL_REFERENCE', 'INHERITS', "
+           "'IMPLEMENTS')) AS in_deg, "
+           "(SELECT COUNT(*) FROM edges e WHERE e.source_id = n.id AND "
+           "e.type IN ('CALLS', 'USAGE', 'CALL_REFERENCE', 'INHERITS', "
+           "'IMPLEMENTS')) AS out_deg ";
+}
+
 int cbm_store_search(cbm_store_t *s, const cbm_search_params_t *params, cbm_search_output_t *out) {
     memset(out, 0, sizeof(*out));
     if (!s || !s->db) {
@@ -7844,31 +8322,23 @@ int cbm_store_search(cbm_store_t *s, const cbm_search_params_t *params, cbm_sear
     char count_sql[CBM_SZ_4K];
     int bind_idx = 0;
 
-    const char *select_cols = "SELECT n.id, n.project, n.label, n.name, n.qualified_name, "
-                              "n.file_path, n.start_line, n.end_line, n.properties, "
-                              "(SELECT COUNT(*) FROM edges e WHERE e.target_id = n.id AND "
-                              "e.type IN ('CALLS', 'USAGE', 'CALL_REFERENCE', 'INHERITS', "
-                              "'IMPLEMENTS')) AS in_deg, "
-                              "(SELECT COUNT(*) FROM edges e WHERE e.source_id = n.id AND "
-                              "e.type IN ('CALLS', 'USAGE', 'CALL_REFERENCE', 'INHERITS', "
-                              "'IMPLEMENTS')) AS out_deg ";
-    /* A degree filter evaluates both counts for EVERY candidate row (787k
-     * Functions on the kernel: two B-tree seeks each, 1.9 s per pass). The
-     * adjacency layer answers them from RAM; the query is otherwise the same,
-     * so filter, order, page and total are unchanged. */
     bool has_degree_filter = (params->min_degree >= 0 || params->max_degree >= 0);
-    if (has_degree_filter && store_graph_mem(s)) {
-        select_cols = "SELECT n.id, n.project, n.label, n.name, n.qualified_name, "
-                      "n.file_path, n.start_line, n.end_line, n.properties, "
-                      "cbm_adj_degree(n.id, 1) AS in_deg, cbm_adj_degree(n.id, 0) AS out_deg ";
-    }
+    const char *select_cols = search_select_columns(s, params->ids_only, has_degree_filter);
 
     char where[CBM_SZ_2K] = "";
-    search_bind_t binds[ST_SEARCH_MAX_BINDS];
+    search_bind_t binds[ST_SEARCH_RANGE_BINDS];
     search_like_pool_t like_pool = {0};
+    if (params->file_pattern)
+        like_pool.pattern_limit =
+            (size_t)sqlite3_limit(s->db, SQLITE_LIMIT_LIKE_PATTERN_LENGTH, -1);
 
     int nparams =
         search_build_where(params, where, (int)sizeof(where), binds, &bind_idx, &like_pool);
+    if (nparams < 0) {
+        store_set_error(s, "could not build search filters");
+        like_pool_free(&like_pool);
+        return CBM_STORE_ERR;
+    }
 
     /* Build full SQL */
     if (nparams > 0) {
@@ -7893,7 +8363,7 @@ int cbm_store_search(cbm_store_t *s, const cbm_search_params_t *params, cbm_sear
 
     /* Add ORDER BY + LIMIT */
     int limit = params->limit > 0 ? params->limit : CBM_DEFAULT_SEARCH_LIMIT;
-    int offset = params->offset;
+    int offset = params->offset > 0 ? params->offset : 0;
     const char *name_col = has_degree_filter ? "name" : "n.name";
     const char *id_col = has_degree_filter ? "id" : "n.id";
     const char *tier_sql =
@@ -7956,45 +8426,7 @@ int cbm_store_search(cbm_store_t *s, const cbm_search_params_t *params, cbm_sear
     bool have_prefix = prefer_rows && !ranged_sql &&
                        search_rank_prefix_eligible(params, limit, offset) &&
                        search_rank_prefix(s, where, binds, bind_idx, limit, &prefix);
-    int rc = SQLITE_OK;
-    bool range_fallback = false;
-    if (have_prefix) {
-        out->total = prefix.total;
-    } else {
-        const char *total_sql = ranged_count_sql ? ranged_count_sql : count_sql;
-        /* Execute count query */
-        sqlite3_stmt *cnt_stmt = NULL;
-        rc = sqlite3_prepare_v2(s->db, total_sql, CBM_NOT_FOUND, &cnt_stmt, NULL);
-        /* INDEXED BY is optional for correctness (e.g. bulk writes drop indexes).
-         * If the ranked range cannot be prepared, use the unhinted count and page
-         * and discard the extra range bindings. */
-        range_fallback = prefer_rows && ranged_sql && rc != SQLITE_OK;
-        if (range_fallback) {
-            cbm_free(CBM_MEM_CLASS_STORE, ranged_sql);
-            ranged_sql = NULL;
-            bind_idx = plain_bind_idx;
-            rc = sqlite3_prepare_v2(s->db, count_sql, CBM_NOT_FOUND, &cnt_stmt, NULL);
-        }
-        if (rc == SQLITE_OK) {
-            for (int i = 0; i < bind_idx; i++) {
-                bind_text(cnt_stmt, i + SKIP_ONE, binds[i].text);
-            }
-            if (sqlite3_step(cnt_stmt) == SQLITE_ROW) {
-                out->total = sqlite3_column_int(cnt_stmt, 0);
-            }
-            sqlite3_finalize(cnt_stmt);
-        }
-    }
-    cbm_free(CBM_MEM_CLASS_STORE, ranged_count_sql);
-
-    /* One results buffer serves both page shapes: the generic query grows it
-     * row by row, the ranked page sizes it once for the page. */
-    int cap = ST_INIT_CAP_16;
-    int n = 0;
-    cbm_search_result_t *results = malloc(cap * sizeof(cbm_search_result_t));
-
-    /* Fetch only the ranked page rows by primary key so off-page rows do not
-     * pay for the degree subqueries in select_cols. */
+    const char *total_sql = ranged_count_sql ? ranged_count_sql : count_sql;
     if (prefer_rows) {
         /* The hook requests the first page. Fill it by tier in (name, id)
          * order; LIMIT 0 skips lower tiers when the page is already full.
@@ -8002,12 +8434,21 @@ int cbm_store_search(cbm_store_t *s, const cbm_search_params_t *params, cbm_sear
          * projects with few or no routes. The exact, unranked total is known.
          * For sparse matches and nonzero offsets use the generic pagination. */
         bool prefix_complete = have_prefix && prefix.complete;
+        bool total_known = have_prefix;
+        int rc = SQLITE_OK;
+        if (have_prefix) {
+            out->total = prefix.total;
+        }
         sqlite3_stmt *ids_stmt = NULL;
         if (!prefix_complete) {
             char first_page_sql[CBM_SZ_8K];
             const char *ids_sql = ranged_sql ? ranged_sql : page_sql;
-            if (!ranged_sql && !range_fallback && params->project && params->project[0] &&
-                offset <= 0 && out->total / limit >= ST_TIER_PAGE_MIN_MULTIPLE) {
+            if (!ranged_sql && params->project && params->project[0] && !offset && !total_known) {
+                rc = search_count(s, count_sql, binds, bind_idx, &out->total);
+                total_known = rc == SQLITE_OK;
+            }
+            if (!ranged_sql && total_known && !offset &&
+                out->total / limit >= ST_TIER_PAGE_MIN_MULTIPLE) {
                 int written = snprintf(
                     first_page_sql, sizeof(first_page_sql),
                     "WITH preferred AS MATERIALIZED ("
@@ -8031,25 +8472,28 @@ int cbm_store_search(cbm_store_t *s, const cbm_search_params_t *params, cbm_sear
                     ids_sql = first_page_sql;
                 }
             }
-            rc = sqlite3_prepare_v2(s->db, ids_sql, CBM_NOT_FOUND, &ids_stmt, NULL);
+            if (rc != SQLITE_OK) {
+                like_pool_free(&like_pool);
+                return CBM_STORE_ERR;
+            }
+            rc = search_prepare(s, ids_sql, binds, bind_idx, &ids_stmt);
             if (rc != SQLITE_OK && ids_sql != page_sql) {
                 /* Either optimized page may require an index that is absent.
                  * The generic ranked page uses the same order and plain binds. */
                 bind_idx = plain_bind_idx;
-                rc = sqlite3_prepare_v2(s->db, page_sql, CBM_NOT_FOUND, &ids_stmt, NULL);
+                total_sql = count_sql;
+                sqlite3_finalize(ids_stmt);
+                ids_stmt = NULL;
+                rc = search_prepare(s, page_sql, binds, bind_idx, &ids_stmt);
             }
         }
         cbm_free(CBM_MEM_CLASS_STORE, ranged_sql);
         if (rc != SQLITE_OK) {
             store_set_error_sqlite(s, "search page prepare");
-            out->results = results;
-            out->count = 0;
-            cbm_store_search_free(out);
+            sqlite3_finalize(ids_stmt);
+            cbm_free(CBM_MEM_CLASS_STORE, ranged_count_sql);
             like_pool_free(&like_pool);
             return CBM_STORE_ERR;
-        }
-        for (int i = 0; i < bind_idx; i++) {
-            bind_text(ids_stmt, i + SKIP_ONE, binds[i].text);
         }
         int64_t *page_ids = cbm_alloc(CBM_MEM_CLASS_STORE, (size_t)limit * sizeof(int64_t));
         int page_count = 0;
@@ -8066,22 +8510,28 @@ int cbm_store_search(cbm_store_t *s, const cbm_search_params_t *params, cbm_sear
         }
         sqlite3_finalize(ids_stmt);
         if (!page_ids) {
-            out->results = results;
-            out->count = 0;
-            cbm_store_search_free(out);
+            cbm_free(CBM_MEM_CLASS_STORE, ranged_count_sql);
             like_pool_free(&like_pool);
             return CBM_STORE_ERR;
         }
         if (step_rc != SQLITE_ROW && step_rc != SQLITE_DONE) {
             store_set_error_sqlite(s, "search page scan aborted");
             cbm_free(CBM_MEM_CLASS_STORE, page_ids);
-            out->results = results;
-            out->count = 0;
-            cbm_store_search_free(out);
+            cbm_free(CBM_MEM_CLASS_STORE, ranged_count_sql);
             like_pool_free(&like_pool);
             return CBM_STORE_ERR;
         }
 
+        if (!total_known) {
+            rc = search_page_total(s, total_sql, binds, bind_idx, offset, limit, page_count,
+                                   &out->total);
+        }
+        cbm_free(CBM_MEM_CLASS_STORE, ranged_count_sql);
+        if (rc != SQLITE_OK || page_count == 0) {
+            cbm_free(CBM_MEM_CLASS_STORE, page_ids);
+            like_pool_free(&like_pool);
+            return rc == SQLITE_OK ? CBM_STORE_OK : CBM_STORE_ERR;
+        }
         char row_sql[CBM_SZ_4K];
         snprintf(row_sql, sizeof(row_sql), "%s FROM nodes n WHERE n.id = ?1", select_cols);
         sqlite3_stmt *row_stmt = NULL;
@@ -8089,24 +8539,25 @@ int cbm_store_search(cbm_store_t *s, const cbm_search_params_t *params, cbm_sear
         if (rc != SQLITE_OK) {
             store_set_error_sqlite(s, "search page row prepare");
             cbm_free(CBM_MEM_CLASS_STORE, page_ids);
-            out->results = results;
-            out->count = 0;
-            cbm_store_search_free(out);
+            sqlite3_finalize(row_stmt);
             like_pool_free(&like_pool);
             return CBM_STORE_ERR;
         }
-        if (page_count > cap) {
-            cap = page_count;
-            results = safe_realloc(results, (size_t)cap * sizeof(cbm_search_result_t));
-        }
+        cbm_search_result_t *results = calloc((size_t)page_count, sizeof(*results));
+        int n = 0;
         if (results) {
             for (int i = 0; i < page_count; i++) {
                 sqlite3_reset(row_stmt);
                 sqlite3_bind_int64(row_stmt, SKIP_ONE, page_ids[i]);
-                if (sqlite3_step(row_stmt) != SQLITE_ROW) {
+                int row_rc = sqlite3_step(row_stmt);
+                if (row_rc == SQLITE_DONE) {
                     continue; /* row vanished between the two statements */
                 }
-                memset(&results[n], 0, sizeof(cbm_search_result_t));
+                if (row_rc != SQLITE_ROW) {
+                    store_set_error_sqlite(s, "search page row scan");
+                    rc = row_rc;
+                    break;
+                }
                 scan_node(row_stmt, &results[n].node);
                 results[n].in_degree = sqlite3_column_int(row_stmt, ST_COL_9);
                 results[n].out_degree = sqlite3_column_int(row_stmt, CBM_DECIMAL_BASE);
@@ -8122,32 +8573,43 @@ int cbm_store_search(cbm_store_t *s, const cbm_search_params_t *params, cbm_sear
         like_pool_free(&like_pool);
         out->results = results;
         out->count = n;
+        if (rc != SQLITE_OK) {
+            cbm_store_search_free(out);
+            return CBM_STORE_ERR;
+        }
         return CBM_STORE_OK;
     }
 
     /* Execute main query */
     const char *main_sql = ranged_sql ? ranged_sql : sql;
     sqlite3_stmt *main_stmt = NULL;
-    rc = sqlite3_prepare_v2(s->db, main_sql, CBM_NOT_FOUND, &main_stmt, NULL);
+    int rc = search_prepare(s, main_sql, binds, bind_idx, &main_stmt);
     cbm_free(CBM_MEM_CLASS_STORE, ranged_sql);
     if (rc != SQLITE_OK) {
         store_set_error_sqlite(s, "search prepare");
-        out->results = results;
-        out->count = 0;
-        cbm_store_search_free(out);
+        sqlite3_finalize(main_stmt);
+        cbm_free(CBM_MEM_CLASS_STORE, ranged_count_sql);
         like_pool_free(&like_pool);
         return CBM_STORE_ERR;
     }
 
-    for (int i = 0; i < bind_idx; i++) {
-        bind_text(main_stmt, i + SKIP_ONE, binds[i].text);
-    }
+    size_t cap = 0;
+    int n = 0;
+    cbm_search_result_t *results = NULL;
 
     int scan_rc13;
     while ((scan_rc13 = sqlite3_step(main_stmt)) == SQLITE_ROW) {
-        if (n >= cap) {
-            cap *= ST_GROWTH;
-            results = safe_realloc(results, cap * sizeof(cbm_search_result_t));
+        if ((size_t)n == cap) {
+            cap = cap ? cap * ST_GROWTH : ST_INIT_CAP_16;
+            cbm_search_result_t *grown = cap <= SIZE_MAX / sizeof(*results)
+                                             ? realloc(results, cap * sizeof(*results))
+                                             : NULL;
+            if (!grown) {
+                store_set_error(s, "search results allocation failed");
+                rc = SQLITE_NOMEM;
+                break;
+            }
+            results = grown;
         }
         memset(&results[n], 0, sizeof(cbm_search_result_t));
         scan_node(main_stmt, &results[n].node);
@@ -8155,20 +8617,23 @@ int cbm_store_search(cbm_store_t *s, const cbm_search_params_t *params, cbm_sear
         results[n].out_degree = sqlite3_column_int(main_stmt, CBM_DECIMAL_BASE);
         n++;
     }
-    if (scan_rc13 != SQLITE_DONE) { /* SCANCHK:13:main_stmt */
-        store_set_error_sqlite(s, "row scan aborted");
-        sqlite3_finalize(main_stmt);
-        like_pool_free(&like_pool);
-        out->results = results;
-        out->count = n;
-        return CBM_STORE_ERR;
-    }
-
-    sqlite3_finalize(main_stmt);
-    like_pool_free(&like_pool);
-
     out->results = results;
     out->count = n;
+    if (rc == SQLITE_OK && scan_rc13 != SQLITE_DONE) { /* SCANCHK:13:main_stmt */
+        store_set_error_sqlite(s, "row scan aborted");
+        rc = scan_rc13;
+    }
+    sqlite3_finalize(main_stmt);
+
+    if (rc == SQLITE_OK) {
+        rc = search_page_total(s, total_sql, binds, bind_idx, offset, limit, n, &out->total);
+    }
+    cbm_free(CBM_MEM_CLASS_STORE, ranged_count_sql);
+    like_pool_free(&like_pool);
+    if (rc != SQLITE_OK) {
+        cbm_store_search_free(out);
+        return CBM_STORE_ERR;
+    }
     return CBM_STORE_OK;
 }
 
@@ -8194,6 +8659,17 @@ void cbm_store_search_free(cbm_search_output_t *out) {
 }
 
 /* ── BFS Traversal ──────────────────────────────────────────────── */
+
+/* Parallel imports share an edge key in trace output. Keep the first alias
+ * stable across query plans, including when the edge budget cuts a group. */
+static const char *bfs_edge_tiebreak(const char **types, int count) {
+    for (int i = 0; i < count; i++) {
+        if (types[i] && strcmp(types[i], "IMPORTS") == 0) {
+            return ", e.local_name_gen";
+        }
+    }
+    return "";
+}
 
 static int bfs_collect_edges(cbm_store_t *s, int64_t start_id, const cbm_node_hop_t *visited,
                              int visited_count, const char *types_clause, const char **edge_types,
@@ -8247,6 +8723,12 @@ static int bfs_collect_edges(cbm_store_t *s, int64_t start_id, const cbm_node_ho
         snprintf(limit_clause, sizeof(limit_clause), " LIMIT %d",
                  max_edges < INT_MAX ? max_edges + SKIP_ONE : max_edges);
     }
+    /* Two IN lists can probe every source/target pair. Keep those point
+     * lookups for tiny sets (even a hub can have few targets in the set). */
+    enum { BFS_PAIR_PROBE_SIDE = 32 };
+    const char *target_filter = visited_count < BFS_PAIR_PROBE_SIDE
+                                    ? "e.target_id IN (SELECT id FROM bfs_ids)"
+                                    : "EXISTS (SELECT 1 FROM bfs_ids WHERE id = e.target_id)";
     char edge_sql[ST_SQL_BUF];
     snprintf(edge_sql, sizeof(edge_sql),
              "SELECT n1.name, n2.name, e.type, e.source_id, e.target_id, e.properties "
@@ -8254,10 +8736,11 @@ static int bfs_collect_edges(cbm_store_t *s, int64_t start_id, const cbm_node_ho
              "JOIN nodes n1 ON n1.id = e.source_id "
              "JOIN nodes n2 ON n2.id = e.target_id "
              "WHERE e.source_id IN (SELECT id FROM bfs_ids) "
-             "AND e.target_id IN (SELECT id FROM bfs_ids) "
+             "AND %s "
              "AND e.type IN (%s) "
-             "ORDER BY e.source_id, e.target_id, e.type%s",
-             types_clause, limit_clause);
+             "ORDER BY e.source_id, e.target_id, e.type%s%s",
+             target_filter, types_clause, bfs_edge_tiebreak(edge_types, edge_type_count),
+             limit_clause);
 
     sqlite3_stmt *estmt = NULL;
     int rc = sqlite3_prepare_v2(s->db, edge_sql, CBM_NOT_FOUND, &estmt, NULL);
@@ -8374,12 +8857,15 @@ typedef struct {
     int max_results;
     int probe_limit; /* max_results + 1: saturation stays observable */
     bool trail;
+    bool trace;
+    bool (*exclude_path)(const char *);
 } bfs_query_t;
 
 typedef struct {
     cbm_node_hop_t *visited;
     int count;
     int cap;
+    bool truncated;
 } bfs_rows_t;
 
 static void bfs_rows_init(bfs_rows_t *rows) {
@@ -8394,6 +8880,38 @@ static cbm_node_hop_t *bfs_rows_next(bfs_rows_t *rows) {
         rows->visited = safe_realloc(rows->visited, rows->cap * sizeof(cbm_node_hop_t));
     }
     return &rows->visited[rows->count++];
+}
+
+/* Lean trace rows retain the positive test marker without copying full node
+ * properties. Match the strict JSON boolean read in the MCP classification. */
+static void scan_trace_node(sqlite3_stmt *stmt, cbm_node_t *node) {
+    scan_node_identity(stmt, node);
+    const char *properties = (const char *)sqlite3_column_text(stmt, ST_COL_8);
+    yyjson_doc *doc = properties ? yyjson_read_opts((char *)properties, strlen(properties), 0,
+                                                    cbm_json_writer_allocator(), NULL)
+                                 : NULL;
+    yyjson_val *flag = yyjson_obj_get(yyjson_doc_get_root(doc), "is_test");
+    node->properties_json = yyjson_is_true(flag) ? heap_strdup("{\"is_test\":true}") : NULL;
+    yyjson_doc_free(doc);
+}
+
+static void bfs_read_row(const bfs_query_t *q, sqlite3_stmt *stmt, int hop, int *scanned,
+                         bfs_rows_t *rows) {
+    /* A hidden node still consumes a result slot and can be the probe row. */
+    if (q->trace && ++*scanned > q->max_results) {
+        rows->truncated = true;
+        return;
+    }
+    if (q->exclude_path && q->exclude_path((const char *)sqlite3_column_text(stmt, CBM_SZ_5))) {
+        return;
+    }
+    cbm_node_hop_t *row = bfs_rows_next(rows);
+    if (q->trace) {
+        scan_trace_node(stmt, &row->node);
+    } else {
+        scan_node(stmt, &row->node);
+    }
+    row->hop = hop;
 }
 
 /* The recursive CTE: trail (relationship-unique, for Cypher) or shortest-path. */
@@ -8430,28 +8948,35 @@ static int bfs_visit_sql(cbm_store_t *s, const bfs_query_t *q, bfs_rows_t *rows,
                  "WHERE bfs.hop > 0 ORDER BY bfs.hop, n.id LIMIT %d;",
                  (long long)q->start_id, next_id, join_cond, q->types_clause, q->max_depth,
                  *cte_row_limit + SKIP_ONE, q->probe_limit);
-    } else {
+    } else if (q->max_depth == 1) {
+        /* The recursive join can scan every node even for a single hop.
+         * IN deduplicates the indexed neighbours (including a self-loop)
+         * before the ordered probe, just like grouping by minimum hop. */
         snprintf(sql, sizeof(sql),
-                 /* SHORTEST-PATH semantics: the UNION dedupes (node, hop) pairs.
-                  * MIN(hop) GROUP BY node returns each node once at its minimal
-                  * distance, while relationship-trail state remains scoped to
-                  * Cypher variable-length expansion. */
+                 "SELECT n.id, n.project, n.label, n.name, n.qualified_name, "
+                 "n.file_path, n.start_line, n.end_line, n.properties, 1 "
+                 "FROM nodes n WHERE n.id IN (SELECT %s FROM edges e "
+                 "WHERE %s = %lld AND e.type IN (%s)) ORDER BY n.id LIMIT %d;",
+                 next_id, q->inbound ? "e.target_id" : "e.source_id", (long long)q->start_id,
+                 q->types_clause, q->probe_limit);
+    } else {
+        /* Rank existing node IDs first so only the probe window loads wide rows.
+         * CROSS JOIN lets SQLite stream the bounded ranking as a co-routine. */
+        snprintf(sql, sizeof(sql),
                  "WITH RECURSIVE bfs(node_id, hop) AS ("
                  "  SELECT %lld, 0"
                  "  UNION"
                  "  SELECT %s, bfs.hop + 1"
-                 "  FROM bfs"
-                 "  JOIN edges e ON %s"
+                 "  FROM bfs JOIN edges e ON %s"
                  "  WHERE e.type IN (%s) AND bfs.hop < %d"
+                 "), ranked AS ("
+                 "  SELECT bfs.node_id, MIN(bfs.hop) AS hop FROM bfs"
+                 "  JOIN nodes existing ON existing.id = bfs.node_id WHERE bfs.hop > 0"
+                 "  GROUP BY bfs.node_id ORDER BY hop, bfs.node_id LIMIT %d"
                  ")"
                  "SELECT n.id, n.project, n.label, n.name, n.qualified_name, "
-                 "n.file_path, n.start_line, n.end_line, n.properties, MIN(bfs.hop) AS hop "
-                 "FROM bfs "
-                 "JOIN nodes n ON n.id = bfs.node_id "
-                 "WHERE bfs.hop > 0 "
-                 "GROUP BY n.id "
-                 "ORDER BY hop, n.id "
-                 "LIMIT %d;",
+                 "n.file_path, n.start_line, n.end_line, n.properties, r.hop "
+                 "FROM ranked r CROSS JOIN nodes n ON n.id = r.node_id ORDER BY r.hop, r.node_id;",
                  (long long)q->start_id, next_id, join_cond, q->types_clause, q->max_depth,
                  q->probe_limit);
     }
@@ -8472,11 +8997,10 @@ static int bfs_visit_sql(cbm_store_t *s, const bfs_query_t *q, bfs_rows_t *rows,
     }
 
     bfs_rows_init(rows);
+    int scanned = 0;
     int scan_rc15;
     while ((scan_rc15 = sqlite3_step(stmt)) == SQLITE_ROW) {
-        cbm_node_hop_t *row = bfs_rows_next(rows);
-        scan_node(stmt, &row->node);
-        row->hop = sqlite3_column_int(stmt, ST_COL_9);
+        bfs_read_row(q, stmt, sqlite3_column_int(stmt, ST_COL_9), &scanned, rows);
         if (q->trail) {
             *cte_rows = sqlite3_column_int(stmt, ST_COL_10);
         }
@@ -8508,19 +9032,24 @@ static int bfs_visit_mem(cbm_store_t *s, const cbm_graph_mem_t *gm, const bfs_qu
         return CBM_STORE_ERR;
     }
     bfs_rows_init(rows);
+    if (hop_count == 0) {
+        cbm_graph_mem_hops_free(hops);
+        return CBM_STORE_OK;
+    }
+    sqlite3_stmt *stmt = prepare_cached(s, &s->stmt_find_node_by_id, st_find_node_by_id_sql);
+    if (!stmt) {
+        cbm_graph_mem_hops_free(hops);
+        return CBM_STORE_ERR;
+    }
     int rc = CBM_STORE_OK;
-    for (int i = 0; i < hop_count && rows->count < q->probe_limit && rc == CBM_STORE_OK; i++) {
-        sqlite3_stmt *stmt = prepare_cached(s, &s->stmt_find_node_by_id, st_find_node_by_id_sql);
-        if (!stmt) {
-            rc = CBM_STORE_ERR;
-            break;
-        }
+    int scanned = 0;
+    for (int i = 0;
+         i < hop_count && !rows->truncated && rows->count < q->probe_limit && rc == CBM_STORE_OK;
+         i++) {
         sqlite3_bind_int64(stmt, SKIP_ONE, hops[i].id);
         int step = sqlite3_step(stmt);
         if (step == SQLITE_ROW) {
-            cbm_node_hop_t *row = bfs_rows_next(rows);
-            scan_node(stmt, &row->node);
-            row->hop = hops[i].hop;
+            bfs_read_row(q, stmt, hops[i].hop, &scanned, rows);
         } else if (step != SQLITE_DONE) {
             store_set_error_sqlite(s, "bfs node row");
             rc = CBM_STORE_ERR;
@@ -8531,10 +9060,14 @@ static int bfs_visit_mem(cbm_store_t *s, const cbm_graph_mem_t *gm, const bfs_qu
     return rc;
 }
 
+typedef enum { BFS_SHORTEST, BFS_TRAIL, BFS_TRACE } bfs_mode_t;
+
 static int store_bfs(cbm_store_t *s, int64_t start_id, const char *direction,
                      const char **edge_types, int edge_type_count, int max_depth, int max_results,
-                     bool trail, int max_edges, cbm_traverse_result_t *out) {
+                     bfs_mode_t mode, int max_edges, bool (*exclude_path)(const char *),
+                     cbm_traverse_result_t *out) {
     memset(out, 0, sizeof(*out));
+    bool trail = mode == BFS_TRAIL;
     if (max_results < 0) {
         max_results = 0;
     }
@@ -8560,13 +9093,18 @@ static int store_bfs(cbm_store_t *s, int64_t start_id, const char *direction,
         /* One extra row makes max_results saturation observable on both branches. */
         .probe_limit = max_results < INT_MAX ? max_results + SKIP_ONE : max_results,
         .trail = trail,
+        .trace = mode == BFS_TRACE,
+        .exclude_path = exclude_path,
     };
     bfs_rows_t rows = {0};
     int cte_rows = 0;
     int cte_row_limit = 0;
-    /* A shortest-path walk is answered from the adjacency layer when this
-     * store has one; trail mode keeps its relationship-unique CTE. */
-    cbm_graph_mem_t *gm = trail ? NULL : store_graph_mem(s);
+    /* A lean single hop uses the SQL probe even on a warm store: the adjacency
+     * walk allocates and sorts the entire frontier before applying the limit. */
+    cbm_graph_mem_t *gm = NULL;
+    if (!trail && !(q.trace && max_depth == 1 && max_edges == 0)) {
+        gm = max_depth == 1 ? s->graph_mem : store_graph_mem(s);
+    }
     rc = gm ? bfs_visit_mem(s, gm, &q, &rows)
             : bfs_visit_sql(s, &q, &rows, &cte_rows, &cte_row_limit);
     cbm_node_hop_t *visited = rows.visited;
@@ -8577,6 +9115,7 @@ static int store_bfs(cbm_store_t *s, int64_t start_id, const char *direction,
         return rc;
     }
 
+    out->truncated = rows.truncated;
     if (trail && cte_rows > cte_row_limit) {
         out->truncated = true;
         char limit_buf[16];
@@ -8614,14 +9153,14 @@ static int store_bfs(cbm_store_t *s, int64_t start_id, const char *direction,
 int cbm_store_bfs(cbm_store_t *s, int64_t start_id, const char *direction, const char **edge_types,
                   int edge_type_count, int max_depth, int max_results, cbm_traverse_result_t *out) {
     return store_bfs(s, start_id, direction, edge_types, edge_type_count, max_depth, max_results,
-                     false, -1, out);
+                     BFS_SHORTEST, -1, NULL, out);
 }
 
 int cbm_store_bfs_trail(cbm_store_t *s, int64_t start_id, const char *direction,
                         const char **edge_types, int edge_type_count, int max_depth,
                         int max_results, cbm_traverse_result_t *out) {
     return store_bfs(s, start_id, direction, edge_types, edge_type_count, max_depth, max_results,
-                     true, -1, out);
+                     BFS_TRAIL, -1, NULL, out);
 }
 
 int cbm_store_bfs_with_edge_limit(cbm_store_t *s, int64_t start_id, const char *direction,
@@ -8630,31 +9169,38 @@ int cbm_store_bfs_with_edge_limit(cbm_store_t *s, int64_t start_id, const char *
     /* Bounded edge-data variant for lean callers: node traversal is the plain
      * shortest-path BFS; max_edges=0 skips the all-pairs edge lookup entirely. */
     return store_bfs(s, start_id, direction, edge_types, edge_type_count, max_depth, max_results,
-                     false, max_edges, out);
+                     BFS_SHORTEST, max_edges, NULL, out);
 }
 
-/* Multi-source BFS: one recursive CTE anchored on ALL seeds (via a temp
- * table — never a per-seed loop, which re-walks overlapping hub subgraphs
- * seed_count times). Semantics for impact analysis:
- *   - shortest-path MIN(hop) across the whole seed set;
- *   - SEEDS ARE EXCLUDED from the result: a seed reached from another seed
- *     (changed files call each other constantly) is not "impact";
- *   - uncapped counting up to max_results as a memory-safety ceiling only —
- *     *truncated reports when it was hit (never a silent cap);
- *   - canonical (hop, id) order.
- * No root node and no edge collection — impact wants the reached set. */
-int cbm_store_bfs_multi(cbm_store_t *s, const int64_t *seed_ids, int seed_count,
-                        const char *direction, const char **edge_types, int edge_type_count,
-                        int max_depth, int max_results, cbm_traverse_result_t *out,
-                        bool *truncated) {
-    memset(out, 0, sizeof(*out));
-    if (truncated) {
-        *truncated = false;
-    }
-    if (!s || !s->db || !seed_ids || seed_count <= 0) {
-        return CBM_STORE_ERR;
-    }
+int cbm_store_trace_bfs(cbm_store_t *s, int64_t start_id, const char *direction,
+                        const char **edge_types, int edge_type_count, int max_depth,
+                        int max_results, int max_edges, bool (*exclude_path)(const char *),
+                        cbm_traverse_result_t *out) {
+    return store_bfs(s, start_id, direction, edge_types, edge_type_count, max_depth, max_results,
+                     BFS_TRACE, max_edges, exclude_path, out);
+}
 
+int cbm_store_trace_neighbors(cbm_store_t *s, int64_t start_id, const char *direction,
+                              const char **edge_types, int edge_type_count, int max_results,
+                              bool (*exclude_path)(const char *), cbm_traverse_result_t *out) {
+    return cbm_store_trace_bfs(s, start_id, direction, edge_types, edge_type_count, 1, max_results,
+                               0, exclude_path, out);
+}
+
+typedef struct {
+    cbm_store_cancel_fn cancel;
+    void *context;
+    bool cancelled;
+} bfs_multi_cancel_t;
+
+static int bfs_multi_progress(void *context) {
+    bfs_multi_cancel_t *guard = context;
+    guard->cancelled = guard->cancelled || (guard->cancel && guard->cancel(guard->context));
+    return guard->cancelled;
+}
+
+static int bfs_multi_seed(cbm_store_t *s, const int64_t *seed_ids, int seed_count,
+                          bfs_multi_cancel_t *guard) {
     if (sqlite3_exec(s->db,
                      "CREATE TEMP TABLE IF NOT EXISTS bfs_seeds (id INTEGER PRIMARY KEY);"
                      "DELETE FROM bfs_seeds;",
@@ -8668,102 +9214,191 @@ int cbm_store_bfs_multi(cbm_store_t *s, const int64_t *seed_ids, int seed_count,
         store_set_error_sqlite(s, "bfs_multi seed insert");
         return CBM_STORE_ERR;
     }
+    int rc = CBM_STORE_OK;
     for (int i = 0; i < seed_count; i++) {
-        sqlite3_reset(ins);
-        sqlite3_bind_int64(ins, SKIP_ONE, seed_ids[i]);
-        (void)sqlite3_step(ins);
+        if (bfs_multi_progress(guard)) {
+            rc = CBM_STORE_CANCELLED;
+            break;
+        }
+        if (sqlite3_reset(ins) != SQLITE_OK ||
+            sqlite3_bind_int64(ins, SKIP_ONE, seed_ids[i]) != SQLITE_OK ||
+            sqlite3_step(ins) != SQLITE_DONE) {
+            store_set_error_sqlite(s, "bfs_multi seed insert");
+            rc = CBM_STORE_ERR;
+            break;
+        }
     }
     sqlite3_finalize(ins);
+    return rc;
+}
 
+static sqlite3_stmt *bfs_multi_prepare(cbm_store_t *s, const char *direction,
+                                       const char **edge_types, int edge_type_count, int max_depth,
+                                       int max_results) {
     char types_clause[CBM_SZ_512];
     bfs_build_types_clause(edge_type_count, types_clause, (int)sizeof(types_clause));
 
-    const char *join_cond;
-    const char *next_id;
-    bool is_inbound = (direction != NULL) && (strcmp(direction, "inbound") == 0);
-    if (is_inbound) {
-        join_cond = "e.target_id = bfs.node_id";
-        next_id = "e.source_id";
-    } else {
-        join_cond = "e.source_id = bfs.node_id";
-        next_id = "e.target_id";
-    }
+    bool inbound = direction && strcmp(direction, "inbound") == 0;
+    bool both = direction && strcmp(direction, "both") == 0;
 
+    /* Retain direction on each path so the two walks cannot cross over. */
     char sql[CBM_SZ_4K];
     snprintf(sql, sizeof(sql),
-             "WITH RECURSIVE bfs(node_id, hop) AS ("
-             "  SELECT id, 0 FROM bfs_seeds"
-             "  UNION"
-             "  SELECT %s, bfs.hop + 1"
-             "  FROM bfs"
-             "  JOIN edges e ON %s"
-             "  WHERE e.type IN (%s) AND bfs.hop < %d"
+             "WITH RECURSIVE bfs(node_id, hop, inbound) AS ("
+             "  SELECT id, 0, 1 FROM bfs_seeds WHERE %d"
+             "  UNION ALL SELECT id, 0, 0 FROM bfs_seeds WHERE %d"
+             "  UNION SELECT e.source_id, bfs.hop + 1, bfs.inbound"
+             "  FROM bfs JOIN edges e ON e.target_id = bfs.node_id"
+             "  WHERE bfs.inbound AND e.type IN (%s) AND bfs.hop < %d"
+             "  UNION SELECT e.target_id, bfs.hop + 1, bfs.inbound"
+             "  FROM bfs JOIN edges e ON e.source_id = bfs.node_id"
+             "  WHERE NOT bfs.inbound AND e.type IN (%s) AND bfs.hop < %d"
+             "), reached AS ("
+             "  SELECT node_id, MIN(hop) AS hop FROM bfs"
+             "  WHERE hop > 0 AND node_id NOT IN (SELECT id FROM bfs_seeds)"
+             "  GROUP BY node_id"
              ")"
              "SELECT n.id, n.project, n.label, n.name, n.qualified_name, "
-             "n.file_path, n.start_line, n.end_line, n.properties, MIN(bfs.hop) AS hop "
-             "FROM bfs "
-             "JOIN nodes n ON n.id = bfs.node_id "
-             /* hop > 0 excludes the anchors themselves; the NOT IN excludes a
-              * seed REACHED from another seed at hop > 0 (leak-back). */
-             "WHERE bfs.hop > 0 AND bfs.node_id NOT IN (SELECT id FROM bfs_seeds) "
-             "GROUP BY n.id "
-             "ORDER BY hop, n.id "
-             "LIMIT %d;",
-             next_id, join_cond, types_clause, max_depth, max_results + SKIP_ONE);
+             "n.file_path, n.start_line, n.end_line, n.properties, r.hop "
+             "FROM reached r JOIN nodes n ON n.id = r.node_id "
+             "ORDER BY r.hop, n.id "
+             "LIMIT %lld;",
+             inbound || both, !inbound, types_clause, max_depth, types_clause, max_depth,
+             (long long)max_results + SKIP_ONE);
 
     sqlite3_stmt *stmt = NULL;
     if (sqlite3_prepare_v2(s->db, sql, CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK) {
         store_set_error_sqlite(s, "bfs_multi prepare");
-        return CBM_STORE_ERR;
+        return NULL;
     }
-    if (edge_type_count > 0) {
-        for (int i = 0; i < edge_type_count; i++) {
-            bind_text(stmt, i + SKIP_ONE, edge_types[i]);
+    int ntypes = edge_type_count > 0 ? edge_type_count : SKIP_ONE;
+    for (int i = 0; i < ntypes; i++) {
+        const char *type = edge_type_count > 0 ? edge_types[i] : "CALLS";
+        if (bind_text(stmt, i + SKIP_ONE, type) != SQLITE_OK) {
+            store_set_error_sqlite(s, "bfs_multi bind");
+            sqlite3_finalize(stmt);
+            return NULL;
         }
-    } else {
-        bind_text(stmt, SKIP_ONE, "CALLS");
     }
+    return stmt;
+}
 
-    int cap = ST_INIT_CAP_16;
-    int n = 0;
-    /* A negative ceiling would break out of the scan before any row is
-     * written and then free fields of an unwritten (negative-index) slot --
-     * clang-analyzer traced that path into a garbage free. Clamp: zero rows
-     * is the total behavior for a non-positive ceiling. */
-    if (max_results < 0) {
-        max_results = 0;
+static bool bfs_multi_grow(cbm_node_hop_t **visited, int *capacity) {
+    if (*capacity > INT_MAX / ST_GROWTH ||
+        (size_t)*capacity > SIZE_MAX / sizeof(**visited) / ST_GROWTH) {
+        return false;
     }
-    cbm_node_hop_t *visited = malloc(cap * sizeof(cbm_node_hop_t));
-    int scan_rc16;
-    while ((scan_rc16 = sqlite3_step(stmt)) == SQLITE_ROW) {
-        if (n > max_results) {
-            break; /* ceiling + 1 row fetched: report truncation below */
+    int cap = *capacity ? *capacity * ST_GROWTH : ST_INIT_CAP_16;
+    cbm_node_hop_t *next = realloc(*visited, (size_t)cap * sizeof(*next));
+    if (!next) {
+        return false;
+    }
+    *visited = next;
+    *capacity = cap;
+    return true;
+}
+
+static bool bfs_multi_scan_node(sqlite3_stmt *stmt, cbm_node_t *node) {
+    bool has_path = sqlite3_column_type(stmt, ST_COL_5) != SQLITE_NULL;
+    bool has_properties = sqlite3_column_type(stmt, ST_COL_8) != SQLITE_NULL;
+    scan_node(stmt, node);
+    if (node->project && node->label && node->name && node->qualified_name &&
+        (node->file_path || !has_path) && (node->properties_json || !has_properties)) {
+        return true;
+    }
+    cbm_node_free_fields(node);
+    return false;
+}
+
+static int bfs_multi_read(cbm_store_t *s, sqlite3_stmt *stmt, int max_results,
+                          cbm_traverse_result_t *out, bool *truncated, bfs_multi_cancel_t *guard) {
+    int cap = 0;
+    int n = 0;
+    cbm_node_hop_t *visited = NULL;
+    int scan_rc = SQLITE_DONE;
+    while (!bfs_multi_progress(guard) && (scan_rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        if (n == max_results) {
+            if (truncated) {
+                *truncated = true;
+            }
+            break;
         }
-        if (n >= cap) {
-            cap *= ST_GROWTH;
-            visited = safe_realloc(visited, cap * sizeof(cbm_node_hop_t));
+        if ((n >= cap && !bfs_multi_grow(&visited, &cap)) ||
+            !bfs_multi_scan_node(stmt, &visited[n].node)) {
+            scan_rc = SQLITE_NOMEM;
+            break;
         }
-        scan_node(stmt, &visited[n].node);
         visited[n].hop = sqlite3_column_int(stmt, ST_COL_9);
         n++;
     }
-    bool aborted = (scan_rc16 != SQLITE_DONE && scan_rc16 != SQLITE_ROW);
-    if (n > max_results) {
-        /* Free the sentinel row and flag the ceiling. */
-        n = max_results;
-        cbm_node_free_fields(&visited[n].node);
-        if (truncated) {
-            *truncated = true;
-        }
-    }
-    sqlite3_finalize(stmt);
     out->visited = visited;
     out->visited_count = n;
-    if (aborted) {
-        store_set_error_sqlite(s, "bfs_multi row scan aborted");
+    if (guard->cancelled) {
+        return CBM_STORE_CANCELLED;
+    }
+    if (scan_rc != SQLITE_DONE && scan_rc != SQLITE_ROW) {
+        if (scan_rc == SQLITE_NOMEM) {
+            store_set_error(s, "bfs_multi: out of memory");
+        } else {
+            store_set_error_sqlite(s, "bfs_multi row scan aborted");
+        }
         return CBM_STORE_ERR;
     }
     return CBM_STORE_OK;
+}
+
+int cbm_store_bfs_multi_cancellable(cbm_store_t *s, const int64_t *seed_ids, int seed_count,
+                                    const char *direction, const char **edge_types,
+                                    int edge_type_count, int max_depth, int max_results,
+                                    cbm_traverse_result_t *out, bool *truncated,
+                                    cbm_store_cancel_fn cancel, void *context) {
+    memset(out, 0, sizeof(*out));
+    if (truncated) {
+        *truncated = false;
+    }
+    if (!s || !s->db || !seed_ids || seed_count <= 0 || s->progress_owner) {
+        return CBM_STORE_ERR;
+    }
+    bfs_multi_cancel_t guard = {.cancel = cancel, .context = context};
+    if (bfs_multi_progress(&guard)) {
+        return CBM_STORE_CANCELLED;
+    }
+    /* The walk writes TEMP seeds, so it cannot use the read-only scope. */
+    enum { BFS_MULTI_PROGRESS_INTERVAL = 1000 };
+    if (cancel && !store_progress_acquire(s, &guard, BFS_MULTI_PROGRESS_INTERVAL,
+                                          bfs_multi_progress, &guard)) {
+        return CBM_STORE_ERR;
+    }
+
+    if (max_results < 0) {
+        max_results = 0;
+    }
+    int rc = bfs_multi_seed(s, seed_ids, seed_count, &guard);
+    if (rc == CBM_STORE_OK) {
+        sqlite3_stmt *stmt =
+            bfs_multi_prepare(s, direction, edge_types, edge_type_count, max_depth, max_results);
+        rc = stmt ? bfs_multi_read(s, stmt, max_results, out, truncated, &guard) : CBM_STORE_ERR;
+        sqlite3_finalize(stmt);
+    }
+    if (cancel) {
+        store_progress_release(s, &guard);
+    }
+    if (guard.cancelled) {
+        rc = CBM_STORE_CANCELLED;
+    }
+    if (rc != CBM_STORE_OK) {
+        cbm_store_traverse_free(out);
+    }
+    return rc;
+}
+
+int cbm_store_bfs_multi(cbm_store_t *s, const int64_t *seed_ids, int seed_count,
+                        const char *direction, const char **edge_types, int edge_type_count,
+                        int max_depth, int max_results, cbm_traverse_result_t *out,
+                        bool *truncated) {
+    return cbm_store_bfs_multi_cancellable(s, seed_ids, seed_count, direction, edge_types,
+                                           edge_type_count, max_depth, max_results, out, truncated,
+                                           NULL, NULL);
 }
 
 void cbm_store_traverse_free(cbm_traverse_result_t *out) {
@@ -8929,138 +9564,92 @@ static void schema_discover_props(sqlite3 *db, const char *sql, const char *proj
 }
 
 /* Path scoping for architecture / schema (shared). */
-static bool arch_path_is_set(const char *path) {
+static const char *arch_path_start(const char *path) {
     if (!path) {
-        return false;
+        return "";
     }
-    while (*path == ' ' || *path == '\t' || *path == '\n' || *path == '\r') {
-        path++;
-    }
-    return path[0] != '\0';
-}
-
-static bool arch_path_prepare(const char *path, char *norm_out, size_t norm_sz, char *like_out,
-                              size_t like_sz) {
-    if (!arch_path_is_set(path)) {
-        return false;
-    }
-    while (*path == ' ' || *path == '\t' || *path == '\n' || *path == '\r') {
-        path++;
-    }
-    if (path[0] == '\0') {
-        return false;
-    }
+    path += strspn(path, " \t\n\r");
     if (strncmp(path, "./", 2) == 0) {
         path += 2;
     }
-    while (*path == '/') {
-        path++;
-    }
-    if (path[0] == '\0') {
-        return false;
-    }
-    strncpy(norm_out, path, norm_sz - 1);
-    norm_out[norm_sz - 1] = '\0';
-    size_t len = strlen(norm_out);
-    while (len > 0 &&
-           (norm_out[len - 1] == ' ' || norm_out[len - 1] == '\t' || norm_out[len - 1] == '/')) {
-        norm_out[--len] = '\0';
-    }
-    /* Collapse duplicate slashes */
-    size_t w = 0;
-    for (size_t r = 0; norm_out[r] != '\0'; r++) {
-        if (norm_out[r] == '/' && w > 0 && norm_out[w - 1] == '/') {
-            continue;
-        }
-        norm_out[w++] = norm_out[r];
-    }
-    norm_out[w] = '\0';
-    if (norm_out[0] == '\0') {
-        return false;
-    }
-    snprintf(like_out, like_sz, "%s/%%", norm_out);
-    return true;
-}
-
-static const char *arch_path_scope_sql(void) {
-    return " AND (file_path = ? OR file_path LIKE ?)";
-}
-
-static void arch_bind_path_scope(sqlite3_stmt *stmt, int exact_idx, int like_idx, const char *norm,
-                                 const char *like_pat) {
-    bind_text(stmt, exact_idx, norm);
-    bind_text(stmt, like_idx, like_pat);
+    return path + strspn(path, "/");
 }
 
 bool cbm_store_arch_path_scoped(const char *path) {
-    char norm[CBM_SZ_512];
-    char like[CBM_SZ_512 + 4];
-    return arch_path_prepare(path, norm, sizeof(norm), like, sizeof(like));
+    const char *start = arch_path_start(path);
+    return start[strspn(start, " \t/")] != '\0';
 }
 
 bool cbm_store_normalize_arch_path(const char *path, char *norm_out, size_t norm_sz) {
-    char like[CBM_SZ_512 + 4];
-    return arch_path_prepare(path, norm_out, norm_sz, like, sizeof(like));
+    const char *start = arch_path_start(path);
+    size_t len = strlen(start);
+    while (len && strchr(" \t/", start[len - SKIP_ONE])) {
+        len--;
+    }
+    if (!norm_out || norm_sz == 0) {
+        return false;
+    }
+    size_t w = 0;
+    for (size_t r = 0; r < len; r++) {
+        if (start[r] == '/' && w && norm_out[w - SKIP_ONE] == '/') {
+            continue;
+        }
+        if (w + SKIP_ONE >= norm_sz) {
+            norm_out[0] = '\0';
+            return false;
+        }
+        norm_out[w++] = start[r];
+    }
+    norm_out[w] = '\0';
+    return w != 0;
+}
+
+static int arch_scope_copy(const char *path, char **scope) {
+    *scope = NULL;
+    if (cbm_store_arch_path_scoped(path)) {
+        size_t cap = strlen(path) + SKIP_ONE;
+        *scope = cbm_alloc(CBM_MEM_CLASS_STORE, cap);
+        if (!*scope || !cbm_store_normalize_arch_path(path, *scope, cap)) {
+            cbm_free(CBM_MEM_CLASS_STORE, *scope);
+            *scope = NULL;
+            return CBM_STORE_ERR;
+        }
+    }
+    return CBM_STORE_OK;
+}
+
+static int arch_count_scoped(cbm_store_t *s, const char *project, const char *path, bool edges) {
+    if (!s || !s->db || !project) {
+        return 0;
+    }
+    char *scope;
+    if (arch_scope_copy(path, &scope) != CBM_STORE_OK) {
+        return CBM_STORE_ERR;
+    }
+    if (!scope) {
+        return edges ? cbm_store_count_edges(s, project) : cbm_store_count_nodes(s, project);
+    }
+    const char *sql = edges ? ARCH_SCOPED_NODES
+                          "SELECT COUNT(*) FROM edges WHERE " ARCH_SCOPED_EDGES
+                            : "SELECT COUNT(*) FROM nodes WHERE project=?1" ARCH_PATH_SQL;
+    sqlite3_stmt *stmt = NULL;
+    int count = CBM_STORE_ERR;
+    if (sqlite3_prepare_v2(s->db, sql, CBM_NOT_FOUND, &stmt, NULL) == SQLITE_OK &&
+        bind_text(stmt, ST_COL_1, project) == SQLITE_OK &&
+        bind_text(stmt, ST_COL_2, scope) == SQLITE_OK && sqlite3_step(stmt) == SQLITE_ROW) {
+        count = sqlite3_column_int(stmt, 0);
+    }
+    sqlite3_finalize(stmt);
+    cbm_free(CBM_MEM_CLASS_STORE, scope);
+    return count;
 }
 
 int cbm_store_count_nodes_scoped(cbm_store_t *s, const char *project, const char *path) {
-    if (!s || !s->db || !project) {
-        return 0;
-    }
-    char norm[CBM_SZ_512];
-    char like[CBM_SZ_512];
-    if (!arch_path_prepare(path, norm, sizeof(norm), like, sizeof(like))) {
-        return cbm_store_count_nodes(s, project);
-    }
-    const char *sql = "SELECT COUNT(*) FROM nodes WHERE project = ?1 "
-                      "AND (file_path = ?2 OR file_path LIKE ?3);";
-    sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(s->db, sql, CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK || !stmt) {
-        if (stmt) {
-            sqlite3_finalize(stmt);
-        }
-        return CBM_STORE_ERR;
-    }
-    bind_text(stmt, ST_COL_1, project);
-    arch_bind_path_scope(stmt, ST_COL_2, ST_COL_3, norm, like);
-    int n = 0;
-    if (sqlite3_step(stmt) == SQLITE_ROW) {
-        n = sqlite3_column_int(stmt, 0);
-    }
-    sqlite3_finalize(stmt);
-    return n;
+    return arch_count_scoped(s, project, path, false);
 }
 
 int cbm_store_count_edges_scoped(cbm_store_t *s, const char *project, const char *path) {
-    if (!s || !s->db || !project) {
-        return 0;
-    }
-    char norm[CBM_SZ_512];
-    char like[CBM_SZ_512];
-    if (!arch_path_prepare(path, norm, sizeof(norm), like, sizeof(like))) {
-        return cbm_store_count_edges(s, project);
-    }
-    const char *sql =
-        "SELECT COUNT(*) FROM edges e WHERE e.project = ?1 "
-        "AND EXISTS (SELECT 1 FROM nodes ns WHERE ns.id = e.source_id AND ns.project = ?1 "
-        "AND (ns.file_path = ?2 OR ns.file_path LIKE ?3)) "
-        "AND EXISTS (SELECT 1 FROM nodes nt WHERE nt.id = e.target_id AND nt.project = ?1 "
-        "AND (nt.file_path = ?2 OR nt.file_path LIKE ?3));";
-    sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(s->db, sql, CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK || !stmt) {
-        if (stmt) {
-            sqlite3_finalize(stmt);
-        }
-        return CBM_STORE_ERR;
-    }
-    bind_text(stmt, ST_COL_1, project);
-    arch_bind_path_scope(stmt, ST_COL_2, ST_COL_3, norm, like);
-    int n = 0;
-    if (sqlite3_step(stmt) == SQLITE_ROW) {
-        n = sqlite3_column_int(stmt, 0);
-    }
-    sqlite3_finalize(stmt);
-    return n;
+    return arch_count_scoped(s, project, path, true);
 }
 
 /* Per-label and per-type counts. GROUP BY over the (project, label) index
@@ -9082,67 +9671,146 @@ static const char ST_TYPE_COUNTS_SQL[] =
     "SELECT x, (SELECT COUNT(*) FROM edges WHERE project = ?1 AND type = v.x) AS c "
     "FROM v WHERE x IS NOT NULL ORDER BY c DESC;";
 
+static int schema_label_counts(cbm_store_t *s, const char *project, const char *scope,
+                               cbm_schema_info_t *out) {
+    const char *sql = scope ? "SELECT label, COUNT(*) FROM nodes WHERE id IN (SELECT id FROM "
+                              "nodes WHERE project=?1" ARCH_PATH_SQL
+                              ") GROUP BY +label ORDER BY COUNT(*) DESC, +label;"
+                            : ST_LABEL_COUNTS_SQL;
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(s->db, sql, CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK || !stmt) {
+        if (stmt) {
+            sqlite3_finalize(stmt);
+        }
+        return CBM_NOT_FOUND;
+    }
+    if (bind_text(stmt, ST_COL_1, project) != SQLITE_OK ||
+        (scope && bind_text(stmt, ST_COL_2, scope) != SQLITE_OK)) {
+        sqlite3_finalize(stmt);
+        cbm_store_schema_free(out);
+        return CBM_STORE_ERR;
+    }
+
+    int cap = ST_INIT_CAP_8;
+    int n = 0;
+    cbm_label_count_t *arr = malloc(cap * sizeof(cbm_label_count_t));
+    if (!arr) {
+        sqlite3_finalize(stmt);
+        return CBM_NOT_FOUND;
+    }
+    int scan_rc16;
+    while ((scan_rc16 = sqlite3_step(stmt)) == SQLITE_ROW) {
+        if (n >= cap) {
+            int new_cap = cap * ST_GROWTH;
+            void *tmp = realloc(arr, new_cap * sizeof(cbm_label_count_t));
+            if (!tmp) {
+                for (int i = 0; i < n; i++) {
+                    safe_str_free(&arr[i].label);
+                }
+                free(arr);
+                sqlite3_finalize(stmt);
+                return CBM_NOT_FOUND;
+            }
+            arr = tmp;
+            cap = new_cap;
+        }
+        arr[n].label = heap_strdup((const char *)sqlite3_column_text(stmt, 0));
+        arr[n].count = sqlite3_column_int(stmt, SKIP_ONE);
+        arr[n].properties = NULL;
+        arr[n].property_count = 0;
+        n++;
+    }
+    if (scan_rc16 != SQLITE_DONE) { /* SCANCHK:16:stmt */
+        store_set_error_sqlite(s, "row scan aborted");
+        sqlite3_finalize(stmt);
+        out->node_labels = arr;
+        out->node_label_count = n;
+        return CBM_STORE_ERR;
+    }
+    sqlite3_finalize(stmt);
+    out->node_labels = arr;
+    out->node_label_count = n;
+    return CBM_STORE_OK;
+}
+
+static int schema_edge_counts(cbm_store_t *s, const char *project, const char *scope,
+                              cbm_schema_info_t *out) {
+    const char *sql = scope ? ARCH_SCOPED_NODES
+                          "SELECT type, COUNT(*) FROM edges WHERE " ARCH_SCOPED_EDGES
+                          " GROUP BY +type ORDER BY COUNT(*) DESC, +type;"
+                            : ST_TYPE_COUNTS_SQL;
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(s->db, sql, CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK || !stmt) {
+        if (stmt) {
+            sqlite3_finalize(stmt);
+        }
+        cbm_store_schema_free(out);
+        return CBM_NOT_FOUND;
+    }
+    if (bind_text(stmt, ST_COL_1, project) != SQLITE_OK ||
+        (scope && bind_text(stmt, ST_COL_2, scope) != SQLITE_OK)) {
+        sqlite3_finalize(stmt);
+        cbm_store_schema_free(out);
+        return CBM_STORE_ERR;
+    }
+
+    int cap = ST_INIT_CAP_8;
+    int n = 0;
+    cbm_type_count_t *arr = malloc(cap * sizeof(cbm_type_count_t));
+    if (!arr) {
+        sqlite3_finalize(stmt);
+        cbm_store_schema_free(out);
+        return CBM_NOT_FOUND;
+    }
+    int scan_rc17;
+    while ((scan_rc17 = sqlite3_step(stmt)) == SQLITE_ROW) {
+        if (n >= cap) {
+            int new_cap = cap * ST_GROWTH;
+            void *tmp = realloc(arr, new_cap * sizeof(cbm_type_count_t));
+            if (!tmp) {
+                for (int i = 0; i < n; i++) {
+                    safe_str_free(&arr[i].type);
+                }
+                free(arr);
+                sqlite3_finalize(stmt);
+                cbm_store_schema_free(out);
+                return CBM_NOT_FOUND;
+            }
+            arr = tmp;
+            cap = new_cap;
+        }
+        arr[n].type = heap_strdup((const char *)sqlite3_column_text(stmt, 0));
+        arr[n].count = sqlite3_column_int(stmt, SKIP_ONE);
+        arr[n].properties = NULL;
+        arr[n].property_count = 0;
+        n++;
+    }
+    if (scan_rc17 != SQLITE_DONE) { /* SCANCHK:17:stmt */
+        store_set_error_sqlite(s, "row scan aborted");
+        sqlite3_finalize(stmt);
+        out->edge_types = arr;
+        out->edge_type_count = n;
+        return CBM_STORE_ERR;
+    }
+    sqlite3_finalize(stmt);
+    out->edge_types = arr;
+    out->edge_type_count = n;
+    return CBM_STORE_OK;
+}
+
 /* with_props=false skips the per-label/per-type JSON property-key discovery:
  * those json_each() scans walk EVERY row of each label/type (minutes-scale on
  * multi-million-node graphs) and get_architecture only needs the counts. */
 static int get_schema_impl(cbm_store_t *s, const char *project, cbm_schema_info_t *out,
-                           bool with_props) {
+                           bool with_props, const char *scope) {
     memset(out, 0, sizeof(*out));
     if (!s || !s->db) {
         return CBM_NOT_FOUND;
     }
 
-    /* Node labels */
-    {
-        const char *sql = ST_LABEL_COUNTS_SQL;
-        sqlite3_stmt *stmt = NULL;
-        if (sqlite3_prepare_v2(s->db, sql, CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK || !stmt) {
-            if (stmt) {
-                sqlite3_finalize(stmt);
-            }
-            return CBM_NOT_FOUND;
-        }
-        bind_text(stmt, SKIP_ONE, project);
-
-        int cap = ST_INIT_CAP_8;
-        int n = 0;
-        cbm_label_count_t *arr = malloc(cap * sizeof(cbm_label_count_t));
-        if (!arr) {
-            sqlite3_finalize(stmt);
-            return CBM_NOT_FOUND;
-        }
-        int scan_rc16;
-        while ((scan_rc16 = sqlite3_step(stmt)) == SQLITE_ROW) {
-            if (n >= cap) {
-                int new_cap = cap * ST_GROWTH;
-                void *tmp = realloc(arr, new_cap * sizeof(cbm_label_count_t));
-                if (!tmp) {
-                    for (int i = 0; i < n; i++) {
-                        safe_str_free(&arr[i].label);
-                    }
-                    free(arr);
-                    sqlite3_finalize(stmt);
-                    return CBM_NOT_FOUND;
-                }
-                arr = tmp;
-                cap = new_cap;
-            }
-            arr[n].label = heap_strdup((const char *)sqlite3_column_text(stmt, 0));
-            arr[n].count = sqlite3_column_int(stmt, SKIP_ONE);
-            arr[n].properties = NULL;
-            arr[n].property_count = 0;
-            n++;
-        }
-        if (scan_rc16 != SQLITE_DONE) { /* SCANCHK:16:stmt */
-            store_set_error_sqlite(s, "row scan aborted");
-            sqlite3_finalize(stmt);
-            out->node_labels = arr;
-            out->node_label_count = n;
-            return CBM_STORE_ERR;
-        }
-        sqlite3_finalize(stmt);
-        out->node_labels = arr;
-        out->node_label_count = n;
+    int rc = schema_label_counts(s, project, scope, out);
+    if (rc != CBM_STORE_OK) {
+        return rc;
     }
 
     /* Node label property keys: base columns + distinct JSON property keys per label */
@@ -9164,60 +9832,9 @@ static int get_schema_impl(cbm_store_t *s, const char *project, cbm_schema_info_
         }
     }
 
-    /* Edge types */
-    {
-        const char *sql = ST_TYPE_COUNTS_SQL;
-        sqlite3_stmt *stmt = NULL;
-        if (sqlite3_prepare_v2(s->db, sql, CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK || !stmt) {
-            if (stmt) {
-                sqlite3_finalize(stmt);
-            }
-            cbm_store_schema_free(out);
-            return CBM_NOT_FOUND;
-        }
-        bind_text(stmt, SKIP_ONE, project);
-
-        int cap = ST_INIT_CAP_8;
-        int n = 0;
-        cbm_type_count_t *arr = malloc(cap * sizeof(cbm_type_count_t));
-        if (!arr) {
-            sqlite3_finalize(stmt);
-            cbm_store_schema_free(out);
-            return CBM_NOT_FOUND;
-        }
-        int scan_rc17;
-        while ((scan_rc17 = sqlite3_step(stmt)) == SQLITE_ROW) {
-            if (n >= cap) {
-                int new_cap = cap * ST_GROWTH;
-                void *tmp = realloc(arr, new_cap * sizeof(cbm_type_count_t));
-                if (!tmp) {
-                    for (int i = 0; i < n; i++) {
-                        safe_str_free(&arr[i].type);
-                    }
-                    free(arr);
-                    sqlite3_finalize(stmt);
-                    cbm_store_schema_free(out);
-                    return CBM_NOT_FOUND;
-                }
-                arr = tmp;
-                cap = new_cap;
-            }
-            arr[n].type = heap_strdup((const char *)sqlite3_column_text(stmt, 0));
-            arr[n].count = sqlite3_column_int(stmt, SKIP_ONE);
-            arr[n].properties = NULL;
-            arr[n].property_count = 0;
-            n++;
-        }
-        if (scan_rc17 != SQLITE_DONE) { /* SCANCHK:17:stmt */
-            store_set_error_sqlite(s, "row scan aborted");
-            sqlite3_finalize(stmt);
-            out->edge_types = arr;
-            out->edge_type_count = n;
-            return CBM_STORE_ERR;
-        }
-        sqlite3_finalize(stmt);
-        out->edge_types = arr;
-        out->edge_type_count = n;
+    rc = schema_edge_counts(s, project, scope, out);
+    if (rc != CBM_STORE_OK) {
+        return rc;
     }
 
     /* Edge type property keys: base columns + distinct JSON property keys per type */
@@ -9242,145 +9859,23 @@ static int get_schema_impl(cbm_store_t *s, const char *project, cbm_schema_info_
 }
 
 int cbm_store_get_schema(cbm_store_t *s, const char *project, cbm_schema_info_t *out) {
-    return get_schema_impl(s, project, out, true);
+    return get_schema_impl(s, project, out, true, NULL);
 }
 
 int cbm_store_get_schema_counts(cbm_store_t *s, const char *project, cbm_schema_info_t *out) {
-    return get_schema_impl(s, project, out, false);
+    return get_schema_impl(s, project, out, false, NULL);
 }
 
 int cbm_store_get_schema_counts_scoped(cbm_store_t *s, const char *project, const char *path,
                                        cbm_schema_info_t *out) {
-    memset(out, 0, sizeof(*out));
-    if (!s || !s->db) {
-        return CBM_NOT_FOUND;
+    char *scope;
+    if (arch_scope_copy(path, &scope) != CBM_STORE_OK) {
+        memset(out, 0, sizeof(*out));
+        return CBM_STORE_ERR;
     }
-    char norm[CBM_SZ_512];
-    char like[CBM_SZ_512];
-    bool scoped = arch_path_prepare(path, norm, sizeof(norm), like, sizeof(like));
-    if (!scoped) {
-        return get_schema_impl(s, project, out, false);
-    }
-
-    char sqlbuf[ST_SQL_BUF];
-    {
-        const char *base = "SELECT label, COUNT(*) FROM nodes WHERE project = ?1";
-        snprintf(sqlbuf, sizeof(sqlbuf), "%s%s GROUP BY label ORDER BY COUNT(*) DESC;", base,
-                 arch_path_scope_sql());
-        sqlite3_stmt *stmt = NULL;
-        if (sqlite3_prepare_v2(s->db, sqlbuf, CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK || !stmt) {
-            if (stmt) {
-                sqlite3_finalize(stmt);
-            }
-            return CBM_NOT_FOUND;
-        }
-        bind_text(stmt, SKIP_ONE, project);
-        arch_bind_path_scope(stmt, ST_COL_2, ST_COL_3, norm, like);
-
-        int cap = ST_INIT_CAP_8;
-        int n = 0;
-        cbm_label_count_t *arr = malloc(cap * sizeof(cbm_label_count_t));
-        if (!arr) {
-            sqlite3_finalize(stmt);
-            return CBM_NOT_FOUND;
-        }
-        int scan_rc18;
-        while ((scan_rc18 = sqlite3_step(stmt)) == SQLITE_ROW) {
-            if (n >= cap) {
-                int new_cap = cap * ST_GROWTH;
-                void *tmp = realloc(arr, new_cap * sizeof(cbm_label_count_t));
-                if (!tmp) {
-                    for (int i = 0; i < n; i++) {
-                        safe_str_free(&arr[i].label);
-                    }
-                    free(arr);
-                    sqlite3_finalize(stmt);
-                    return CBM_NOT_FOUND;
-                }
-                arr = tmp;
-                cap = new_cap;
-            }
-            arr[n].label = heap_strdup((const char *)sqlite3_column_text(stmt, 0));
-            arr[n].count = sqlite3_column_int(stmt, SKIP_ONE);
-            arr[n].properties = NULL;
-            arr[n].property_count = 0;
-            n++;
-        }
-        if (scan_rc18 != SQLITE_DONE) { /* SCANCHK:18:stmt */
-            store_set_error_sqlite(s, "row scan aborted");
-            sqlite3_finalize(stmt);
-            out->node_labels = arr;
-            out->node_label_count = n;
-            return CBM_STORE_ERR;
-        }
-        sqlite3_finalize(stmt);
-        out->node_labels = arr;
-        out->node_label_count = n;
-    }
-
-    {
-        const char *esql =
-            "SELECT e.type, COUNT(*) FROM edges e WHERE e.project = ?1 "
-            "AND EXISTS (SELECT 1 FROM nodes ns WHERE ns.id = e.source_id AND ns.project = ?1 "
-            "AND (ns.file_path = ?2 OR ns.file_path LIKE ?3)) "
-            "AND EXISTS (SELECT 1 FROM nodes nt WHERE nt.id = e.target_id AND nt.project = ?1 "
-            "AND (nt.file_path = ?2 OR nt.file_path LIKE ?3)) "
-            "GROUP BY e.type ORDER BY COUNT(*) DESC;";
-        sqlite3_stmt *stmt = NULL;
-        if (sqlite3_prepare_v2(s->db, esql, CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK || !stmt) {
-            if (stmt) {
-                sqlite3_finalize(stmt);
-            }
-            cbm_store_schema_free(out);
-            return CBM_NOT_FOUND;
-        }
-        bind_text(stmt, SKIP_ONE, project);
-        arch_bind_path_scope(stmt, ST_COL_2, ST_COL_3, norm, like);
-
-        int cap = ST_INIT_CAP_8;
-        int n = 0;
-        cbm_type_count_t *arr = malloc(cap * sizeof(cbm_type_count_t));
-        if (!arr) {
-            sqlite3_finalize(stmt);
-            cbm_store_schema_free(out);
-            return CBM_NOT_FOUND;
-        }
-        int scan_rc19;
-        while ((scan_rc19 = sqlite3_step(stmt)) == SQLITE_ROW) {
-            if (n >= cap) {
-                int new_cap = cap * ST_GROWTH;
-                void *tmp = realloc(arr, new_cap * sizeof(cbm_type_count_t));
-                if (!tmp) {
-                    for (int i = 0; i < n; i++) {
-                        safe_str_free(&arr[i].type);
-                    }
-                    free(arr);
-                    sqlite3_finalize(stmt);
-                    cbm_store_schema_free(out);
-                    return CBM_NOT_FOUND;
-                }
-                arr = tmp;
-                cap = new_cap;
-            }
-            arr[n].type = heap_strdup((const char *)sqlite3_column_text(stmt, 0));
-            arr[n].count = sqlite3_column_int(stmt, SKIP_ONE);
-            arr[n].properties = NULL;
-            arr[n].property_count = 0;
-            n++;
-        }
-        if (scan_rc19 != SQLITE_DONE) { /* SCANCHK:19:stmt */
-            store_set_error_sqlite(s, "row scan aborted");
-            sqlite3_finalize(stmt);
-            out->edge_types = arr;
-            out->edge_type_count = n;
-            return CBM_STORE_ERR;
-        }
-        sqlite3_finalize(stmt);
-        out->edge_types = arr;
-        out->edge_type_count = n;
-    }
-
-    return CBM_STORE_OK;
+    int rc = get_schema_impl(s, project, out, false, scope);
+    cbm_free(CBM_MEM_CLASS_STORE, scope);
+    return rc;
 }
 
 void cbm_store_schema_free(cbm_schema_info_t *out) {
@@ -9430,64 +9925,64 @@ void cbm_store_schema_free(cbm_schema_info_t *out) {
 
 /* ── Architecture helpers ───────────────────────────────────────── */
 
-/* Extract sub-package from QN: project.dir1.dir2.sym → dir1 (4+ parts → [2], else [1]) */
-const char *cbm_qn_to_package(const char *qn) {
+/* Treat separators in the reserved File QN form as dots when grouping packages. */
+static const char *qn_file_path(const char *qn) {
+    const char *slash = strchr(qn, '/');
+    if (slash && slash > qn && slash[-1] == '.' && cbm_str_ends_with(slash, ".__file__"))
+        return slash;
+    return NULL;
+}
+
+static const char *qn_package(const char *qn, bool top, char *buf, size_t size) {
     if (!qn || !qn[0]) {
         return "";
     }
-    static CBM_TLS char buf[CBM_SZ_256];
-    /* Find dots and extract segment */
+    const char *file_path = qn_file_path(qn);
     const char *dots[ST_QN_MAX_DOTS] = {NULL};
     int ndots = 0;
     for (const char *p = qn; *p && ndots < ST_QN_MAX_DOTS; p++) {
-        if (*p == '.') {
+        if (p == file_path)
+            continue;
+        if (*p == '.' || (file_path && *p == '/')) {
             dots[ndots++] = p;
         }
     }
+    if (ndots == 0)
+        return "";
+    const char *start = dots[0] + SKIP_ONE;
+    if (start == file_path)
+        start++;
+    const char *end = dots[SKIP_ONE] ? dots[SKIP_ONE] : qn + strlen(qn);
     /* 4+ segments: return segment[2] */
-    if (ndots >= ST_QN_MIN_DOTS) {
-        const char *start = dots[SKIP_ONE] + SKIP_ONE;
-        int len = (int)(dots[ST_COL_2] - start);
-        if (len > 0 && len < (int)sizeof(buf)) {
-            memcpy(buf, start, len);
-            buf[len] = '\0';
-            return buf;
+    if (!top && ndots >= ST_QN_MIN_DOTS) {
+        const char *sub = dots[SKIP_ONE] + SKIP_ONE;
+        if (sub == file_path)
+            sub++;
+        size_t len = (size_t)(dots[ST_COL_2] - sub);
+        if (len > 0 && len < size) {
+            start = sub;
+            end = dots[ST_COL_2];
         }
     }
-    /* 2+ segments: return segment[1] */
-    if (ndots >= SKIP_ONE) {
-        const char *start = dots[0] + SKIP_ONE;
-        const char *end = (ndots >= ST_COL_2) ? dots[SKIP_ONE] : qn + strlen(qn);
-        int len = (int)(end - start);
-        if (len > 0 && len < (int)sizeof(buf)) {
-            memcpy(buf, start, len);
-            buf[len] = '\0';
-            return buf;
-        }
-    }
-    return "";
-}
-
-/* Extract top-level package from QN: project.dir1.rest → dir1 (segment[1]) */
-const char *cbm_qn_to_top_package(const char *qn) {
-    if (!qn || !qn[0]) {
-        return "";
-    }
-    static CBM_TLS char buf[CBM_SZ_256];
-    const char *first_dot = strchr(qn, '.');
-    if (!first_dot) {
-        return "";
-    }
-    const char *start = first_dot + SKIP_ONE;
-    const char *second_dot = strchr(start, '.');
-    const char *end = second_dot ? second_dot : qn + strlen(qn);
-    int len = (int)(end - start);
-    if (len > 0 && len < (int)sizeof(buf)) {
+    size_t len = (size_t)(end - start);
+    if (len > 0 && len < size) {
         memcpy(buf, start, len);
         buf[len] = '\0';
         return buf;
     }
     return "";
+}
+
+/* Extract sub-package from QN: project.dir1.dir2.sym → dir2 (4+ parts → [2], else [1]) */
+const char *cbm_qn_to_package(const char *qn) {
+    static CBM_TLS char buf[CBM_SZ_256];
+    return qn_package(qn, false, buf, sizeof(buf));
+}
+
+/* Extract top-level package from QN: project.dir1.rest → dir1 (segment[1]) */
+const char *cbm_qn_to_top_package(const char *qn) {
+    static CBM_TLS char buf[CBM_SZ_256];
+    return qn_package(qn, true, buf, sizeof(buf));
 }
 
 bool cbm_is_test_file_path(const char *fp) {
@@ -9553,26 +10048,32 @@ static const char *file_ext(const char *path) {
 
 /* ── Architecture aspect implementations ───────────────────────── */
 
-static int arch_languages(cbm_store_t *s, const char *project, const char *path,
-                          cbm_architecture_info_t *out) {
-    char norm[CBM_SZ_512];
-    char like[CBM_SZ_512];
-    bool scoped = arch_path_prepare(path, norm, sizeof(norm), like, sizeof(like));
-    char sqlbuf[ST_SQL_BUF];
-    const char *base = "SELECT file_path FROM nodes WHERE project=?1 AND label='File'";
-    if (scoped) {
-        snprintf(sqlbuf, sizeof(sqlbuf), "%s%s", base, arch_path_scope_sql());
-    } else {
-        snprintf(sqlbuf, sizeof(sqlbuf), "%s", base);
+/* All aspect queries share the same literal path predicate and parameter order. */
+static sqlite3_stmt *arch_prepare_nodes(cbm_store_t *s, const char *project, const char *path,
+                                        const char *base, const char *tail) {
+    char sql[ST_SQL_BUF];
+    int len = snprintf(sql, sizeof(sql), "%s%s%s", base, path ? ARCH_PATH_SQL : "", tail);
+    if (len < 0 || (size_t)len >= sizeof(sql)) {
+        store_set_error(s, "architecture query too long");
+        return NULL;
     }
     sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(s->db, sqlbuf, CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK) {
-        store_set_error_sqlite(s, "arch_languages");
-        return CBM_STORE_ERR;
+    if (sqlite3_prepare_v2(s->db, sql, len, &stmt, NULL) != SQLITE_OK ||
+        bind_text(stmt, ST_COL_1, project) != SQLITE_OK ||
+        (path && bind_text(stmt, ST_COL_2, path) != SQLITE_OK)) {
+        store_set_error_sqlite(s, "architecture node query");
+        sqlite3_finalize(stmt);
+        return NULL;
     }
-    bind_text(stmt, SKIP_ONE, project);
-    if (scoped) {
-        arch_bind_path_scope(stmt, ST_COL_2, ST_COL_3, norm, like);
+    return stmt;
+}
+
+static int arch_languages(cbm_store_t *s, const char *project, const char *path,
+                          cbm_architecture_info_t *out) {
+    const char *base = "SELECT file_path FROM nodes WHERE project=?1 AND label='File'";
+    sqlite3_stmt *stmt = arch_prepare_nodes(s, project, path, base, "");
+    if (!stmt) {
+        return CBM_STORE_ERR;
     }
 
     /* Count per language using a simple parallel array */
@@ -9638,28 +10139,14 @@ static int arch_languages(cbm_store_t *s, const char *project, const char *path,
 
 static int arch_entry_points(cbm_store_t *s, const char *project, const char *path,
                              cbm_architecture_info_t *out) {
-    char norm[CBM_SZ_512];
-    char like[CBM_SZ_512];
-    bool scoped = arch_path_prepare(path, norm, sizeof(norm), like, sizeof(like));
-    char sqlbuf[ST_SQL_BUF];
     const char *base = "SELECT name, qualified_name, file_path FROM nodes "
                        "WHERE project=?1 AND json_extract(properties, '$.is_entry_point') = 1 "
                        "AND (json_extract(properties, '$.is_test') IS NULL OR "
                        "json_extract(properties, '$.is_test') != 1) "
                        "AND file_path NOT LIKE '%test%'";
-    if (scoped) {
-        snprintf(sqlbuf, sizeof(sqlbuf), "%s%s LIMIT 20", base, arch_path_scope_sql());
-    } else {
-        snprintf(sqlbuf, sizeof(sqlbuf), "%s LIMIT 20", base);
-    }
-    sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(s->db, sqlbuf, CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK) {
-        store_set_error_sqlite(s, "arch_entry_points");
+    sqlite3_stmt *stmt = arch_prepare_nodes(s, project, path, base, " LIMIT 20");
+    if (!stmt) {
         return CBM_STORE_ERR;
-    }
-    bind_text(stmt, SKIP_ONE, project);
-    if (scoped) {
-        arch_bind_path_scope(stmt, ST_COL_2, ST_COL_3, norm, like);
     }
 
     int cap = ST_INIT_CAP_8;
@@ -9715,27 +10202,13 @@ static char *extract_json_string_prop(const char *json, const char *key, int key
 
 static int arch_routes(cbm_store_t *s, const char *project, const char *path,
                        cbm_architecture_info_t *out) {
-    char norm[CBM_SZ_512];
-    char like[CBM_SZ_512];
-    bool scoped = arch_path_prepare(path, norm, sizeof(norm), like, sizeof(like));
-    char sqlbuf[ST_SQL_BUF];
     const char *base = "SELECT name, properties, COALESCE(file_path, '') FROM nodes "
                        "WHERE project=?1 AND label='Route' "
                        "AND (json_extract(properties, '$.is_test') IS NULL OR "
                        "json_extract(properties, '$.is_test') != 1)";
-    if (scoped) {
-        snprintf(sqlbuf, sizeof(sqlbuf), "%s%s LIMIT 20", base, arch_path_scope_sql());
-    } else {
-        snprintf(sqlbuf, sizeof(sqlbuf), "%s LIMIT 20", base);
-    }
-    sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(s->db, sqlbuf, CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK) {
-        store_set_error_sqlite(s, "arch_routes");
+    sqlite3_stmt *stmt = arch_prepare_nodes(s, project, path, base, " LIMIT 20");
+    if (!stmt) {
         return CBM_STORE_ERR;
-    }
-    bind_text(stmt, SKIP_ONE, project);
-    if (scoped) {
-        arch_bind_path_scope(stmt, ST_COL_2, ST_COL_3, norm, like);
     }
 
     int cap = ST_INIT_CAP_8;
@@ -9791,32 +10264,18 @@ static int arch_routes(cbm_store_t *s, const char *project, const char *path,
 
 static int arch_hotspots(cbm_store_t *s, const char *project, const char *path,
                          cbm_architecture_info_t *out) {
-    char norm[CBM_SZ_512];
-    char like[CBM_SZ_512];
-    bool scoped = arch_path_prepare(path, norm, sizeof(norm), like, sizeof(like));
-    char sqlbuf[ST_SQL_BUF];
-    const char *base = "SELECT n.name, n.qualified_name, COUNT(*) as fan_in "
-                       "FROM nodes n JOIN edges e ON e.target_id = n.id AND e.type = 'CALLS' "
-                       "WHERE n.project=?1 AND n.label IN ('Function', 'Method') "
-                       "AND (json_extract(n.properties, '$.is_test') IS NULL OR "
-                       "json_extract(n.properties, '$.is_test') != 1) "
-                       "AND n.file_path NOT LIKE '%test%'";
-    if (scoped) {
-        snprintf(sqlbuf, sizeof(sqlbuf),
-                 "%s AND (n.file_path = ?2 OR n.file_path LIKE ?3) "
-                 "GROUP BY n.id ORDER BY fan_in DESC LIMIT 10",
-                 base);
-    } else {
-        snprintf(sqlbuf, sizeof(sqlbuf), "%s GROUP BY n.id ORDER BY fan_in DESC LIMIT 10", base);
-    }
-    sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(s->db, sqlbuf, CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK) {
-        store_set_error_sqlite(s, "arch_hotspots");
+    /* Count directly in (target_id, type). Keep the former GROUP BY tie order. */
+    const char *base =
+        "SELECT n.name, n.qualified_name, "
+        "(SELECT COUNT(*) FROM edges WHERE target_id=n.id AND type='CALLS') AS fan_in "
+        "FROM nodes n WHERE n.project=?1 AND n.label IN ('Function', 'Method') "
+        "AND (json_extract(n.properties, '$.is_test') IS NULL OR "
+        "json_extract(n.properties, '$.is_test') != 1) "
+        "AND n.file_path NOT LIKE '%test%'";
+    sqlite3_stmt *stmt =
+        arch_prepare_nodes(s, project, path, base, " ORDER BY fan_in DESC, n.id DESC LIMIT 10");
+    if (!stmt) {
         return CBM_STORE_ERR;
-    }
-    bind_text(stmt, SKIP_ONE, project);
-    if (scoped) {
-        arch_bind_path_scope(stmt, ST_COL_2, ST_COL_3, norm, like);
     }
 
     int cap = ST_INIT_CAP_8;
@@ -9824,6 +10283,9 @@ static int arch_hotspots(cbm_store_t *s, const char *project, const char *path,
     cbm_hotspot_t *arr = calloc(cap, sizeof(cbm_hotspot_t));
     int scan_rc23;
     while ((scan_rc23 = sqlite3_step(stmt)) == SQLITE_ROW) {
+        if (sqlite3_column_int(stmt, ST_COL_2) == 0) {
+            continue;
+        }
         if (n >= cap) {
             cap *= ST_GROWTH;
             arr = safe_realloc(arr, cap * sizeof(cbm_hotspot_t));
@@ -9887,30 +10349,23 @@ static void accum_boundary(const char *src_pkg, const char *tgt_pkg, char **bfro
     }
 }
 
+static void arch_boundary_packages_free(int64_t *ids, char **packages, int count) {
+    for (int i = 0; i < count; i++) {
+        free(packages[i]);
+    }
+    free(ids);
+    free(packages);
+}
+
 static int arch_boundaries(cbm_store_t *s, const char *project, const char *path,
                            cbm_cross_pkg_boundary_t **out_arr, int *out_count) {
-    char norm[CBM_SZ_512];
-    char like[CBM_SZ_512];
-    bool scoped = arch_path_prepare(path, norm, sizeof(norm), like, sizeof(like));
-    char nsqlbuf[ST_SQL_BUF];
     /* Relations included: a view->table USAGE across package boundaries is
      * data-lineage coupling and belongs in the architecture picture. */
-    const char *nbase =
-        "SELECT id, qualified_name, file_path FROM nodes WHERE project=?1 AND label IN "
-        "(" CBM_SQL_CALLABLE_OR_TYPE_LABELS "," CBM_SQL_RELATION_LABELS ")";
-    if (scoped) {
-        snprintf(nsqlbuf, sizeof(nsqlbuf), "%s%s ORDER BY id", nbase, arch_path_scope_sql());
-    } else {
-        snprintf(nsqlbuf, sizeof(nsqlbuf), "%s ORDER BY id", nbase);
-    }
-    sqlite3_stmt *nstmt = NULL;
-    if (sqlite3_prepare_v2(s->db, nsqlbuf, CBM_NOT_FOUND, &nstmt, NULL) != SQLITE_OK) {
-        store_set_error_sqlite(s, "arch_boundaries_nodes");
+    const char *nbase = "SELECT id, qualified_name FROM nodes WHERE project=?1 AND label IN "
+                        "(" CBM_SQL_CALLABLE_OR_TYPE_LABELS "," CBM_SQL_RELATION_LABELS ")";
+    sqlite3_stmt *nstmt = arch_prepare_nodes(s, project, path, nbase, " ORDER BY id");
+    if (!nstmt) {
         return CBM_STORE_ERR;
-    }
-    bind_text(nstmt, SKIP_ONE, project);
-    if (scoped) {
-        arch_bind_path_scope(nstmt, ST_COL_2, ST_COL_3, norm, like);
     }
 
     int ncap = CBM_SZ_256;
@@ -9934,24 +10389,23 @@ static int arch_boundaries(cbm_store_t *s, const char *project, const char *path
     if (scan_rc24 != SQLITE_DONE) { /* SCANCHK:24:nstmt */
         store_set_error_sqlite(s, "row scan aborted");
         sqlite3_finalize(nstmt);
-        for (int bi = 0; bi < nn; bi++) {
-            free(npkgs[bi]);
-        }
-        free(nids);
-        free(npkgs);
+        arch_boundary_packages_free(nids, npkgs, nn);
         return CBM_STORE_ERR;
     }
     sqlite3_finalize(nstmt);
+
+    if (nn < PAIR_LEN) {
+        arch_boundary_packages_free(nids, npkgs, nn);
+        *out_arr = NULL;
+        *out_count = 0;
+        return CBM_STORE_OK;
+    }
 
     /* Scan edges, count cross-package calls */
     const char *esql = "SELECT source_id, target_id FROM edges WHERE project=?1 AND type='CALLS'";
     sqlite3_stmt *estmt = NULL;
     if (sqlite3_prepare_v2(s->db, esql, CBM_NOT_FOUND, &estmt, NULL) != SQLITE_OK) {
-        for (int i = 0; i < nn; i++) {
-            free(npkgs[i]);
-        }
-        free(nids);
-        free(npkgs);
+        arch_boundary_packages_free(nids, npkgs, nn);
         store_set_error_sqlite(s, "arch_boundaries_edges");
         return CBM_STORE_ERR;
     }
@@ -9977,11 +10431,7 @@ static int arch_boundaries(cbm_store_t *s, const char *project, const char *path
     if (scan_rc25 != SQLITE_DONE) { /* SCANCHK:25:estmt */
         store_set_error_sqlite(s, "row scan aborted");
         sqlite3_finalize(estmt);
-        for (int bi = 0; bi < nn; bi++) {
-            free(npkgs[bi]);
-        }
-        free(nids);
-        free(npkgs);
+        arch_boundary_packages_free(nids, npkgs, nn);
         /* The boundary accumulators (and the package strings accum_boundary
          * duplicated into them) were leaked on this abort path -- caught by
          * the clang-analyzer unix.Malloc lane. Mirror the normal cleanup. */
@@ -9995,11 +10445,7 @@ static int arch_boundaries(cbm_store_t *s, const char *project, const char *path
         return CBM_STORE_ERR;
     }
     sqlite3_finalize(estmt);
-    for (int i = 0; i < nn; i++) {
-        free(npkgs[i]);
-    }
-    free(nids);
-    free(npkgs);
+    arch_boundary_packages_free(nids, npkgs, nn);
 
     /* Sort by count descending */
     for (int i = SKIP_ONE; i < bn; i++) {
@@ -10045,25 +10491,11 @@ static int arch_boundaries(cbm_store_t *s, const char *project, const char *path
 /* Fallback: derive packages from QN segments when no Package nodes exist. */
 static int arch_packages_from_qn(cbm_store_t *s, const char *project, const char *path,
                                  cbm_package_summary_t **out_arr, int *out_count) {
-    char norm[CBM_SZ_512];
-    char like[CBM_SZ_512];
-    bool scoped = arch_path_prepare(path, norm, sizeof(norm), like, sizeof(like));
-    char qsqlbuf[ST_SQL_BUF];
     const char *qbase = "SELECT qualified_name FROM nodes WHERE project=?1 AND label IN "
                         "(" CBM_SQL_CALLABLE_OR_TYPE_LABELS "," CBM_SQL_RELATION_LABELS ")";
-    if (scoped) {
-        snprintf(qsqlbuf, sizeof(qsqlbuf), "%s%s", qbase, arch_path_scope_sql());
-    } else {
-        snprintf(qsqlbuf, sizeof(qsqlbuf), "%s", qbase);
-    }
-    sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(s->db, qsqlbuf, CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK) {
-        store_set_error_sqlite(s, "arch_packages_qn");
+    sqlite3_stmt *stmt = arch_prepare_nodes(s, project, path, qbase, "");
+    if (!stmt) {
         return CBM_STORE_ERR;
-    }
-    bind_text(stmt, SKIP_ONE, project);
-    if (scoped) {
-        arch_bind_path_scope(stmt, ST_COL_2, ST_COL_3, norm, like);
     }
 
     char *pnames[CBM_SZ_64];
@@ -10133,10 +10565,6 @@ static int arch_packages_from_qn(cbm_store_t *s, const char *project, const char
 
 static int arch_packages(cbm_store_t *s, const char *project, const char *path,
                          cbm_architecture_info_t *out) {
-    char norm[CBM_SZ_512];
-    char like[CBM_SZ_512];
-    bool scoped = arch_path_prepare(path, norm, sizeof(norm), like, sizeof(like));
-    char sqlbuf[ST_SQL_BUF];
     /* GROUP BY +n.name, not n.name: with a bare column the planner walks
      * idx_nodes_name over EVERY node of the project to get groups in name order,
      * with a table lookup per node to test the label (6.3 s on the 8.5M-node
@@ -10147,23 +10575,10 @@ static int arch_packages(cbm_store_t *s, const char *project, const char *path,
      * follows the ORDER BY direction instead, so the name tie-break is explicit. */
     const char *base = "SELECT n.name, COUNT(*) as cnt FROM nodes n "
                        "WHERE n.project=?1 AND n.label='Package'";
-    if (scoped) {
-        snprintf(sqlbuf, sizeof(sqlbuf),
-                 "%s AND (n.file_path = ?2 OR n.file_path LIKE ?3) "
-                 "GROUP BY +n.name ORDER BY cnt DESC, +n.name LIMIT 15",
-                 base);
-    } else {
-        snprintf(sqlbuf, sizeof(sqlbuf), "%s GROUP BY +n.name ORDER BY cnt DESC, +n.name LIMIT 15",
-                 base);
-    }
-    sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(s->db, sqlbuf, CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK) {
-        store_set_error_sqlite(s, "arch_packages");
+    sqlite3_stmt *stmt = arch_prepare_nodes(
+        s, project, path, base, " GROUP BY +n.name ORDER BY cnt DESC, +n.name LIMIT 15");
+    if (!stmt) {
         return CBM_STORE_ERR;
-    }
-    bind_text(stmt, SKIP_ONE, project);
-    if (scoped) {
-        arch_bind_path_scope(stmt, ST_COL_2, ST_COL_3, norm, like);
     }
 
     int cap = ST_INIT_CAP_16;
@@ -10266,45 +10681,35 @@ static bool pkg_in_list(const char *pkg, char **list, int count) {
 /* Collect package names from nodes matching a SQL query (must use ?1 = project). */
 static int collect_pkg_names(cbm_store_t *s, const char *sql, const char *project, const char *path,
                              char **pkgs, int max_pkgs) {
-    char norm[CBM_SZ_512];
-    char like[CBM_SZ_512];
-    bool scoped = arch_path_prepare(path, norm, sizeof(norm), like, sizeof(like));
-    char sqlbuf[ST_SQL_BUF];
-    if (scoped) {
-        snprintf(sqlbuf, sizeof(sqlbuf), "%s%s", sql, arch_path_scope_sql());
-    } else {
-        snprintf(sqlbuf, sizeof(sqlbuf), "%s", sql);
-    }
-    sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(s->db, sqlbuf, CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK || !stmt) {
-        if (stmt) {
-            sqlite3_finalize(stmt);
-        }
-        return CBM_NOT_FOUND;
-    }
-    bind_text(stmt, SKIP_ONE, project);
-    if (scoped) {
-        arch_bind_path_scope(stmt, ST_COL_2, ST_COL_3, norm, like);
+    sqlite3_stmt *stmt = arch_prepare_nodes(s, project, path, sql, "");
+    if (!stmt) {
+        return CBM_STORE_ERR;
     }
     int count = 0;
-    while (sqlite3_step(stmt) == SQLITE_ROW && count < max_pkgs) {
+    int rc = SQLITE_DONE;
+    while (count < max_pkgs && (rc = sqlite3_step(stmt)) == SQLITE_ROW) {
         const char *qn = (const char *)sqlite3_column_text(stmt, 0);
-        pkgs[count++] = heap_strdup(cbm_qn_to_package(qn));
+        pkgs[count] = heap_strdup(cbm_qn_to_package(qn));
+        if (!pkgs[count]) {
+            rc = SQLITE_NOMEM;
+            break;
+        }
+        count++;
     }
     sqlite3_finalize(stmt);
+    if (rc != SQLITE_DONE && rc != SQLITE_ROW) {
+        for (int i = 0; i < count; i++) {
+            free(pkgs[i]);
+        }
+        return CBM_STORE_ERR;
+    }
     return count;
 }
 
 static int arch_layers(cbm_store_t *s, const char *project, const char *path,
                        cbm_architecture_info_t *out) {
-    /* Get boundaries for fan analysis */
-    cbm_cross_pkg_boundary_t *boundaries = NULL;
-    int bcount = 0;
-    int rc = arch_boundaries(s, project, path, &boundaries, &bcount);
-    if (rc != CBM_STORE_OK) {
-        return rc;
-    }
-
+    const cbm_cross_pkg_boundary_t *boundaries = out->boundaries;
+    int bcount = out->boundary_count;
     /* Collect route and entry point packages */
     char *route_pkgs[CBM_SZ_32];
     int nrpkgs =
@@ -10317,6 +10722,11 @@ static int arch_layers(cbm_store_t *s, const char *project, const char *path,
                                    "json_extract(properties, '$.is_entry_point') = 1",
                                    project, path, entry_pkgs, CBM_SZ_32);
 
+    int rc = CBM_STORE_OK;
+    if (nrpkgs < 0 || nepkgs < 0) {
+        rc = CBM_STORE_ERR;
+        goto cleanup;
+    }
     /* Compute fan-in/out per package */
     char *all_pkgs[CBM_SZ_64];
     int fan_in[CBM_SZ_64];
@@ -10369,12 +10779,7 @@ static int arch_layers(cbm_store_t *s, const char *project, const char *path,
         }
     }
 
-    /* Cleanup */
-    for (int i = 0; i < bcount; i++) {
-        safe_str_free(&boundaries[i].from);
-        safe_str_free(&boundaries[i].to);
-    }
-    free(boundaries);
+cleanup:
     for (int i = 0; i < nrpkgs; i++) {
         free(route_pkgs[i]);
     }
@@ -10382,328 +10787,223 @@ static int arch_layers(cbm_store_t *s, const char *project, const char *path,
         free(entry_pkgs[i]);
     }
 
-    return CBM_STORE_OK;
+    return rc;
 }
 
-/* Add a child to a dir entry if not already present. */
-static void dir_add_child(char ***children, int *child_count, int *child_cap, const char *child) {
-    for (int k = 0; k < *child_count; k++) {
-        if (strcmp((*children)[k], child) == 0) {
-            return;
-        }
-    }
-    if (*child_count >= *child_cap) {
-        *child_cap = *child_cap ? *child_cap * PAIR_LEN : ST_INIT_CAP_4;
-        *children = realloc(*children, *child_cap * sizeof(char *));
-    }
-    (*children)[(*child_count)++] = heap_strdup(child);
+typedef struct {
+    CBMHashTable *index;
+    cbm_file_tree_entry_t *entries;
+    int count;
+    int capacity;
+} arch_file_tree_t;
+
+static int tree_entry_cmp(const void *a, const void *b) {
+    const cbm_file_tree_entry_t *first = a;
+    const cbm_file_tree_entry_t *second = b;
+    return strcmp(first->path, second->path);
 }
 
-/* Find or create a directory entry by path. Returns its index, or -1 if full. */
-static int dir_find_or_create(char **dir_paths, int *dir_child_counts, char ***dir_children,
-                              int *dir_children_caps, int *dn, int dcap, const char *dir) {
-    for (int i = 0; i < *dn; i++) {
-        if (strcmp(dir_paths[i], dir) == 0) {
-            return i;
-        }
-    }
-    if (*dn < dcap) {
-        int idx = *dn;
-        dir_paths[idx] = heap_strdup(dir);
-        dir_child_counts[idx] = 0;
-        dir_children[idx] = NULL;
-        dir_children_caps[idx] = 0;
-        (*dn)++;
-        return idx;
-    }
-    return CBM_NOT_FOUND;
+static cbm_file_tree_entry_t *arch_tree_find(arch_file_tree_t *tree, const char *path) {
+    uintptr_t slot = (uintptr_t)cbm_ht_get(tree->index, path);
+    return slot ? &tree->entries[slot - SKIP_ONE] : NULL;
 }
 
-/* Create a file tree entry by checking if a path is a file and counting dir children. */
-static cbm_file_tree_entry_t make_tree_entry(const char *path, char **files, int fn,
-                                             char **dir_paths, const int *dir_child_counts,
-                                             int dn) {
-    cbm_file_tree_entry_t e = {0};
-    e.path = heap_strdup(path);
-    bool is_file = false;
-    for (int f = 0; f < fn; f++) {
-        if (strcmp(files[f], path) == 0) {
-            is_file = true;
-            break;
-        }
+static bool arch_tree_grow(arch_file_tree_t *tree) {
+    size_t cap = tree->capacity ? (size_t)tree->capacity * ST_GROWTH : CBM_SZ_32;
+    if (cap > INT_MAX) {
+        cap = INT_MAX;
     }
-    e.type = heap_strdup(is_file ? "file" : "dir");
-    for (int d = 0; d < dn; d++) {
-        if (strcmp(dir_paths[d], path) == 0) {
-            e.children = dir_child_counts[d];
-            break;
-        }
+    if (cap <= (size_t)tree->capacity || cap > SIZE_MAX / sizeof(*tree->entries)) {
+        return false;
     }
-    return e;
+    cbm_file_tree_entry_t *entries = realloc(tree->entries, cap * sizeof(*entries));
+    if (!entries) {
+        return false;
+    }
+    tree->entries = entries;
+    tree->capacity = (int)cap;
+    return true;
 }
 
-/* Split a path by '/' into parts. Returns number of parts. */
-static int split_path_parts(const char *fp, char *buf, int buf_sz, char **parts, int max_parts) {
-    strncpy(buf, fp, buf_sz - SKIP_ONE);
-    buf[buf_sz - SKIP_ONE] = '\0';
-    int nparts = 0;
-    char *p = buf;
-    parts[nparts++] = p;
-    while (*p && nparts < max_parts) {
-        if (*p == '/') {
-            *p = '\0';
-            parts[nparts++] = p + SKIP_ONE;
-        }
-        p++;
+/* Index values are one-based row offsets because growing the array moves entries. */
+static bool arch_tree_add(arch_file_tree_t *tree, const char *path, bool is_file) {
+    if (tree->count == tree->capacity && !arch_tree_grow(tree)) {
+        return false;
     }
-    return nparts;
+    cbm_file_tree_entry_t *entry = &tree->entries[tree->count++];
+    entry->path = heap_strdup(path);
+    entry->type = heap_strdup(is_file ? "file" : "dir");
+    entry->children = is_file ? 0 : SKIP_ONE;
+    if (!entry->path || !entry->type) {
+        return false;
+    }
+    union {
+        uintptr_t row;
+        void *value;
+    } slot = {.row = (uintptr_t)tree->count};
+    cbm_ht_set(tree->index, entry->path, slot.value);
+    return cbm_ht_count(tree->index) == (uint32_t)tree->count;
 }
 
-/* Register dir hierarchy for one file path. */
-static void arch_register_file_dirs(const char *fp, char **dir_paths, int *dir_child_counts,
-                                    char ***dir_children, int *dir_children_caps, int *dn,
-                                    int dcap) {
-    char tmp[CBM_SZ_512];
-    char *parts[ST_SEARCH_MAX_BINDS];
-    int nparts = split_path_parts(fp, tmp, (int)sizeof(tmp), parts, ST_SEARCH_MAX_BINDS);
-
-    int ri = dir_find_or_create(dir_paths, dir_child_counts, dir_children, dir_children_caps, dn,
-                                dcap, "");
-    if (ri >= 0 && nparts > 0) {
-        dir_add_child(&dir_children[ri], &dir_child_counts[ri], &dir_children_caps[ri], parts[0]);
+/* A new branch adds one child to the first ancestor already in the tree. */
+static bool arch_tree_add_parents(arch_file_tree_t *tree, char *path) {
+    for (;;) {
+        cbm_file_tree_entry_t *entry = arch_tree_find(tree, path);
+        if (entry) {
+            entry->children++;
+            return true;
+        }
+        if (!arch_tree_add(tree, path, false)) {
+            return false;
+        }
+        char *slash = strrchr(path, '/');
+        if (!slash) {
+            return true;
+        }
+        *slash = '\0';
     }
+}
 
-    for (int depth = 0; depth < nparts - SKIP_ONE && depth < ST_MAX_PATH_DEPTH; depth++) {
-        char dir[CBM_SZ_512] = "";
-        for (int k = 0; k <= depth; k++) {
-            if (k > 0) {
-                strcat(dir, "/");
+static bool arch_tree_add_file(arch_file_tree_t *tree, const char *path) {
+    cbm_file_tree_entry_t *entry = arch_tree_find(tree, path);
+    if (entry) {
+        if (strcmp(entry->type, "file") != 0) {
+            const char *file_type = heap_strdup("file");
+            if (!file_type) {
+                return false;
             }
-            strcat(dir, parts[k]);
+            safe_str_free(&entry->type);
+            entry->type = file_type;
         }
-        const char *child = (depth + SKIP_ONE < nparts) ? parts[depth + SKIP_ONE] : NULL;
-        if (!child) {
-            continue;
-        }
-        int di = dir_find_or_create(dir_paths, dir_child_counts, dir_children, dir_children_caps,
-                                    dn, dcap, dir);
-        if (di >= 0) {
-            dir_add_child(&dir_children[di], &dir_child_counts[di], &dir_children_caps[di], child);
-        }
+        return true;
     }
+    if (!arch_tree_add(tree, path, true)) {
+        return false;
+    }
+    const char *slash = strrchr(path, '/');
+    if (!slash) {
+        return true;
+    }
+    char *parent = cbm_strndup(path, (size_t)(slash - path));
+    bool ok = parent && arch_tree_add_parents(tree, parent);
+    free(parent);
+    return ok;
 }
 
-/* Count the number of '/' in a string. */
-static int count_slashes(const char *s) {
-    int n = 0;
-    for (; *s; s++) {
-        if (*s == '/') {
-            n++;
-        }
+static void arch_tree_free(arch_file_tree_t *tree) {
+    cbm_ht_free(tree->index);
+    for (int i = 0; i < tree->count; i++) {
+        safe_str_free(&tree->entries[i].path);
+        safe_str_free(&tree->entries[i].type);
     }
-    return n;
-}
-
-/* Push a tree entry, growing the array if needed. */
-static void push_tree_entry(cbm_file_tree_entry_t **entries, int *en, int *ecap,
-                            cbm_file_tree_entry_t e) {
-    if (*en >= *ecap) {
-        *ecap *= ST_GROWTH;
-        *entries = safe_realloc(*entries, *ecap * sizeof(cbm_file_tree_entry_t));
-    }
-    (*entries)[(*en)++] = e;
-}
-
-/* Collect tree entries from dir arrays. */
-static void arch_collect_entries(char **dir_paths, int *dir_child_counts, char ***dir_children,
-                                 int dn, char **files, int fn, cbm_file_tree_entry_t **entries_out,
-                                 int *en_out) {
-    int ecap = CBM_SZ_64;
-    int en = 0;
-    cbm_file_tree_entry_t *entries = calloc(ecap, sizeof(cbm_file_tree_entry_t));
-
-    /* Root children */
-    for (int i = 0; i < dn; i++) {
-        if (strcmp(dir_paths[i], "") != 0) {
-            continue;
-        }
-        for (int k = 0; k < dir_child_counts[i]; k++) {
-            push_tree_entry(
-                &entries, &en, &ecap,
-                make_tree_entry(dir_children[i][k], files, fn, dir_paths, dir_child_counts, dn));
-        }
-    }
-
-    /* Non-root dir children (depth < ST_COL_3) */
-    for (int i = 0; i < dn; i++) {
-        if (strcmp(dir_paths[i], "") == 0 || count_slashes(dir_paths[i]) >= ST_MAX_PATH_DEPTH) {
-            continue;
-        }
-        for (int k = 0; k < dir_child_counts[i]; k++) {
-            char path[CBM_SZ_512];
-            snprintf(path, sizeof(path), "%s/%s", dir_paths[i], dir_children[i][k]);
-            push_tree_entry(&entries, &en, &ecap,
-                            make_tree_entry(path, files, fn, dir_paths, dir_child_counts, dn));
-        }
-    }
-
-    /* Sort by path */
-    for (int i = SKIP_ONE; i < en; i++) {
-        int j = i;
-        while (j > 0 && strcmp(entries[j].path, entries[j - SKIP_ONE].path) < 0) {
-            cbm_file_tree_entry_t tmp = entries[j];
-            entries[j] = entries[j - SKIP_ONE];
-            entries[j - SKIP_ONE] = tmp;
-            j--;
-        }
-    }
-
-    *entries_out = entries;
-    *en_out = en;
-}
-
-/* Free dir arrays. */
-static void arch_free_dirs(char **dir_paths, int *dir_child_counts, char ***dir_children,
-                           int *dir_children_caps, int dn, char **files, int fn) {
-    for (int i = 0; i < dn; i++) {
-        free(dir_paths[i]);
-        for (int k = 0; k < dir_child_counts[i]; k++) {
-            free(dir_children[i][k]);
-        }
-        free(dir_children[i]);
-    }
-    free(dir_paths);
-    free(dir_child_counts);
-    free(dir_children);
-    free(dir_children_caps);
-    for (int i = 0; i < fn; i++) {
-        free(files[i]);
-    }
-    free(files);
+    free(tree->entries);
 }
 
 static int arch_file_tree(cbm_store_t *s, const char *project, const char *path,
                           cbm_architecture_info_t *out) {
-    char norm[CBM_SZ_512];
-    char like[CBM_SZ_512];
-    bool scoped = arch_path_prepare(path, norm, sizeof(norm), like, sizeof(like));
-    char sqlbuf[ST_SQL_BUF];
     const char *base = "SELECT file_path FROM nodes WHERE project=?1 AND label='File'";
-    if (scoped) {
-        snprintf(sqlbuf, sizeof(sqlbuf), "%s%s", base, arch_path_scope_sql());
-    } else {
-        snprintf(sqlbuf, sizeof(sqlbuf), "%s", base);
-    }
-    sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(s->db, sqlbuf, CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK) {
-        store_set_error_sqlite(s, "arch_file_tree");
+    sqlite3_stmt *stmt = arch_prepare_nodes(s, project, path, base, "");
+    if (!stmt) {
         return CBM_STORE_ERR;
     }
-    bind_text(stmt, SKIP_ONE, project);
-    if (scoped) {
-        arch_bind_path_scope(stmt, ST_COL_2, ST_COL_3, norm, like);
+    arch_file_tree_t tree = {.index = cbm_ht_create_in(CBM_MEM_CLASS_STORE, CBM_SZ_32)};
+    if (!tree.index) {
+        sqlite3_finalize(stmt);
+        store_set_error(s, "arch_file_tree: out of memory");
+        return CBM_STORE_ERR;
     }
-
-    int fcap = CBM_SZ_32;
-    int fn = 0;
-    char **files = malloc(fcap * sizeof(char *));
-
-    int dcap = CBM_SZ_64;
-    int dn = 0;
-    char **dir_paths = calloc(dcap, sizeof(char *));
-    int *dir_child_counts = calloc(dcap, sizeof(int));
-    char ***dir_children = calloc(dcap, sizeof(char **));
-    int *dir_children_caps = calloc(dcap, sizeof(int));
 
     int scan_rc28;
     while ((scan_rc28 = sqlite3_step(stmt)) == SQLITE_ROW) {
         const char *fp = (const char *)sqlite3_column_text(stmt, 0);
-        if (!fp) {
-            continue;
+        if (fp && !arch_tree_add_file(&tree, fp)) {
+            break;
         }
-        if (fn >= fcap) {
-            fcap *= ST_GROWTH;
-            files = safe_realloc(files, fcap * sizeof(char *));
-        }
-        files[fn++] = heap_strdup(fp);
-        arch_register_file_dirs(fp, dir_paths, dir_child_counts, dir_children, dir_children_caps,
-                                &dn, dcap);
     }
     if (scan_rc28 != SQLITE_DONE) { /* SCANCHK:28:stmt */
-        store_set_error_sqlite(s, "row scan aborted");
+        if (scan_rc28 == SQLITE_ROW) {
+            store_set_error(s, "arch_file_tree: out of memory");
+        } else {
+            store_set_error_sqlite(s, "row scan aborted");
+        }
         sqlite3_finalize(stmt);
-        arch_free_dirs(dir_paths, dir_child_counts, dir_children, dir_children_caps, dn, files, fn);
+        arch_tree_free(&tree);
         return CBM_STORE_ERR;
     }
     sqlite3_finalize(stmt);
 
-    arch_collect_entries(dir_paths, dir_child_counts, dir_children, dn, files, fn, &out->file_tree,
-                         &out->file_tree_count);
-
-    arch_free_dirs(dir_paths, dir_child_counts, dir_children, dir_children_caps, dn, files, fn);
+    cbm_ht_free(tree.index);
+    if (tree.count > 0) {
+        qsort(tree.entries, (size_t)tree.count, sizeof(*tree.entries), tree_entry_cmp);
+    }
+    out->file_tree = tree.entries;
+    out->file_tree_count = tree.count;
     return CBM_STORE_OK;
 }
 
 /* ── Louvain community detection ───────────────────────────────── */
 
-/* Build deduplicated, normalized edge weight arrays from raw edges.
- * Returns total number of unique edges in *out_wn. */
-/* Find the index of a node ID in the nodes array, or -1. */
-static int louvain_node_index(const int64_t *nodes, int n, int64_t id) {
-    for (int i = 0; i < n; i++) {
-        if (nodes[i] == id) {
-            return i;
-        }
+typedef struct {
+    int64_t id;
+    int index;
+} lg_node_t;
+
+typedef struct {
+    int source;
+    int target;
+} lg_edge_t;
+
+static int lg_node_cmp(const void *a, const void *b) {
+    const lg_node_t *x = a;
+    const lg_node_t *y = b;
+    if (x->id != y->id) {
+        return (x->id > y->id) - (x->id < y->id);
     }
-    return CBM_NOT_FOUND;
+    return x->index - y->index;
 }
 
-static void louvain_build_weights(const int64_t *nodes, int n, const cbm_louvain_edge_t *edges,
-                                  int edge_count, int **out_wsi, int **out_wdi, double **out_ww,
-                                  int *out_wn) {
-    int wcap = edge_count > 0 ? edge_count : SKIP_ONE;
-    int wn = 0;
-    int *wsi = malloc(wcap * sizeof(int));
-    int *wdi = malloc(wcap * sizeof(int));
-    double *ww = malloc(wcap * sizeof(double));
-
-    for (int e = 0; e < edge_count; e++) {
-        int si = louvain_node_index(nodes, n, edges[e].src);
-        int di = louvain_node_index(nodes, n, edges[e].dst);
-        if (si < 0 || di < 0 || si == di) {
-            continue;
-        }
-        if (si > di) {
-            int tmp = si;
-            si = di;
-            di = tmp;
-        }
-        int found = ST_FOUND;
-        for (int i = 0; i < wn; i++) {
-            if (wsi[i] == si && wdi[i] == di) {
-                found = i;
-                break;
-            }
-        }
-        if (found >= 0) {
-            ww[found] += (double)SKIP_ONE;
+static int lg_node_lookup(const lg_node_t *map, int n, int64_t id) {
+    int low = 0;
+    int high = n;
+    while (low < high) {
+        int mid = low + ((high - low) / PAIR_LEN);
+        if (map[mid].id < id) {
+            low = mid + SKIP_ONE;
         } else {
-            if (wn >= wcap) {
-                wcap *= ST_GROWTH;
-                wsi = safe_realloc(wsi, wcap * sizeof(int));
-                wdi = safe_realloc(wdi, wcap * sizeof(int));
-                ww = safe_realloc(ww, wcap * sizeof(double));
-            }
-            wsi[wn] = si;
-            wdi[wn] = di;
-            ww[wn] = (double)SKIP_ONE;
-            wn++;
+            high = mid;
         }
     }
-    *out_wsi = wsi;
-    *out_wdi = wdi;
-    *out_ww = ww;
-    *out_wn = wn;
+    return low < n && map[low].id == id ? map[low].index : CBM_NOT_FOUND;
+}
+
+static int lg_remap_edges(const int64_t *nodes, int n, const cbm_louvain_edge_t *edges,
+                          int edge_count, lg_edge_t **dense) {
+    *dense = NULL;
+    if (edge_count <= 0) {
+        return 0;
+    }
+    lg_node_t *map = cbm_calloc_array(CBM_MEM_CLASS_OTHER, (size_t)n, sizeof(*map));
+    lg_edge_t *pairs = cbm_calloc_array(CBM_MEM_CLASS_OTHER, (size_t)edge_count, sizeof(*pairs));
+    if (!map || !pairs) {
+        cbm_free(CBM_MEM_CLASS_OTHER, map);
+        cbm_free(CBM_MEM_CLASS_OTHER, pairs);
+        return CBM_STORE_ERR;
+    }
+    for (int i = 0; i < n; i++) {
+        map[i] = (lg_node_t){.id = nodes[i], .index = i};
+    }
+    qsort(map, (size_t)n, sizeof(*map), lg_node_cmp);
+    int count = 0;
+    for (int e = 0; e < edge_count; e++) {
+        int source = lg_node_lookup(map, n, edges[e].src);
+        int target = lg_node_lookup(map, n, edges[e].dst);
+        if (source >= 0 && target >= 0 && source != target) {
+            pairs[count++] = (lg_edge_t){.source = source, .target = target};
+        }
+    }
+    cbm_free(CBM_MEM_CLASS_OTHER, map);
+    *dense = pairs;
+    return count;
 }
 
 enum { LEIDEN_MAX_LEVELS = 64, LEIDEN_MOVE_PASS_CAP = 100 };
@@ -10734,68 +11034,88 @@ static void lg_free(cbm_lg_t *g) {
     g->k = NULL;
 }
 
-/* Build a CSR graph from a deduplicated undirected edge list. */
-static int lg_build(int n, const int *wsi, const int *wdi, const double *ww, int wn,
-                    cbm_lg_t *out) {
-    int *off = calloc((size_t)n + 1, sizeof(int));
-    double *k = calloc((size_t)n, sizeof(double));
-    int *fill = malloc((size_t)n * sizeof(int));
-    if (!off || !k || !fill) {
-        free(off);
-        free(k);
-        free(fill);
-        return CBM_NOT_FOUND;
+/* Compact each CSR row in place, keeping neighbours in first-encounter order. */
+static void lg_merge_parallel_edges(cbm_lg_t *g, int *seen) {
+    const double edge_weight = 1.0;
+    memset(seen, 0, (size_t)g->n * sizeof(*seen));
+    int write = 0;
+    for (int node = 0; node < g->n; node++) {
+        int begin = g->off[node];
+        int end = g->off[node + SKIP_ONE];
+        int first = write;
+        g->off[node] = first;
+        g->k[node] = end - begin;
+        for (int e = begin; e < end; e++) {
+            int target = g->nbr[e];
+            if (seen[target] > first) {
+                g->w[seen[target] - SKIP_ONE] += edge_weight;
+            } else {
+                g->nbr[write] = target;
+                g->w[write++] = edge_weight;
+                seen[target] = write;
+            }
+        }
     }
-    for (int e = 0; e < wn; e++) {
-        off[wsi[e] + 1]++;
-        off[wdi[e] + 1]++;
+    g->off[g->n] = write;
+}
+
+static int lg_build(int n, const lg_edge_t *edges, int count, cbm_lg_t *out) {
+    if (count > INT_MAX / PAIR_LEN) {
+        return CBM_STORE_ERR;
+    }
+    size_t total = (size_t)count * PAIR_LEN;
+    out->n = n;
+    out->off = calloc((size_t)n + SKIP_ONE, sizeof(int));
+    out->k = calloc((size_t)n, sizeof(double));
+    out->nbr = calloc(total, sizeof(int));
+    out->w = calloc(total, sizeof(double));
+    int *fill = cbm_calloc_array(CBM_MEM_CLASS_OTHER, (size_t)n, sizeof(*fill));
+    if (!out->off || !out->k || !out->nbr || !out->w || !fill) {
+        cbm_free(CBM_MEM_CLASS_OTHER, fill);
+        lg_free(out);
+        return CBM_STORE_ERR;
+    }
+    for (int e = 0; e < count; e++) {
+        out->off[edges[e].source + SKIP_ONE]++;
+        out->off[edges[e].target + SKIP_ONE]++;
     }
     for (int i = 0; i < n; i++) {
-        off[i + 1] += off[i];
+        out->off[i + SKIP_ONE] += out->off[i];
     }
-    int total = off[n];
-    /* calloc, not malloc: every slot IS written (off[n] equals the summed
-     * degrees, two writes per edge), but that invariant is invisible to
-     * path-sensitive analysis, and zero-filled backing turns any future
-     * degree-miscount bug into a benign self-loop instead of UB. */
-    int *nbr = calloc((size_t)(total > 0 ? total : 1), sizeof(int));
-    double *w = calloc((size_t)(total > 0 ? total : 1), sizeof(double));
-    if (!nbr || !w) {
-        free(off);
-        free(k);
-        free(fill);
-        free(nbr);
-        free(w);
-        return CBM_NOT_FOUND;
+    memcpy(fill, out->off, (size_t)n * sizeof(*fill));
+    for (int e = 0; e < count; e++) {
+        int source = edges[e].source;
+        int target = edges[e].target;
+        out->nbr[fill[source]++] = target;
+        out->nbr[fill[target]++] = source;
     }
-    memcpy(fill, off, (size_t)n * sizeof(int));
-    for (int e = 0; e < wn; e++) {
-        int a = wsi[e];
-        int b = wdi[e];
-        double we = ww[e];
-        nbr[fill[a]] = b;
-        w[fill[a]] = we;
-        fill[a]++;
-        nbr[fill[b]] = a;
-        w[fill[b]] = we;
-        fill[b]++;
-        k[a] += we;
-        k[b] += we;
-    }
-    free(fill);
-    out->n = n;
-    out->off = off;
-    out->nbr = nbr;
-    out->w = w;
-    out->k = k;
+    lg_merge_parallel_edges(out, fill);
+    cbm_free(CBM_MEM_CLASS_OTHER, fill);
     return CBM_STORE_OK;
+}
+
+static int leiden_neighbor_weights(const cbm_lg_t *g, int node, const int *comm, double *acc,
+                                   int *dirty) {
+    int count = 0;
+    for (int e = g->off[node]; e < g->off[node + SKIP_ONE]; e++) {
+        int neighbor = g->nbr[e];
+        if (neighbor == node) {
+            continue;
+        }
+        int community = comm[neighbor];
+        if (acc[community] == 0.0) {
+            dirty[count++] = community;
+        }
+        acc[community] += g->w[e];
+    }
+    return count;
 }
 
 /* Local-moving phase: greedily move each node to the neighbouring community
  * with the highest modularity gain, using a work queue seeded with every node
  * and re-queueing only the neighbours of a node that actually moved. Mutates
  * comm[] in place. */
-static void leiden_move(const cbm_lg_t *g, int *comm, double gamma, double twom) {
+static bool leiden_move(const cbm_lg_t *g, int *comm, double gamma, double twom) {
     int n = g->n;
     double *stot = calloc((size_t)n, sizeof(double));
     double *acc = calloc((size_t)n, sizeof(double));
@@ -10808,7 +11128,7 @@ static void leiden_move(const cbm_lg_t *g, int *comm, double gamma, double twom)
         free(queue);
         free(dirty);
         free(inq);
-        return;
+        return false;
     }
     for (int i = 0; i < n; i++) {
         stot[comm[i]] += g->k[i];
@@ -10817,25 +11137,14 @@ static void leiden_move(const cbm_lg_t *g, int *comm, double gamma, double twom)
     }
     int qhead = 0;
     int qcount = n;
-    long cap = (long)n * LEIDEN_MOVE_PASS_CAP + LEIDEN_MAX_LEVELS;
+    int64_t cap = ((int64_t)n * LEIDEN_MOVE_PASS_CAP) + LEIDEN_MAX_LEVELS;
     while (qcount > 0 && cap-- > 0) {
         int v = queue[qhead];
         qhead = (qhead + 1) % n;
         qcount--;
         inq[v] = false;
         int cv = comm[v];
-        int ndirty = 0;
-        for (int e = g->off[v]; e < g->off[v + 1]; e++) {
-            int u = g->nbr[e];
-            if (u == v) {
-                continue;
-            }
-            int cu = comm[u];
-            if (acc[cu] == 0.0) {
-                dirty[ndirty++] = cu;
-            }
-            acc[cu] += g->w[e];
-        }
+        int ndirty = leiden_neighbor_weights(g, v, comm, acc, dirty);
         stot[cv] -= g->k[v];
         double kv = g->k[v];
         int best_c = cv;
@@ -10854,7 +11163,7 @@ static void leiden_move(const cbm_lg_t *g, int *comm, double gamma, double twom)
             for (int e = g->off[v]; e < g->off[v + 1]; e++) {
                 int u = g->nbr[e];
                 if (comm[u] != best_c && !inq[u] && qcount < n) {
-                    queue[(qhead + qcount) % n] = u;
+                    queue[((size_t)qhead + (size_t)qcount) % (size_t)n] = u;
                     qcount++;
                     inq[u] = true;
                 }
@@ -10869,13 +11178,14 @@ static void leiden_move(const cbm_lg_t *g, int *comm, double gamma, double twom)
     free(queue);
     free(dirty);
     free(inq);
+    return true;
 }
 
 /* Compact community labels in comm[] to the dense range [0, returned count). */
 static int leiden_relabel(int *comm, int n) {
     int *map = malloc((size_t)n * sizeof(int));
     if (!map) {
-        return n;
+        return CBM_STORE_ERR;
     }
     for (int i = 0; i < n; i++) {
         map[i] = CBM_NOT_FOUND;
@@ -10910,10 +11220,7 @@ static int leiden_refine(const cbm_lg_t *g, const int *comm, double gamma, doubl
         free(acc);
         free(rsize);
         free(dirty);
-        for (int i = 0; i < n; i++) {
-            refined[i] = i;
-        }
-        return leiden_relabel(refined, n);
+        return CBM_STORE_ERR;
     }
     for (int i = 0; i < n; i++) {
         refined[i] = i;
@@ -11095,104 +11402,120 @@ static int leiden_aggregate(const cbm_lg_t *g, const int *refined, int r_count, 
     return CBM_STORE_OK;
 }
 
-int cbm_leiden(const int64_t *nodes, int node_count, const cbm_louvain_edge_t *edges,
-               int edge_count, double resolution, cbm_louvain_result_t **out, int *out_count) {
-    if (node_count <= 0) {
-        *out = NULL;
-        *out_count = 0;
-        return CBM_STORE_OK;
+/* A level reports zero when there is no smaller connected graph to move to. */
+static int leiden_next_level(cbm_lg_t *g, int **communities, int *orig, int n, double gamma,
+                             double twom) {
+    int *comm = *communities;
+    if (!leiden_move(g, comm, gamma, twom)) {
+        return CBM_STORE_ERR;
     }
-    int n = node_count;
-    double gamma = resolution > 0.0 ? resolution : 1.0;
+    int count = leiden_relabel(comm, g->n);
+    if (count < 0 || count == g->n) {
+        return count < 0 ? CBM_STORE_ERR : 0;
+    }
+    int *refined = malloc((size_t)g->n * sizeof(int));
+    if (!refined) {
+        return CBM_STORE_ERR;
+    }
+    int smaller = leiden_refine(g, comm, gamma, twom, refined);
+    if (smaller <= 0 || smaller == g->n) {
+        free(refined);
+        return smaller <= 0 ? CBM_STORE_ERR : 0;
+    }
+    cbm_lg_t coarse;
+    int *seed = malloc((size_t)smaller * sizeof(int));
+    if (!seed || leiden_aggregate(g, refined, smaller, comm, &coarse, seed) != CBM_STORE_OK) {
+        free(refined);
+        free(seed);
+        return CBM_STORE_ERR;
+    }
+    for (int i = 0; i < n; i++) {
+        orig[i] = refined[orig[i]];
+    }
+    free(refined);
+    lg_free(g);
+    *g = coarse;
+    free(comm);
+    *communities = seed;
+    return smaller;
+}
 
-    cbm_louvain_result_t *result = cbm_alloc(CBM_MEM_CLASS_OTHER, (size_t)n * sizeof(*result));
+static int leiden_assign(cbm_lg_t *g, double gamma, cbm_louvain_result_t *result) {
+    int n = g->n;
+    int *orig = malloc((size_t)n * sizeof(int));
+    int *comm = malloc((size_t)n * sizeof(int));
+    if (!orig || !comm) {
+        free(orig);
+        free(comm);
+        return CBM_STORE_ERR;
+    }
+    double twom = 0.0;
+    for (int i = 0; i < n; i++) {
+        twom += g->k[i];
+        orig[i] = i;
+        comm[i] = i;
+    }
+    int rc = 0;
+    for (int level = 0; level < LEIDEN_MAX_LEVELS; level++) {
+        rc = leiden_next_level(g, &comm, orig, n, gamma, twom);
+        if (rc <= 0) {
+            break;
+        }
+    }
+    if (rc >= 0) {
+        for (int i = 0; i < n; i++) {
+            result[i].community = comm[orig[i]];
+        }
+    }
+    free(comm);
+    free(orig);
+    return rc < 0 ? CBM_STORE_ERR : CBM_STORE_OK;
+}
+
+static int leiden_detect(const int64_t *nodes, int n, const lg_edge_t *pairs, int count,
+                         double resolution, cbm_louvain_result_t **out) {
+    const double default_resolution = 1.0;
+    double gamma = resolution > 0.0 ? resolution : default_resolution;
+
+    cbm_louvain_result_t *result =
+        cbm_calloc_array(CBM_MEM_CLASS_OTHER, (size_t)n, sizeof(*result));
     if (!result) {
-        return CBM_NOT_FOUND;
+        return CBM_STORE_ERR;
     }
     for (int i = 0; i < n; i++) {
         result[i].node_id = nodes[i];
         result[i].community = i;
     }
-
-    /* Build deduplicated undirected edge weights, then a CSR graph. */
-    int *wsi;
-    int *wdi;
-    double *ww;
-    int wn;
-    louvain_build_weights(nodes, n, edges, edge_count, &wsi, &wdi, &ww, &wn);
-    cbm_lg_t g;
-    int built = (wn > 0) ? lg_build(n, wsi, wdi, ww, wn, &g) : CBM_NOT_FOUND;
-    free(wsi);
-    free(wdi);
-    free(ww);
-    if (built != CBM_STORE_OK) {
-        /* No edges (or allocation failure): every node is its own community. */
-        *out = result;
-        *out_count = n;
-        return CBM_STORE_OK;
+    cbm_lg_t graph = {0};
+    int rc = count > 0 ? lg_build(n, pairs, count, &graph) : count;
+    if (rc == CBM_STORE_OK && count > 0) {
+        rc = leiden_assign(&graph, gamma, result);
     }
-
-    double twom = 0.0;
-    for (int i = 0; i < n; i++) {
-        twom += g.k[i];
+    lg_free(&graph);
+    if (rc != CBM_STORE_OK) {
+        cbm_leiden_free(result);
+        return CBM_STORE_ERR;
     }
-
-    int *orig = malloc((size_t)n * sizeof(int)); /* original node -> current graph node */
-    int *comm = malloc((size_t)n * sizeof(int));
-    if (twom <= 0.0 || !orig || !comm) {
-        free(orig);
-        free(comm);
-        lg_free(&g);
-        *out = result;
-        *out_count = n;
-        return CBM_STORE_OK;
-    }
-    for (int i = 0; i < n; i++) {
-        orig[i] = i;
-        comm[i] = i;
-    }
-
-    for (int level = 0; level < LEIDEN_MAX_LEVELS; level++) {
-        leiden_move(&g, comm, gamma, twom);
-        int c_count = leiden_relabel(comm, g.n);
-        if (c_count >= g.n) {
-            break; /* every node already isolated — nothing to coarsen */
-        }
-        int *refined = malloc((size_t)g.n * sizeof(int));
-        if (!refined) {
-            break;
-        }
-        int r_count = leiden_refine(&g, comm, gamma, twom, refined);
-        if (r_count >= g.n) {
-            free(refined);
-            break; /* refinement cannot reduce the graph further */
-        }
-        for (int i = 0; i < n; i++) {
-            orig[i] = refined[orig[i]];
-        }
-        cbm_lg_t g2;
-        int *seed = malloc((size_t)r_count * sizeof(int));
-        if (!seed || leiden_aggregate(&g, refined, r_count, comm, &g2, seed) != CBM_STORE_OK) {
-            free(seed);
-            free(refined);
-            break;
-        }
-        free(refined);
-        lg_free(&g);
-        g = g2;
-        free(comm);
-        comm = seed;
-    }
-
-    for (int i = 0; i < n; i++) {
-        result[i].community = comm[orig[i]];
-    }
-    free(comm);
-    free(orig);
-    lg_free(&g);
     *out = result;
-    *out_count = n;
     return CBM_STORE_OK;
+}
+
+int cbm_leiden(const int64_t *nodes, int node_count, const cbm_louvain_edge_t *edges,
+               int edge_count, double resolution, cbm_louvain_result_t **out, int *out_count) {
+    *out = NULL;
+    *out_count = 0;
+    if (node_count <= 0) {
+        return CBM_STORE_OK;
+    }
+    lg_edge_t *pairs;
+    int count = lg_remap_edges(nodes, node_count, edges, edge_count, &pairs);
+    int rc = count >= 0 ? leiden_detect(nodes, node_count, pairs, count, resolution, out)
+                        : CBM_STORE_ERR;
+    cbm_free(CBM_MEM_CLASS_OTHER, pairs);
+    if (rc == CBM_STORE_OK) {
+        *out_count = node_count;
+    }
+    return rc;
 }
 
 int cbm_louvain(const int64_t *nodes, int node_count, const cbm_louvain_edge_t *edges,
@@ -11211,7 +11534,6 @@ enum {
     CBM_CLUSTER_MAX_TOPNODES = 5, /* representative node names per cluster */
     CBM_CLUSTER_MAX_PKGS = 5,     /* packages listed per cluster */
     CBM_CLUSTER_MIN_MEMBERS = 2,  /* skip singletons */
-    CBM_CLUSTER_NODE_CAP = 8000   /* bound the work for very large graphs */
 };
 
 static int cluster_id_cmp(const void *key, const void *el) {
@@ -11227,38 +11549,39 @@ static int cluster_id_index(const int64_t *ids, int n, int64_t id) {
 }
 
 /* Append `pkg` to a distinct package list (with a per-package count). */
-static void cluster_add_pkg(const char **pkgs, int *counts, int *count, int cap, const char *pkg) {
+static bool cluster_add_pkg(const char **pkgs, int *counts, int *count, const char *pkg) {
     if (!pkg || !pkg[0]) {
-        return;
+        return true;
     }
     for (int i = 0; i < *count; i++) {
         if (strcmp(pkgs[i], pkg) == 0) {
             counts[i]++;
-            return;
+            return true;
         }
     }
-    if (*count < cap) {
+    if (*count < CBM_CLUSTER_MAX_PKGS) {
         pkgs[*count] = heap_strdup(pkg);
+        if (!pkgs[*count]) {
+            return false;
+        }
         counts[*count] = 1;
         (*count)++;
     }
+    return true;
 }
 
-/* Build the cluster_info for one community c into *ci. */
-static void cluster_build_one(cbm_cluster_info_t *ci, int c, int n, const int *comm,
-                              const int *degree, const char **names, const char **qns, int members,
-                              double cohesion) {
-    memset(ci, 0, sizeof(*ci));
-    ci->id = c;
-    ci->members = members;
-    ci->cohesion = cohesion;
+typedef struct {
+    char *name;
+    char *qn;
+} cluster_node_text_t;
 
-    /* Top nodes by degree. */
+static bool cluster_top_nodes(cbm_cluster_info_t *ci, int n, const cbm_louvain_result_t *result,
+                              const int *degree, const cluster_node_text_t *text) {
     int top_idx[CBM_CLUSTER_MAX_TOPNODES];
     int top_deg[CBM_CLUSTER_MAX_TOPNODES];
     int tn = 0;
     for (int i = 0; i < n; i++) {
-        if (comm[i] != c) {
+        if (result[i].community != ci->id) {
             continue;
         }
         int d = degree[i];
@@ -11281,242 +11604,304 @@ static void cluster_build_one(cbm_cluster_info_t *ci, int c, int n, const int *c
     }
     if (tn > 0) {
         ci->top_nodes = malloc((size_t)tn * sizeof(char *));
-        for (int i = 0; i < tn; i++) {
-            ci->top_nodes[i] = heap_strdup(names[top_idx[i]]);
+        if (!ci->top_nodes) {
+            return false;
         }
-        ci->top_node_count = tn;
+        for (int i = 0; i < tn; i++) {
+            ci->top_nodes[i] = heap_strdup(text[top_idx[i]].name);
+            if (!ci->top_nodes[i]) {
+                return false;
+            }
+            ci->top_node_count++;
+        }
     }
+    return true;
+}
 
-    /* Distinct packages (+ dominant one as the label). */
+static bool cluster_packages(cbm_cluster_info_t *ci, int n, const cbm_louvain_result_t *result,
+                             const cluster_node_text_t *text) {
     const char *pkgs[CBM_CLUSTER_MAX_PKGS];
     int pkg_counts[CBM_CLUSTER_MAX_PKGS];
     int pc = 0;
+    bool ok = true;
     for (int i = 0; i < n; i++) {
-        if (comm[i] == c) {
-            cluster_add_pkg(pkgs, pkg_counts, &pc, CBM_CLUSTER_MAX_PKGS,
-                            cbm_qn_to_top_package(qns[i]));
+        if (result[i].community == ci->id &&
+            !cluster_add_pkg(pkgs, pkg_counts, &pc, cbm_qn_to_top_package(text[i].qn))) {
+            ok = false;
+            break;
         }
     }
-    if (pc > 0) {
+    if (ok && pc > 0) {
         ci->packages = malloc((size_t)pc * sizeof(char *));
         int best = 0;
         for (int i = 0; i < pc; i++) {
-            ci->packages[i] = heap_strdup(pkgs[i]);
             if (pkg_counts[i] > pkg_counts[best]) {
                 best = i;
             }
         }
-        ci->package_count = pc;
-        ci->label = heap_strdup(pkgs[best]);
-        for (int i = 0; i < pc; i++) {
-            safe_str_free(&pkgs[i]);
+        if (ci->packages) {
+            memcpy(ci->packages, pkgs, (size_t)pc * sizeof(*pkgs));
+            ci->package_count = pc;
+            ci->label = heap_strdup(pkgs[best]);
+            return ci->label != NULL;
         }
+        ok = false;
     }
-    if (!ci->label) {
+    for (int i = 0; i < pc; i++) {
+        safe_str_free(&pkgs[i]);
+    }
+    if (ok) {
         ci->label = heap_strdup(ci->top_node_count > 0 ? ci->top_nodes[0] : "cluster");
     }
+    return ci->label != NULL;
+}
 
+static bool cluster_build_one(cbm_cluster_info_t *ci, int n, const cbm_louvain_result_t *result,
+                              const int *degree, const cluster_node_text_t *text) {
+    if (!cluster_top_nodes(ci, n, result, degree, text) || !cluster_packages(ci, n, result, text)) {
+        return false;
+    }
     ci->edge_types = malloc(sizeof(char *));
+    if (!ci->edge_types) {
+        return false;
+    }
     ci->edge_types[0] = heap_strdup("CALLS");
     ci->edge_type_count = 1;
+    return ci->edge_types[0] != NULL;
 }
 
 /* Comparator for sorting community indices by descending member count. */
 typedef struct {
     int comm;
     int members;
+    int internal;
+    int boundary;
 } cluster_rank_t;
+
 static int cluster_rank_cmp(const void *a, const void *b) {
     const cluster_rank_t *ca = a;
     const cluster_rank_t *cb = b;
     return cb->members - ca->members;
 }
 
-static int arch_clusters(cbm_store_t *s, const char *project, const char *path,
-                         cbm_architecture_info_t *out) {
-    char norm[CBM_SZ_512];
-    char like[CBM_SZ_512];
-    bool scoped = arch_path_prepare(path, norm, sizeof(norm), like, sizeof(like));
-    char nsqlbuf[ST_SQL_BUF];
-    const char *nbase = "SELECT id, name, qualified_name, file_path FROM nodes "
-                        "WHERE project=?1 AND label IN (" CBM_SQL_CALLABLE_OR_TYPE_LABELS
-                        "," CBM_SQL_RELATION_LABELS ")";
-    if (scoped) {
-        snprintf(nsqlbuf, sizeof(nsqlbuf), "%s%s ORDER BY id LIMIT ?4", nbase,
-                 arch_path_scope_sql());
-    } else {
-        snprintf(nsqlbuf, sizeof(nsqlbuf), "%s ORDER BY id LIMIT ?2", nbase);
+typedef struct {
+    int64_t *ids;
+    cluster_node_text_t *text;
+    int count;
+    int capacity;
+} cluster_nodes_t;
+
+typedef struct {
+    lg_edge_t *indices;
+    int *degree;
+    int count;
+    int capacity;
+} cluster_adjacency_t;
+
+static int cluster_grow_capacity(int capacity, size_t item_size) {
+    if (capacity > INT_MAX / ST_GROWTH) {
+        return 0;
     }
-    sqlite3_stmt *st = NULL;
-    if (sqlite3_prepare_v2(s->db, nsqlbuf, CBM_NOT_FOUND, &st, NULL) != SQLITE_OK) {
-        return CBM_STORE_OK; /* clusters are best-effort */
+    int next = capacity ? capacity * ST_GROWTH : ST_INIT_CAP_16;
+    return (size_t)next <= SIZE_MAX / item_size ? next : 0;
+}
+
+static bool cluster_nodes_grow(cluster_nodes_t *nodes) {
+    int cap = cluster_grow_capacity(nodes->capacity, sizeof(*nodes->text));
+    if (!cap) {
+        return false;
     }
-    bind_text(st, SKIP_ONE, project);
-    if (scoped) {
-        arch_bind_path_scope(st, ST_COL_2, ST_COL_3, norm, like);
-        sqlite3_bind_int(st, ST_COL_4, CBM_CLUSTER_NODE_CAP);
-    } else {
-        sqlite3_bind_int(st, CBM_SZ_2, CBM_CLUSTER_NODE_CAP);
+    int64_t *ids = cbm_realloc(CBM_MEM_CLASS_STORE, nodes->ids, (size_t)cap * sizeof(*ids));
+    if (!ids) {
+        return false;
     }
-    int cap = ST_INIT_CAP_8;
-    int n = 0;
-    int64_t *ids = malloc((size_t)cap * sizeof(int64_t));
-    const char **names = malloc((size_t)cap * sizeof(char *));
-    const char **qns = malloc((size_t)cap * sizeof(char *));
-    int scan_rc29;
-    while ((scan_rc29 = sqlite3_step(st)) == SQLITE_ROW) {
-        if (n >= cap) {
-            cap *= ST_GROWTH;
-            ids = safe_realloc(ids, (size_t)cap * sizeof(int64_t));
-            names = safe_realloc(names, (size_t)cap * sizeof(char *));
-            qns = safe_realloc(qns, (size_t)cap * sizeof(char *));
-        }
-        ids[n] = sqlite3_column_int64(st, 0);
-        names[n] = heap_strdup((const char *)sqlite3_column_text(st, SKIP_ONE));
-        qns[n] = heap_strdup((const char *)sqlite3_column_text(st, CBM_SZ_2));
-        n++;
+    nodes->ids = ids;
+    cluster_node_text_t *text =
+        cbm_realloc(CBM_MEM_CLASS_STORE, nodes->text, (size_t)cap * sizeof(*text));
+    if (!text) {
+        return false;
     }
-    if (scan_rc29 != SQLITE_DONE) { /* SCANCHK:29:st */
-        store_set_error_sqlite(s, "row scan aborted");
-        sqlite3_finalize(st);
-        for (int ci = 0; ci < n; ci++) {
-            safe_str_free(&names[ci]);
-            safe_str_free(&qns[ci]);
-        }
-        free(ids);
-        free((void *)names);
-        free((void *)qns);
+    nodes->text = text;
+    nodes->capacity = cap;
+    return true;
+}
+
+static bool cluster_node_add(cluster_nodes_t *nodes, sqlite3_stmt *st) {
+    if (nodes->count == nodes->capacity && !cluster_nodes_grow(nodes)) {
+        return false;
+    }
+    int next = nodes->count++;
+    nodes->ids[next] = sqlite3_column_int64(st, 0);
+    nodes->text[next].name =
+        cbm_mem_strdup(CBM_MEM_CLASS_STORE, (const char *)sqlite3_column_text(st, SKIP_ONE));
+    nodes->text[next].qn =
+        cbm_mem_strdup(CBM_MEM_CLASS_STORE, (const char *)sqlite3_column_text(st, CBM_SZ_2));
+    return nodes->text[next].name && nodes->text[next].qn;
+}
+
+static int cluster_load_nodes(cbm_store_t *s, const char *project, const char *path,
+                              cluster_nodes_t *nodes) {
+    const char *base = "SELECT id, name, qualified_name FROM nodes "
+                       "WHERE project=?1 AND label IN (" CBM_SQL_CALLABLE_OR_TYPE_LABELS
+                       "," CBM_SQL_RELATION_LABELS ")";
+    sqlite3_stmt *st = arch_prepare_nodes(s, project, path, base, " ORDER BY id");
+    if (!st) {
         return CBM_STORE_ERR;
     }
-    sqlite3_finalize(st);
-    if (n < CBM_CLUSTER_MIN_MEMBERS) {
-        for (int i = 0; i < n; i++) {
-            safe_str_free(&names[i]);
-            safe_str_free(&qns[i]);
+    int scan_rc29;
+    while ((scan_rc29 = sqlite3_step(st)) == SQLITE_ROW) {
+        if (!cluster_node_add(nodes, st)) {
+            break;
         }
-        free(ids);
-        free(names);
-        free(qns);
-        return CBM_STORE_OK;
     }
-
-    /* 2. Load CALLS edges with both endpoints in the node set (store indices). */
-    cbm_louvain_edge_t *edges = malloc((size_t)n * sizeof(cbm_louvain_edge_t));
-    int *esrc = malloc((size_t)n * sizeof(int));
-    int *edst = malloc((size_t)n * sizeof(int));
-    int *degree = calloc((size_t)n, sizeof(int));
-    int ne = 0;
-    const char *esql = "SELECT source_id, target_id FROM edges WHERE project=?1 AND type='CALLS'";
-    if (sqlite3_prepare_v2(s->db, esql, CBM_NOT_FOUND, &st, NULL) == SQLITE_OK) {
-        int ecap = n;
-        bind_text(st, SKIP_ONE, project);
-        int scan_rc30;
-        while ((scan_rc30 = sqlite3_step(st)) == SQLITE_ROW) {
-            int si = cluster_id_index(ids, n, sqlite3_column_int64(st, 0));
-            int ti = cluster_id_index(ids, n, sqlite3_column_int64(st, SKIP_ONE));
-            if (si < 0 || ti < 0 || si == ti) {
-                continue;
-            }
-            if (ne >= ecap) {
-                ecap *= ST_GROWTH;
-                edges = safe_realloc(edges, (size_t)ecap * sizeof(cbm_louvain_edge_t));
-                esrc = safe_realloc(esrc, (size_t)ecap * sizeof(int));
-                edst = safe_realloc(edst, (size_t)ecap * sizeof(int));
-            }
-            edges[ne].src = ids[si];
-            edges[ne].dst = ids[ti];
-            esrc[ne] = si;
-            edst[ne] = ti;
-            degree[si]++;
-            degree[ti]++;
-            ne++;
+    if (scan_rc29 != SQLITE_DONE) { /* SCANCHK:29:st */
+        if (scan_rc29 == SQLITE_ROW) {
+            store_set_error(s, "cluster nodes: out of memory");
+        } else {
+            store_set_error_sqlite(s, "cluster node scan aborted");
         }
-        if (scan_rc30 != SQLITE_DONE) { /* SCANCHK:30:st */
-            /* Enrichment path: record the error but proceed with the
-             * partial adjacency — primary query surfaces already fail
-             * loudly on the same corruption (#896). */
+    }
+    sqlite3_finalize(st);
+    return scan_rc29 == SQLITE_DONE ? CBM_STORE_OK : CBM_STORE_ERR;
+}
+
+static bool cluster_edges_grow(cluster_adjacency_t *adj) {
+    int cap = cluster_grow_capacity(adj->capacity, sizeof(*adj->indices));
+    if (!cap) {
+        return false;
+    }
+    lg_edge_t *indices =
+        cbm_realloc(CBM_MEM_CLASS_STORE, adj->indices, (size_t)cap * sizeof(*indices));
+    if (!indices) {
+        return false;
+    }
+    adj->indices = indices;
+    adj->capacity = cap;
+    return true;
+}
+
+static int cluster_load_edges(cbm_store_t *s, const char *project, const cluster_nodes_t *nodes,
+                              cluster_adjacency_t *adj) {
+    adj->degree = cbm_calloc_array(CBM_MEM_CLASS_STORE, (size_t)nodes->count, sizeof(int));
+    if (!adj->degree) {
+        store_set_error(s, "cluster edges: out of memory");
+        return CBM_STORE_ERR;
+    }
+    const char *esql = "SELECT source_id, target_id FROM edges WHERE project=?1 AND type='CALLS'";
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(s->db, esql, CBM_NOT_FOUND, &st, NULL) != SQLITE_OK ||
+        bind_text(st, SKIP_ONE, project) != SQLITE_OK) {
+        store_set_error_sqlite(s, "cluster edge query");
+        sqlite3_finalize(st);
+        return CBM_STORE_ERR;
+    }
+    int scan_rc30;
+    while ((scan_rc30 = sqlite3_step(st)) == SQLITE_ROW) {
+        int si = cluster_id_index(nodes->ids, nodes->count, sqlite3_column_int64(st, 0));
+        int ti = cluster_id_index(nodes->ids, nodes->count, sqlite3_column_int64(st, SKIP_ONE));
+        if (si < 0 || ti < 0 || si == ti) {
+            continue;
+        }
+        if (adj->count == adj->capacity && !cluster_edges_grow(adj)) {
+            break;
+        }
+        adj->indices[adj->count++] = (lg_edge_t){.source = si, .target = ti};
+        adj->degree[si]++;
+        adj->degree[ti]++;
+    }
+    if (scan_rc30 != SQLITE_DONE) { /* SCANCHK:30:st */
+        if (scan_rc30 == SQLITE_ROW) {
+            store_set_error(s, "cluster edges: out of memory");
+        } else {
             store_set_error_sqlite(s, "cluster edge scan aborted");
         }
-        sqlite3_finalize(st);
     }
+    sqlite3_finalize(st);
+    return scan_rc30 == SQLITE_DONE ? CBM_STORE_OK : CBM_STORE_ERR;
+}
 
-    /* 3. Community detection. */
-    cbm_louvain_result_t *res = NULL;
-    int rn = 0;
-    int *comm = NULL;
-    int C = 0;
-    if (cbm_leiden(ids, n, edges, ne, 1.0, &res, &rn) == CBM_STORE_OK && res && rn == n) {
-        comm = malloc((size_t)n * sizeof(int));
-        for (int i = 0; i < n; i++) {
-            comm[i] = res[i].community;
-            if (comm[i] + 1 > C) {
-                C = comm[i] + 1;
-            }
+static void cluster_count_edges(cluster_rank_t *rank, const cbm_louvain_result_t *result,
+                                const cluster_adjacency_t *adj) {
+    for (int e = 0; e < adj->count; e++) {
+        int source = result[adj->indices[e].source].community;
+        int target = result[adj->indices[e].target].community;
+        if (source == target) {
+            rank[source].internal++;
+        } else {
+            rank[source].boundary++;
+            rank[target].boundary++;
         }
     }
-    cbm_free(CBM_MEM_CLASS_OTHER, res);
+}
 
-    if (comm && C > 0) {
-        /* 4. Members + cohesion (internal vs boundary edges) per community. */
-        int *members = calloc((size_t)C, sizeof(int));
-        int *internal = calloc((size_t)C, sizeof(int));
-        int *boundary = calloc((size_t)C, sizeof(int));
-        for (int i = 0; i < n; i++) {
-            members[comm[i]]++;
-        }
-        for (int e = 0; e < ne; e++) {
-            int cs = comm[esrc[e]];
-            int cd = comm[edst[e]];
-            if (cs == cd) {
-                internal[cs]++;
-            } else {
-                boundary[cs]++;
-                boundary[cd]++;
-            }
-        }
-
-        /* 5. Rank communities by size, take the top N non-singletons. */
-        cluster_rank_t *rank = malloc((size_t)C * sizeof(cluster_rank_t));
-        for (int c = 0; c < C; c++) {
-            rank[c] = (cluster_rank_t){c, members[c]};
-        }
-        qsort(rank, (size_t)C, sizeof(cluster_rank_t), cluster_rank_cmp);
-
-        cbm_cluster_info_t *clusters =
-            malloc((size_t)CBM_CLUSTER_TOP_N * sizeof(cbm_cluster_info_t));
-        int cc = 0;
-        for (int r = 0; r < C && cc < CBM_CLUSTER_TOP_N; r++) {
-            int c = rank[r].comm;
-            if (members[c] < CBM_CLUSTER_MIN_MEMBERS) {
-                break; /* sorted desc — the rest are singletons too */
-            }
-            double denom = internal[c] + boundary[c];
-            double cohesion = denom > 0 ? (double)internal[c] / denom : 0.0;
-            cluster_build_one(&clusters[cc], c, n, comm, degree, names, qns, members[c], cohesion);
-            cc++;
-        }
-        out->clusters = clusters;
-        out->cluster_count = cc;
-
-        free(members);
-        free(internal);
-        free(boundary);
-        free(rank);
-    }
-
-    free(comm);
+static bool cluster_rank_results(cbm_architecture_info_t *out, const cluster_nodes_t *nodes,
+                                 const cbm_louvain_result_t *result,
+                                 const cluster_adjacency_t *adj) {
+    int n = nodes->count;
+    int count = 0;
     for (int i = 0; i < n; i++) {
-        safe_str_free(&names[i]);
-        safe_str_free(&qns[i]);
+        if (result[i].community >= count) {
+            count = result[i].community + SKIP_ONE;
+        }
     }
-    free(ids);
-    free(names);
-    free(qns);
-    free(edges);
-    free(esrc);
-    free(edst);
-    free(degree);
-    return CBM_STORE_OK;
+    cluster_rank_t *rank = cbm_calloc_array(CBM_MEM_CLASS_STORE, (size_t)count, sizeof(*rank));
+    out->clusters = calloc(CBM_CLUSTER_TOP_N, sizeof(*out->clusters));
+    if (!rank || !out->clusters) {
+        cbm_free(CBM_MEM_CLASS_STORE, rank);
+        return false;
+    }
+    for (int c = 0; c < count; c++) {
+        rank[c].comm = c;
+    }
+    for (int i = 0; i < n; i++) {
+        rank[result[i].community].members++;
+    }
+    cluster_count_edges(rank, result, adj);
+    qsort(rank, (size_t)count, sizeof(*rank), cluster_rank_cmp);
+    bool ok = true;
+    for (int r = 0;
+         r < count && r < CBM_CLUSTER_TOP_N && rank[r].members >= CBM_CLUSTER_MIN_MEMBERS; r++) {
+        cbm_cluster_info_t *cluster = &out->clusters[out->cluster_count++];
+        cluster->id = rank[r].comm;
+        cluster->members = rank[r].members;
+        double edges = (double)rank[r].internal + rank[r].boundary;
+        cluster->cohesion = edges > 0.0 ? (double)rank[r].internal / edges : 0.0;
+        if (!cluster_build_one(cluster, n, result, adj->degree, nodes->text)) {
+            ok = false;
+            break;
+        }
+    }
+    cbm_free(CBM_MEM_CLASS_STORE, rank);
+    return ok;
+}
+
+static int arch_clusters(cbm_store_t *s, const char *project, const char *path,
+                         cbm_architecture_info_t *out) {
+    cluster_nodes_t nodes = {0};
+    cluster_adjacency_t adj = {0};
+    cbm_louvain_result_t *result = NULL;
+    int rc = cluster_load_nodes(s, project, path, &nodes);
+    if (rc == CBM_STORE_OK && nodes.count >= CBM_CLUSTER_MIN_MEMBERS) {
+        rc = cluster_load_edges(s, project, &nodes, &adj);
+    }
+    if (rc == CBM_STORE_OK && adj.count > 0) {
+        const double resolution = 1.0;
+        rc = leiden_detect(nodes.ids, nodes.count, adj.indices, adj.count, resolution, &result);
+        if (rc != CBM_STORE_OK || !cluster_rank_results(out, &nodes, result, &adj)) {
+            store_set_error(s, "cluster analysis failed");
+            rc = CBM_STORE_ERR;
+        }
+    }
+    cbm_leiden_free(result);
+    for (int i = 0; i < nodes.count; i++) {
+        cbm_free(CBM_MEM_CLASS_STORE, nodes.text[i].name);
+        cbm_free(CBM_MEM_CLASS_STORE, nodes.text[i].qn);
+    }
+    cbm_free(CBM_MEM_CLASS_STORE, nodes.ids);
+    cbm_free(CBM_MEM_CLASS_STORE, nodes.text);
+    cbm_free(CBM_MEM_CLASS_STORE, adj.indices);
+    cbm_free(CBM_MEM_CLASS_STORE, adj.degree);
+    return rc;
 }
 
 /* ── GetArchitecture dispatch ──────────────────────────────────── */
@@ -11548,9 +11933,35 @@ static bool want_aspect(const char **aspects, int aspect_count, const char *name
     return false;
 }
 
-int cbm_store_get_architecture(cbm_store_t *s, const char *project, const char *path,
-                               const char **aspects, int aspect_count,
-                               cbm_architecture_info_t *out) {
+static void arch_free_boundaries(cbm_architecture_info_t *out) {
+    for (int i = 0; i < out->boundary_count; i++) {
+        safe_str_free(&out->boundaries[i].from);
+        safe_str_free(&out->boundaries[i].to);
+    }
+    free(out->boundaries);
+    out->boundaries = NULL;
+    out->boundary_count = 0;
+}
+
+static int arch_boundaries_and_layers(cbm_store_t *s, const char *project, const char *path,
+                                      bool boundaries, bool layers, cbm_architecture_info_t *out) {
+    if (!boundaries && !layers) {
+        return CBM_STORE_OK;
+    }
+    int rc = arch_boundaries(s, project, path, &out->boundaries, &out->boundary_count);
+    if (rc != CBM_STORE_OK || !layers) {
+        return rc;
+    }
+    rc = arch_layers(s, project, path, out);
+    if (!boundaries) {
+        arch_free_boundaries(out);
+    }
+    return rc;
+}
+
+static int get_architecture_impl(cbm_store_t *s, const char *project, const char *path,
+                                 const char **aspects, int aspect_count,
+                                 cbm_architecture_info_t *out) {
     memset(out, 0, sizeof(*out));
     int rc;
 
@@ -11584,21 +11995,11 @@ int cbm_store_get_architecture(cbm_store_t *s, const char *project, const char *
             return rc;
         }
     }
-    if (want_aspect(aspects, aspect_count, "boundaries")) {
-        cbm_cross_pkg_boundary_t *barr = NULL;
-        int bcount = 0;
-        rc = arch_boundaries(s, project, path, &barr, &bcount);
-        if (rc != CBM_STORE_OK) {
-            return rc;
-        }
-        out->boundaries = barr;
-        out->boundary_count = bcount;
-    }
-    if (want_aspect(aspects, aspect_count, "layers")) {
-        rc = arch_layers(s, project, path, out);
-        if (rc != CBM_STORE_OK) {
-            return rc;
-        }
+    bool boundaries = want_aspect(aspects, aspect_count, "boundaries");
+    bool layers = want_aspect(aspects, aspect_count, "layers");
+    rc = arch_boundaries_and_layers(s, project, path, boundaries, layers, out);
+    if (rc != CBM_STORE_OK) {
+        return rc;
     }
     if (want_aspect(aspects, aspect_count, "file_tree")) {
         rc = arch_file_tree(s, project, path, out);
@@ -11614,6 +12015,19 @@ int cbm_store_get_architecture(cbm_store_t *s, const char *project, const char *
     }
 
     return CBM_STORE_OK;
+}
+
+int cbm_store_get_architecture(cbm_store_t *s, const char *project, const char *path,
+                               const char **aspects, int aspect_count,
+                               cbm_architecture_info_t *out) {
+    char *scope;
+    if (arch_scope_copy(path, &scope) != CBM_STORE_OK) {
+        memset(out, 0, sizeof(*out));
+        return CBM_STORE_ERR;
+    }
+    int rc = get_architecture_impl(s, project, scope, aspects, aspect_count, out);
+    cbm_free(CBM_MEM_CLASS_STORE, scope);
+    return rc;
 }
 
 void cbm_store_architecture_free(cbm_architecture_info_t *out) {
@@ -11645,11 +12059,7 @@ void cbm_store_architecture_free(cbm_architecture_info_t *out) {
         safe_str_free(&out->hotspots[i].qualified_name);
     }
     free(out->hotspots);
-    for (int i = 0; i < out->boundary_count; i++) {
-        safe_str_free(&out->boundaries[i].from);
-        safe_str_free(&out->boundaries[i].to);
-    }
-    free(out->boundaries);
+    arch_free_boundaries(out);
     for (int i = 0; i < out->service_count; i++) {
         safe_str_free(&out->services[i].from);
         safe_str_free(&out->services[i].to);
@@ -12439,13 +12849,20 @@ int cbm_store_doc_candidates_for_path(cbm_store_t *s, const char *project, const
     if (!s || !s->db || !project || !file_path || !file_path[0] || !out || !count || limit <= 0) {
         return CBM_STORE_ERR;
     }
-    static const char SQL[] = "SELECT c.section_qn, c.target_qn, c.rank, c.score, c.p, c.evidence "
-                              "FROM doc_link_candidates c JOIN nodes n "
-                              "ON n.project = c.project AND n.qualified_name = c.target_qn "
-                              "WHERE c.project=?1 AND ((n.label='File' AND n.file_path=?2) OR "
-                              "(n.label='Folder' AND n.file_path <> '' AND "
-                              "substr(?2, 1, length(n.file_path) + 1) = n.file_path || '/')) "
-                              "ORDER BY c.p DESC, c.score DESC, c.section_qn LIMIT ?3;";
+    /* Seek the file and its parents before looking up candidates. Split on
+     * slash bytes so raw filesystem paths need not be valid UTF-8. */
+    static const char SQL[] =
+        "WITH RECURSIVE paths(pos, rest) AS ("
+        " VALUES(0, CAST(?2 || '/' AS BLOB)) UNION ALL"
+        " SELECT pos + instr(rest, x'2f'), substr(rest, instr(rest, x'2f') + 1)"
+        " FROM paths WHERE length(rest) > 0)"
+        " SELECT c.section_qn, c.target_qn, c.rank, c.score, c.p, c.evidence"
+        " FROM doc_link_candidates c WHERE c.project = ?1 AND c.target_qn IN ("
+        "   SELECT n.qualified_name FROM paths CROSS JOIN nodes n"
+        "   WHERE pos > 1 AND n.project = ?1"
+        "   AND n.file_path = CAST(substr(CAST(?2 AS BLOB), 1, pos - 1) AS TEXT)"
+        "   AND n.label = CASE WHEN length(rest) = 0 THEN 'File' ELSE 'Folder' END)"
+        " ORDER BY c.p DESC, c.score DESC, c.section_qn, c.target_qn, c.rank, c.evidence LIMIT ?3;";
     return doc_candidates_query(s, SQL, project, file_path, limit, out, count);
 }
 
@@ -12759,11 +13176,11 @@ static int adr_read_row(cbm_store_t *s, sqlite3 *adb, const char *project, cbm_a
         return CBM_STORE_ERR;
     }
     rc = sqlite3_step(table_stmt);
+    int finalize_rc = sqlite3_finalize(table_stmt);
     if (rc == SQLITE_DONE) {
-        sqlite3_finalize(table_stmt);
         return CBM_STORE_NOT_FOUND;
     }
-    if (rc != SQLITE_ROW || sqlite3_finalize(table_stmt) != SQLITE_OK) {
+    if (rc != SQLITE_ROW || finalize_rc != SQLITE_OK) {
         store_set_error_sqlite_on(s, adb, "adr_get table probe step");
         return CBM_STORE_ERR;
     }
@@ -13202,6 +13619,12 @@ enum {
     VS_STR_BUF = 16,
 };
 
+struct vs_query {
+    int8_t vecs[VS_MAX_KW][VS_VEC_DIM];
+    double norms[VS_MAX_KW];
+    int count;
+};
+
 /* A keyword's index words as cbm_sem_compose reads them: the vector and IDF
  * the index stored for each (pass_semantic_edges.c, phase 3c). */
 typedef struct {
@@ -13372,8 +13795,9 @@ static int vs_build_keyword_vectors(cbm_store_t *s, const char *project, const c
         }
         sqlite3_bind_text(lookup, SKIP_ONE, project, SQLITE_AUTO_LEN, SQLITE_STATIC);
     }
+    int built = 0;
     int actual_kw = 0;
-    for (int k = 0; k < keyword_count && actual_kw < VS_MAX_KW; k++) {
+    for (int k = 0; k < keyword_count && built < VS_MAX_KW; k++) {
         if (!keywords[k] || !keywords[k][0]) {
             continue;
         }
@@ -13390,7 +13814,15 @@ static int vs_build_keyword_vectors(cbm_store_t *s, const char *project, const c
             }
             continue;
         }
-        if (vs_normalize_and_quantize(kw_f.v, kw_vecs[actual_kw])) {
+        if (!vs_normalize_and_quantize(kw_f.v, kw_vecs[actual_kw])) {
+            continue;
+        }
+        built++;
+        int prior = 0;
+        while (prior < actual_kw && memcmp(kw_vecs[prior], kw_vecs[actual_kw], VS_VEC_DIM) != 0) {
+            prior++;
+        }
+        if (prior == actual_kw) {
             actual_kw++;
         }
     }
@@ -13411,14 +13843,13 @@ static void vs_keyword_norms(const int8_t (*kw_vecs)[VS_VEC_DIM], int actual_kw,
 }
 
 /* Compute the per-keyword min cosine score between a node's int8 vector and
- * each of the query vectors.  `kw_norms[k]` is the precomputed L2 norm of
- * kw_vecs[k]; the node norm is computed once per node.  The integer sums are
+ * each of the query vectors. Keyword norms are precomputed and the node
+ * norm is computed once per node. The integer sums are
  * exact, so factoring the norms out of the pair loop leaves every score
  * bit-identical to the fused form.  Returns 0.0 if the node vector is
  * unavailable or mis-sized. */
 static double vs_min_cosine_score(const int8_t *node_vec, int node_vec_len,
-                                  const int8_t (*kw_vecs)[VS_VEC_DIM], const double *kw_norms,
-                                  int actual_kw) {
+                                  const vs_query_t *query) {
     if (!node_vec || node_vec_len != VS_VEC_DIM) {
         return 0.0;
     }
@@ -13428,12 +13859,12 @@ static double vs_min_cosine_score(const int8_t *node_vec, int node_vec_len,
     }
     double node_norm = sqrt((double)mb);
     double min_score = CBM_STORE_UNIT_POS_D;
-    for (int k = 0; k < actual_kw; k++) {
+    for (int k = 0; k < query->count; k++) {
         int32_t dot = 0;
         for (int d = 0; d < VS_VEC_DIM; d++) {
-            dot += (int32_t)kw_vecs[k][d] * (int32_t)node_vec[d];
+            dot += (int32_t)query->vecs[k][d] * (int32_t)node_vec[d];
         }
-        double denom = kw_norms[k] * node_norm;
+        double denom = query->norms[k] * node_norm;
         double cos_k = denom > CBM_STORE_DENOM_EPS_D ? (double)dot / denom : 0.0;
         if (cos_k < min_score) {
             min_score = cos_k;
@@ -13807,33 +14238,48 @@ static int vs_lexical_search(cbm_store_t *s, const char *project, const char **k
     return CBM_STORE_OK;
 }
 
-/* Every callable/type node vector of the project, score = min-cosine over the
- * keyword vectors, in no particular order. */
-static int vs_vector_scan(cbm_store_t *s, const char *project, const int8_t (*kw_vecs)[VS_VEC_DIM],
-                          int actual_kw, vs_cand_t **out, int *out_count) {
+/* A vector-only search can cut its ranking in SQLite. Fusion and test
+ * grouping need the entire vector ranking before choosing the prefix. */
+static int vs_vector_scan(cbm_store_t *s, const char *project, vs_query_t *query, int limit,
+                          vs_cand_t **out, int *out_count) {
     *out = NULL;
     *out_count = 0;
-    double kw_norms[VS_MAX_KW];
-    vs_keyword_norms(kw_vecs, actual_kw, kw_norms);
-    const char *sql = "SELECT v.node_id, v.vector FROM node_vectors v"
-                      " INNER JOIN nodes n ON n.id = v.node_id"
-                      " WHERE v.project = ?1"
-                      " AND n.label IN (" CBM_SQL_CALLABLE_OR_TYPE_LABELS ")";
+    vs_keyword_norms(query->vecs, query->count, query->norms);
+    const char *sql = limit > 0
+                          ? "SELECT v.node_id, cbm_cosine_i8(v.vector, ?2) AS score"
+                            " FROM node_vectors v INNER JOIN nodes n ON n.id = v.node_id"
+                            " WHERE v.project = ?1"
+                            " AND n.label IN (" CBM_SQL_CALLABLE_OR_TYPE_LABELS ")"
+                            " ORDER BY score DESC, coalesce(n.qualified_name, '') COLLATE BINARY,"
+                            " coalesce(n.file_path, '') COLLATE BINARY, n.id LIMIT ?3"
+                          : "SELECT v.node_id, v.vector"
+                            " FROM node_vectors v INNER JOIN nodes n ON n.id = v.node_id"
+                            " WHERE v.project = ?1"
+                            " AND n.label IN (" CBM_SQL_CALLABLE_OR_TYPE_LABELS ")";
     sqlite3_stmt *stmt = NULL;
     if (sqlite3_prepare_v2(s->db, sql, SQLITE_AUTO_LEN, &stmt, NULL) != SQLITE_OK) {
         (void)fprintf(stderr, "vector_search: %s\n", sqlite3_errmsg(s->db));
         return CBM_STORE_ERR;
     }
-    sqlite3_bind_text(stmt, SKIP_ONE, project, SQLITE_AUTO_LEN, SQLITE_STATIC);
+    if (sqlite3_bind_text(stmt, SKIP_ONE, project, SQLITE_AUTO_LEN, SQLITE_STATIC) != SQLITE_OK ||
+        (limit > 0 &&
+         (sqlite3_bind_pointer(stmt, ST_COL_2, query, "cbm.vs_query", NULL) != SQLITE_OK ||
+          sqlite3_bind_int(stmt, ST_COL_3, limit) != SQLITE_OK))) {
+        sqlite3_finalize(stmt);
+        return CBM_STORE_ERR;
+    }
     vs_cand_t *cands = NULL;
     int count = 0;
     int cap = 0;
     int step_rc;
     while ((step_rc = sqlite3_step(stmt)) == SQLITE_ROW) {
-        const int8_t *vec = (const int8_t *)sqlite3_column_blob(stmt, SKIP_ONE);
-        int len = sqlite3_column_bytes(stmt, SKIP_ONE);
-        vs_cand_t cand = {.node_id = sqlite3_column_int64(stmt, 0),
-                          .score = vs_min_cosine_score(vec, len, kw_vecs, kw_norms, actual_kw)};
+        vs_cand_t cand = {.node_id = sqlite3_column_int64(stmt, 0)};
+        if (limit > 0) {
+            cand.score = sqlite3_column_double(stmt, SKIP_ONE);
+        } else {
+            const int8_t *vec = sqlite3_column_blob(stmt, SKIP_ONE);
+            cand.score = vs_min_cosine_score(vec, sqlite3_column_bytes(stmt, SKIP_ONE), query);
+        }
         if (vs_cand_push(&cands, &count, &cap, cand) != CBM_STORE_OK) {
             step_rc = SQLITE_NOMEM;
             break;
@@ -14046,11 +14492,11 @@ int cbm_store_vector_search(cbm_store_t *s, const char *project, const char **ke
         return probe_rc;
     }
 
-    int8_t kw_vecs[VS_MAX_KW][VS_VEC_DIM];
+    vs_query_t query;
     uint32_t unknown = 0;
-    int actual_kw =
-        vs_build_keyword_vectors(s, project, keywords, keyword_count, kw_vecs, &unknown);
-    if (actual_kw < 0) {
+    query.count =
+        vs_build_keyword_vectors(s, project, keywords, keyword_count, query.vecs, &unknown);
+    if (query.count < 0) {
         return CBM_STORE_ERR;
     }
     int fts_rc = vs_probe_table(s, "nodes_fts");
@@ -14070,11 +14516,11 @@ int cbm_store_vector_search(cbm_store_t *s, const char *project, const char **ke
 
     vs_cand_t *cands = NULL;
     int nvec = 0;
-    int rc = actual_kw > 0 ? vs_vector_scan(s, project, (const int8_t (*)[VS_VEC_DIM])kw_vecs,
-                                            actual_kw, &cands, &nvec)
-                           : CBM_STORE_OK;
     int requested = limit > 0 ? limit : CBM_SZ_16;
-    if (rc == CBM_STORE_OK && nvec > 1) {
+    int scan_limit = nlex == 0 && !tests_last ? requested : 0;
+    int rc = query.count > 0 ? vs_vector_scan(s, project, &query, scan_limit, &cands, &nvec)
+                             : CBM_STORE_OK;
+    if (rc == CBM_STORE_OK && nvec > 1 && scan_limit == 0) {
         qsort(cands, (size_t)nvec, sizeof(*cands), vs_cand_score_cmp);
         rc = vs_vector_ties(s, cands, nvec, requested, lex, nlex);
     }
@@ -14082,7 +14528,7 @@ int cbm_store_vector_search(cbm_store_t *s, const char *project, const char **ke
     if (rc == CBM_STORE_OK) {
         rc = vs_rank(&cands, nvec, lex, nlex, &total);
     }
-    if (rc == CBM_STORE_OK && tests_last) {
+    if (rc == CBM_STORE_OK && tests_last && total > 0) {
         /* Ties are ordered within each group: tests leaving the top can bring
          * up a run of equal scores that lay below it. */
         int ncode = 0;
@@ -14110,7 +14556,7 @@ int cbm_store_vector_search(cbm_store_t *s, const char *project, const char **ke
     char kw_buf[VS_STR_BUF];
     char lex_buf[VS_STR_BUF];
     char cnt_buf[VS_STR_BUF];
-    snprintf(kw_buf, sizeof(kw_buf), "%d", actual_kw);
+    snprintf(kw_buf, sizeof(kw_buf), "%d", query.count);
     snprintf(lex_buf, sizeof(lex_buf), "%d", nlex);
     snprintf(cnt_buf, sizeof(cnt_buf), "%d", total);
     cbm_log_info("vector_search.done", "kw_count", kw_buf, "word_hits", lex_buf, "candidates",
@@ -14124,6 +14570,14 @@ int cbm_store_vector_search(cbm_store_t *s, const char *project, const char **ke
  * Qualified-name keyed on purpose: ids are reassigned on reindex, names
  * survive. Low-frequency writes (one ingest per test run), so these use
  * one-shot statements rather than the cached slots. */
+
+bool cbm_store_observed_is_browser_label(const char *label) {
+    static const char prefix[] = "browser-observation:";
+    if (!label || strncmp(label, prefix, sizeof(prefix) - 1) != 0)
+        return false;
+    const char *digest = label + sizeof(prefix) - 1;
+    return strlen(digest) == 64 && strspn(digest, "0123456789abcdef") == 64;
+}
 
 static int observed_upsert(cbm_store_t *s, const char *sql, const char *project, const char *a,
                            const char *b, const char *label, long long count) {
@@ -14248,7 +14702,7 @@ int cbm_store_observed_evict_oldest_label(cbm_store_t *s, const char *project,
     return CBM_STORE_OK;
 }
 
-/* Aggregate observation for one call edge: total count across runs, the
+/* Aggregate QN-only observation for one call edge: total count across runs, the
  * newest run's label and timestamp. Returns CBM_STORE_OK with *count_out=0
  * when the pair was never observed (absence is data, not an error). */
 int cbm_store_observed_lookup(cbm_store_t *s, const char *project, const char *caller_qn,
@@ -14277,12 +14731,14 @@ int cbm_store_observed_lookup(cbm_store_t *s, const char *project, const char *c
     long long total = 0;
     bool first = true;
     while (sqlite3_step(stmt) == SQLITE_ROW) {
+        const char *label = (const char *)sqlite3_column_text(stmt, 1);
+        if (cbm_store_observed_is_browser_label(label))
+            continue;
         total += sqlite3_column_int64(stmt, 0);
         if (first) {
-            const char *l = (const char *)sqlite3_column_text(stmt, 1);
             const char *seen = (const char *)sqlite3_column_text(stmt, 2);
             if (label_buf && label_cap)
-                snprintf(label_buf, label_cap, "%s", l ? l : "");
+                snprintf(label_buf, label_cap, "%s", label ? label : "");
             if (last_seen_buf && last_seen_cap)
                 snprintf(last_seen_buf, last_seen_cap, "%s", seen ? seen : "");
             first = false;

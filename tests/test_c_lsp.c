@@ -653,6 +653,161 @@ TEST(clsp_cross_file) {
     PASS();
 }
 
+static bool c_external_definition_matches(const CBMFileResult *r, const char *name, bool expected) {
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        if (strcmp(d->label, "Function") == 0 && strcmp(d->name, name) == 0)
+            return d->c_external_definition == expected;
+    }
+    return false;
+}
+
+TEST(clsp_c_external_definition_ignores_dead_static_prototypes) {
+    CBMFileResult *r = extract_c("#if (/* off */ (0) /* disabled */)\n"
+                                 "static int disabled(void);\n"
+                                 "#elif 0\n"
+                                 "static int disabled(void);\n"
+                                 "#elif 1\n"
+                                 "static int internal(void);\n"
+                                 "#else\n"
+                                 "static int disabled(void);\n"
+                                 "#endif\n"
+                                 "#ifdef BUILD_STATIC\n"
+                                 "static int maybe_internal(void);\n"
+                                 "#endif\n"
+                                 "int disabled(void) { return 1; }\n"
+                                 "extern int internal(void) { return 2; }\n"
+                                 "int maybe_internal(void) { return 3; }\n");
+    ASSERT_NOT_NULL(r);
+    bool disabled = c_external_definition_matches(r, "disabled", true);
+    bool internal = c_external_definition_matches(r, "internal", false);
+    bool possible = c_external_definition_matches(r, "maybe_internal", false);
+    cbm_free_result(r);
+    ASSERT_TRUE(disabled);
+    ASSERT_TRUE(internal);
+    ASSERT_TRUE(possible);
+    PASS();
+}
+
+TEST(clsp_c_external_definition_inline_linkage) {
+    CBMFileResult *r = extract_c("inline int local_body(void) { return 1; }\n"
+                                 "int before(void);\n"
+                                 "inline int before(void) { return 2; }\n"
+                                 "inline int after(void) { return 3; }\n"
+                                 "#if 1\n"
+                                 "extern int after(void);\n"
+                                 "#endif\n"
+                                 "extern inline int external_inline(void) { return 4; }\n"
+                                 "inline int extern_prototype(void) { return 5; }\n"
+                                 "extern inline int extern_prototype(void);\n"
+                                 "static int internal(void);\n"
+                                 "extern inline int internal(void) { return 6; }\n"
+                                 "inline int still_inline(void);\n"
+                                 "inline int still_inline(void) { return 7; }\n"
+                                 "#if 0\n"
+                                 "int still_inline(void);\n"
+                                 "#endif\n"
+                                 "#ifdef BUILD_EXPORT\n"
+                                 "extern int still_inline(void);\n"
+                                 "#endif\n");
+    ASSERT_NOT_NULL(r);
+    const struct {
+        const char *name;
+        bool external;
+    } expected[] = {
+        {"local_body", false},     {"before", true},           {"after", true},
+        {"external_inline", true}, {"extern_prototype", true}, {"internal", false},
+        {"still_inline", false},
+    };
+    bool matched = true;
+    for (size_t i = 0; i < sizeof(expected) / sizeof(expected[0]); i++) {
+        matched &= c_external_definition_matches(r, expected[i].name, expected[i].external);
+    }
+    cbm_free_result(r);
+    ASSERT_TRUE(matched);
+    PASS();
+}
+
+TEST(clsp_c_wrapped_cross_prototype_resolves_exact_qn) {
+    const char *source = "extern struct Result *remote(void);\n"
+                         "struct Result *caller(void) { return (remote)(); }\n";
+    const char *site = strstr(source, "(remote)()");
+    CBMLSPDef defs[] = {
+        {.qualified_name = "test.other.remote",
+         .short_name = "remote",
+         .label = "Function",
+         .def_module_qn = "test.other",
+         .lang = CBM_LANG_C,
+         .c_external_definition = true},
+        {.qualified_name = "test.unrelated.remote",
+         .short_name = "remote",
+         .label = "Function",
+         .def_module_qn = "test.unrelated",
+         .lang = CBM_LANG_C},
+    };
+    const int def_count = (int)(sizeof(defs) / sizeof(defs[0]));
+    bool matched[2] = {false, false};
+    for (int mode = 0; mode < 2; mode++) {
+        CBMArena arena;
+        cbm_arena_init(&arena);
+        CBMResolvedCallArray out = {0};
+        int length = (int)strlen(source);
+        bool ok;
+        if (mode == 0) {
+            ok = cbm_run_c_lsp_cross(&arena, source, length, "test.main", false, defs, def_count,
+                                     NULL, NULL, 0, NULL, &out);
+        } else {
+            CBMTypeRegistry *registry = cbm_c_build_cross_registry(&arena, defs, def_count);
+            ok = registry &&
+                 cbm_run_c_lsp_cross_with_registry(&arena, source, length, "test.main", false,
+                                                   registry, NULL, NULL, 0, NULL, &out);
+        }
+        uint32_t start = (uint32_t)(site - source);
+        uint32_t end = start + (uint32_t)(sizeof("(remote)()") - 1);
+        int rows = 0;
+        bool exact = false;
+        for (int i = 0; i < out.count; i++) {
+            const CBMResolvedCall *row = &out.items[i];
+            if (row->confidence > 0 && strcmp(row->caller_qn, "test.main.caller") == 0) {
+                rows++;
+                exact |= strcmp(row->callee_qn, "test.other.remote") == 0 &&
+                         row->site_start_byte == start && row->site_end_byte == end &&
+                         row->source_origin == CBM_SOURCE_ORIGIN_RAW;
+            }
+        }
+        matched[mode] = ok && rows == 1 && exact;
+        cbm_arena_destroy(&arena);
+    }
+    ASSERT_TRUE(matched[0]);
+    ASSERT_TRUE(matched[1]);
+    PASS();
+}
+
+TEST(clsp_c_wrapped_object_macro_tracks_source_order) {
+    CBMFileResult *result = extract_c("int target(void) { return 1; }\n"
+                                      "int replacement(void) { return 2; }\n"
+                                      "int before(void) { return (target)(); }\n"
+                                      "#define target replacement\n"
+                                      "int active(void) { return (target)(); }\n"
+                                      "#undef target\n"
+                                      "int after(void) { return (target)(); }\n"
+                                      "#define target() 0\n"
+                                      "int function_like(void) { return (target)(); }\n");
+    ASSERT_NOT_NULL(result);
+    bool before = find_resolved(result, ".before", ".target") >= 0;
+    bool active = find_resolved(result, ".active", ".replacement") >= 0;
+    bool raw_wrong = find_resolved(result, ".active", ".target") >= 0;
+    bool after = find_resolved(result, ".after", ".target") >= 0;
+    bool function_like = find_resolved(result, ".function_like", ".target") >= 0;
+    cbm_free_result(result);
+    ASSERT_TRUE(before);
+    ASSERT_TRUE(active);
+    ASSERT_FALSE(raw_wrong);
+    ASSERT_TRUE(after);
+    ASSERT_TRUE(function_like);
+    PASS();
+}
+
 TEST(clsp_nocrash_template_expression) {
     CBMFileResult *r = extract_cpp("\n"
                                    "#include <vector>\n"
@@ -16640,6 +16795,321 @@ TEST(clsp_cuda_repeated_same_leaf_calls_join_exact_occurrences) {
     return assert_cpp_family_repeated_method_occurrences(CBM_LANG_CUDA);
 }
 
+static int assert_c_family_unresolved_occurrences(CBMLanguage language) {
+    static const char source[] =
+        "struct Known { int member; };\n"
+        "int helper(void) { return 1; }\n"
+        "void occurrence_probe(void) {\n"
+        "    struct Known known;\n"
+        "    missing(1);\n"
+        "    helper();\n"
+        "    missing(2);\n"
+        "    ghost.missing.render();\n"
+        "    known.render();\n"
+        "}\n";
+    static const char *texts[] = {
+        "missing(1)", "helper()", "missing(2)", "ghost.missing.render()", "known.render()",
+    };
+    static const char *reasons[] = {
+        "function_not_in_registry", NULL, "function_not_in_registry", "unknown_receiver_type",
+        "method_not_found",
+    };
+    CBMFileResult *result = extract_c_family(source, language);
+    ASSERT_NOT_NULL(result);
+    for (size_t occurrence = 0; occurrence < sizeof(texts) / sizeof(texts[0]); occurrence++) {
+        const char *site = strstr(source, texts[occurrence]);
+        ASSERT_NOT_NULL(site);
+        uint32_t start = (uint32_t)(site - source);
+        uint32_t end = start + (uint32_t)strlen(texts[occurrence]);
+        const CBMCall *carrier = NULL;
+        const CBMResolvedCall *semantic = NULL;
+        int semantic_count = 0;
+        for (int i = 0; i < result->calls.count; i++) {
+            const CBMCall *call = &result->calls.items[i];
+            if (call->source_origin == CBM_SOURCE_ORIGIN_RAW &&
+                call->site_start_byte == start && call->site_end_byte == end) {
+                carrier = call;
+            }
+        }
+        for (int i = 0; i < result->resolved_calls.count; i++) {
+            const CBMResolvedCall *resolved = &result->resolved_calls.items[i];
+            if (resolved->kind == CBM_RESOLVED_INVOCATION &&
+                resolved->source_origin == CBM_SOURCE_ORIGIN_RAW &&
+                resolved->site_start_byte == start && resolved->site_end_byte == end) {
+                semantic = resolved;
+                semantic_count++;
+            }
+        }
+        ASSERT_NOT_NULL(carrier);
+        ASSERT_NOT_NULL(semantic);
+        ASSERT_EQ(semantic_count, 1);
+        ASSERT_STR_EQ(semantic->caller_qn, carrier->enclosing_func_qn);
+        ASSERT_EQ(cbm_pipeline_invocation_site_rank(semantic, carrier), 2);
+        ASSERT_TRUE(cbm_pipeline_invocation_leaf_matches(semantic, carrier, 2));
+        if (reasons[occurrence]) {
+            ASSERT_STR_EQ(semantic->strategy, "lsp_unresolved");
+            ASSERT_STR_EQ(semantic->reason, reasons[occurrence]);
+            ASSERT_TRUE(semantic->confidence == 0.0f);
+        } else {
+            ASSERT_STR_EQ(semantic->strategy, "lsp_direct");
+            ASSERT_TRUE(semantic->confidence > 0.0f);
+            ASSERT_TRUE(cbm_pipeline_find_lsp_resolution(&result->resolved_calls, carrier, false) ==
+                        semantic);
+        }
+        CBMCall other_origin = *carrier;
+        other_origin.source_origin = CBM_SOURCE_ORIGIN_PREPROCESSED;
+        ASSERT_EQ(cbm_pipeline_invocation_site_rank(semantic, &other_origin), 0);
+    }
+    cbm_free_result(result);
+    return 0;
+}
+
+TEST(clsp_c_unresolved_calls_keep_exact_occurrences) {
+    return assert_c_family_unresolved_occurrences(CBM_LANG_C);
+}
+
+TEST(clsp_cpp_unresolved_calls_keep_exact_occurrences) {
+    return assert_c_family_unresolved_occurrences(CBM_LANG_CPP);
+}
+
+TEST(clsp_cpp_scoped_and_template_unresolved_calls_keep_exact_spans) {
+    static const char source[] = "void occurrence_probe() {\n"
+                                 "    absent::missing(1);\n"
+                                 "    missing<int>(2);\n"
+                                 "}\n";
+    static const char *texts[] = {"absent::missing(1)", "missing<int>(2)"};
+    static const char *reasons[] = {"scoped_not_in_registry", "template_not_in_registry"};
+    CBMFileResult *result = extract_cpp(source);
+    ASSERT_NOT_NULL(result);
+    for (size_t occurrence = 0; occurrence < sizeof(texts) / sizeof(texts[0]); occurrence++) {
+        const char *site = strstr(source, texts[occurrence]);
+        ASSERT_NOT_NULL(site);
+        uint32_t start = (uint32_t)(site - source);
+        uint32_t end = start + (uint32_t)strlen(texts[occurrence]);
+        const CBMResolvedCall *semantic = NULL;
+        for (int i = 0; i < result->resolved_calls.count; i++) {
+            const CBMResolvedCall *resolved = &result->resolved_calls.items[i];
+            if (resolved->kind == CBM_RESOLVED_INVOCATION &&
+                resolved->source_origin == CBM_SOURCE_ORIGIN_RAW &&
+                resolved->site_start_byte == start && resolved->site_end_byte == end) {
+                semantic = resolved;
+            }
+        }
+        ASSERT_NOT_NULL(semantic);
+        ASSERT_STR_EQ(semantic->strategy, "lsp_unresolved");
+        ASSERT_STR_EQ(semantic->reason, reasons[occurrence]);
+        ASSERT_TRUE(semantic->confidence == 0.0f);
+    }
+    cbm_free_result(result);
+    PASS();
+}
+
+static char *clsp_macro_header(const void *data, const char *path, size_t *length) {
+    if (strcmp(path, "bits.h") != 0)
+        return NULL;
+    const char *header = data;
+    *length = strlen(header);
+    return strdup(header);
+}
+
+static void clsp_macro_release(const void *data, char *text) {
+    free(text);
+}
+
+TEST(clsp_cpp_conversions_keep_nested_calls_and_templates) {
+    /* char8_t is a valid function name in the preprocessor's C++17 dialect. */
+    const char *src = "#define VALUE 3\n"
+                      "int char8_t(int n) { return n; }\n"
+                      "int helper() { return VALUE; }\n"
+                      "int run() { return long(helper()) + static_cast<int>(helper())"
+                      " + missing<int>(VALUE) + other(VALUE) + char8_t(VALUE); }\n";
+    const CBMLanguage langs[] = {CBM_LANG_CPP, CBM_LANG_CUDA};
+    for (int k = 0; k < 2; k++) {
+        CBMFileResult *r = extract_c_family(src, langs[k]);
+        ASSERT_NOT_NULL(r);
+        int helpers[2] = {0}, templates[2] = {0}, others[2] = {0}, utf8[2] = {0};
+        int functions[2] = {0};
+        for (int i = 0; i < r->calls.count; i++) {
+            const CBMCall *call = &r->calls.items[i];
+            const char *name = call->callee_name;
+            ASSERT_NOT_NULL(name);
+            ASSERT_TRUE(strcmp(name, "long") != 0 && !strstr(name, "static_cast"));
+            if (strcmp(name, "helper") == 0)
+                helpers[call->source_origin]++;
+            if (strcmp(name, "char8_t") == 0)
+                utf8[call->source_origin]++;
+        }
+        for (int i = 0; i < r->resolved_calls.count; i++) {
+            const CBMResolvedCall *rc = &r->resolved_calls.items[i];
+            if (rc->kind != CBM_RESOLVED_INVOCATION || !rc->callee_qn)
+                continue;
+            ASSERT_TRUE(!strstr(rc->callee_qn, "long") && !strstr(rc->callee_qn, "static_cast"));
+            if (strcmp(rc->callee_qn, "test.main.char8_t") == 0)
+                functions[rc->source_origin]++;
+            if (strstr(rc->callee_qn, "missing"))
+                templates[rc->source_origin]++;
+            if (strstr(rc->callee_qn, "other"))
+                others[rc->source_origin]++;
+        }
+        cbm_free_result(r);
+        for (int j = 0; j < 2; j++) {
+            ASSERT_EQ(helpers[j], 2);
+            ASSERT_EQ(templates[j], 1);
+            ASSERT_EQ(others[j], 1);
+            ASSERT_EQ(utf8[j], 1);
+            ASSERT_EQ(functions[j], 1);
+        }
+        r = extract_c_family("auto convert(int n) { return char8_t(n); }", langs[k]);
+        ASSERT_NOT_NULL(r);
+        for (int i = 0; i < r->calls.count; i++) {
+            const CBMCall *call = &r->calls.items[i];
+            if (call->callee_name && strcmp(call->callee_name, "char8_t") == 0)
+                ASSERT_TRUE(call->requires_lsp_resolution);
+        }
+        ASSERT_EQ(r->resolved_calls.count, 0);
+        cbm_free_result(r);
+    }
+    PASS();
+}
+
+TEST(clsp_macro_sites_keep_physical_spans_and_active_definitions) {
+    const char *src = "\xef\xbb\xbf#define EAT(x)\r\n"
+                      "#define F() target\r\n"
+                      "#if 0\r\nEAT(inactive());\r\n#endif\r\n"
+                      "#line 200 \"generated.c\"\r\n"
+                      "void run() { EAT( \\\r\n  inner()); F()(); }\r\n"
+                      "#undef EAT\r\n"
+                      "void later() { EAT(real()); }\r\n";
+    CBMPreprocessedSource *pp =
+        cbm_preprocess_with_map(src, (int)strlen(src), "main.c", NULL, NULL, false, NULL);
+    ASSERT_NOT_NULL(pp);
+    ASSERT_EQ(pp->macro_call_count, 2);
+    ASSERT_EQ(pp->macro_calls[0].start, strstr(src, "EAT( ") - src);
+    ASSERT_EQ(pp->macro_calls[0].end, strstr(src, "; F") - src);
+    ASSERT_EQ(pp->macro_calls[1].start, strstr(src, "F()();") - src);
+    ASSERT_EQ(pp->macro_calls[1].end, strstr(src, "F()();") - src + 3);
+    cbm_preprocessed_source_free(pp);
+
+    const char *header = "#define FROM_HEADER() ignored()\n";
+    const CBMIncludeReader reader = {clsp_macro_header, clsp_macro_release, header};
+    src = "#include \"bits.h\"\nFROM_HEADER()\n#ifdef FROM_HEADER\n#error retry\n#endif\n";
+    pp = cbm_preprocess_with_map(src, (int)strlen(src), "main.c", NULL, NULL, false, &reader);
+    ASSERT_NOT_NULL(pp);
+    ASSERT_EQ(pp->included_count, 1);
+    ASSERT_EQ(pp->macro_call_count, 0);
+    ASSERT_NOT_NULL(strstr(pp->source, "FROM_HEADER"));
+    cbm_preprocessed_source_free(pp);
+
+    src = "# include \"bits.h\"\nvoid run() { FROM_HEADER(); }\n";
+    pp = cbm_preprocess_with_map(src, (int)strlen(src), "main.c", NULL, NULL, false, &reader);
+    ASSERT_NOT_NULL(pp);
+    ASSERT_EQ(pp->included_count, 1);
+    ASSERT_EQ(pp->macro_call_count, 1);
+    ASSERT_EQ(pp->macro_calls[0].header, 0);
+    ASSERT_EQ(pp->macro_calls[0].start, strstr(src, "FROM_HEADER") - src);
+    ASSERT_TRUE(pp->source == NULL);
+    cbm_preprocessed_source_free(pp);
+    PASS();
+}
+
+TEST(clsp_discarded_header_cannot_prove_raw_macros) {
+    const char *src = "#include <yyjson.h>\n#define PART(x) \"a\" x\n#include \"bits.h\"\n"
+                      "const char *name = PART(\"b\") \"c\";\n"
+                      "void f() { yyjson_arr_foreach(a,i,n,v) { work(); } }\n";
+    const CBMIncludeReader reader = {
+        clsp_macro_header, clsp_macro_release,
+        "#undef PART\n#define PART(x) 42\n#undef yyjson_arr_foreach\n#error stop\n"};
+    CBMPreprocessedSource *pp = cbm_preprocess_c_recovery(
+        src, (int)strlen(src), "main.c", NULL, &reader);
+    ASSERT_NOT_NULL(pp);
+    ASSERT_EQ(pp->included_count, 1);
+    ASSERT_NOT_NULL(pp->source);
+    ASSERT_NOT_NULL(strstr(pp->source, "\"a\""));
+    ASSERT_EQ(pp->string_join_count, 0);
+    ASSERT_EQ(pp->iterator_include, UINT32_MAX);
+    cbm_preprocessed_source_free(pp);
+    PASS();
+}
+
+TEST(clsp_macro_comments_preserve_use_site_and_spacing) {
+    static const char header[] = "#define BITS 14 // header precision\n"
+                                 "#define BIAS (1 << (BITS - 1)) // header offset\n";
+    static const char source[] =
+        "#include \"bits.h\"\n"
+        "#define LOCAL BIAS // local offset\n"
+        "#define STRINGIFY(x) #x\n"
+        "const char *url = \"https://example.org/*literal*/\";\n"
+        "const char *name = STRINGIFY(first/**/second);\n"
+        "int run() { return (LOCAL + 1) + tail(); }\n";
+    const CBMIncludeReader reader = {clsp_macro_header, clsp_macro_release, header};
+    for (int cpp = 0; cpp <= 1; cpp++) {
+        CBMPreprocessedSource *pp = cbm_preprocess_with_map(
+            source, (int)strlen(source), cpp ? "main.cpp" : "main.c", NULL, NULL, cpp, &reader);
+        ASSERT_NOT_NULL(pp);
+        bool clean = pp->source && strstr(pp->source, "14") && strstr(pp->source, "tail()") &&
+                     !strstr(pp->source, "header precision") && !strstr(pp->source, "offset");
+        bool spaced = pp->source && strstr(pp->source, "\"first second\"") &&
+                      strstr(pp->source, "\"https://example.org/*literal*/\"");
+        bool mapped = pp->expanded_line_count >= 6 && pp->belongs_to_main_file[6] &&
+                      pp->original_line_by_expanded_line[6] == 6;
+        CBMFileResult *r = clean ? (cpp ? extract_cpp(pp->source) : extract_c(pp->source)) : NULL;
+        bool parsed = r && !r->tree_has_error && !r->has_error && !r->lsp_skipped;
+        if (r)
+            cbm_free_result(r);
+        cbm_preprocessed_source_free(pp);
+        ASSERT_TRUE(clean);
+        ASSERT_TRUE(spaced);
+        ASSERT_TRUE(mapped);
+        ASSERT_TRUE(parsed);
+    }
+    PASS();
+}
+
+TEST(clsp_preprocessed_unresolved_calls_keep_expanded_origin) {
+    static const char source[] =
+        "void occurrence_probe(void) {\n"
+        "    missing(1);\n"
+        "#define HIDDEN_MISSING() missing(2)\n"
+        "    HIDDEN_MISSING();\n"
+        "}\n";
+    char *expanded = cbm_preprocess(source, (int)strlen(source), "main.c", NULL, NULL, false);
+    ASSERT_NOT_NULL(expanded);
+    ASSERT_NOT_NULL(strstr(expanded, "missing"));
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMResolvedCallArray out = {0};
+    bool complete = cbm_run_c_lsp_cross_with_test_owners(
+        &arena, expanded, (int)strlen(expanded), "test.main", false, NULL, 0, NULL, NULL, 0, NULL,
+        &out, CBM_SOURCE_ORIGIN_PREPROCESSED, NULL, false);
+    ASSERT_TRUE(complete);
+    const char *cursor = expanded;
+    int occurrences = 0;
+    while ((cursor = strstr(cursor, "missing")) != NULL) {
+        const char *end = strchr(cursor, ')');
+        ASSERT_NOT_NULL(end);
+        uint32_t start_byte = (uint32_t)(cursor - expanded);
+        uint32_t end_byte = (uint32_t)(end + 1 - expanded);
+        const CBMResolvedCall *semantic = NULL;
+        for (int i = 0; i < out.count; i++) {
+            const CBMResolvedCall *resolved = &out.items[i];
+            if (resolved->site_start_byte == start_byte && resolved->site_end_byte == end_byte &&
+                resolved->kind == CBM_RESOLVED_INVOCATION) {
+                semantic = resolved;
+            }
+        }
+        ASSERT_NOT_NULL(semantic);
+        ASSERT_EQ(semantic->source_origin, CBM_SOURCE_ORIGIN_PREPROCESSED);
+        ASSERT_STR_EQ(semantic->strategy, "lsp_unresolved");
+        ASSERT_STR_EQ(semantic->reason, "function_not_in_registry");
+        occurrences++;
+        cursor = end + 1;
+    }
+    ASSERT_EQ(occurrences, 2);
+    cbm_arena_destroy(&arena);
+    cbm_preprocess_free(expanded);
+    PASS();
+}
+
 TEST(clsp_c_reassigned_function_pointer_calls_join_exact_occurrences) {
     static const char source[] = "static int alpha_target(void) { return 1; }\n"
                                  "static int bravo_target(void) { return 2; }\n"
@@ -17714,6 +18184,10 @@ TEST(clsp_issue1527_depth_failure_reports_all_entry_points) {
 }
 
 SUITE(c_lsp) {
+    RUN_TEST(clsp_cpp_conversions_keep_nested_calls_and_templates);
+    RUN_TEST(clsp_macro_sites_keep_physical_spans_and_active_definitions);
+    RUN_TEST(clsp_discarded_header_cannot_prove_raw_macros);
+    RUN_TEST(clsp_macro_comments_preserve_use_site_and_spacing);
     RUN_TEST(clsp_issue1527_depth_failure_reports_all_entry_points);
     RUN_TEST(scope_issue1527_recovery_sizes_from_all_bindings);
     RUN_TEST(clsp_issue1527_memo_allocation_failure_is_reported);
@@ -17733,6 +18207,10 @@ SUITE(c_lsp_b) {
     RUN_TEST(clsp_issue1527_long_receiver_chain_is_not_nesting);
     RUN_TEST(clsp_c_reassigned_function_pointer_calls_join_exact_occurrences);
     RUN_TEST(clsp_c_nested_function_pointer_shadow_restores_outer_target);
+    RUN_TEST(clsp_c_unresolved_calls_keep_exact_occurrences);
+    RUN_TEST(clsp_cpp_unresolved_calls_keep_exact_occurrences);
+    RUN_TEST(clsp_cpp_scoped_and_template_unresolved_calls_keep_exact_spans);
+    RUN_TEST(clsp_preprocessed_unresolved_calls_keep_expanded_origin);
     RUN_TEST(clsp_cpp_repeated_same_leaf_calls_join_exact_occurrences);
     RUN_TEST(clsp_cuda_repeated_same_leaf_calls_join_exact_occurrences);
     RUN_TEST(clsp_cpp_new_expression_joins_exact_occurrence);
@@ -17782,6 +18260,10 @@ SUITE(c_lsp_b) {
     RUN_TEST(clsp_inheritance);
     RUN_TEST(clsp_operator_stream);
     RUN_TEST(clsp_cross_file);
+    RUN_TEST(clsp_c_external_definition_ignores_dead_static_prototypes);
+    RUN_TEST(clsp_c_external_definition_inline_linkage);
+    RUN_TEST(clsp_c_wrapped_cross_prototype_resolves_exact_qn);
+    RUN_TEST(clsp_c_wrapped_object_macro_tracks_source_order);
     RUN_TEST(clsp_nocrash_template_expression);
     RUN_TEST(clsp_nocrash_template_extra_call_args);
     RUN_TEST(clsp_nocrash_template_function_multi_param_nested_call);

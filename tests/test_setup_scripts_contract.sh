@@ -1,10 +1,8 @@
 #!/usr/bin/env bash
 # Contract: the setup scripts install through the installers' verified path.
 #
-# scripts/setup.sh and scripts/setup-windows.ps1 are the README's "Automated
-# download + install" one-liners. They used to resolve the latest release,
-# download the archive and unpack it on their own -- with none of the checks
-# install.sh and install.ps1 make before anything is installed or run:
+# The setup scripts hand release downloads to install.sh and install.ps1.
+# The installers check the archive before anything is installed or run:
 # checksums.txt must download, must list the archive, a hash tool must exist,
 # and the digest must match. Both setup scripts now hand the download to the
 # installer, so there is exactly ONE implementation of download + verify.
@@ -19,10 +17,9 @@
 # the whole run (every proxy variable points at a closed loopback port; the
 # fixture is reached with --noproxy).
 #
-# Static leg (every host): setup-windows.ps1 must delegate to install.ps1,
-# must not resolve, download or unpack the release itself, must stage in a
-# fresh directory of its own (not directly under %TEMP%), must honour CBM_DOWNLOAD_URL, and must stay
-# pure ASCII (Windows PowerShell 5.1 reads a BOM-less file as ANSI). The
+# Static leg (every host): setup-windows.ps1 delegates to the local install.ps1
+# from the same checkout and keeps the host's execution policy. The wrapper
+# stays pure ASCII (Windows PowerShell 5.1 reads a BOM-less file as ANSI). The
 # functional equivalent is the Windows VM leg, which serves the same kind of
 # fixture to install.ps1 (test-infrastructure/vm/vm-smoke.sh).
 
@@ -60,21 +57,17 @@ fi
 if grep -q $'\r' "$SETUP_PS1"; then
     fail "scripts/setup-windows.ps1 must use LF line endings in the repository"
 fi
-grep -q 'install\.ps1' "$SETUP_PS1" ||
-    fail "scripts/setup-windows.ps1 must install through install.ps1"
-grep -q 'CBM_DOWNLOAD_URL' "$SETUP_PS1" ||
-    fail "scripts/setup-windows.ps1 must honour CBM_DOWNLOAD_URL (the installers' download-base override)"
+grep -Eq 'Join-Path[[:space:]]+\$PSScriptRoot[[:space:]]+.*\.\./install\.ps1' "$SETUP_PS1" ||
+    fail "scripts/setup-windows.ps1 must delegate to install.ps1 from the same checkout"
+if grep -Eiq 'Invoke-WebRequest|Invoke-RestMethod|Invoke-Expression|^[[:space:]]*(iwr|irm|iex)[[:space:]]|(^|[[:space:]])-ExecutionPolicy([[:space:]]|$)' "$SETUP_PS1"; then
+    fail "scripts/setup-windows.ps1 must use the local installer under the host's execution policy"
+fi
 if grep -q 'Expand-Archive' "$SETUP_PS1"; then
     fail "scripts/setup-windows.ps1 must not unpack the release archive itself"
 fi
 if grep -Eq 'api\.github\.com|releases/download' "$SETUP_PS1"; then
     fail "scripts/setup-windows.ps1 must not resolve or download the release itself (install.ps1 owns that)"
 fi
-if grep -q 'env:TEMP' "$SETUP_PS1"; then
-    fail "scripts/setup-windows.ps1 must stage in a fresh directory of its own, not directly under %TEMP%"
-fi
-grep -q 'GetTempPath' "$SETUP_PS1" && grep -q 'Get-Random' "$SETUP_PS1" ||
-    fail "scripts/setup-windows.ps1 must stage in a freshly created private directory (as install.ps1 does)"
 
 # No PowerShell parser is available on every host; a bracket balance over the
 # file with comments and quoted strings removed still catches a truncated or
@@ -84,10 +77,7 @@ import re
 import sys
 
 text = open(sys.argv[1], encoding="ascii").read()
-text = re.sub(r"<#.*?#>", "", text, flags=re.S)
-text = re.sub(r"#[^\n]*", "", text)
-text = re.sub(r"'(?:[^']|'')*'", "''", text)
-text = re.sub(r'"(?:[^"\\`]|`.|\\.)*"', '""', text)
+text = re.sub(r'''<#.*?#>|#[^\n]*|'(?:[^']|'')*'|"(?:[^"\\`]|`.|\\.)*"''', "", text, flags=re.S)
 for open_ch, close_ch in (("{", "}"), ("(", ")"), ("[", "]")):
     if text.count(open_ch) != text.count(close_ch):
         print(f"unbalanced {open_ch}{close_ch}: {text.count(open_ch)} vs {text.count(close_ch)}")

@@ -336,7 +336,7 @@ static bool git_run_ok(const char *repo_path, const char *args) {
     return cbm_pclose(fp) == 0;
 }
 
-/* Run a git command and capture the FULL stdout (NUL bytes preserved) into a
+/* Capture complete stdout within cbm_popen_git's limits (NUL bytes preserved) into a
  * growing malloc'd buffer. Empty output is success with *out_len = 0. Returns
  * 0 on success, CBM_NOT_FOUND on popen / non-zero-exit / OOM. Caller frees *out. */
 static int git_capture_full(const char *repo_path, const char *args, char **out, size_t *out_len) {
@@ -497,7 +497,7 @@ static bool db_hashes_match_disk(const char *repo_path, const char *db_path, con
         if (reconcile_is_synthetic_row(hashes[i].rel_path)) {
             continue;
         }
-        char abs[CBM_SZ_4K];
+        char abs[CBM_JOINED_PATH_CAP];
         int n = snprintf(abs, sizeof(abs), "%s/%s", repo_path, hashes[i].rel_path);
         if (n < 0 || n >= (int)sizeof(abs)) {
             match = false;
@@ -907,8 +907,8 @@ static char *prepare_snapshot_db(const char *db_path, size_t *out_size, bool str
         if (sqlite3_open_v2(tmp_path, &tmp_db, SQLITE_OPEN_READWRITE, NULL) == SQLITE_OK) {
             sqlite3_exec(tmp_db, DROP_INDEXES_SQL, NULL, NULL, NULL);
             sqlite3_exec(tmp_db, "VACUUM;", NULL, NULL, NULL);
-            sqlite3_close(tmp_db);
         }
+        sqlite3_close(tmp_db);
     }
 
     /* Carry the ADR (from the sidecar) into the snapshot so the exported
@@ -1462,7 +1462,8 @@ static int reconcile_restamp_rows(const char *repo_path, const char *cache_db_pa
             continue;
         }
         cbm_path_info_t info;
-        if (cbm_path_info_utf8(abs, &info) != 0 || !info.is_regular || info.is_symlink) {
+        if (cbm_path_info_utf8(abs, &info) != CBM_PATH_INFO_OK || !info.is_regular ||
+            info.is_symlink) {
             skipped++;
             continue; /* missing or non-regular locally -> leave foreign */
         }

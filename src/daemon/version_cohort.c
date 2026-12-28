@@ -6,6 +6,7 @@
 #include "foundation/log.h"
 #include "foundation/platform.h"
 #include "foundation/private_file_lock_internal.h"
+#include "foundation/sha256.h"
 
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -70,6 +71,41 @@ struct cbm_version_cohort_daemon_claim {
     cbm_private_file_lock_t *marker;
     bool registered;
 };
+
+#ifdef _WIN32
+static const char VERSION_COHORT_MAINTENANCE_EVENT_PREFIX[] =
+    "Local\\CBM.VersionCohort.Maintenance.v1.";
+
+static void version_cohort_maintenance_event_name(
+    const cbm_version_cohort_manager_t *manager,
+    char name[sizeof(VERSION_COHORT_MAINTENANCE_EVENT_PREFIX) + CBM_SHA256_HEX_LEN]) {
+    const char *path = cbm_private_lock_directory_path(manager->directory);
+    size_t prefix_len = sizeof(VERSION_COHORT_MAINTENANCE_EVENT_PREFIX) - 1U;
+    memcpy(name, VERSION_COHORT_MAINTENANCE_EVENT_PREFIX, prefix_len);
+    cbm_sha256_hex(path, strlen(path), name + prefix_len);
+}
+
+void *cbm_version_cohort_maintenance_event_open(cbm_version_cohort_manager_t *manager) {
+    if (!manager) {
+        return NULL;
+    }
+    char name[sizeof(VERSION_COHORT_MAINTENANCE_EVENT_PREFIX) + CBM_SHA256_HEX_LEN];
+    version_cohort_maintenance_event_name(manager, name);
+    /* A manual-reset event wakes every client. Its signal is only a hint to
+     * inspect the authoritative lock in the already-validated directory. */
+    return CreateEventA(NULL, TRUE, FALSE, name);
+}
+
+static void version_cohort_maintenance_notify(cbm_version_cohort_manager_t *manager) {
+    char name[sizeof(VERSION_COHORT_MAINTENANCE_EVENT_PREFIX) + CBM_SHA256_HEX_LEN];
+    version_cohort_maintenance_event_name(manager, name);
+    HANDLE event = OpenEventA(EVENT_MODIFY_STATE, FALSE, name);
+    if (event) {
+        (void)SetEvent(event);
+        CloseHandle(event);
+    }
+}
+#endif
 
 static uint64_t version_cohort_current_pid(void) {
 #ifdef _WIN32
@@ -779,6 +815,9 @@ static cbm_version_cohort_status_t version_cohort_reserve_for_mutation_internal(
         if (quiesce_result != CBM_VERSION_COHORT_QUIESCE_REQUESTED) {
             return version_cohort_failed(lease, CBM_VERSION_COHORT_UNSAFE, lease_out);
         }
+#ifdef _WIN32
+        version_cohort_maintenance_notify(manager);
+#endif
         lock_status =
             version_cohort_lock_until(manager, VERSION_COHORT_LIFETIME_FILE,
                                       CBM_PRIVATE_FILE_LOCK_EX, deadline_ms, &lease->lifetime);
@@ -813,7 +852,7 @@ cbm_version_cohort_status_t cbm_version_cohort_reserve_exclusive(
 }
 
 static cbm_version_cohort_maintenance_presence_t version_cohort_maintenance_presence_internal(
-    cbm_version_cohort_manager_t *manager, bool terminal_observer) {
+    cbm_version_cohort_manager_t *manager, bool terminal_observer, void *notification) {
     if (!manager || !version_cohort_manager_register(manager)) {
         return CBM_VERSION_COHORT_MAINTENANCE_UNSAFE;
     }
@@ -824,6 +863,15 @@ static cbm_version_cohort_maintenance_presence_t version_cohort_maintenance_pres
         manager->directory, VERSION_COHORT_MAINTENANCE_FILE, CBM_PRIVATE_FILE_LOCK_SH, &observer);
     if (status == CBM_PRIVATE_FILE_LOCK_OK && observer) {
         presence = CBM_VERSION_COHORT_MAINTENANCE_ABSENT;
+#ifdef _WIN32
+        /* Remove an expired signal while holding SH. A new owner has to
+         * acquire EX before publishing intent, so its signal cannot be lost. */
+        if (notification) {
+            (void)ResetEvent(notification);
+        }
+#else
+        (void)notification;
+#endif
     } else if (status == CBM_PRIVATE_FILE_LOCK_BUSY) {
         presence = CBM_VERSION_COHORT_MAINTENANCE_REQUESTED;
     } else if (status == CBM_PRIVATE_FILE_LOCK_UNSAFE) {
@@ -853,12 +901,12 @@ static cbm_version_cohort_maintenance_presence_t version_cohort_maintenance_pres
 
 cbm_version_cohort_maintenance_presence_t cbm_version_cohort_maintenance_presence(
     cbm_version_cohort_manager_t *manager) {
-    return version_cohort_maintenance_presence_internal(manager, false);
+    return version_cohort_maintenance_presence_internal(manager, false, NULL);
 }
 
 cbm_version_cohort_maintenance_presence_t cbm_version_cohort_maintenance_presence_terminal(
-    cbm_version_cohort_manager_t *manager) {
-    return version_cohort_maintenance_presence_internal(manager, true);
+    cbm_version_cohort_manager_t *manager, void *notification) {
+    return version_cohort_maintenance_presence_internal(manager, true, notification);
 }
 
 cbm_version_cohort_status_t cbm_version_cohort_daemon_claim_acquire(
@@ -928,8 +976,10 @@ cbm_version_cohort_daemon_presence_t cbm_version_cohort_daemon_claim_presence(
 
     cbm_version_cohort_daemon_presence_t presence = CBM_VERSION_COHORT_DAEMON_IO;
     cbm_private_file_lock_t *marker = NULL;
+    /* The daemon owns EX. Concurrent observers must not look like owners
+     * to each other when multiple hooks arrive before the first MCP client. */
     cbm_private_file_lock_status_t marker_status = cbm_private_file_lock_try_acquire(
-        manager->directory, VERSION_COHORT_DAEMON_FILE, CBM_PRIVATE_FILE_LOCK_EX, &marker);
+        manager->directory, VERSION_COHORT_DAEMON_FILE, CBM_PRIVATE_FILE_LOCK_SH, &marker);
     if (marker_status == CBM_PRIVATE_FILE_LOCK_BUSY) {
         presence = CBM_VERSION_COHORT_DAEMON_COORDINATED;
     } else if (marker_status == CBM_PRIVATE_FILE_LOCK_OK && marker) {

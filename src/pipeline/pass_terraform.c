@@ -132,21 +132,9 @@ static bool tf_string(const char *src, const char *mdir, TSNode n, char *out, si
     return true;
 }
 
-/* A path inside the module directory: "./a/../b" -> "<mdir>/b"; NULL past
- * the repository root. A value starting with the \x01 marker is already
- * from the root. */
-static bool tf_repo_path(const char *mdir, const char *v, char *out, size_t sz) {
-    bool anchored = v[0] == '\x01';
-    const char *rel = anchored ? v + SKIP_ONE : v;
-    char buf[CBM_SZ_2K];
-    if (anchored) {
-        snprintf(buf, sizeof(buf), "%s", rel);
-    } else {
-        snprintf(buf, sizeof(buf), "%s%s%s", mdir, mdir[0] ? "/" : "", rel);
-    }
-    size_t n = 0;
-    out[0] = '\0';
-    for (const char *p = buf; *p;) {
+static bool append_repo_path(const char *part, char *out, size_t sz) {
+    size_t n = strlen(out);
+    for (const char *p = part; *p;) {
         while (*p == '/') {
             p++;
         }
@@ -172,7 +160,7 @@ static bool tf_repo_path(const char *mdir, const char *v, char *out, size_t sz) 
             p += sl;
             continue;
         }
-        if (n + sl + PAIR_LEN > sz) {
+        if (sl >= sz - n - (n != 0)) {
             return false;
         }
         if (n) {
@@ -184,6 +172,16 @@ static bool tf_repo_path(const char *mdir, const char *v, char *out, size_t sz) 
         p += sl;
     }
     return true;
+}
+
+/* Resolve both inputs directly so a truncated join cannot name a different file. */
+static bool tf_repo_path(const char *mdir, const char *v, char *out, size_t sz) {
+    if (!sz)
+        return false;
+    out[0] = '\0';
+    if (v[0] == '\x01')
+        return append_repo_path(v + SKIP_ONE, out, sz);
+    return append_repo_path(mdir, out, sz) && append_repo_path(v, out, sz);
 }
 
 bool cbm_repo_rel_join(const char *dir, const char *v, char *out, size_t sz) {
@@ -2545,7 +2543,11 @@ void cbm_pipeline_tf_k8s_objects(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t 
         /* the file base: the File node's QN without ".__file__" (IDENTITY.md) */
         static const char FILE_SUFFIX[] = ".__file__";
         const cbm_gbuf_node_t *file = file_nodes ? cbm_ht_get(file_nodes, rel) : NULL;
-        size_t fl = file && file->qualified_name ? strlen(file->qualified_name) : 0;
+        if (!file || !file->qualified_name) {
+            cbm_free(CBM_MEM_CLASS_OTHER, src);
+            continue;
+        }
+        size_t fl = strlen(file->qualified_name);
         size_t sl = sizeof(FILE_SUFFIX) - SKIP_ONE;
         CBMArena arena;
         cbm_arena_init_lazy(&arena, CBM_SZ_4K);

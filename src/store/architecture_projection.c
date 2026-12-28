@@ -792,23 +792,24 @@ static int ap_overview_grouping(ap_context *c) {
 static yyjson_val *ap_symbol_properties(ap_context *c, int index) {
     if (!c->options.include_behavior_evidence)
         return NULL;
-    if (c->symbol_properties_loaded && c->symbol_properties_loaded[index])
-        return c->symbol_properties[index] ? yyjson_doc_get_root(c->symbol_properties[index])
-                                           : NULL;
+    if (index < 0 || index >= c->n)
+        return NULL;
+    if (c->symbol_properties && c->symbol_properties_loaded && c->symbol_properties_loaded[index])
+        return yyjson_doc_get_root(c->symbol_properties[index]);
     if (c->metadata_budget.failed)
         return NULL;
     if (!c->symbol_properties) {
         c->symbol_properties =
             cbm_calloc(CBM_MEM_CLASS_OTHER, ((size_t)c->n) * sizeof(*c->symbol_properties));
         c->symbol_properties_loaded = cbm_calloc(CBM_MEM_CLASS_OTHER, (size_t)c->n);
-        if (!c->symbol_properties || !c->symbol_properties_loaded) {
-            cbm_free(CBM_MEM_CLASS_OTHER, c->symbol_properties);
-            cbm_free(CBM_MEM_CLASS_OTHER, c->symbol_properties_loaded);
-            c->symbol_properties = NULL;
-            c->symbol_properties_loaded = NULL;
-            c->metadata_budget.failed = true;
-            return NULL;
-        }
+    }
+    if (!c->symbol_properties || !c->symbol_properties_loaded) {
+        cbm_free(CBM_MEM_CLASS_OTHER, c->symbol_properties);
+        cbm_free(CBM_MEM_CLASS_OTHER, c->symbol_properties_loaded);
+        c->symbol_properties = NULL;
+        c->symbol_properties_loaded = NULL;
+        c->metadata_budget.failed = true;
+        return NULL;
     }
     c->symbol_properties_loaded[index] = 1;
     if (!c->symbol_metadata &&

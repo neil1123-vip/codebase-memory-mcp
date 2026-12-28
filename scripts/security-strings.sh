@@ -154,7 +154,9 @@ ALLOWED_URLS=(
 # The URL extractor retains closing Markdown punctuation; keep those exact bytes
 # too. These are references in diagnostics, editor help, and operator schemas,
 # not download-host permissions. No sibling path or hostname inherits an entry.
-ALLOWED_UI_REFERENCE_URLS=(
+ALLOWED_REFERENCE_URLS=(
+    # Frozen JavaScript source compared by cf_commonjs_otel_helper.
+    "https://cloud.langfuse.com/api/public/otel"
     "https://web.dev/cross-origin-isolation-guide/"
     "https://code.visualstudio.com/docs/editor/codebasics#_multicursor-modifier)."
     "https://developer.mozilla.org/en-US/docs/Web/API/Cache"
@@ -191,7 +193,7 @@ while IFS= read -r url; do
             allowed=true
             ;;
     esac
-    for reference in "${ALLOWED_UI_REFERENCE_URLS[@]}"; do
+    for reference in "${ALLOWED_REFERENCE_URLS[@]}"; do
         if [[ "$url" == "$reference" ]]; then
             allowed=true
             break
@@ -274,18 +276,13 @@ echo "--- Credential pattern detection ---"
 
 CRED_PATTERNS='password=|secret=|api_key=|apikey=|auth_token=|private_key='
 if grep -iE "$CRED_PATTERNS" "$STRINGS_FILE" > "$SEC_CREDS" 2>/dev/null; then
-    # Monaco 0.56.0 quick-input password mode is a boolean/UI property, not a
-    # credential. Reviewed full lines of the graph-ui bundle as CI builds it
-    # since #2068: 15,644 and 72,472 bytes; every match is the input box's
-    # password-mode flag (_password=!1, password=!!e.password,
-    # inputBox.password=this.password, inputBox.password=!1). The same two lines
-    # appear on every platform. These hashes exempt no command or URL.
-    # A rebuilt bundle changes these bytes: the smoke log prints the lines,
-    # re-review them and replace both hashes (the 09-09 pair for
-    # assets/index-B4p3fUhm.js stopped matching with #2068).
+    # Monaco 0.56.0 quick-input password mode. Reviewed assets/index-C6NNSxTC.js
+    # lines 5709 and 5711 (15,644 and 72,472 bytes). Every hit initializes,
+    # sets or forwards the input box's password-mode flag. Re-review changed
+    # lines before updating these hashes and the artifact regression fixture.
     filter_reviewed_lines "$SEC_CREDS" \
-        8b4df6dea02b9433ac5b7ddb9f186c0f38c9f016fa8c610aa9ef987ae4bd81cf \
-        e4ef9bacb65321a35ae24f154aede5ea157d7c2f7e084c1c6adcd4d33b520325
+        5dbcd2240a732b55883a3ef5e980bf300f4746d6f77533e931f949d6785967cc \
+        b33cffac407af94ca123d5ef09d6061da47a7bbb2bd5580f5cbbfd358d838584
 fi
 if [ -s "$SEC_CREDS" ]; then
     echo "BLOCKED: Credential patterns found in binary:"

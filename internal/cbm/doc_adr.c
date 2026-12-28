@@ -823,43 +823,46 @@ static bool adr_parse_date(const char *s, char *out, size_t cap) {
 static char *adr_field(CBMArena *a, const adr_line_t *l, const char *key) {
     char buf[ADR_FIELD_MAX * PAIR_LEN];
     size_t w = 0;
-    for (int i = 0; i < l->n && w + SKIP_ONE < sizeof(buf); i++) {
+    for (int i = 0; i < l->n && l->s[i] && w + SKIP_ONE < sizeof(buf); i++) {
         if (l->s[i] == '*' || (l->s[i] == '_' && i + SKIP_ONE < l->n && l->s[i + 1] == '_')) {
             continue; /* emphasis around the key */
         }
         buf[w++] = l->s[i];
     }
-    buf[w] = '\0';
     const char *p = buf;
-    while (*p && adr_blank(*p)) {
+    const char *end = buf + w;
+    while (p < end && adr_blank(*p)) {
         p++;
+    }
+    if (p == end) {
+        return NULL;
     }
     bool table = *p == '|';
     if (table) {
         p++;
-        while (*p && adr_blank(*p)) {
+        while (p < end && adr_blank(*p)) {
             p++;
         }
-    } else if ((*p == '-' || *p == '+') && adr_blank(p[SKIP_ONE])) {
+    } else if (end - p >= PAIR_LEN && (*p == '-' || *p == '+') && adr_blank(p[SKIP_ONE])) {
         p += PAIR_LEN;
-        while (*p && adr_blank(*p)) {
+        while (p < end && adr_blank(*p)) {
             p++;
         }
     }
     size_t kl = strlen(key);
-    if (!adr_starts_ci(p, strlen(p), key)) {
+    if ((size_t)(end - p) < kl || !adr_starts_ci(p, (size_t)(end - p), key)) {
         return NULL;
     }
     p += kl;
-    while (*p && adr_blank(*p)) {
+    while (p < end && adr_blank(*p)) {
         p++;
     }
-    if (*p != (table ? '|' : ':')) {
+    if (p == end || *p != (table ? '|' : ':')) {
         return NULL;
     }
     p++;
-    const char *end = table ? strchr(p, '|') : NULL;
-    size_t vn = end ? (size_t)(end - p) : strlen(p);
+    const char *separator = table ? memchr(p, '|', (size_t)(end - p)) : NULL;
+    size_t vn = (size_t)((separator ? separator : end) - p);
     adr_trim(&p, &vn);
     return vn > 0 ? adr_plain(a, p, vn, ADR_FIELD_MAX) : NULL;
 }
@@ -912,6 +915,9 @@ static char *adr_section_text(CBMArena *a, const adr_doc_t *d, int h, size_t cap
 }
 
 static int adr_find_section(const adr_doc_t *d, adr_sec_t kind) {
+    if (!d->heads) {
+        return CBM_NOT_FOUND;
+    }
     for (int h = 0; h < d->nheads; h++) {
         if (adr_section_kind(d->heads[h].title, d->heads[h].title_n) == kind) {
             return h;
@@ -923,9 +929,12 @@ static int adr_find_section(const adr_doc_t *d, adr_sec_t kind) {
 /* The value of header field `key` between the title and the first body
  * heading (the first lines when there is no heading). */
 static char *adr_header_field(CBMArena *a, const adr_doc_t *d, const char *key) {
-    int from = d->title_head >= 0 ? d->heads[d->title_head].line + SKIP_ONE : d->L.fm_end;
+    int from = d->L.fm_end;
+    if (d->heads && d->title_head >= 0 && d->title_head < d->nheads) {
+        from = d->heads[d->title_head].line + SKIP_ONE;
+    }
     int to = d->L.count;
-    for (int h = 0; h < d->nheads; h++) {
+    for (int h = 0; d->heads && h < d->nheads; h++) {
         if (h != d->title_head && d->heads[h].line >= from) {
             to = d->heads[h].line;
             break;
@@ -1374,7 +1383,7 @@ void cbm_adr_extract(CBMExtractCtx *ctx) {
         ctx->result->doc_links.failed = true;
         return;
     }
-    for (int i = 0; i < ctx->result->defs.count; i++) {
+    for (int i = 0; d.heads && i < ctx->result->defs.count; i++) {
         const CBMDefinition *def = &ctx->result->defs.items[i];
         if (!def->label || strcmp(def->label, "Section") != 0 || def->start_line < SKIP_ONE ||
             (int)def->start_line > d.L.count) {
@@ -1389,8 +1398,10 @@ void cbm_adr_extract(CBMExtractCtx *ctx) {
                 (adr_head_t){.line = k, .level = level, .title = t, .title_n = tn};
         }
     }
-    qsort(d.heads, (size_t)d.nheads, sizeof(*d.heads), adr_head_cmp);
-    for (int h = 0; h < d.nheads; h++) {
+    if (d.nheads > 1) {
+        qsort(d.heads, (size_t)d.nheads, sizeof(*d.heads), adr_head_cmp);
+    }
+    for (int h = 0; d.heads && h < d.nheads; h++) {
         if (d.heads[h].level == SKIP_ONE) {
             d.title_head = h;
             break;

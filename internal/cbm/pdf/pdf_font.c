@@ -1550,7 +1550,6 @@ static void font_init_simple(pdf_doc_t *d, pdf_font_t *f, pdf_val_t *fd, const p
     /* the encoding */
     pdf_val_t *enc = pdf_dget(d, fd, "Encoding");
     const char *const *table = NULL;
-    pdf_val_t *diffs = NULL;
     if (enc && enc->kind == PV_NAME) {
         table = base_table(enc);
     } else if (enc && enc->kind == PV_DICT) {
@@ -1558,8 +1557,8 @@ static void font_init_simple(pdf_doc_t *d, pdf_font_t *f, pdf_val_t *fd, const p
         if (be) {
             table = base_table(be);
         }
-        diffs = pdf_dget(d, enc, "Differences");
     }
+    pdf_val_t *diffs = pdf_dget(d, enc, "Differences");
     pdf_base_kind_t kind = table ? BASE_TABLE : BASE_NONE;
     bool fallback_identity = false;
     const unsigned char *names[256];
@@ -1706,7 +1705,8 @@ static void font_init_type0(pdf_doc_t *d, pdf_font_t *f, pdf_val_t *fd) {
                     nv++;
                 }
                 i += 2;
-            } else if (pdf_is_num(first) && pdf_is_num(nxt) && i + 2 < W->count) {
+            } else if (first && first->kind == PV_NUM && nxt && nxt->kind == PV_NUM &&
+                       i + 2 < W->count) {
                 pdf_val_t *w = pdf_resolve(d, W->items[i + 2]);
                 int64_t a = first->is_int ? first->inum : pdf_d2i(first->num);
                 double span = nxt->num - first->num;

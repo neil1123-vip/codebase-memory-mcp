@@ -23,6 +23,7 @@
 #include "test_framework.h"
 #include <store/store.h>
 #include "foundation/mem_core.h"
+#include "sqlite3.h"
 #include <string.h>
 #include <stdlib.h>
 #include <stdint.h>
@@ -337,6 +338,46 @@ TEST(arch_packages_tied_counts_in_name_order) {
     PASS();
 }
 
+TEST(arch_long_path_is_not_truncated) {
+    cbm_store_t *s = cbm_store_open_memory();
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(cbm_store_upsert_project(s, "test", "/tmp/test"), CBM_STORE_OK);
+    char path[640];
+    memset(path, 'x', sizeof(path));
+    path[sizeof(path) - 1] = '\0';
+    char file[672];
+    snprintf(file, sizeof(file), "%s/first.c", path);
+    cbm_node_t n = {.project = "test",
+                    .label = "File",
+                    .name = "first.c",
+                    .qualified_name = "test.first",
+                    .file_path = file};
+    int64_t first = cbm_store_upsert_node(s, &n);
+    ASSERT_GT(first, 0);
+    file[600] = 'y';
+    n.qualified_name = "test.second";
+    int64_t second = cbm_store_upsert_node(s, &n);
+    ASSERT_GT(second, 0);
+    cbm_edge_t edge = {.project = "test", .type = "USAGE", .source_id = first, .target_id = second};
+    ASSERT_GT(cbm_store_insert_edge(s, &edge), 0);
+    ASSERT_EQ(cbm_store_count_nodes_scoped(s, "test", path), 1);
+    ASSERT_EQ(cbm_store_count_edges_scoped(s, "test", path), 0);
+    const char *aspects[] = {"languages", "file_tree"};
+    cbm_architecture_info_t info;
+    ASSERT_EQ(cbm_store_get_architecture(s, "test", path, aspects, 2, &info), CBM_STORE_OK);
+    ASSERT_EQ(info.language_count, 1);
+    ASSERT_EQ(info.languages[0].file_count, 1);
+    file[600] = 'x';
+    ASSERT_EQ(info.file_tree_count, 2);
+    ASSERT_STR_EQ(info.file_tree[0].path, path);
+    ASSERT_EQ(info.file_tree[0].children, 1);
+    ASSERT_STR_EQ(info.file_tree[1].path, file);
+    ASSERT_STR_EQ(info.file_tree[1].type, "file");
+    cbm_store_architecture_free(&info);
+    cbm_store_close(s);
+    PASS();
+}
+
 TEST(arch_empty_project) {
     cbm_store_t *s = cbm_store_open_memory();
     ASSERT_NOT_NULL(s);
@@ -411,8 +452,13 @@ TEST(arch_hotspots) {
             ASSERT_TRUE(info.hotspots[i].fan_in >= 1);
         }
     }
-    /* May not be found with few edges — just log */
-    (void)found;
+    ASSERT_TRUE(found);
+    ASSERT_EQ(info.hotspot_count, 4);
+    ASSERT_STR_EQ(info.hotspots[0].name, "HandleRequest");
+    ASSERT_EQ(info.hotspots[0].fan_in, 2);
+    ASSERT_STR_EQ(info.hotspots[1].name, "formatDate");
+    ASSERT_STR_EQ(info.hotspots[2].name, "ValidateOrder");
+    ASSERT_STR_EQ(info.hotspots[3].name, "ProcessOrder");
 
     cbm_store_architecture_free(&info);
     cbm_store_close(s);
@@ -541,6 +587,19 @@ TEST(arch_layers) {
     ASSERT_EQ(cbm_store_get_architecture(s, "test", NULL, aspects, 1, &info), CBM_STORE_OK);
 
     ASSERT_TRUE(info.layer_count > 0);
+    ASSERT_EQ(info.boundary_count, 0);
+    ASSERT_NULL(info.boundaries);
+    const char *both[] = {"boundaries", "layers"};
+    cbm_architecture_info_t combined;
+    ASSERT_EQ(cbm_store_get_architecture(s, "test", NULL, both, 2, &combined), CBM_STORE_OK);
+    ASSERT_GT(combined.boundary_count, 0);
+    ASSERT_EQ(info.layer_count, combined.layer_count);
+    for (int i = 0; i < info.layer_count; i++) {
+        ASSERT_STR_EQ(info.layers[i].name, combined.layers[i].name);
+        ASSERT_STR_EQ(info.layers[i].layer, combined.layers[i].layer);
+        ASSERT_STR_EQ(info.layers[i].reason, combined.layers[i].reason);
+    }
+    cbm_store_architecture_free(&combined);
     /* Handler package has routes, should be "api" */
     for (int i = 0; i < info.layer_count; i++) {
         if (strcmp(info.layers[i].name, "handler") == 0) {
@@ -554,19 +613,112 @@ TEST(arch_layers) {
 }
 
 TEST(arch_file_tree) {
-    cbm_store_t *s = setup_arch_test_store();
-    cbm_architecture_info_t info;
-    memset(&info, 0, sizeof(info));
-    const char *aspects[] = {"file_tree"};
-    ASSERT_EQ(cbm_store_get_architecture(s, "test", NULL, aspects, 1, &info), CBM_STORE_OK);
-
-    ASSERT_TRUE(info.file_tree_count > 0);
-    /* Check that entries have valid types */
-    for (int i = 0; i < info.file_tree_count; i++) {
-        ASSERT_TRUE(strcmp(info.file_tree[i].type, "dir") == 0 ||
-                    strcmp(info.file_tree[i].type, "file") == 0);
+    cbm_store_t *s = cbm_store_open_memory();
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(cbm_store_upsert_project(s, "test", "/tmp/test"), CBM_STORE_OK);
+    enum { WIDE_FILES = 64, PREFIX_ROWS = 7 };
+    for (int i = WIDE_FILES - 1; i >= 0; i--) {
+        char path[64];
+        snprintf(path, sizeof(path), "wide/item-%03d.c", i);
+        cbm_node_t file = {.project = "test",
+                           .label = "File",
+                           .name = path,
+                           .qualified_name = path,
+                           .file_path = path};
+        ASSERT_GT(cbm_store_upsert_node(s, &file), 0);
     }
 
+    /* A second File node for an existing path and a file that is also a parent. */
+    const char *paths[] = {"wide/item-063.c", "wide", "wide/deep/a/b/c/d/nested.c", "Z-root.c"};
+    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+        char qn[64];
+        snprintf(qn, sizeof(qn), "test.extra.%zu", i);
+        cbm_node_t file = {.project = "test",
+                           .label = "File",
+                           .name = paths[i],
+                           .qualified_name = qn,
+                           .file_path = paths[i]};
+        ASSERT_GT(cbm_store_upsert_node(s, &file), 0);
+    }
+
+    const char *aspects[] = {"file_tree"};
+    const char *scopes[] = {NULL, "wide"};
+    const char *prefix[PREFIX_ROWS] = {
+        "wide",
+        "wide/deep",
+        "wide/deep/a",
+        "wide/deep/a/b",
+        "wide/deep/a/b/c",
+        "wide/deep/a/b/c/d",
+        "wide/deep/a/b/c/d/nested.c",
+    };
+    const int children[PREFIX_ROWS] = {WIDE_FILES + 1, 1, 1, 1, 1, 1, 0};
+    for (size_t p = 0; p < sizeof(scopes) / sizeof(scopes[0]); p++) {
+        cbm_architecture_info_t info;
+        ASSERT_EQ(cbm_store_get_architecture(s, "test", scopes[p], aspects, 1, &info),
+                  CBM_STORE_OK);
+        int start = 0;
+        if (!scopes[p]) {
+            ASSERT_GT(info.file_tree_count, 0);
+            ASSERT_STR_EQ(info.file_tree[start++].path, "Z-root.c");
+        }
+        ASSERT_EQ(info.file_tree_count, start + PREFIX_ROWS + WIDE_FILES);
+        for (int i = 0; i < PREFIX_ROWS; i++) {
+            const cbm_file_tree_entry_t *entry = &info.file_tree[start++];
+            ASSERT_STR_EQ(entry->path, prefix[i]);
+            ASSERT_STR_EQ(entry->type, i == 0 || i == PREFIX_ROWS - 1 ? "file" : "dir");
+            ASSERT_EQ(entry->children, children[i]);
+        }
+        for (int i = 0; i < WIDE_FILES; i++) {
+            char path[64];
+            snprintf(path, sizeof(path), "wide/item-%03d.c", i);
+            const cbm_file_tree_entry_t *entry = &info.file_tree[start++];
+            ASSERT_STR_EQ(entry->path, path);
+            ASSERT_STR_EQ(entry->type, "file");
+            ASSERT_EQ(entry->children, 0);
+        }
+
+        cbm_store_architecture_free(&info);
+    }
+    cbm_store_close(s);
+    PASS();
+}
+
+TEST(arch_file_tree_many_directories) {
+    cbm_store_t *s = cbm_store_open_memory();
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(cbm_store_upsert_project(s, "test", "/tmp/test"), CBM_STORE_OK);
+    enum { DIRECTORIES = 80 };
+    for (int i = DIRECTORIES - 1; i >= 0; i--) {
+        char path[64];
+        snprintf(path, sizeof(path), "groups/group-%03d/file.c", i);
+        cbm_node_t file = {.project = "test",
+                           .label = "File",
+                           .name = path,
+                           .qualified_name = path,
+                           .file_path = path};
+        ASSERT_GT(cbm_store_upsert_node(s, &file), 0);
+    }
+
+    const char *aspects[] = {"file_tree"};
+    cbm_architecture_info_t info;
+    ASSERT_EQ(cbm_store_get_architecture(s, "test", "groups", aspects, 1, &info), CBM_STORE_OK);
+    ASSERT_EQ(info.file_tree_count, 1 + 2 * DIRECTORIES);
+    ASSERT_STR_EQ(info.file_tree[0].path, "groups");
+    ASSERT_EQ(info.file_tree[0].children, DIRECTORIES);
+    for (int i = 0; i < DIRECTORIES; i++) {
+        char dir[64];
+        char file[64];
+        snprintf(dir, sizeof(dir), "groups/group-%03d", i);
+        snprintf(file, sizeof(file), "groups/group-%03d/file.c", i);
+        const cbm_file_tree_entry_t *entry = &info.file_tree[1 + 2 * i];
+        ASSERT_STR_EQ(entry[0].path, dir);
+        ASSERT_STR_EQ(entry[0].type, "dir");
+        ASSERT_EQ(entry[0].children, 1);
+        ASSERT_STR_EQ(entry[1].path, file);
+        ASSERT_STR_EQ(entry[1].type, "file");
+        ASSERT_EQ(entry[1].children, 0);
+    }
     cbm_store_architecture_free(&info);
     cbm_store_close(s);
     PASS();
@@ -617,6 +769,61 @@ TEST(adr_store_and_retrieve) {
 
     cbm_store_adr_free(&adr);
     cbm_store_close(s);
+    PASS();
+}
+
+static bool is_adr_table_probe(sqlite3_stmt *stmt) {
+    const char *sql = sqlite3_sql(stmt);
+    return sql && strstr(sql, "name='project_summaries' LIMIT 1;") != NULL;
+}
+
+static int adr_probe_trace(unsigned type, void *context, void *stmt, void *sql) {
+    (void)sql;
+    if (type == SQLITE_TRACE_STMT && is_adr_table_probe(stmt)) {
+        *(bool *)context = true;
+    }
+    return 0;
+}
+
+static int adr_interrupt_probe(void *context) {
+    return *(bool *)context;
+}
+
+TEST(adr_interrupted_table_probe_releases_statement) {
+    cbm_store_t *store = cbm_store_open_memory();
+    ASSERT_NOT_NULL(store);
+    ASSERT_EQ(cbm_store_adr_store(store, "test", "retained ADR"), CBM_STORE_OK);
+    sqlite3 *db = cbm_store_get_db(store);
+    bool probe_started = false;
+    ASSERT_EQ(sqlite3_trace_v2(db, SQLITE_TRACE_STMT, adr_probe_trace, &probe_started), SQLITE_OK);
+    /* Arm only as SQLite starts stepping the probe. Preparation can also
+     * invoke a progress callback in recent SQLite versions. */
+    sqlite3_progress_handler(db, 1, adr_interrupt_probe, &probe_started);
+    cbm_adr_t adr = {0};
+    int interrupted = cbm_store_adr_get(store, "test", &adr);
+    cbm_store_adr_free(&adr);
+    sqlite3_progress_handler(db, 0, NULL, NULL);
+    (void)sqlite3_trace_v2(db, 0, NULL, NULL);
+
+    bool released = true;
+    for (sqlite3_stmt *stmt = sqlite3_next_stmt(db, NULL); stmt;) {
+        sqlite3_stmt *next = sqlite3_next_stmt(db, stmt);
+        if (is_adr_table_probe(stmt)) {
+            released = false;
+            sqlite3_finalize(stmt);
+        }
+        stmt = next;
+    }
+    int retried = cbm_store_adr_get(store, "test", &adr);
+    bool intact =
+        retried == CBM_STORE_OK && adr.content && strcmp(adr.content, "retained ADR") == 0;
+    cbm_store_adr_free(&adr);
+    cbm_store_close(store);
+
+    ASSERT_TRUE(probe_started);
+    ASSERT_EQ(interrupted, CBM_STORE_ERR);
+    ASSERT_TRUE(released);
+    ASSERT_TRUE(intact);
     PASS();
 }
 
@@ -800,8 +1007,18 @@ TEST(doc_candidates_for_path_file_and_folders) {
         .section_qn = "q.docs.a", .target_qn = "p.pkg.mail", .p = 0.99};
     ASSERT_EQ(cbm_store_doc_candidates_replace(s, "q", &other, 1), CBM_STORE_OK);
 
-    ASSERT_EQ(cbm_store_doc_candidates_for_path(s, "p", "pkg/mail/parse.py", 5, &got, &n),
+    /* A scan over unrelated targets would exhaust the VM instruction budget. */
+    ASSERT_EQ(cbm_store_exec(s, "WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL "
+                                "SELECT i+1 FROM seq WHERE i<2048) "
+                                "INSERT INTO doc_link_candidates "
+                                "SELECT 'p','other.'||i,'p.pkg.mailer',1,1,1,'' FROM seq;"),
               CBM_STORE_OK);
+    sqlite3 *db = cbm_store_get_db(s);
+    bool interrupt = true;
+    sqlite3_progress_handler(db, 2000, adr_interrupt_probe, &interrupt);
+    int rc = cbm_store_doc_candidates_for_path(s, "p", "pkg/mail/parse.py", 5, &got, &n);
+    sqlite3_progress_handler(db, 0, NULL, NULL);
+    ASSERT_EQ(rc, CBM_STORE_OK);
     ASSERT_EQ(n, 3);
     ASSERT_STR_EQ(got[0].section_qn, "p.docs.b"); /* highest p first */
     ASSERT_STR_EQ(got[1].section_qn, "p.docs.a");
@@ -812,7 +1029,34 @@ TEST(doc_candidates_for_path_file_and_folders) {
               CBM_STORE_OK);
     ASSERT_EQ(n, 1);
     cbm_store_doc_candidates_free(got, n);
+    /* Only slash bytes terminate a parent, including on raw filesystem paths. */
+    ASSERT_EQ(cbm_store_doc_candidates_for_path(s, "p", "pkg/mail\x80/parse.py", 5, &got, &n),
+              CBM_STORE_OK);
+    ASSERT_EQ(n, 1);
+    ASSERT_STR_EQ(got[0].section_qn, "p.docs.c");
+    cbm_store_doc_candidates_free(got, n);
     ASSERT_EQ(cbm_store_doc_candidates_for_path(s, "p", "", 5, &got, &n), CBM_STORE_ERR);
+
+    /* A tied LIMIT must not depend on insertion order or the plan chosen after ANALYZE. */
+    const cbm_doc_candidate_t tied[] = {
+        {"p.docs.a", "p.pkg.mail.parse.__file__", 1, 0.7, 0.3, "{}"},
+        {"p.docs.a", "p.pkg.mail", 2, 0.7, 0.3, "{}"},
+        {"p.docs.a", "p.pkg.mail", 1, 0.7, 0.3, "{\"kind\":\"z\"}"},
+        {"p.docs.a", "p.pkg.mail", 1, 0.7, 0.3, "{\"kind\":\"a\"}"},
+    };
+    ASSERT_EQ(cbm_store_doc_candidates_replace(s, "p", tied, 4), CBM_STORE_OK);
+    for (int i = 0; i < 2; i++) {
+        if (i) {
+            ASSERT_EQ(cbm_store_exec(s, "ANALYZE;"), CBM_STORE_OK);
+        }
+        ASSERT_EQ(cbm_store_doc_candidates_for_path(s, "p", "pkg/mail/parse.py", 1, &got, &n),
+                  CBM_STORE_OK);
+        ASSERT_EQ(n, 1);
+        ASSERT_STR_EQ(got[0].target_qn, "p.pkg.mail");
+        ASSERT_EQ(got[0].rank, 1);
+        ASSERT_STR_EQ(got[0].evidence, "{\"kind\":\"a\"}");
+        cbm_store_doc_candidates_free(got, n);
+    }
     cbm_store_close(s);
     PASS();
 }
@@ -1887,6 +2131,26 @@ TEST(leiden_resolution_controls_granularity) {
     PASS();
 }
 
+TEST(leiden_unsorted_ids_and_parallel_edges) {
+    const int64_t nodes[] = {99, 21, -40, 42};
+    const cbm_louvain_edge_t edges[] = {
+        {99, 21}, {-40, 42}, {99, -40}, {-40, 99}, {99, -40},
+        {21, 42}, {42, 21},  {21, 42},  {99, 99},  {99, 8},
+    };
+    cbm_louvain_result_t *result = NULL;
+    int count = 0;
+    ASSERT_EQ(cbm_leiden(nodes, 4, edges, 10, 1.0, &result, &count), CBM_STORE_OK);
+    ASSERT_EQ(count, 4);
+    for (int i = 0; i < count; i++) {
+        ASSERT_EQ(result[i].node_id, nodes[i]);
+    }
+    ASSERT_EQ(result[0].community, result[2].community);
+    ASSERT_EQ(result[1].community, result[3].community);
+    ASSERT_TRUE(result[0].community != result[1].community);
+    cbm_leiden_free(result);
+    PASS();
+}
+
 /* get_architecture "clusters" aspect: Leiden communities surfaced compactly. */
 TEST(arch_clusters_basic) {
     cbm_store_t *s = cbm_store_open_memory();
@@ -1939,6 +2203,33 @@ TEST(arch_clusters_basic) {
     PASS();
 }
 
+TEST(arch_clusters_include_late_nodes) {
+    cbm_store_t *s = cbm_store_open_memory();
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(cbm_store_upsert_project(s, "test", "/tmp/test"), CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_exec(s, "WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL "
+                                "SELECT i + 1 FROM seq WHERE i < 8003) "
+                                "INSERT INTO nodes(id,project,label,name,qualified_name,file_path) "
+                                "SELECT i,'test','Function','node'||i,'test.pkg.node'||i,"
+                                "'src/f.go' FROM seq;"),
+              CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_exec(s, "INSERT INTO edges(project,source_id,target_id,type) VALUES "
+                                "('test',8001,8002,'CALLS'),('test',8002,8003,'CALLS'),"
+                                "('test',8003,8001,'CALLS');"),
+              CBM_STORE_OK);
+    cbm_architecture_info_t info;
+    const char *aspects[] = {"clusters"};
+    ASSERT_EQ(cbm_store_get_architecture(s, "test", "src", aspects, 1, &info), CBM_STORE_OK);
+    ASSERT_EQ(info.cluster_count, 1);
+    ASSERT_EQ(info.clusters[0].members, 3);
+    ASSERT_EQ(info.clusters[0].top_node_count, 3);
+    ASSERT_STR_EQ(info.clusters[0].top_nodes[0], "node8001");
+    ASSERT_STR_EQ(info.clusters[0].top_nodes[2], "node8003");
+    cbm_store_architecture_free(&info);
+    cbm_store_close(s);
+    PASS();
+}
+
 /* ── Helper function tests ──────────────────────────────────────── */
 
 TEST(qn_to_package) {
@@ -1961,6 +2252,49 @@ TEST(qn_to_top_package) {
     ASSERT_STR_EQ(cbm_qn_to_top_package("project.src.components.Button"), "src");
     ASSERT_STR_EQ(cbm_qn_to_top_package("project.cmd"), "cmd");
     ASSERT_STR_EQ(cbm_qn_to_top_package("standalone"), "");
+    PASS();
+}
+
+TEST(qn_path_file_suffix_keeps_ambiguous_candidates) {
+    cbm_store_t *s = cbm_store_open_memory();
+    ASSERT_NOT_NULL(s);
+    cbm_store_upsert_project(s, "p", "/tmp/p");
+    cbm_node_t file = {.project = "p",
+                       .label = "File",
+                       .name = "main.go",
+                       .qualified_name = "p./a.b/main.go.__file__",
+                       .file_path = "a.b/main.go"};
+    ASSERT_GT(cbm_store_upsert_node(s, &file), 0);
+    cbm_node_t *nodes = NULL;
+    int count = 0;
+    const char *queries[] = {"main.go.__file__", "a.b.main.go.__file__", "p.a.b.main.go.__file__",
+                             "p./a.b/main.go.__file__"};
+    for (size_t i = 0; i < sizeof(queries) / sizeof(queries[0]); i++) {
+        ASSERT_EQ(cbm_store_find_nodes_by_qn_suffix(s, "p", queries[i], &nodes, &count),
+                  CBM_STORE_OK);
+        ASSERT_EQ(count, 1);
+        ASSERT_STR_EQ(nodes[0].qualified_name, file.qualified_name);
+        cbm_store_free_nodes(nodes, count);
+    }
+    file.qualified_name = "p.other.main.go.__file__";
+    file.file_path = "other/main.go";
+    ASSERT_GT(cbm_store_upsert_node(s, &file), 0);
+    ASSERT_EQ(cbm_store_find_nodes_by_qn_suffix(s, NULL, queries[0], &nodes, &count), CBM_STORE_OK);
+    ASSERT_EQ(count, 2);
+    cbm_store_free_nodes(nodes, count);
+    cbm_store_close(s);
+    PASS();
+}
+
+TEST(qn_path_file_package_uses_dotted_segments) {
+    ASSERT_STR_EQ(cbm_qn_to_package("p./pkg/sub.dir/file.go.__file__"), "sub");
+    ASSERT_STR_EQ(cbm_qn_to_top_package("p./pkg/sub.dir/file.go.__file__"), "pkg");
+    ASSERT_STR_EQ(cbm_qn_to_package("p./a.b.go.__file__"), "b");
+    ASSERT_STR_EQ(cbm_qn_to_top_package("p./a.b.go.__file__"), "a");
+    ASSERT_STR_EQ(cbm_qn_to_package("my.project./pkg/sub.dir/file.go.__file__"), "pkg");
+    ASSERT_STR_EQ(cbm_qn_to_top_package("my.project./pkg/sub.dir/file.go.__file__"), "project");
+    ASSERT_STR_EQ(cbm_qn_to_package("p./pkg/other.Entry"), "/pkg/other");
+    ASSERT_STR_EQ(cbm_qn_to_top_package("p./pkg/other.Entry"), "/pkg/other");
     PASS();
 }
 
@@ -2099,6 +2433,7 @@ SUITE(store_arch) {
     RUN_TEST(arch_hotspots_exclude_tests);
     RUN_TEST(arch_specific_aspects);
     RUN_TEST(arch_path_scoping);
+    RUN_TEST(arch_long_path_is_not_truncated);
     RUN_TEST(arch_packages_tied_counts_in_name_order);
     RUN_TEST(arch_empty_project);
     RUN_TEST(arch_languages);
@@ -2108,10 +2443,12 @@ SUITE(store_arch) {
     RUN_TEST(arch_boundaries_no_quadratic_scan);
     RUN_TEST(arch_layers);
     RUN_TEST(arch_file_tree);
+    RUN_TEST(arch_file_tree_many_directories);
     RUN_TEST(arch_clusters);
 
     /* ADR */
     RUN_TEST(adr_store_and_retrieve);
+    RUN_TEST(adr_interrupted_table_probe_releases_statement);
     RUN_TEST(adr_upsert);
     RUN_TEST(adr_restore_from_graph_if_absent_memory_is_noop);
     RUN_TEST(adr_delete);
@@ -2166,11 +2503,15 @@ SUITE(store_arch) {
     RUN_TEST(leiden_result_memory_core_ownership);
     RUN_TEST(leiden_multilevel_collapses_noise);
     RUN_TEST(leiden_resolution_controls_granularity);
+    RUN_TEST(leiden_unsorted_ids_and_parallel_edges);
     RUN_TEST(arch_clusters_basic);
+    RUN_TEST(arch_clusters_include_late_nodes);
 
     /* Helpers */
     RUN_TEST(qn_to_package);
     RUN_TEST(qn_to_top_package);
+    RUN_TEST(qn_path_file_package_uses_dotted_segments);
+    RUN_TEST(qn_path_file_suffix_keeps_ambiguous_candidates);
     RUN_TEST(is_test_file_path);
     RUN_TEST(find_architecture_docs);
     RUN_TEST(find_architecture_docs_empty);

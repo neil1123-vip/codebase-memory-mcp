@@ -9,6 +9,8 @@
  */
 #include "../src/foundation/compat.h"
 #include "foundation/compat_fs.h"
+#include "foundation/compat_thread.h"
+#include "foundation/mem_core.h"
 #include "test_framework.h"
 /* sqlite_writer.h is at internal/cbm/ — Makefile adds -Iinternal/cbm */
 #include "sqlite_writer.h" /* CBMDumpNode, CBMDumpEdge, cbm_write_db */
@@ -327,7 +329,7 @@ TEST(sw_imports_local_name_unique) {
     PASS();
 }
 
-TEST(sw_scale_and_indexes) {
+static int check_scale_and_indexes(int failed_sort_starts) {
     char path[256];
     ASSERT_EQ(make_temp_db(path, sizeof(path)), 0);
 
@@ -402,8 +404,17 @@ TEST(sw_scale_and_indexes) {
         edge_count++;
     }
 
+#ifdef CBM_ENABLE_TEST_SEAMS
+    int saved = cbm_thread_fail_creates_for_testing(failed_sort_starts);
+#else
+    (void)failed_sort_starts;
+#endif
     int rc = cbm_write_db(path, "proj", "/repo", "2026-03-14T12:00:00Z", nodes, 100, edges,
                           edge_count, NULL, 0, NULL, 0);
+#ifdef CBM_ENABLE_TEST_SEAMS
+    int unused = cbm_thread_fail_creates_for_testing(saved);
+    ASSERT_EQ(unused, 0);
+#endif
     ASSERT_EQ(rc, 0);
 
     sqlite3 *db = NULL;
@@ -480,6 +491,104 @@ TEST(sw_scale_and_indexes) {
     unlink(path);
     PASS();
 }
+
+TEST(sw_scale_and_indexes) {
+    return check_scale_and_indexes(0);
+}
+
+#ifdef CBM_ENABLE_TEST_SEAMS
+TEST(sw_scale_and_indexes_after_sort_thread_create_failure) {
+    /* Run the four node sorts and the first two edge sorts on the caller.
+     * The remaining edge sorts still create workers that must be joined. */
+    return check_scale_and_indexes(6);
+}
+
+static int sw_check_project(const char *path, const char *project) {
+    sqlite3 *db = NULL;
+    ASSERT_EQ(sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, NULL), SQLITE_OK);
+    sqlite3_stmt *stmt = NULL;
+    ASSERT_EQ(sqlite3_prepare_v2(db, "PRAGMA integrity_check", -1, &stmt, NULL), SQLITE_OK);
+    ASSERT_EQ(sqlite3_step(stmt), SQLITE_ROW);
+    ASSERT_STR_EQ((const char *)sqlite3_column_text(stmt, 0), "ok");
+    sqlite3_finalize(stmt);
+    ASSERT_EQ(sqlite3_prepare_v2(db, "SELECT name FROM projects", -1, &stmt, NULL), SQLITE_OK);
+    ASSERT_EQ(sqlite3_step(stmt), SQLITE_ROW);
+    ASSERT_STR_EQ((const char *)sqlite3_column_text(stmt, 0), project);
+    ASSERT_EQ(sqlite3_step(stmt), SQLITE_DONE);
+    sqlite3_finalize(stmt);
+    sqlite3_close(db);
+    return 0;
+}
+
+TEST(sw_overflow_failure_preserves_database) {
+    char path[256];
+    ASSERT_EQ(make_temp_db(path, sizeof(path)), 0);
+    const char *stamp = "2026-03-14T00:00:00Z";
+    ASSERT_EQ(cbm_write_db(path, "old", "/r", stamp, NULL, 0, NULL, 0, NULL, 0, NULL, 0), 0);
+
+    // The short key spills only in the index. The long one spills in the table first.
+    enum { INDEX_ONLY = 20000, MULTI_PAGE = 160000 };
+    char *project = malloc(MULTI_PAGE + 1);
+    ASSERT_NOT_NULL(project);
+    memset(project, 'p', MULTI_PAGE);
+    project[MULTI_PAGE] = '\0';
+    // Fail the first index page, then the first and second table overflow pages.
+    for (int i = 0; i < 3; i++) {
+        project[INDEX_ONLY] = i == 0 ? '\0' : 'p';
+        int saved = cbm_writer_test_fail_overflow(i == 2 ? 2 : 1);
+        int rc = cbm_write_db(path, project, "/r", stamp, NULL, 0, NULL, 0, NULL, 0, NULL, 0);
+        int unused = cbm_writer_test_fail_overflow(saved);
+        ASSERT_EQ(unused, 0);
+        ASSERT(rc != 0);
+        ASSERT_EQ(count_temp_outputs_for(path), 0);
+        ASSERT_EQ(sw_check_project(path, "old"), 0);
+    }
+    ASSERT_EQ(cbm_write_db(path, project, "/r", stamp, NULL, 0, NULL, 0, NULL, 0, NULL, 0), 0);
+    ASSERT_EQ(sw_check_project(path, project), 0);
+    free(project);
+    cbm_unlink(path);
+    PASS();
+}
+
+#if defined(CBM_MEM_TEST_API) && CBM_MEM_TEST_API
+TEST(sw_incomplete_records_preserve_database) {
+    char path[256];
+    ASSERT_EQ(make_temp_db(path, sizeof(path)), 0);
+    const char *stamp = "2026-03-14T00:00:00Z";
+    ASSERT_EQ(cbm_write_db(path, "old", "/r", stamp, NULL, 0, NULL, 0, NULL, 0, NULL, 0), 0);
+    char name[4097];
+    memset(name, 'p', sizeof(name) - 1);
+    name[sizeof(name) - 1] = '\0';
+    CBMDumpNode node = {
+        .id = 1, .project = "new", .label = "File", .name = name, .qualified_name = "new.file"};
+    cbm_mem_test_fail_next_realloc(CBM_MEM_CLASS_DUMP);
+    int rc = cbm_write_db(path, "new", "/r", stamp, &node, 1, NULL, 0, NULL, 0, NULL, 0);
+    ASSERT_TRUE(cbm_mem_test_reset_realloc_failure());
+    ASSERT_NEQ(rc, 0);
+    ASSERT_EQ(sw_check_project(path, "old"), 0);
+
+    // The project body grows before its leaf and the sequence leaf, then its index key grows.
+    const size_t faults[] = {0, 3};
+    for (size_t i = 0; i < sizeof(faults) / sizeof(*faults); i++) {
+        cbm_mem_test_fail_alloc_after(CBM_MEM_CLASS_DUMP, faults[i]);
+        rc = cbm_write_db(path, name, "/r", stamp, NULL, 0, NULL, 0, NULL, 0, NULL, 0);
+        ASSERT_TRUE(cbm_mem_test_reset_alloc_failure());
+        ASSERT_NEQ(rc, 0);
+        ASSERT_EQ(sw_check_project(path, "old"), 0);
+    }
+    CBMDumpVector missing = {.node_id = 1, .project = "new", .vector_len = 256};
+    ASSERT_NEQ(cbm_write_db(path, "new", "/r", stamp, &node, 1, NULL, 0, &missing, 1, NULL, 0), 0);
+    CBMDumpTokenVec invalid = {.id = 1, .project = "new", .token = "t", .vector_len = -1};
+    ASSERT_NEQ(cbm_write_db(path, "new", "/r", stamp, NULL, 0, NULL, 0, NULL, 0, &invalid, 1), 0);
+    ASSERT_EQ(count_temp_outputs_for(path), 0);
+    ASSERT_EQ(sw_check_project(path, "old"), 0);
+    ASSERT_EQ(cbm_write_db(path, name, "/r", stamp, NULL, 0, NULL, 0, NULL, 0, NULL, 0), 0);
+    ASSERT_EQ(sw_check_project(path, name), 0);
+    cbm_unlink(path);
+    PASS();
+}
+#endif
+#endif
 
 /* Index keys longer than the index-page max-local payload (~16.4 KB at the
  * 64 KB page size) MUST spill to overflow pages; writing them fully inline
@@ -1067,6 +1176,13 @@ SUITE(sqlite_writer) {
     RUN_TEST(sw_minimal_data);
     RUN_TEST(sw_imports_local_name_unique);
     RUN_TEST(sw_scale_and_indexes);
+#ifdef CBM_ENABLE_TEST_SEAMS
+    RUN_TEST(sw_scale_and_indexes_after_sort_thread_create_failure);
+    RUN_TEST(sw_overflow_failure_preserves_database);
+#if defined(CBM_MEM_TEST_API) && CBM_MEM_TEST_API
+    RUN_TEST(sw_incomplete_records_preserve_database);
+#endif
+#endif
     RUN_TEST(sw_long_index_keys_overflow);
     RUN_TEST(sw_empty);
     RUN_TEST(sw_multi_page);

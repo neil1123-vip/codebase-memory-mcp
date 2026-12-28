@@ -416,16 +416,40 @@ TEST(path_alias_loader_no_configs) {
 
 /* ── Loader does not follow a linked directory ─────────────────── */
 
-/* The walk must not leave the repository through a link, as discovery does
- * not. A config in a real subdirectory is collected; one reachable only
- * through a link to a directory outside the tree is not. */
+/* Both the loader and fixture cleanup must stay inside the real directory. */
+static int check_linked_directory(const char *root, const char *outside) {
+    char sub[600];
+    snprintf(sub, sizeof(sub), "%s/pkg", root);
+    cbm_mkdir(sub);
+
+    char path[700];
+    snprintf(path, sizeof(path), "%s/pkg/tsconfig.json", root);
+    ASSERT_EQ(write_file(path, "{\n  \"compilerOptions\": {\n    \"paths\": {\n"
+                               "      \"@pkg/*\": [\"./src/*\"]\n    }\n  }\n}\n"),
+              0);
+    snprintf(path, sizeof(path), "%s/tsconfig.json", outside);
+    ASSERT_EQ(write_file(path, "{\n  \"compilerOptions\": {\n    \"paths\": {\n"
+                               "      \"@out/*\": [\"./src/*\"]\n    }\n  }\n}\n"),
+              0);
+
+    cbm_path_alias_collection_t *coll = cbm_load_path_aliases(root);
+    bool bounded = coll && coll->count == 1 && coll->scopes[0].dir_prefix &&
+                   strcmp(coll->scopes[0].dir_prefix, "pkg") == 0 &&
+                   !cbm_path_alias_find_for_file(coll, "linked/src/x.ts");
+    cbm_path_alias_collection_free(coll);
+
+    int removed = th_rmtree(root);
+    bool survived = cbm_file_exists(path);
+    int cleaned = th_rmtree(outside);
+    ASSERT_TRUE(bounded);
+    ASSERT_EQ(removed, 0);
+    ASSERT_TRUE(survived);
+    ASSERT_EQ(cleaned, 0);
+    PASS();
+}
+
 TEST(path_alias_loader_skips_linked_directory) {
 #ifdef _WIN32
-    /* symlink() does not exist on Windows, and creating a symbolic link there
-     * needs a privilege an ordinary account (and the CI runner) does not hold.
-     * The Windows shape of this case is a directory junction (cmd.exe mklink
-     * /J), which this file has no cmd.exe fixture for; the junction case is
-     * not covered here. */
     SKIP_PLATFORM("Windows: symlink() unavailable; links need a privilege");
 #else
     char tmpl[256];
@@ -437,44 +461,11 @@ TEST(path_alias_loader_skips_linked_directory) {
     char *outside = cbm_mkdtemp(outside_tmpl);
     ASSERT_NOT_NULL(outside);
 
-    char sub[512];
-    snprintf(sub, sizeof(sub), "%s/pkg", root);
-    cbm_mkdir(sub);
-
-    char path[512];
-    snprintf(path, sizeof(path), "%s/pkg/tsconfig.json", root);
-    ASSERT_EQ(write_file(path,
-                         "{\n  \"compilerOptions\": {\n    \"paths\": {\n"
-                         "      \"@pkg/*\": [\"./src/*\"]\n    }\n  }\n}\n"),
-              0);
-    snprintf(path, sizeof(path), "%s/tsconfig.json", outside);
-    ASSERT_EQ(write_file(path,
-                         "{\n  \"compilerOptions\": {\n    \"paths\": {\n"
-                         "      \"@out/*\": [\"./src/*\"]\n    }\n  }\n}\n"),
-              0);
-
     char link[512];
     snprintf(link, sizeof(link), "%s/linked", root);
     ASSERT_EQ(symlink(outside, link), 0);
 
-    cbm_path_alias_collection_t *coll = cbm_load_path_aliases(root);
-    ASSERT_NOT_NULL(coll);
-    /* Only the real subdirectory contributes a scope. */
-    ASSERT_EQ(coll->count, 1);
-    ASSERT_STR_EQ(coll->scopes[0].dir_prefix, "pkg");
-    ASSERT_NULL(cbm_path_alias_find_for_file(coll, "linked/src/x.ts"));
-    cbm_path_alias_collection_free(coll);
-
-    unlink(link);
-    snprintf(path, sizeof(path), "%s/pkg/tsconfig.json", root);
-    unlink(path);
-    snprintf(path, sizeof(path), "%s/pkg", root);
-    rmdir(path);
-    rmdir(root);
-    snprintf(path, sizeof(path), "%s/tsconfig.json", outside);
-    unlink(path);
-    rmdir(outside);
-    PASS();
+    return check_linked_directory(root, outside);
 #endif
 }
 
@@ -495,22 +486,6 @@ TEST(path_alias_loader_skips_junction) {
     ASSERT_NOT_NULL(root);
     char *outside = cbm_mkdtemp(outside_tmpl);
     ASSERT_NOT_NULL(outside);
-
-    char sub[600];
-    snprintf(sub, sizeof(sub), "%s/pkg", root);
-    cbm_mkdir(sub);
-
-    char path[700];
-    snprintf(path, sizeof(path), "%s/pkg/tsconfig.json", root);
-    ASSERT_EQ(write_file(path,
-                         "{\n  \"compilerOptions\": {\n    \"paths\": {\n"
-                         "      \"@pkg/*\": [\"./src/*\"]\n    }\n  }\n}\n"),
-              0);
-    snprintf(path, sizeof(path), "%s/tsconfig.json", outside);
-    ASSERT_EQ(write_file(path,
-                         "{\n  \"compilerOptions\": {\n    \"paths\": {\n"
-                         "      \"@out/*\": [\"./src/*\"]\n    }\n  }\n}\n"),
-              0);
 
     /* cbm_tmpdir() can expose the MSYS spelling C:/msys64/...; cmd's mklink
      * builtin treats the slash before "msys64" as another option delimiter.
@@ -535,24 +510,7 @@ TEST(path_alias_loader_skips_junction) {
                                    junction_native, outside_native, NULL};
     ASSERT_EQ(cbm_exec_no_shell(junction_argv), 0);
 
-    cbm_path_alias_collection_t *coll = cbm_load_path_aliases(root);
-    ASSERT_NOT_NULL(coll);
-    /* Only the real subdirectory contributes a scope. */
-    ASSERT_EQ(coll->count, 1);
-    ASSERT_STR_EQ(coll->scopes[0].dir_prefix, "pkg");
-    ASSERT_NULL(cbm_path_alias_find_for_file(coll, "linked/src/x.ts"));
-    cbm_path_alias_collection_free(coll);
-
-    /* Removing the junction removes the link, not its target. */
-    cbm_rmdir(junction);
-    snprintf(path, sizeof(path), "%s/pkg/tsconfig.json", root);
-    cbm_unlink(path);
-    cbm_rmdir(sub);
-    cbm_rmdir(root);
-    snprintf(path, sizeof(path), "%s/tsconfig.json", outside);
-    cbm_unlink(path);
-    cbm_rmdir(outside);
-    PASS();
+    return check_linked_directory(root, outside);
 }
 #endif
 /* ── Solution tsconfig referencing sibling configs (#3405) ─────── */

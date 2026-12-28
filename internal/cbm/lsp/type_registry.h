@@ -35,6 +35,9 @@ typedef enum {
     /* Kotlin only: declared with the `override` modifier
      * (CBMDefinition.is_override). */
     CBM_FUNC_FLAG_OVERRIDE = 1 << 13,
+    CBM_FUNC_FLAG_C_EXTERNAL = 1 << 14,
+    CBM_FUNC_FLAG_C_PROTOTYPE = 1 << 15,
+    CBM_FUNC_FLAG_CPP_EXTERNAL = 1 << 16,
 } CBMFuncFlags;
 
 // Registered function/method with full type signature.
@@ -46,10 +49,8 @@ typedef struct {
     const char **type_param_names; // NULL-terminated, e.g., ["T", "R", NULL] for generics
     int min_params;                // Minimum required params (excluding defaulted). -1 = unknown.
     int flags;                     // CBM_FUNC_FLAG_* bitfield
-    /* One slot for two languages' data. A registry never mixes Rust funcs
-     * with Python or Kotlin ones (one cross-file engine per language), and
-     * each member is read and written only by its own languages' LSP
-     * (py_lsp.c, kotlin_lsp.c; rust_lsp.c), so a func carries at most one. */
+    /* Share one slot among language-specific facts. The corresponding LSP
+     * is the only reader and writer for each member. */
     union {
         /* Python and Kotlin only: NULL-terminated decorator QNs. Python:
          * user-decorator return-type substitution; Kotlin: the
@@ -61,6 +62,8 @@ typedef struct {
          * std::os::unix::io::AsRawFd for File`), generics dropped. NULL
          * otherwise. */
         const char *impl_trait_leaf;
+        /* C++ only: externally visible callable signature for overload resolution. */
+        const char *cpp_external_signature;
     };
     /* Rust only: canonical trait QN for a concrete trait-impl method. It may
      * remain NULL when raw cross-file provenance is ambiguous; the Rust trait
@@ -82,6 +85,12 @@ enum { CBM_REGISTERED_FUNC_BYTES_LP64 = 80 };
 _Static_assert(sizeof(void *) != sizeof(uint64_t) ||
                    sizeof(CBMRegisteredFunc) == CBM_REGISTERED_FUNC_BYTES_LP64,
                "CBMRegisteredFunc changed size on a 64-bit target");
+typedef enum {
+    CBM_GO_IDENTITY_UNKNOWN,
+    CBM_GO_IDENTITY_ALIAS,
+    CBM_GO_IDENTITY_CONCRETE,
+    CBM_GO_IDENTITY_INTERFACE,
+} CBMGoTypeIdentity;
 
 // Registered type with fields and method names.
 typedef struct {
@@ -93,6 +102,7 @@ typedef struct {
     const char **method_qns;       // NULL-terminated (qualified names, parallel)
     const char **embedded_types;   // NULL-terminated (embedded/anonymous field type QNs)
     const char *alias_of;          // QN of aliased type (type Foo = Bar), NULL if not alias
+    const CBMType *underlying_type; // Go shape only; defined types keep their own method sets
     const char **type_param_names; // NULL-terminated, e.g., ["T", "K", NULL] for template classes
     bool is_interface;
     bool is_object; // Kotlin `object`/`companion object` singleton (member calls are static)
@@ -127,6 +137,12 @@ typedef struct {
     // The definition's file module in a registry that serves many files
     // (CBMRegistryVisibility); NULL = visible to every file.
     const char *origin_module;
+    CBMGoTypeIdentity go_identity; // Declaration evidence; zero is not proof of a defined type.
+    bool py_module_class;          // Python: the declaration is the surviving module binding.
+    bool py_decorated;
+    bool py_dynamic_bases;
+    uint8_t py_class_hooks;
+    uint16_t py_subscripted_bases;
 } CBMRegisteredType;
 
 /* What one file may see of a registry that serves many (Kotlin's shared cross
@@ -354,12 +370,16 @@ typedef struct CBMTypeRegistry {
     int module_count;
     const char **export_keys;
     const char **export_targets;
+    const char **export_runtime_classes;
     int export_count;
 
     /* Member-lookup orders per type (member_walk.h CBMMemberOrders), or NULL.
      * A shared registry's builder fills and seals them before the seal of
      * the registry; a per-file registry's owner attaches its own. */
     struct CBMMemberOrders *member_orders;
+    /* Source declarations sorted by QN for exact Go package-variable dispatch. */
+    const struct CBMLSPDef **go_source_defs;
+    int go_source_def_count;
 } CBMTypeRegistry;
 
 // Initialize a registry.
@@ -427,6 +447,8 @@ const CBMRegisteredFunc *cbm_registry_lookup_symbol(const CBMTypeRegistry *reg,
 bool cbm_registry_is_module(const CBMTypeRegistry *reg, const char *module_qn);
 const char *cbm_registry_lookup_export(const CBMTypeRegistry *reg, const char *module_qn,
                                        const char *name);
+const char *cbm_registry_lookup_runtime_class(const CBMTypeRegistry *reg, const char *module_qn,
+                                              const char *name);
 
 /* Build in an arena that outlives every use (owner arena for shared registries,
  * walk scratch for per-file registries). QN strings and registered identities

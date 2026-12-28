@@ -181,10 +181,13 @@ void cbm_gbuf_foreach_edge(const cbm_gbuf_t *gb, cbm_gbuf_edge_visitor_fn fn, vo
 /* ── Edge operations ─────────────────────────────────────────────── */
 
 /* Insert an edge. Deduplicates by (source_id, target_id, type).
- * On duplicate, merges properties (later wins). Returns edge temp ID.
+ * On duplicate, merges properties by precedence. Returns edge temp ID.
  * Returns 0 on error. */
 int64_t cbm_gbuf_insert_edge(cbm_gbuf_t *gb, int64_t source_id, int64_t target_id, const char *type,
                              const char *properties_json);
+/* Preserve the original properties when inferring an already declared edge. */
+int64_t cbm_gbuf_insert_edge_if_absent(cbm_gbuf_t *gb, int64_t source_id, int64_t target_id,
+                                       const char *type, const char *properties_json);
 
 /* Note that `source_id`, a function, registers the function `handler` (a QN)
  * for the Route `route_id`. The names are gathered, also over a merge, and
@@ -251,6 +254,14 @@ int cbm_gbuf_store_vector(cbm_gbuf_t *gb, int64_t node_id, const uint8_t *vector
 int cbm_gbuf_store_token_vector(cbm_gbuf_t *gb, const char *token, const uint8_t *vector,
                                 int vector_len, float idf);
 
+/* Load the callable corpus and call neighbors using their staged database IDs.
+ * The caller supplies an empty buffer for the store's project. */
+int cbm_gbuf_load_semantic_corpus(cbm_gbuf_t *gb, cbm_store_t *store);
+
+/* Replace semantic vectors and edges in the private staging store.
+ * The graph's node IDs must be the store's IDs. */
+int cbm_gbuf_replace_semantic_rows(const cbm_gbuf_t *gb, cbm_store_t *store);
+
 /* ── Dump to SQLite ──────────────────────────────────────────────── */
 
 /* Dump the entire buffer to a SQLite file using the direct page writer.
@@ -274,7 +285,7 @@ int cbm_gbuf_merge_into_store(cbm_gbuf_t *gb, cbm_store_t *store);
  * follows the new text, and gb's name index follows the flag (the node
  * leaves it when the mark appears and returns when it goes); gb is the
  * buffer that holds the node. Returns 0, or -1 on OOM (the old value is
- * kept). */
+ * kept and the buffer cannot be published). */
 int cbm_gbuf_node_set_properties_json(cbm_gbuf_t *gb, cbm_gbuf_node_t *node, const char *json);
 
 /* The same replacement for a caller whose new text cannot add or remove the
@@ -290,8 +301,13 @@ int cbm_gbuf_node_set_properties_json_mark_unchanged(cbm_gbuf_node_t *node, cons
  * surviving node's `variants` property, and the names of cbm_gbuf_note_handler
  * into the `handlers` of their edges. The dump, flush and merge entry
  * points do it themselves; call it directly only to read a node's
- * properties_json from the buffer after collisions. */
-void cbm_gbuf_settle_variants(cbm_gbuf_t *gb);
+ * properties_json from the buffer after collisions. Returns false if an
+ * insertion failed: rebuild the buffer before publishing that generation. */
+bool cbm_gbuf_settle_variants(cbm_gbuf_t *gb);
+
+/* File QNs collapse dots and separators. Compare clauses by the original paths. */
+bool cbm_gbuf_note_package(cbm_gbuf_t *gb, const char *path, const char *name);
+bool cbm_gbuf_same_package(const cbm_gbuf_t *gb, const char *a, const char *b);
 
 /* Visit every definition span node `n` stands for: the spans gathered from
  * same-QN collisions (not yet written, or already in its `variants`), else

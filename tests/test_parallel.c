@@ -22,6 +22,7 @@
 #include "foundation/compat_thread.h"
 #include "foundation/log.h"
 #include "foundation/mem.h"
+#include "foundation/mem_core.h"
 #include "foundation/slab_alloc.h"
 #include "foundation/str_util.h"
 #include "cbm.h"
@@ -916,6 +917,123 @@ TEST(sequential_definitions_configured_failure_releases_work_arena) {
     ASSERT_FALSE(keeping);
     PASS();
 }
+
+/* A rejected package update after the first declaration has been recorded
+ * must abort both indexing routes before they use the incomplete map. */
+TEST(namespace_map_failure_aborts_both_routes) {
+    char dir[] = "/tmp/cbm_ns_failure_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(dir));
+    char a_path[256];
+    char b_path[256];
+    snprintf(a_path, sizeof(a_path), "%s/A.php", dir);
+    snprintf(b_path, sizeof(b_path), "%s/B.php", dir);
+    ASSERT_EQ(th_write_file(a_path, "<?php\nnamespace App\\First;\nclass A {}\n"), 0);
+    ASSERT_EQ(th_write_file(b_path, "<?php\nnamespace App\\Second;\nclass B {}\n"), 0);
+    cbm_file_info_t files[] = {
+        {.path = a_path, .rel_path = "A.php", .language = CBM_LANG_PHP},
+        {.path = b_path, .rel_path = "B.php", .language = CBM_LANG_PHP},
+    };
+    const char *project = "ns-failure";
+    char *a_qn = cbm_pipeline_fqn_compute(project, "A.php", "__file__");
+    char *b_qn = cbm_pipeline_fqn_compute(project, "B.php", "__file__");
+    ASSERT_NOT_NULL(a_qn);
+    ASSERT_NOT_NULL(b_qn);
+
+    cbm_init();
+    int rc[2];
+    bool first_package_written[2];
+    bool map_published[2];
+    bool keeping[2];
+    CBMHashTable *saved_map = cbm_pipeline_get_nsmap();
+    cbm_pipeline_set_nsmap(NULL);
+    for (int parallel = 0; parallel < 2; parallel++) {
+        cbm_gbuf_t *gbuf = cbm_gbuf_new(project, dir);
+        cbm_registry_t *reg = cbm_registry_new();
+        ASSERT_NOT_NULL(gbuf);
+        ASSERT_NOT_NULL(reg);
+        ASSERT_GT(cbm_gbuf_upsert_node(gbuf, "File", "A.php", a_qn, "A.php", 0, 0, "{}"), 0);
+        /* A JSON array cannot receive a package property. */
+        ASSERT_GT(cbm_gbuf_upsert_node(gbuf, "File", "B.php", b_qn, "B.php", 0, 0, "[]"), 0);
+        atomic_int cancelled = 0;
+        cbm_pipeline_ctx_t ctx = {
+            .project_name = project,
+            .repo_path = dir,
+            .gbuf = gbuf,
+            .registry = reg,
+            .cancelled = &cancelled,
+        };
+
+        cbm_work_arena_release();
+        if (parallel) {
+            CBMFileResult *cache[2] = {0};
+            _Atomic int64_t shared_ids = cbm_gbuf_next_id(gbuf);
+            ASSERT_EQ(cbm_parallel_extract(&ctx, files, 2, cache, &shared_ids, 2), 0);
+            cbm_gbuf_set_next_id(gbuf, atomic_load(&shared_ids));
+            rc[parallel] = cbm_build_registry_from_cache(&ctx, files, 2, cache);
+            cbm_free_result(cache[0]);
+            cbm_free_result(cache[1]);
+        } else {
+            rc[parallel] = cbm_pipeline_pass_definitions(&ctx, files, 2);
+        }
+        keeping[parallel] = cbm_work_arena_keeping();
+        cbm_work_arena_release();
+        const cbm_gbuf_node_t *first = cbm_gbuf_find_by_qn(gbuf, a_qn);
+        first_package_written[parallel] =
+            first && first->properties_json && strstr(first->properties_json, "\"package\":\"App");
+        CBMHashTable *map = cbm_pipeline_get_nsmap();
+        map_published[parallel] = map != NULL;
+        cbm_pipeline_namespace_map_free(map);
+        cbm_pipeline_set_nsmap(NULL);
+        cbm_registry_free(reg);
+        cbm_gbuf_free(gbuf);
+    }
+    cbm_pipeline_set_nsmap(saved_map);
+    free(a_qn);
+    free(b_qn);
+    rm_rf(dir);
+
+    for (int parallel = 0; parallel < 2; parallel++) {
+        ASSERT_TRUE(first_package_written[parallel]);
+        ASSERT_EQ(rc[parallel], CBM_PIPELINE_ABORT_PRESERVE_DB);
+        ASSERT_FALSE(map_published[parallel]);
+        ASSERT_FALSE(keeping[parallel]);
+    }
+    PASS();
+}
+
+#if defined(CBM_MEM_TEST_API) && CBM_MEM_TEST_API
+TEST(parallel_extract_merge_index_failure_aborts) {
+    char dir[] = "/tmp/cbm_merge_failure_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(dir));
+    char path[256];
+    snprintf(path, sizeof(path), "%s/test.go", dir);
+    ASSERT_EQ(th_write_file(path, "package test\nfunc Run() {}\n"), 0);
+    cbm_file_info_t file = {.path = path, .rel_path = "test.go", .language = CBM_LANG_GO};
+    atomic_int cancelled = 0;
+    cbm_pipeline_ctx_t ctx = {.project_name = "merge",
+                              .repo_path = dir,
+                              .gbuf = cbm_gbuf_new("merge", dir),
+                              .registry = cbm_registry_new(),
+                              .cancelled = &cancelled};
+    ASSERT_NOT_NULL(ctx.gbuf);
+    ASSERT_NOT_NULL(ctx.registry);
+    CBMFileResult *cache[] = {NULL};
+    _Atomic int64_t ids = cbm_gbuf_next_id(ctx.gbuf);
+    /* Only the coordinator builds the ID index. */
+    cbm_mem_test_fail_next_realloc(CBM_MEM_CLASS_GBUF_INDEX);
+    int rc = cbm_parallel_extract(&ctx, &file, 1, cache, &ids, 2);
+    bool fired = cbm_mem_test_reset_realloc_failure();
+    int nodes = cbm_gbuf_node_count(ctx.gbuf);
+    cbm_free_result(cache[0]);
+    cbm_registry_free(ctx.registry);
+    cbm_gbuf_free(ctx.gbuf);
+    th_rmtree(dir);
+    ASSERT_TRUE(fired);
+    ASSERT_EQ(rc, CBM_PIPELINE_ABORT_PRESERVE_DB);
+    ASSERT_EQ(nodes, 0);
+    PASS();
+}
+#endif
 
 /* ── Empty file list ──────────────────────────────────────────────── */
 
@@ -3145,8 +3263,72 @@ enum {
     CJS_ABSENT_TOTAL,
     CJS_SHADOW_TOTAL,
     CJS_DECOY,
+    CJS_ESCAPED_SCALE,
+    CJS_STABLE_LIFT,
+    CJS_STABLE_SCALE,
     CJS_COUNT
 };
+
+static bool cjs_loader_matches_source(const char *original, const char *edited) {
+    if (strlen(original) != strlen(edited))
+        return false;
+    CBMLSPDef defs[] = {
+        {.qualified_name = "p.entry.run",
+         .short_name = "run",
+         .label = "Function",
+         .def_module_qn = "p.entry"},
+        {.qualified_name = "p.lib.scale",
+         .short_name = "scale",
+         .label = "Function",
+         .def_module_qn = "p.lib"},
+    };
+    const char *names[] = {"triple"};
+    const char *modules[] = {"p.lib"};
+    const char *sources[] = {original, edited};
+    for (int i = 0; i < 2; i++) {
+        CBMFileResult *r = cbm_extract_file(original, (int)strlen(original), CBM_LANG_JAVASCRIPT,
+                                            "p", "entry.js", 0, NULL, NULL);
+        if (!r)
+            return false;
+        r->resolved_calls.count = 0;
+        cbm_pxc_run_one(CBM_LANG_JAVASCRIPT, r, sources[i], (int)strlen(sources[i]), "p.entry",
+                        defs, 2, names, modules, 1);
+        int matches = 0;
+        for (int j = 0; j < r->resolved_calls.count; j++) {
+            const char *target = r->resolved_calls.items[j].callee_qn;
+            if (target && !strcmp(target, "p.lib.scale"))
+                matches++;
+        }
+        cbm_free_result(r);
+        if (matches != (i == 0 ? 1 : 0))
+            return false;
+    }
+    return true;
+}
+
+TEST(parallel_cjs_loader_sites_require_matching_source) {
+    ASSERT_TRUE(
+        cjs_loader_matches_source("const { scale: triple } = r\\u0065quire('./lib.js');\nfunction "
+                                  "run(n) { return triple(n); }\n",
+                                  "const { scale: triple } = localFactory('./lib.js');\nfunction "
+                                  "run(n) { return triple(n); }\n"));
+    ASSERT_TRUE(cjs_loader_matches_source(
+        "const { scale: triple } = require('./lib.js');\nfunction run(n) { return triple(n); }\n",
+        "const { other: triple } = require('./lib.js');\nfunction run(n) { return triple(n); }\n"));
+    PASS();
+}
+
+static bool cjs_calls_match(int route, const int got[CJS_COUNT]) {
+    static const int want[CJS_COUNT] = {1, 1, 2, 1, 1, 0, 0, 0, 1, 1, 1};
+    bool ok = true;
+    for (int k = 0; k < CJS_COUNT; k++) {
+        if (got[k] != want[k]) {
+            printf("  CJS route=%d metric=%d got=%d want=%d\n", route, k, got[k], want[k]);
+            ok = false;
+        }
+    }
+    return ok;
+}
 
 TEST(parallel_cjs_destructured_require_exact_parity) {
     char tmpdir[256];
@@ -3157,6 +3339,15 @@ TEST(parallel_cjs_destructured_require_exact_parity) {
     static const char *const sources[3] = {
         "const { lift, scale: triple } = require('./lib.js');\n"
         "const { missing: wrong } = require('./lib.js');\n"
+        "const { scale: scaled } = r\\u0065quire('./lib.js');\n"
+        "function viaEscape(n) { return scaled(n); }\n"
+        "let { scale: changed, lift: stillLift } = require('./lib.js');\n"
+        "var { scale: stillScale } = require('./lib.js');\n"
+        "var stillScale;\n"
+        "function mutateParameter(stillLift) { stillLift = lift; }\n"
+        "function mutateInClosure() { ({ value: changed } = source); }\n"
+        "function viaChanged(n) { return changed(n); }\n"
+        "function viaStill(n) { return stillScale(stillLift(n)); }\n"
         "triple(1);\n"
         "function run(n) { return triple(lift(n)); }\n"
         "function callAbsent() { return wrong(); }\n"
@@ -3170,6 +3361,7 @@ TEST(parallel_cjs_destructured_require_exact_parity) {
         "module.exports = { lift, scale, triple, wrong };\n",
         "function lift() { return 99; }\nfunction triple() { return 123; }\n"
         "function missing() { return 0; }\n"
+        "function changed() { return 1; }\n"
         "module.exports = { lift, triple, missing };\n"};
     cbm_file_info_t files[3] = {0};
     for (int i = 0; i < 3; i++) {
@@ -3195,6 +3387,10 @@ TEST(parallel_cjs_destructured_require_exact_parity) {
             continue;
         }
         const cbm_gbuf_node_t *run = cbm_gbuf_find_by_qn(g, "cjs.entry.run");
+        const cbm_gbuf_node_t *escaped = cbm_gbuf_find_by_qn(g, "cjs.entry.viaEscape");
+        const cbm_gbuf_node_t *changed = cbm_gbuf_find_by_qn(g, "cjs.entry.viaChanged");
+        const cbm_gbuf_node_t *still = cbm_gbuf_find_by_qn(g, "cjs.entry.viaStill");
+        const cbm_gbuf_node_t *decoy_changed = cbm_gbuf_find_by_qn(g, "cjs.other.changed");
         const cbm_gbuf_node_t *lift = cbm_gbuf_find_by_qn(g, "cjs.lib.lift");
         const cbm_gbuf_node_t *scale = cbm_gbuf_find_by_qn(g, "cjs.lib.scale");
         const cbm_gbuf_node_t *entry = cbm_gbuf_find_by_qn(g, "cjs.entry");
@@ -3205,12 +3401,16 @@ TEST(parallel_cjs_destructured_require_exact_parity) {
         const cbm_gbuf_node_t *other_triple = cbm_gbuf_find_by_qn(g, "cjs.other.triple");
         const cbm_gbuf_node_t *lib_triple = cbm_gbuf_find_by_qn(g, "cjs.lib.triple");
         const cbm_gbuf_node_t *lib_wrong = cbm_gbuf_find_by_qn(g, "cjs.lib.wrong");
-        if (!run || !lift || !scale || !entry || !absent || !with_cb || !with_alias ||
-            !other_lift || !other_triple || !lib_triple || !lib_wrong) {
+        if (!run || !escaped || !changed || !still || !decoy_changed || !lift || !scale || !entry ||
+            !absent || !with_cb || !with_alias || !other_lift || !other_triple || !lib_triple ||
+            !lib_wrong) {
             continue;
         }
         got[route][CJS_RUN_LIFT] = count_edges_between_nodes(g, run, lift, "CALLS");
         got[route][CJS_RUN_SCALE] = count_edges_between_nodes(g, run, scale, "CALLS");
+        got[route][CJS_ESCAPED_SCALE] = count_edges_between_nodes(g, escaped, scale, "CALLS");
+        got[route][CJS_STABLE_LIFT] = count_edges_between_nodes(g, still, lift, "CALLS");
+        got[route][CJS_STABLE_SCALE] = count_edges_between_nodes(g, still, scale, "CALLS");
         got[route][CJS_RUN_TOTAL] = count_outgoing_edges(g, run, "CALLS");
         got[route][CJS_FILE_SCALE] = count_edges_between_nodes(g, entry, scale, "CALLS");
         got[route][CJS_FILE_TOTAL] = count_outgoing_edges(g, entry, "CALLS");
@@ -3218,26 +3418,19 @@ TEST(parallel_cjs_destructured_require_exact_parity) {
         got[route][CJS_SHADOW_TOTAL] = count_outgoing_edges(g, with_cb, "CALLS") +
                                        count_outgoing_edges(g, with_alias, "CALLS");
         got[route][CJS_DECOY] = count_edges_between_nodes(g, run, other_lift, "CALLS") +
+                                count_edges_between_nodes(g, changed, scale, "CALLS") +
+                                count_edges_between_nodes(g, changed, decoy_changed, "CALLS") +
                                 count_edges_between_nodes(g, run, other_triple, "CALLS") +
                                 count_edges_between_nodes(g, run, lib_triple, "CALLS") +
                                 count_edges_between_nodes(g, entry, lib_triple, "CALLS") +
                                 count_edges_between_nodes(g, absent, lib_wrong, "CALLS");
     }
-    static const int want[CJS_COUNT] = {1, 1, 2, 1, 1, 0, 0, 0};
-    bool ok = true;
-    for (int route = 0; route < 2; route++) {
-        for (int k = 0; k < CJS_COUNT; k++) {
-            if (got[route][k] != want[k]) {
-                printf("  CJS route=%d metric=%d got=%d want=%d\n", route, k, got[route][k],
-                       want[k]);
-                ok = false;
-            }
-        }
-    }
     cbm_gbuf_free(graphs[0]);
     cbm_gbuf_free(graphs[1]);
     th_rmtree(tmpdir);
-    ASSERT_TRUE(ok);
+    bool sequential = cjs_calls_match(0, got[0]);
+    bool parallel = cjs_calls_match(1, got[1]);
+    ASSERT_TRUE(sequential && parallel);
     PASS();
 }
 
@@ -3907,7 +4100,7 @@ TEST(parallel_kotlin_external_protocol_does_not_use_project_class_method_tail) {
         "  val callback = ::projectHandler\n"
         "  return callback()\n"
         "}\n"
-        "class Box { operator fun plus(other: Box): Box = this }\n"
+        "class Box { operator fun plus(other: Box): Box = this; }\n"
         "fun operatorCaller(left: Box, right: Box): Box = left + right\n";
     const char *project = "cbm_kt_target_policy";
 
@@ -4027,9 +4220,9 @@ TEST(parallel_kotlin_external_protocol_does_not_use_project_class_method_tail) {
 TEST(parallel_kotlin_nonbinary_operator_carriers_reach_graph) {
     static const char definitions_source[] =
         "package app\n"
-        "class UnaryBox { operator fun unaryMinus(): UnaryBox = this }\n"
-        "class Bag { operator fun contains(value: Int): Boolean = true }\n"
-        "class Slots { operator fun get(index: Int): Int = index }\n"
+        "class UnaryBox { operator fun unaryMinus(): UnaryBox = this; }\n"
+        "class Bag { operator fun contains(value: Int): Boolean = true; }\n"
+        "class Slots { operator fun get(index: Int): Int = index; }\n"
         "class Counter {\n"
         "  operator fun inc(): Counter = this\n"
         "  operator fun dec(): Counter = this\n"
@@ -4046,9 +4239,9 @@ TEST(parallel_kotlin_nonbinary_operator_carriers_reach_graph) {
                                          "fun isBag(value: Any): Boolean = value is Bag\n"
                                          "fun assign(slots: Slots) { slots[0] = 1 }\n";
     static const char source[] = "package app\n"
-                                 "class UnaryBox { operator fun unaryMinus(): UnaryBox = this }\n"
-                                 "class Bag { operator fun contains(value: Int): Boolean = true }\n"
-                                 "class Slots { operator fun get(index: Int): Int = index }\n"
+                                 "class UnaryBox { operator fun unaryMinus(): UnaryBox = this; }\n"
+                                 "class Bag { operator fun contains(value: Int): Boolean = true; }\n"
+                                 "class Slots { operator fun get(index: Int): Int = index; }\n"
                                  "class Counter {\n"
                                  "  operator fun inc(): Counter = this\n"
                                  "  operator fun dec(): Counter = this\n"
@@ -5407,6 +5600,743 @@ TEST(parallel_python_lsp_override_emits_lsp_strategy_edges) {
     PASS();
 }
 
+TEST(parallel_go_typed_route_names_and_recursion_keep_exact_targets) {
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cbm_par_goroute_XXXXXX");
+    if (!cbm_mkdtemp(tmpdir)) {
+        FAIL("mkdtemp failed");
+    }
+    char path[512];
+    snprintf(path, sizeof(path), "%s/main.go", tmpdir);
+    const char *source =
+        "package main\n"
+        "import \"net/http\"\n"
+        "type routeMux struct{}\n"
+        "func newMux() *routeMux { return &routeMux{} }\n"
+        "func (m *routeMux) HandleFunc(path string, h func(http.ResponseWriter, *http.Request)) {}\n"
+        "type Client struct{}\n"
+        "func newClient() *Client { return &Client{} }\n"
+        "func (c *Client) put(path string) {}\n"
+        "func (c *Client) Get(path string) {}\n"
+        "func (c *Client) call(n int) { if n > 0 { c.call(n - 1) } }\n"
+        "func call(n int) {}\n"
+        "func handler(w http.ResponseWriter, r *http.Request) {}\n"
+        "func typed() {\n"
+        " m := newMux()\n"
+        " m.HandleFunc(\"/typed\", handler)\n"
+        " c := newClient()\n"
+        " c.put(\"/typed-put\")\n"
+        " c.Get(\"/typed-get\")\n"
+        " c.call(1)\n"
+        "}\n"
+        "func external() { http.Handle(\"/external\", http.HandlerFunc(handler)) }\n";
+    if (th_write_file(path, source) != 0) {
+        th_rmtree(tmpdir);
+        FAIL("fixture write failed");
+    }
+    cbm_file_info_t file = {.path = path, .rel_path = "main.go", .language = CBM_LANG_GO};
+    const char *project = "cbm_par_goroute";
+    cbm_gbuf_t *graphs[3] = {
+        run_sequential_with_lsp_cross(project, tmpdir, &file, 1),
+        run_parallel(project, tmpdir, &file, 1, 2),
+        NULL,
+    };
+    const size_t saved_budget = cbm_mem_budget();
+    const size_t budget = (size_t)1024 * 1024 * 1024;
+    cbm_mem_set_budget_for_tests(budget);
+    cbm_mem_set_charged_for_tests(budget - budget / 16);
+    g_harness_spill = true;
+    graphs[2] = run_parallel(project, tmpdir, &file, 1, 2);
+    const int64_t parked = g_harness_parked;
+    g_harness_spill = false;
+    cbm_mem_set_charged_for_tests(0);
+    cbm_mem_set_budget_for_tests(saved_budget);
+
+    bool ok[3] = {false, false, false};
+    const char *targets[] = {"routeMux.HandleFunc", "Client.put", "Client.Get", "Client.call"};
+    for (int i = 0; i < 3; i++) {
+        const cbm_gbuf_t *gbuf = graphs[i];
+        ok[i] = gbuf && find_unique_callable_node_by_tail(gbuf, "Client.call") &&
+                cbm_gbuf_find_by_qn(gbuf, "cbm_par_goroute.call") &&
+                !has_edge_from_callable_to_qn(gbuf, "Client.call", "cbm_par_goroute.call",
+                                             "CALLS") &&
+                !find_calls_edge_by_tails(gbuf, "Client.call", "Client.call") &&
+                has_edge_from_callable_to_qn(gbuf, "cbm_par_goroute.external",
+                                             "__route__ANY__/external", "CALLS");
+        for (size_t j = 0; j < sizeof(targets) / sizeof(targets[0]); j++) {
+            const cbm_gbuf_edge_t *edge =
+                find_calls_edge_by_tails(gbuf, "cbm_par_goroute.typed", targets[j]);
+            ok[i] = ok[i] && edge && edge->properties_json &&
+                    strstr(edge->properties_json, "\"strategy\":\"lsp_");
+        }
+    }
+    graph_fp_t par = graphs[1] ? graph_fingerprint(graphs[1]) : (graph_fp_t){0};
+    graph_fp_t spill = graphs[2] ? graph_fingerprint(graphs[2]) : (graph_fp_t){0};
+    for (int i = 0; i < 3; i++) {
+        cbm_gbuf_free(graphs[i]);
+    }
+    th_rmtree(tmpdir);
+    ASSERT_EQ((int)parked, 1);
+    ASSERT_TRUE(ok[0]);
+    ASSERT_TRUE(ok[1]);
+    ASSERT_TRUE(ok[2]);
+    ASSERT_GT(par.count, 0);
+    ASSERT_EQ(par.count, spill.count);
+    ASSERT_EQ(par.sum, spill.sum);
+    ASSERT_EQ(par.xr, spill.xr);
+    PASS();
+}
+
+typedef struct {
+    const cbm_gbuf_t *graph;
+    int calls, references, writes, configures, emits, listens;
+    bool valid;
+} go_owner_edges_t;
+
+static void go_owner_edge(const cbm_gbuf_edge_t *edge, void *userdata) {
+    go_owner_edges_t *state = userdata;
+    const cbm_gbuf_node_t *target = cbm_gbuf_find_by_id(state->graph, edge->target_id);
+    if (!target || !target->name)
+        return;
+    bool call = strcmp(edge->type, "CALLS") == 0 &&
+                (strcmp(target->name, "LinuxInit") == 0 ||
+                 strcmp(target->name, "WindowsInit") == 0);
+    bool reference = strcmp(edge->type, "CALL_REFERENCE") == 0 &&
+                     (strcmp(target->name, "LinuxHandler") == 0 ||
+                      strcmp(target->name, "WindowsHandler") == 0);
+    bool write = strcmp(edge->type, "WRITES") == 0 &&
+                 (strcmp(target->name, "LinuxCounter") == 0 ||
+                  strcmp(target->name, "WindowsCounter") == 0);
+    bool configure = strcmp(edge->type, "CONFIGURES") == 0 && target->label &&
+                     strcmp(target->label, "EnvVar") == 0 &&
+                     (strcmp(target->name, "NATIVE_LINUX_KEY") == 0 ||
+                      strcmp(target->name, "NATIVE_WINDOWS_KEY") == 0);
+    bool channel = target->label && strcmp(target->label, "Channel") == 0 &&
+                   strcmp(target->name, "Boot") == 0;
+    bool emit = channel && strcmp(edge->type, "EMITS") == 0;
+    bool listen = channel && strcmp(edge->type, "LISTENS_ON") == 0;
+    if (!call && !reference && !write && !configure && !emit && !listen)
+        return;
+    const cbm_gbuf_node_t *source = cbm_gbuf_find_by_id(state->graph, edge->source_id);
+    state->valid = state->valid && source && source->name && source->label &&
+                   source->file_path && target->file_path && source->properties_json &&
+                   strcmp(source->name, "Boot") == 0 &&
+                   strcmp(source->label, "Function") == 0 &&
+                   (!(call || reference || write) ||
+                    strcmp(source->file_path, target->file_path) == 0) &&
+                   strstr(source->properties_json, "\"go_physical_decl\":1");
+    if (configure) {
+        const char *expected = strcmp(target->name, "NATIVE_LINUX_KEY") == 0
+                                   ? "boot_linux.go" : "boot_windows.go";
+        state->valid = state->valid && source && source->file_path &&
+                       strcmp(source->file_path, expected) == 0 && edge->properties_json &&
+                       strstr(edge->properties_json, "\"strategy\":\"env_access\"");
+    }
+    if (emit || listen)
+        state->valid = state->valid && edge->properties_json &&
+                       strstr(edge->properties_json, "\"transport\":\"websocket\"");
+    state->calls += call;
+    state->references += reference;
+    state->writes += write;
+    state->configures += configure;
+    state->emits += emit;
+    state->listens += listen;
+}
+
+TEST(parallel_go_native_owners_work_without_compiler_preparation) {
+    char tmp[512] = "/tmp/cbm_go_owners_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    static const char *const names[] = {"boot_linux.go", "boot_windows.go"};
+    static const char *const sources[] = {
+        "package main\nimport \"os\"\n"
+        "func LinuxInit() {}\nfunc LinuxHandler() {}\nvar LinuxCounter int\n"
+        "func Boot() { LinuxInit(); Boot();"
+        " func(func()) {}(LinuxHandler); LinuxCounter = 1;"
+        " _ = os.Getenv(\"NATIVE_LINUX_KEY\");"
+        " var conn interface { WriteJSON(any) error; ReadJSON(any) error };"
+        " conn.WriteJSON(nil); conn.ReadJSON(nil) }\n",
+        "package main\nimport \"os\"\n"
+        "func WindowsInit() {}\nfunc WindowsHandler() {}\nvar WindowsCounter int\n"
+        "func Boot() { WindowsInit(); Boot();"
+        " func(func()) {}(WindowsHandler); WindowsCounter = 1;"
+        " _ = os.Getenv(\"NATIVE_WINDOWS_KEY\");"
+        " var conn interface { WriteJSON(any) error; ReadJSON(any) error };"
+        " conn.WriteJSON(nil); conn.ReadJSON(nil) }\n",
+    };
+    char paths[2][1024];
+    cbm_file_info_t files[2] = {0};
+    bool ok = true;
+    for (int i = 0; i < 2; i++) {
+        snprintf(paths[i], sizeof(paths[i]), "%s/%s", tmp, names[i]);
+        ok = ok && th_write_file(paths[i], sources[i]) == 0;
+        files[i] = (cbm_file_info_t){
+            .path = paths[i], .rel_path = (char *)names[i], .language = CBM_LANG_GO};
+    }
+    cbm_gbuf_t *graphs[3] = {0};
+    if (ok) {
+        graphs[0] = run_sequential_with_lsp_cross_and_mutator(
+            "go-owner", tmp, files, 2, NULL, NULL, true);
+        graphs[1] = run_parallel_with_extract_opts_and_mutator(
+            "go-owner", tmp, files, 2, 2, NULL, NULL, NULL, true);
+    }
+    const size_t saved_budget = cbm_mem_budget();
+    const size_t budget = (size_t)1024 * 1024 * 1024;
+    cbm_mem_set_budget_for_tests(budget);
+    cbm_mem_set_charged_for_tests(budget - budget / 16);
+    g_harness_spill = true;
+    if (ok)
+        graphs[2] = run_parallel_with_extract_opts_and_mutator(
+            "go-owner", tmp, files, 2, 2, NULL, NULL, NULL, true);
+    const int64_t parked = g_harness_parked;
+    g_harness_spill = false;
+    cbm_mem_set_charged_for_tests(0);
+    cbm_mem_set_budget_for_tests(saved_budget);
+    graph_fp_t fingerprints[3] = {0};
+    for (int i = 0; i < 3; i++) {
+        go_owner_edges_t edges = {.graph = graphs[i], .valid = true};
+        if (graphs[i]) {
+            cbm_gbuf_foreach_edge(graphs[i], go_owner_edge, &edges);
+            fingerprints[i] = graph_fingerprint(graphs[i]);
+        }
+        ok = ok && graphs[i] && edges.valid && edges.calls == 2 &&
+             edges.references == 2 && edges.writes == 2 && edges.configures == 2 &&
+             edges.emits == 2 && edges.listens == 2;
+        cbm_gbuf_free(graphs[i]);
+    }
+    th_rmtree(tmp);
+    ASSERT_TRUE(ok);
+    ASSERT_EQ((int)parked, 2);
+    ASSERT_GT(fingerprints[1].count, 0);
+    ASSERT_EQ(fingerprints[1].count, fingerprints[2].count);
+    ASSERT_EQ(fingerprints[1].sum, fingerprints[2].sum);
+    ASSERT_EQ(fingerprints[1].xr, fingerprints[2].xr);
+    PASS();
+}
+
+static bool go_same_file_owner(const cbm_gbuf_t *graph, const char *target_name,
+                               const char *source_name, const char *path, size_t name_start) {
+    const cbm_gbuf_node_t *target = cbm_gbuf_find_by_qn(graph, target_name);
+    const cbm_gbuf_edge_t **edges = NULL;
+    int count = 0;
+    if (!target ||
+        cbm_gbuf_find_edges_by_target_type(graph, target->id, "CALLS", &edges, &count) != 0 ||
+        count != 1)
+        return false;
+    const cbm_gbuf_node_t *owner = cbm_gbuf_find_by_id(graph, edges[0]->source_id);
+    char name_span[64];
+    snprintf(name_span, sizeof(name_span), "\"name_start_byte\":%zu,", name_start);
+    return owner && owner->file_path && strcmp(owner->file_path, path) == 0 && owner->name &&
+           strcmp(owner->name, source_name) == 0 && owner->properties_json &&
+           strstr(owner->properties_json, "\"go_physical_decl\":1") &&
+           strstr(owner->properties_json, name_span);
+}
+
+static void go_drop_owner_fixture_tree(CBMFileResult **cache, int count, void *unused) {
+    (void)unused;
+    for (int i = 0; i < count; i++)
+        cbm_free_tree(cache[i]);
+}
+
+TEST(parallel_go_same_file_declarations_use_the_occurrence_owner) {
+    char tmp[512] = "/tmp/cbm_go_local_owners_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/owners.go", tmp);
+    const char source[] = "package owners\n"
+                          "func BlankA() {}\n"
+                          "func BlankB() {}\n"
+                          "func NamedA() {}\n"
+                          "func NamedB() {}\n"
+                          "func _() { BlankA() }; func _() { BlankB() }\n"
+                          "func Duplicate() { NamedA() }\n"
+                          "func Duplicate() { NamedB() }\n";
+    bool written = th_write_file(path, source) == 0;
+    cbm_file_info_t file = {.path = path, .rel_path = "owners.go", .language = CBM_LANG_GO};
+    cbm_gbuf_t *graphs[2] = {0};
+    if (written) {
+        graphs[0] =
+            run_sequential_with_lsp_cross_and_mutator("go-owner", tmp, &file, 1, NULL, NULL, true);
+        graphs[1] = run_parallel_with_extract_opts_and_mutator(
+            "go-owner", tmp, &file, 1, 2, NULL, go_drop_owner_fixture_tree, NULL, true);
+    }
+    const char *targets[] = {"go-owner.BlankA", "go-owner.BlankB", "go-owner.NamedA",
+                             "go-owner.NamedB"};
+    const char *owners[] = {"_", "_", "Duplicate", "Duplicate"};
+    const char *sites[] = {"_() { BlankA", "_() { BlankB", "Duplicate() { NamedA",
+                           "Duplicate() { NamedB"};
+    bool exact = written;
+    for (int i = 0; i < 2; i++) {
+        const cbm_gbuf_t *g = graphs[i];
+        for (size_t j = 0; j < sizeof(targets) / sizeof(*targets); j++) {
+            size_t name_start = (size_t)(strstr(source, sites[j]) - source);
+            exact = exact && g &&
+                    go_same_file_owner(g, targets[j], owners[j], file.rel_path, name_start);
+        }
+        cbm_gbuf_free(graphs[i]);
+    }
+    th_rmtree(tmp);
+    ASSERT_TRUE(exact);
+    PASS();
+}
+
+TEST(parallel_go_private_methods_follow_package_clauses) {
+    char tmp[512] = "/tmp/cbm_go_private_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    const char *project = "go-private";
+    char *names[] = {"iface.go", "impl.go", "external_test.go", "methods.go"};
+    const char *sources[] = {
+        "package p\ntype seal interface { quiet() }\ntype Reader interface { Read() }\n"
+        "type Empty interface{}\n",
+        "package p\ntype Local struct{}\ntype Foreign struct{}\n",
+        "package p_test\ntype External struct{}\nfunc (External) quiet() {}\n"
+        "func (Foreign) Read() {}\n",
+        "package p\nfunc (Local) quiet() {}\nfunc (Local) Read() {}\nfunc (Empty) Read() {}\n"};
+    enum { FILE_COUNT = sizeof(names) / sizeof(names[0]) };
+    char paths[FILE_COUNT][1024];
+    cbm_file_info_t files[FILE_COUNT] = {0};
+    int written = 0;
+    for (int i = 0; i < FILE_COUNT; i++) {
+        snprintf(paths[i], sizeof(paths[i]), "%s/%s", tmp, names[i]);
+        written |= th_write_file(paths[i], sources[i]);
+        files[i] =
+            (cbm_file_info_t){.path = paths[i], .rel_path = names[i], .language = CBM_LANG_GO};
+    }
+    cbm_gbuf_t *graphs[2] = {
+        run_sequential_with_lsp_cross_and_mutator(project, tmp, files, FILE_COUNT, NULL, NULL,
+                                                  true),
+        run_parallel_with_extract_opts_and_mutator(project, tmp, files, FILE_COUNT, 2, NULL, NULL,
+                                                   NULL, true),
+    };
+    th_rmtree(tmp);
+    bool ok = written == 0;
+    for (int i = 0; i < 2; i++) {
+        cbm_gbuf_t *gb = graphs[i];
+        ASSERT_NOT_NULL(gb);
+        const cbm_gbuf_node_t *iface = cbm_gbuf_find_by_qn(gb, "go-private.seal");
+        const cbm_gbuf_node_t *method = find_unique_callable_node_by_tail(gb, "seal.quiet");
+        const cbm_gbuf_node_t *file = cbm_pipeline_file_node(gb, project, names[2]);
+        ok = ok && file && file->properties_json &&
+             strstr(file->properties_json, "\"package\":\"p_test\"");
+        const cbm_gbuf_node_t *reader = cbm_gbuf_find_by_qn(gb, "go-private.Reader");
+        const cbm_gbuf_node_t *local = cbm_gbuf_find_by_qn(gb, "go-private.Local");
+        const cbm_gbuf_node_t *foreign = cbm_gbuf_find_by_qn(gb, "go-private.Foreign");
+        const cbm_gbuf_node_t *empty = cbm_gbuf_find_by_qn(gb, "go-private.Empty");
+        const cbm_gbuf_node_t *local_read = cbm_gbuf_find_by_qn(gb, "go-private.Local.Read");
+        const cbm_gbuf_node_t *foreign_read = cbm_gbuf_find_by_qn(gb, "go-private.Foreign.Read");
+        const cbm_gbuf_node_t *empty_read = cbm_gbuf_find_by_qn(gb, "go-private.Empty.Read");
+        const cbm_gbuf_node_t *requirement = cbm_gbuf_find_by_qn(gb, "go-private.Reader.Read");
+        ok = ok && reader && local && foreign && empty && local_read && foreign_read &&
+             empty_read && requirement &&
+             count_edges_between_nodes(gb, reader, requirement, "DEFINES_METHOD") == 1 &&
+             count_edges_between_nodes(gb, local, local_read, "DEFINES_METHOD") == 1 &&
+             count_edges_between_nodes(gb, local, reader, "IMPLEMENTS") == 1 &&
+             count_edges_between_nodes(gb, local_read, requirement, "OVERRIDE") == 1 &&
+             count_edges_between_nodes(gb, foreign, foreign_read, "DEFINES_METHOD") == 0 &&
+             count_edges_between_nodes(gb, foreign, reader, "IMPLEMENTS") == 0 &&
+             count_edges_between_nodes(gb, foreign_read, requirement, "OVERRIDE") == 0 &&
+             count_edges_between_nodes(gb, empty, empty_read, "DEFINES_METHOD") == 0 &&
+             count_edges_between_nodes(gb, local, empty, "IMPLEMENTS") == 0;
+        for (int j = 0; j < 2; j++) {
+            const cbm_gbuf_node_t *type =
+                cbm_gbuf_find_by_qn(gb, j ? "go-private.External" : "go-private.Local");
+            const cbm_gbuf_node_t *impl =
+                find_unique_callable_node_by_tail(gb, j ? "External.quiet" : "Local.quiet");
+            ok = ok && count_edges_between_nodes(gb, type, iface, "IMPLEMENTS") == !j &&
+                 count_edges_between_nodes(gb, impl, method, "OVERRIDE") == !j;
+        }
+        cbm_gbuf_free(gb);
+    }
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+static int64_t go_fixture_method(cbm_gbuf_t *gb, int64_t owner, const char *prefix, int ordinal) {
+    char name[CBM_SZ_32], qn[CBM_SZ_128];
+    snprintf(name, sizeof(name), "Method%d", ordinal);
+    snprintf(qn, sizeof(qn), "%s.%s", prefix, name);
+    int64_t id = cbm_gbuf_upsert_node(gb, "Method", name, qn, "wide.go", 1, 1, "{}");
+    return id > 0 && cbm_gbuf_insert_edge(gb, owner, id, "DEFINES_METHOD", "{}") > 0 ? id : 0;
+}
+
+static int check_wide_go_interface(bool fail_index) {
+    cbm_gbuf_t *gb = cbm_gbuf_new("wide", "/tmp");
+    ASSERT_NOT_NULL(gb);
+    int64_t file =
+        cbm_gbuf_upsert_node(gb, "File", "wide.go", "wide.__file__", "wide.go", 1, 1, "{}");
+    int64_t iface = cbm_gbuf_upsert_node(gb, "Interface", "API", "wide.API", "wide.go", 1, 1, "{}");
+    int64_t complete =
+        cbm_gbuf_upsert_node(gb, "Struct", "Complete", "wide.Complete", "wide.go", 1, 1, "{}");
+    int64_t incomplete =
+        cbm_gbuf_upsert_node(gb, "Struct", "Incomplete", "wide.Incomplete", "wide.go", 1, 1, "{}");
+    ASSERT_GT(file, 0);
+    ASSERT_GT(iface, 0);
+    ASSERT_GT(complete, 0);
+    ASSERT_GT(incomplete, 0);
+    enum { METHOD_COUNT = CBM_SZ_128 + 1 };
+    int64_t last_requirement = 0, last_match = 0;
+    for (int i = 0; i < METHOD_COUNT; i++) {
+        last_requirement = go_fixture_method(gb, iface, "wide.API", i);
+        last_match = go_fixture_method(gb, complete, "wide.Complete", i);
+        ASSERT_GT(last_requirement, 0);
+        ASSERT_GT(last_match, 0);
+        if (i < METHOD_COUNT - 1) {
+            ASSERT_GT(go_fixture_method(gb, incomplete, "wide.Incomplete", i), 0);
+        }
+    }
+    cbm_pipeline_ctx_t ctx = {.project_name = "wide", .gbuf = gb};
+    bool fired = false;
+    size_t before = cbm_mem_class_live_blocks(CBM_MEM_CLASS_SEMANTIC);
+#if defined(CBM_MEM_TEST_API) && CBM_MEM_TEST_API
+    if (fail_index) {
+        cbm_mem_test_fail_next_realloc(CBM_MEM_CLASS_SEMANTIC);
+    }
+#endif
+    int result = cbm_pipeline_implements_go(&ctx);
+#if defined(CBM_MEM_TEST_API) && CBM_MEM_TEST_API
+    fired = cbm_mem_test_reset_realloc_failure();
+#endif
+    ASSERT_EQ(fired, fail_index);
+    ASSERT_EQ(cbm_mem_class_live_blocks(CBM_MEM_CLASS_SEMANTIC), before);
+    ASSERT_EQ(result, METHOD_COUNT + 1);
+    const cbm_gbuf_edge_t **edges = NULL;
+    int count = 0;
+    cbm_gbuf_find_edges_by_source_type(gb, last_match, "OVERRIDE", &edges, &count);
+    ASSERT_EQ(count, 1);
+    ASSERT_EQ(edges[0]->target_id, last_requirement);
+    cbm_gbuf_find_edges_by_source_type(gb, complete, "IMPLEMENTS", &edges, &count);
+    ASSERT_EQ(count, 1);
+    ASSERT_EQ(edges[0]->target_id, iface);
+    cbm_gbuf_find_edges_by_source_type(gb, incomplete, "IMPLEMENTS", &edges, &count);
+    ASSERT_EQ(count, 0);
+    cbm_gbuf_free(gb);
+    PASS();
+}
+
+TEST(parallel_go_wide_interface_requires_every_method) {
+    return check_wide_go_interface(false);
+}
+
+#if defined(CBM_MEM_TEST_API) && CBM_MEM_TEST_API
+TEST(parallel_go_method_index_failure_falls_back) {
+    return check_wide_go_interface(true);
+}
+#endif
+
+static const char go_scope_fixture[] =
+    "package shadow\n"
+    "import \"net/http\"\n"
+    "import \"go-shadow/facade\"\n"
+    "func take(any) {}\n"
+    "func target() {}\n"
+    "func Parameter(score int) { score = 1; _ = score }\n"
+    "func NamedResult() (score int) { score = 1; return score }\n"
+    "func Variadic(score ...int) { score[0] = 1; _ = score }\n"
+    "func (score Box) Receiver() { score = Box{}; _ = score }\n"
+    "func (g *GenericBox[score]) GenericReceiver(arg score) { var v score; _ = v }\n"
+    "func Nested() { { var score int; score = 1; _ = score } }\n"
+    "func ShortInit() { score := score; _ = score }\n"
+    "func VarInit() { var score = score; _ = score }\n"
+    "func IfOnly() { if score := 1; score > 0 { score = 2; _ = score } }\n"
+    "func AfterIf() { if score := 1; score > 0 { score = 2 }; score = 3; _ = score }\n"
+    "func RangeOnly() { for score := range []int{1} { score = 2; _ = score } }\n"
+    "func SwitchOnly(v any) { switch score := v.(type) {\n"
+    "case int: score = 2; _ = score\n"
+    "default: _ = score\n"
+    "} }\n"
+    "func SwitchHeader(v any) { switch Marker := v.(type) {\n"
+    "case Marker: _ = Marker\n"
+    "switch Other := v.(type) { default: _ = Other }; var nested = Marker; _ = nested\n"
+    "default: _ = Marker\n"
+    "} }\n"
+    "func SelectOnly(c <-chan int) { select { case score := <-c: score = 2; _ = score } }\n"
+    "func SelectSibling(c <-chan int) { select { case score := <-c: _ = score; "
+    "default: _ = score } }\n"
+    "func Member(member int, b Box) { b.member = member; _ = b.member }\n"
+    "func SharedFields(b B, a *A) { b.Shared = a.Shared; _ = b.Shared }\n"
+    "func SecondOnly(b B) { b.Shared = 1; _ = b.Shared }\n"
+    "func Argument(b B) { take(b.Shared) }\n"
+    "func Reused() { var b B; _ = b.Shared; b, n := b, 1; b.Shared = n }\n"
+    "func ReusedParam(b B) { b, n := b, 1; b.Shared = n; _ = b.Shared }\n"
+    "func RangeValue(items []B) { for _, b := range items { take(b.Shared); b.Shared = 2 } }\n"
+    "func NestedRange() { type item struct { member int }; groups := []struct{ items []item }{}; "
+    "for _, g := range groups { for _, v := range g.items { take(v.member); v.member = 1 } } }\n"
+    "func LocalRecord(v struct{ label, score int }) { v.label = 1; _ = v.label; _ = v.score }\n"
+    "func LocalType() { type item struct { member int }; var v item; v.member = 1; _ = v.member }\n"
+    "func LocalAlias() { type A struct{ Shared int }; type Alias = A; type Next Alias; "
+    "var x Next; x.Shared = 1; take(x.Shared) }\n"
+    "func Literal() { type item struct { x, member int }; v := &item{}; v.member = 2; "
+    "take(v.member) }\n"
+    "func Inline(v struct { member int }) { v.member = 1; _ = v.member }\n"
+    "func Mixed(v Box) { { v := struct{ member int }{}; v.member = 0 }; v.member = 1; _ = v.member "
+    "}\n"
+    "func Promoted(v struct { Box }) { v.member = 1; _ = v.member }\n"
+    "func Indirect() { v := facade.New(); v.UniqueValue = 1; _ = v.UniqueValue; f := v.Run; _ = f "
+    "}\n"
+    "func Qualified(Request int) { var r http.Request; _ = r; _ = Request }\n"
+    "func Alias() { callback := target; take((callback)) }\n"
+    "func ShadowedCallable(target func()) { take((target)) }\n";
+
+TEST(parallel_go_local_shadow_initializer_occurrences) {
+    CBMFileResult *result = cbm_extract_file(go_scope_fixture, (int)strlen(go_scope_fixture),
+                                             CBM_LANG_GO, "go-shadow", "scope.go", 0, NULL, NULL);
+    ASSERT_NOT_NULL(result);
+    const char *short_init = strstr(go_scope_fixture, ":= score; _ = score");
+    const char *var_init = strstr(go_scope_fixture, "var score = score; _ = score");
+    const struct {
+        const char *site;
+        const char *name;
+        bool shadowed;
+    } occurrences[] = {
+        {strstr(short_init, "score"), "score", false},
+        {strstr(short_init, "_ = score") + sizeof("_ = ") - 1U, "score", true},
+        {strstr(var_init, "= score") + sizeof("= ") - 1U, "score", false},
+        {strstr(var_init, "_ = score") + sizeof("_ = ") - 1U, "score", true},
+        {strstr(go_scope_fixture, "http.Request") + sizeof("http.") - 1U, "Request", false},
+        {strstr(go_scope_fixture, "_ = Request") + sizeof("_ = ") - 1U, "Request", true},
+        {strstr(go_scope_fixture, "arg score") + sizeof("arg ") - 1U, "score", true},
+        {strstr(go_scope_fixture, "case Marker:") + sizeof("case ") - 1U, "Marker", false},
+        {strstr(go_scope_fixture, "Marker: _ = Marker") + sizeof("Marker: _ = ") - 1U, "Marker",
+         true},
+        {strstr(go_scope_fixture, "nested = Marker") + sizeof("nested = ") - 1U, "Marker", true},
+        {strstr(go_scope_fixture, "default: _ = Marker") + sizeof("default: _ = ") - 1U, "Marker",
+         true},
+    };
+    bool found[sizeof(occurrences) / sizeof(*occurrences)] = {0};
+    for (int i = 0; i < result->usages.count; i++) {
+        const CBMUsage *usage = &result->usages.items[i];
+        for (size_t j = 0; j < sizeof(occurrences) / sizeof(*occurrences); j++) {
+            uint32_t position = (uint32_t)(occurrences[j].site - go_scope_fixture);
+            if (usage->site_start_byte == position &&
+                strcmp(usage->ref_name, occurrences[j].name) == 0) {
+                found[j] = usage->semantic_reference_local_shadow == occurrences[j].shadowed;
+            }
+        }
+    }
+    cbm_free_result(result);
+    for (size_t i = 0; i < sizeof(found) / sizeof(*found); i++)
+        ASSERT_TRUE(found[i]);
+    PASS();
+}
+
+TEST(parallel_go_local_shadows_package_values_and_writes) {
+    char tmp[512] = "/tmp/cbm_go_local_shadow_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    char source[1024];
+    char defs[1024];
+    snprintf(source, sizeof(source), "%s/scope.go", tmp);
+    snprintf(defs, sizeof(defs), "%s/defs.go", tmp);
+    int written = th_write_file(source, go_scope_fixture);
+    written |=
+        th_write_file(defs, "package shadow\nvar score int\ntype Box struct { member int }\n"
+                            "type GenericBox[T any] struct{}\ntype Marker int\n"
+                            "type A struct { First, Shared int }\ntype B struct { Shared int }\n");
+    char other[1024];
+    snprintf(other, sizeof(other), "%s/other", tmp);
+    cbm_mkdir(other);
+    snprintf(other, sizeof(other), "%s/other/defs.go", tmp);
+    written |= th_write_file(other, "package other\ntype Remote struct { label, UniqueValue int }\n"
+                                    "func (v Remote) Run() {}\n");
+    char facade[1024];
+    snprintf(facade, sizeof(facade), "%s/facade", tmp);
+    cbm_mkdir(facade);
+    snprintf(facade, sizeof(facade), "%s/facade/new.go", tmp);
+    written |= th_write_file(facade, "package facade\nimport \"go-shadow/other\"\n"
+                                     "func New() other.Remote { return other.Remote{} }\n");
+    cbm_file_info_t files[] = {
+        {.path = source, .rel_path = "scope.go", .language = CBM_LANG_GO},
+        {.path = defs, .rel_path = "defs.go", .language = CBM_LANG_GO},
+        {.path = other, .rel_path = "other/defs.go", .language = CBM_LANG_GO},
+        {.path = facade, .rel_path = "facade/new.go", .language = CBM_LANG_GO},
+    };
+    cbm_gbuf_t *graphs[2] = {0};
+    if (written == 0) {
+        graphs[0] = run_sequential_with_lsp_cross("go-shadow", tmp, files, 4);
+        graphs[1] = run_parallel("go-shadow", tmp, files, 4, 2);
+    }
+    th_rmtree(tmp);
+    const char *locals[] = {"go-shadow.Parameter",        "go-shadow.NamedResult",
+                            "go-shadow.Variadic",         "go-shadow.IfOnly",
+                            "go-shadow.RangeOnly",        "go-shadow.SwitchOnly",
+                            "go-shadow.SelectOnly",       "Box.Receiver",
+                            "GenericBox.GenericReceiver", "go-shadow.Nested"};
+    const struct {
+        const char *source;
+        const char *target;
+        const char *edge;
+        bool expected;
+    } cases[] = {
+        {"go-shadow.ShortInit", "go-shadow.score", "USAGE", true},
+        {"go-shadow.VarInit", "go-shadow.score", "USAGE", true},
+        {"go-shadow.AfterIf", "go-shadow.score", "USAGE", true},
+        {"go-shadow.AfterIf", "go-shadow.score", "WRITES", true},
+        {"go-shadow.SelectSibling", "go-shadow.score", "USAGE", true},
+        {"go-shadow.Member", "go-shadow.Box.member", "USAGE", true},
+        {"go-shadow.Member", "go-shadow.Box.member", "WRITES", true},
+        {"go-shadow.SharedFields", "go-shadow.A.Shared", "USAGE", true},
+        {"go-shadow.SharedFields", "go-shadow.A.Shared", "WRITES", false},
+        {"go-shadow.SharedFields", "go-shadow.B.Shared", "USAGE", true},
+        {"go-shadow.SharedFields", "go-shadow.B.Shared", "WRITES", true},
+        {"go-shadow.SecondOnly", "go-shadow.A.Shared", "USAGE", false},
+        {"go-shadow.SecondOnly", "go-shadow.A.Shared", "WRITES", false},
+        {"go-shadow.SecondOnly", "go-shadow.B.Shared", "USAGE", true},
+        {"go-shadow.SecondOnly", "go-shadow.B.Shared", "WRITES", true},
+        {"go-shadow.Argument", "go-shadow.A.Shared", "USAGE", false},
+        {"go-shadow.Argument", "go-shadow.B.Shared", "USAGE", true},
+        {"go-shadow.NestedRange", "go-shadow.Box.member", "USAGE", false},
+        {"go-shadow.NestedRange", "go-shadow.Box.member", "WRITES", false},
+        {"go-shadow.LocalRecord", "go-shadow.other.Remote.label", "USAGE", false},
+        {"go-shadow.LocalRecord", "go-shadow.other.Remote.label", "WRITES", false},
+        {"go-shadow.LocalRecord", "go-shadow.score", "USAGE", false},
+        {"go-shadow.LocalType", "go-shadow.Box.member", "USAGE", false},
+        {"go-shadow.LocalType", "go-shadow.Box.member", "WRITES", false},
+        {"go-shadow.LocalAlias", "go-shadow.A.Shared", "USAGE", false},
+        {"go-shadow.LocalAlias", "go-shadow.A.Shared", "WRITES", false},
+        {"go-shadow.LocalAlias", "go-shadow.B.Shared", "USAGE", false},
+        {"go-shadow.LocalAlias", "go-shadow.B.Shared", "WRITES", false},
+        {"go-shadow.Literal", "go-shadow.Box.member", "USAGE", false},
+        {"go-shadow.Literal", "go-shadow.Box.member", "WRITES", false},
+        {"go-shadow.Inline", "go-shadow.Box.member", "USAGE", false},
+        {"go-shadow.Inline", "go-shadow.Box.member", "WRITES", false},
+        {"go-shadow.Mixed", "go-shadow.Box.member", "USAGE", true},
+        {"go-shadow.Mixed", "go-shadow.Box.member", "WRITES", true},
+        {"go-shadow.Promoted", "go-shadow.Box.member", "USAGE", true},
+        {"go-shadow.Promoted", "go-shadow.Box.member", "WRITES", true},
+        {"go-shadow.Indirect", "go-shadow.other.Remote.UniqueValue", "USAGE", true},
+        {"go-shadow.Indirect", "go-shadow.other.Remote.UniqueValue", "WRITES", true},
+        {"go-shadow.Indirect", "go-shadow.other.Remote.Run", "USAGE", true},
+        {"go-shadow.Alias", "go-shadow.target", "CALL_REFERENCE", true},
+        {"go-shadow.ShadowedCallable", "go-shadow.target", "CALL_REFERENCE", false},
+        {"go-shadow.ShadowedCallable", "go-shadow.target", "USAGE", false},
+    };
+    bool correct = written == 0;
+    for (size_t i = 0; i < sizeof(graphs) / sizeof(*graphs); i++) {
+        const cbm_gbuf_t *graph = graphs[i];
+        const char *score = "go-shadow.score";
+        correct = correct && graph && cbm_gbuf_find_by_qn(graph, score);
+        correct = correct && cbm_gbuf_find_by_qn(graph, "go-shadow.other.Remote.label") &&
+                  find_unique_callable_node_by_tail(graph, "go-shadow.LocalRecord");
+        for (size_t j = 0; j < sizeof(locals) / sizeof(*locals); j++) {
+            if (!find_unique_callable_node_by_tail(graph, locals[j]) ||
+                has_edge_from_callable_to_qn(graph, locals[j], score, "USAGE") ||
+                has_edge_from_callable_to_qn(graph, locals[j], score, "WRITES")) {
+                fprintf(stderr, "Go graph %zu: bad scope for %s\n", i, locals[j]);
+                correct = false;
+            }
+        }
+        const char *receivers[] = {"go-shadow.Reused", "go-shadow.ReusedParam",
+                                   "go-shadow.RangeValue"};
+        for (size_t j = 0; j < sizeof(receivers) / sizeof(*receivers); j++) {
+            const char *from = receivers[j];
+            if (has_edge_from_callable_to_qn(graph, from, "go-shadow.A.Shared", "USAGE") ||
+                has_edge_from_callable_to_qn(graph, from, "go-shadow.A.Shared", "WRITES") ||
+                !has_edge_from_callable_to_qn(graph, from, "go-shadow.B.Shared", "USAGE") ||
+                !has_edge_from_callable_to_qn(graph, from, "go-shadow.B.Shared", "WRITES")) {
+                fprintf(stderr, "Go graph %zu: wrong owner for %s\n", i, from);
+                correct = false;
+            }
+        }
+        for (size_t j = 0; j < sizeof(cases) / sizeof(*cases); j++) {
+            bool present = has_edge_from_callable_to_qn(graph, cases[j].source, cases[j].target,
+                                                        cases[j].edge);
+            if (present != cases[j].expected) {
+                fprintf(stderr, "Go graph %zu: %s %s to %s, expected presence %d\n", i,
+                        cases[j].source, cases[j].edge, cases[j].target, cases[j].expected);
+                correct = false;
+            }
+        }
+        cbm_gbuf_free(graphs[i]);
+    }
+    ASSERT_TRUE(correct);
+    PASS();
+}
+
+static const char *go_reload_path;
+static int go_reload_write_rc;
+static _Atomic bool go_reload_bind_failed;
+
+static void go_change_source_after_extract(const char *line) {
+    if (strstr(line, "msg=parallel.resolve.start ")) {
+        go_reload_write_rc = th_append_file(go_reload_path, "// changed after extraction\n");
+    }
+    if (strstr(line, "msg=pipeline.err phase=bind_calls file=owners.go")) {
+        atomic_store(&go_reload_bind_failed, true);
+    }
+}
+
+static bool go_reload_live_owner(cbm_pipeline_t *p, const char *root, const char *db,
+                                 const char *expected, const char *absent, size_t start) {
+    const char *project = cbm_pipeline_project_name(p);
+    cbm_gbuf_t *graph = cbm_gbuf_new(project, root);
+    char target[512], missing[512];
+    snprintf(target, sizeof(target), "%s.%s", project, expected);
+    snprintf(missing, sizeof(missing), "%s.%s", project, absent);
+    bool exact = graph && cbm_gbuf_load_from_db(graph, db, project) == 0 &&
+                 go_same_file_owner(graph, target, "Duplicate", "owners.go", start) &&
+                 !cbm_gbuf_find_by_qn(graph, missing);
+    cbm_gbuf_free(graph);
+    return exact;
+}
+
+TEST(parallel_go_source_change_after_extract_preserves_live_owner) {
+    const char before[] = "package main\nfunc Before() {}\n"
+                          "func Duplicate() { Before() }\nfunc Duplicate() {}\n";
+    const char after[] = "package main\nfunc After() {}\n"
+                         "func Duplicate() { After() }\nfunc Duplicate() {}\n";
+    char root[] = "/tmp/cbm_go_owner_reload_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(root));
+    char path[512], db[512];
+    snprintf(path, sizeof(path), "%s/owners.go", root);
+    snprintf(db, sizeof(db), "%s/graph.db", root);
+    ASSERT_EQ(th_write_file(path, before), 0);
+    cbm_pipeline_t *p = cbm_pipeline_new(root, db, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    const char *names[] = {"CBM_WORKERS", "CBM_INDEX_SINGLE_THREAD", "CBM_GO_FACTS_HELPER"};
+    char *saved[] = {cbm_env_dup(names[0]), cbm_env_dup(names[1]), cbm_env_dup(names[2])};
+    cbm_setenv("CBM_WORKERS", "2", 1);
+    cbm_unsetenv("CBM_INDEX_SINGLE_THREAD");
+    cbm_unsetenv("CBM_GO_FACTS_HELPER");
+    size_t before_start = (size_t)(strstr(before, "Duplicate") - before);
+    bool baseline = cbm_pipeline_run(p) == 0 &&
+                    go_reload_live_owner(p, root, db, "Before", "After", before_start);
+    /* Cross the full-pipeline parallel threshold on the new generation. */
+    bool changed = write_id_fixture(root, ID_FILES) && th_write_file(path, after) == 0;
+    CBMLogLevel level = cbm_log_get_level();
+    CBMLogFormat format = cbm_log_get_format();
+    go_reload_path = path;
+    go_reload_write_rc = -1;
+    atomic_store(&go_reload_bind_failed, false);
+    cbm_log_set_level(CBM_LOG_INFO);
+    cbm_log_set_format(CBM_LOG_FORMAT_TEXT);
+    cbm_log_set_sink(go_change_source_after_extract);
+    int rc = cbm_pipeline_run(p);
+    cbm_log_set_sink(NULL);
+    cbm_log_set_format(format);
+    cbm_log_set_level(level);
+    bool preserved = go_reload_live_owner(p, root, db, "Before", "After", before_start);
+    int retry = cbm_pipeline_run(p);
+    size_t after_start = (size_t)(strstr(after, "Duplicate") - after);
+    bool replaced = go_reload_live_owner(p, root, db, "After", "Before", after_start);
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        if (saved[i])
+            cbm_setenv(names[i], saved[i], 1);
+        else
+            cbm_unsetenv(names[i]);
+        cbm_free(CBM_MEM_CLASS_OTHER, saved[i]);
+    }
+    cbm_pipeline_free(p);
+    int cleanup = th_rmtree(root);
+
+    ASSERT_TRUE(baseline && changed);
+    ASSERT_EQ(go_reload_write_rc, 0);
+    ASSERT_TRUE(atomic_load(&go_reload_bind_failed));
+    ASSERT_EQ(rc, CBM_PIPELINE_ABORT_PRESERVE_DB);
+    ASSERT_TRUE(preserved);
+    ASSERT_EQ(retry, 0);
+    ASSERT_TRUE(replaced);
+    ASSERT_EQ(cleanup, 0);
+    PASS();
+}
+
 /* ── Go cross-package field-chain fixture (field_defs fold) ─────── */
 
 /* Production's sequential driver seeds Folder nodes via pass_structure; the
@@ -6076,7 +7006,7 @@ TEST(lsp_resolve_qualified_static_call_normalizes_colons) {
     CBMResolvedCall items[] = {
         make_rc("proj.mod.caller", "proj.Pkg.sub", 0.9f),
     };
-    CBMResolvedCallArray arr = {items, 1, 1};
+    CBMResolvedCallArray arr = {.items = items, .count = 1, .cap = 1};
     CBMCall call = make_call("proj.mod.caller", "Pkg::sub");
     const CBMResolvedCall *hit = cbm_pipeline_find_lsp_resolution(&arr, &call, false);
     ASSERT(hit != NULL);
@@ -6103,7 +7033,7 @@ TEST(lsp_resolve_distinct_exact_caller_targets_fail_closed) {
         /* Different caller: must never match regardless of short-name. */
         make_rc("proj.mod.other", "proj.D.foo", 0.95f),
     };
-    CBMResolvedCallArray arr = {items, 4, 4};
+    CBMResolvedCallArray arr = {.items = items, .count = 4, .cap = 4};
     CBMCall call = make_call("proj.mod.caller", "B::foo");
     const CBMResolvedCall *hit = cbm_pipeline_find_lsp_resolution(&arr, &call, false);
     ASSERT_NULL(hit);
@@ -6131,7 +7061,7 @@ TEST(lsp_resolve_duplicate_exact_caller_rows_same_target_are_not_ambiguous) {
     CBMResolvedCall high = low;
     high.confidence = 0.95f;
     CBMResolvedCall items[] = {low, high};
-    CBMResolvedCallArray arr = {items, 2, 2};
+    CBMResolvedCallArray arr = {.items = items, .count = 2, .cap = 2};
 
     ASSERT(cbm_pipeline_find_lsp_resolution(&arr, &call, false) == &items[1]);
     PASS();
@@ -6149,7 +7079,7 @@ TEST(lsp_resolve_distinct_exact_caller_site_targets_are_ambiguous) {
     beta.site_start_byte = call.site_start_byte;
     beta.site_end_byte = call.site_end_byte;
     CBMResolvedCall items[] = {alpha, beta};
-    CBMResolvedCallArray arr = {items, 2, 2};
+    CBMResolvedCallArray arr = {.items = items, .count = 2, .cap = 2};
 
     ASSERT_NULL(cbm_pipeline_find_lsp_resolution(&arr, &call, false));
     PASS();
@@ -6176,12 +7106,39 @@ TEST(lsp_resolve_project_prefixed_duplicate_is_not_ambiguous) {
     prefixed.site_start_byte = call.site_start_byte;
     prefixed.site_end_byte = call.site_end_byte;
     CBMResolvedCall items[] = {raw, prefixed};
-    CBMResolvedCallArray arr = {items, 2, 2};
+    CBMResolvedCallArray arr = {.items = items, .count = 2, .cap = 2};
 
     const CBMResolvedCall *hit =
         cbm_pipeline_find_lsp_resolution_in_graph(&arr, &call, false, gbuf, project);
     cbm_gbuf_free(gbuf);
     ASSERT(hit == &items[1]);
+    PASS();
+}
+
+TEST(go_compiler_closure_with_url_emits_only_call) {
+    const char *project = "proj";
+    const char *path = "main.go";
+    const char *caller = "proj.run";
+    const char *closure = "proj.@closure:main.go:20";
+    cbm_gbuf_t *gbuf = cbm_gbuf_new(project, "/tmp");
+    ASSERT_NOT_NULL(gbuf);
+    ASSERT_GT(cbm_gbuf_upsert_node(gbuf, "Function", "run", caller, path, 1, 4, "{}"), 0);
+    ASSERT_GT(cbm_gbuf_upsert_node(gbuf, "Function", "func", closure, path, 2, 2, "{}"), 0);
+    CBMCall call = make_call(caller, "form");
+    CBMCallArg arg = {.value = "/v1/images/edits"};
+    call.first_string_arg = arg.value;
+    call.args = &arg;
+    call.arg_count = 1;
+    cbm_resolution_t res = {
+        .qualified_name = closure, .strategy = "lsp_compiler_static", .confidence = 1.0};
+    CBMCallEvidence evidence = {0};
+    ASSERT_TRUE(cbm_pipeline_emit_service_edge(
+        gbuf, cbm_gbuf_find_by_qn(gbuf, caller), cbm_gbuf_find_by_qn(gbuf, closure), &call,
+        &res, project, project, NULL, NULL, gbuf, NULL, NULL, 0, false, NULL, CBM_LANG_GO, path,
+        &evidence));
+    ASSERT_STR_EQ(evidence.emitted_target_qn, closure);
+    ASSERT_EQ(cbm_gbuf_edge_count(gbuf), 1);
+    cbm_gbuf_free(gbuf);
     PASS();
 }
 
@@ -6207,7 +7164,7 @@ TEST(lsp_resolve_project_prefix_spellings_stay_ambiguous_when_both_nodes_exist) 
     prefixed.site_start_byte = call.site_start_byte;
     prefixed.site_end_byte = call.site_end_byte;
     CBMResolvedCall items[] = {raw, prefixed};
-    CBMResolvedCallArray arr = {items, 2, 2};
+    CBMResolvedCallArray arr = {.items = items, .count = 2, .cap = 2};
 
     const CBMResolvedCall *hit =
         cbm_pipeline_find_lsp_resolution_in_graph(&arr, &call, false, gbuf, project);
@@ -6234,7 +7191,7 @@ TEST(lsp_resolve_jvm_package_alias_of_materialized_target_is_not_ambiguous) {
     package.site_start_byte = call.site_start_byte;
     package.site_end_byte = call.site_end_byte;
     CBMResolvedCall items[] = {local, package};
-    CBMResolvedCallArray arr = {items, 2, 2};
+    CBMResolvedCallArray arr = {.items = items, .count = 2, .cap = 2};
 
     const CBMResolvedCall *hit =
         cbm_pipeline_find_lsp_resolution_in_graph(&arr, &call, true, gbuf, project);
@@ -6261,7 +7218,7 @@ TEST(lsp_resolve_jvm_two_tail_only_packages_stay_ambiguous) {
     second.site_start_byte = call.site_start_byte;
     second.site_end_byte = call.site_end_byte;
     CBMResolvedCall items[] = {first, second};
-    CBMResolvedCallArray arr = {items, 2, 2};
+    CBMResolvedCallArray arr = {.items = items, .count = 2, .cap = 2};
 
     const CBMResolvedCall *hit =
         cbm_pipeline_find_lsp_resolution_in_graph(&arr, &call, true, gbuf, project);
@@ -6284,7 +7241,7 @@ TEST(lsp_resolve_exact_site_beats_higher_confidence_legacy_record) {
      * carrier occurrence. */
     CBMResolvedCall legacy = make_rc("proj.mod.caller", "proj.Beta.render", 0.95f);
     CBMResolvedCall items[] = {exact, legacy};
-    CBMResolvedCallArray arr = {items, 2, 2};
+    CBMResolvedCallArray arr = {.items = items, .count = 2, .cap = 2};
 
     const CBMResolvedCall *hit = cbm_pipeline_find_lsp_resolution(&arr, &call, false);
     ASSERT(hit == &items[0]);
@@ -6304,7 +7261,7 @@ TEST(lsp_resolve_exact_site_beats_equal_confidence_legacy_record) {
     exact.site_start_byte = call.site_start_byte;
     exact.site_end_byte = call.site_end_byte;
     CBMResolvedCall items[] = {legacy, exact};
-    CBMResolvedCallArray arr = {items, 2, 2};
+    CBMResolvedCallArray arr = {.items = items, .count = 2, .cap = 2};
 
     const CBMResolvedCall *hit = cbm_pipeline_find_lsp_resolution(&arr, &call, false);
     ASSERT(hit == &items[1]);
@@ -6324,7 +7281,7 @@ TEST(lsp_resolve_malformed_span_is_not_legacy_compatible) {
     malformed.site_end_byte = 300;
     CBMResolvedCall legacy = make_rc("proj.mod.caller", "proj.Legacy.render", 0.75f);
     CBMResolvedCall items[] = {malformed, legacy};
-    CBMResolvedCallArray arr = {items, 2, 2};
+    CBMResolvedCallArray arr = {.items = items, .count = 2, .cap = 2};
 
     const CBMResolvedCall *hit = cbm_pipeline_find_lsp_resolution(&arr, &call, false);
     ASSERT(hit == &items[1]);
@@ -6341,7 +7298,7 @@ TEST(lsp_resolve_below_floor_exact_does_not_block_legacy) {
     below_floor.site_end_byte = call.site_end_byte;
     CBMResolvedCall legacy = make_rc("proj.mod.caller", "proj.Legacy.render", 0.70f);
     CBMResolvedCall items[] = {below_floor, legacy};
-    CBMResolvedCallArray arr = {items, 2, 2};
+    CBMResolvedCallArray arr = {.items = items, .count = 2, .cap = 2};
 
     ASSERT(cbm_pipeline_find_lsp_resolution(&arr, &call, false) == &items[1]);
     PASS();
@@ -6368,8 +7325,8 @@ TEST(lsp_tail_exact_site_beats_legacy_regardless_of_order) {
     CBMResolvedCall legacy = make_tail_rc("com.example.Beta.run", 0.99f, 0, 0);
     CBMResolvedCall exact_first[] = {exact, legacy};
     CBMResolvedCall legacy_first[] = {legacy, exact};
-    CBMResolvedCallArray first = {exact_first, 2, 2};
-    CBMResolvedCallArray second = {legacy_first, 2, 2};
+    CBMResolvedCallArray first = {.items = exact_first, .count = 2, .cap = 2};
+    CBMResolvedCallArray second = {.items = legacy_first, .count = 2, .cap = 2};
 
     ASSERT(cbm_pipeline_find_lsp_resolution(&first, &call, true) == &exact_first[0]);
     ASSERT(cbm_pipeline_find_lsp_resolution(&second, &call, true) == &legacy_first[1]);
@@ -6381,7 +7338,7 @@ TEST(lsp_tail_duplicate_exact_rows_same_target_are_not_ambiguous) {
     CBMResolvedCall low = make_tail_rc("com.example.Helper.run", 0.75f, 600, 612);
     CBMResolvedCall high = make_tail_rc("com.example.Helper.run", 0.90f, 600, 612);
     CBMResolvedCall items[] = {low, high};
-    CBMResolvedCallArray arr = {items, 2, 2};
+    CBMResolvedCallArray arr = {.items = items, .count = 2, .cap = 2};
 
     ASSERT(cbm_pipeline_find_lsp_resolution(&arr, &call, true) == &items[1]);
     PASS();
@@ -6392,7 +7349,7 @@ TEST(lsp_tail_distinct_exact_targets_are_ambiguous) {
     CBMResolvedCall alpha = make_tail_rc("com.example.Alpha.run", 0.75f, 700, 712);
     CBMResolvedCall beta = make_tail_rc("com.example.Beta.run", 0.99f, 700, 712);
     CBMResolvedCall items[] = {alpha, beta};
-    CBMResolvedCallArray arr = {items, 2, 2};
+    CBMResolvedCallArray arr = {.items = items, .count = 2, .cap = 2};
 
     ASSERT_NULL(cbm_pipeline_find_lsp_resolution(&arr, &call, true));
     PASS();
@@ -6403,7 +7360,7 @@ TEST(lsp_tail_duplicate_legacy_rows_same_target_are_not_ambiguous) {
     CBMResolvedCall low = make_tail_rc("com.example.Helper.run", 0.75f, 0, 0);
     CBMResolvedCall high = make_tail_rc("com.example.Helper.run", 0.90f, 0, 0);
     CBMResolvedCall items[] = {low, high};
-    CBMResolvedCallArray arr = {items, 2, 2};
+    CBMResolvedCallArray arr = {.items = items, .count = 2, .cap = 2};
 
     ASSERT(cbm_pipeline_find_lsp_resolution(&arr, &call, true) == &items[1]);
     PASS();
@@ -6414,7 +7371,7 @@ TEST(lsp_tail_distinct_legacy_targets_are_ambiguous) {
     CBMResolvedCall alpha = make_tail_rc("com.example.Alpha.run", 0.75f, 0, 0);
     CBMResolvedCall beta = make_tail_rc("com.example.Beta.run", 0.99f, 0, 0);
     CBMResolvedCall items[] = {alpha, beta};
-    CBMResolvedCallArray arr = {items, 2, 2};
+    CBMResolvedCallArray arr = {.items = items, .count = 2, .cap = 2};
 
     ASSERT_NULL(cbm_pipeline_find_lsp_resolution(&arr, &call, true));
     PASS();
@@ -6447,7 +7404,7 @@ TEST(lsp_reference_duplicate_exact_rows_same_target_are_not_ambiguous) {
     CBMResolvedCall high =
         make_reference_rc("proj.mod.Caller.run", "proj.Target.handler", 0.90f, 1000, 1007);
     CBMResolvedCall items[] = {low, high};
-    CBMResolvedCallArray arr = {items, 2, 2};
+    CBMResolvedCallArray arr = {.items = items, .count = 2, .cap = 2};
 
     ASSERT(cbm_pipeline_find_lsp_reference(&arr, &usage, false) == &items[1]);
     PASS();
@@ -6478,7 +7435,7 @@ TEST(lsp_reference_project_prefixed_duplicate_is_not_ambiguous) {
     CBMResolvedCall prefixed =
         make_reference_rc("proj.mod.Caller.run", "proj.mod.Target.handler", 0.90f, 1050, 1057);
     CBMResolvedCall items[] = {raw, prefixed};
-    CBMResolvedCallArray arr = {items, 2, 2};
+    CBMResolvedCallArray arr = {.items = items, .count = 2, .cap = 2};
 
     const CBMResolvedCall *hit =
         cbm_pipeline_find_lsp_reference_in_graph(&arr, &usage, false, gbuf, project);
@@ -6505,7 +7462,7 @@ TEST(lsp_reference_project_prefix_spellings_stay_ambiguous_when_both_nodes_exist
     CBMResolvedCall prefixed =
         make_reference_rc("proj.mod.Caller.run", "proj.mod.Target.handler", 0.90f, 1070, 1077);
     CBMResolvedCall items[] = {raw, prefixed};
-    CBMResolvedCallArray arr = {items, 2, 2};
+    CBMResolvedCallArray arr = {.items = items, .count = 2, .cap = 2};
 
     const CBMResolvedCall *hit =
         cbm_pipeline_find_lsp_reference_in_graph(&arr, &usage, false, gbuf, project);
@@ -6535,8 +7492,8 @@ TEST(lsp_reference_jvm_distinct_packages_do_not_collapse_via_tail_node) {
         make_reference_rc("proj.consumer.Caller.run", "pkg2.Service.handler", 0.90f, 1080, 1087);
     CBMResolvedCall pkg1_first[] = {pkg1, pkg2};
     CBMResolvedCall pkg2_first[] = {pkg2, pkg1};
-    CBMResolvedCallArray first = {pkg1_first, 2, 2};
-    CBMResolvedCallArray second = {pkg2_first, 2, 2};
+    CBMResolvedCallArray first = {.items = pkg1_first, .count = 2, .cap = 2};
+    CBMResolvedCallArray second = {.items = pkg2_first, .count = 2, .cap = 2};
 
     const cbm_gbuf_node_t *pkg1_tail =
         cbm_pipeline_lsp_target_node(gbuf, project, pkg1.callee_qn, true);
@@ -6564,8 +7521,8 @@ TEST(lsp_reference_distinct_exact_targets_are_order_invariant) {
         make_reference_rc("proj.mod.Caller.run", "proj.Beta.handler", 0.90f, 1100, 1107);
     CBMResolvedCall alpha_first[] = {alpha, beta};
     CBMResolvedCall beta_first[] = {beta, alpha};
-    CBMResolvedCallArray first = {alpha_first, 2, 2};
-    CBMResolvedCallArray second = {beta_first, 2, 2};
+    CBMResolvedCallArray first = {.items = alpha_first, .count = 2, .cap = 2};
+    CBMResolvedCallArray second = {.items = beta_first, .count = 2, .cap = 2};
 
     const CBMResolvedCall *first_hit = cbm_pipeline_find_lsp_reference(&first, &usage, false);
     const CBMResolvedCall *second_hit = cbm_pipeline_find_lsp_reference(&second, &usage, false);
@@ -6583,7 +7540,7 @@ TEST(lsp_reference_duplicate_tail_rows_same_target_are_not_ambiguous) {
     CBMResolvedCall high =
         make_reference_rc("com.generated.Service.handle", "com.Target.handler", 0.90f, 1200, 1207);
     CBMResolvedCall items[] = {low, high};
-    CBMResolvedCallArray arr = {items, 2, 2};
+    CBMResolvedCallArray arr = {.items = items, .count = 2, .cap = 2};
 
     ASSERT(cbm_pipeline_find_lsp_reference(&arr, &usage, true) == &items[1]);
     PASS();
@@ -6596,7 +7553,7 @@ TEST(lsp_reference_distinct_tail_targets_are_ambiguous) {
     CBMResolvedCall beta =
         make_reference_rc("com.generated.Service.handle", "com.Beta.handler", 0.99f, 1300, 1307);
     CBMResolvedCall items[] = {alpha, beta};
-    CBMResolvedCallArray arr = {items, 2, 2};
+    CBMResolvedCallArray arr = {.items = items, .count = 2, .cap = 2};
 
     ASSERT_NULL(cbm_pipeline_find_lsp_reference(&arr, &usage, true));
     PASS();
@@ -7667,7 +8624,55 @@ TEST(parallel_php_external_row_replaces_only_its_exact_occurrence) {
     PASS();
 }
 
+TEST(parallel_config_helpers_keep_calls_and_configures) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_config_calls_XXXXXX");
+    if (!cbm_mkdtemp(tmp))
+        FAIL("mkdtemp failed");
+    char path[512];
+    snprintf(path, sizeof(path), "%s/env.go", tmp);
+    if (th_write_file(path, "package configcalls\n"
+                            "func Getenv(key string) string { return key }\n"
+                            "func readConfig() string { return Getenv(\"TOKEN\") }\n") != 0) {
+        th_rmtree(tmp);
+        FAIL("failed to write configuration helper fixture");
+    }
+    cbm_file_info_t file = {
+        .path = path, .rel_path = (char *)"env.go", .language = CBM_LANG_GO};
+    for (int parallel = 0; parallel < 2; parallel++) {
+        cbm_gbuf_t *gbuf = parallel ? run_parallel("configcalls", tmp, &file, 1, 2)
+                                    : run_sequential("configcalls", tmp, &file, 1);
+        ASSERT_NOT_NULL(gbuf);
+        const cbm_gbuf_node_t *source = find_unique_node_by_name_label_qn_suffix(
+            gbuf, "readConfig", "Function", "readConfig");
+        const cbm_gbuf_node_t *target =
+            find_unique_node_by_name_label_qn_suffix(gbuf, "Getenv", "Function", "Getenv");
+        ASSERT_NOT_NULL(source);
+        ASSERT_NOT_NULL(target);
+        ASSERT_EQ(count_edges_between_nodes(gbuf, source, target, "CONFIGURES"), 1);
+        ASSERT_EQ(count_edges_between_nodes(gbuf, source, target, "CALLS"), 1);
+
+        int64_t weak_id = cbm_gbuf_upsert_node(
+            gbuf, "Function", "weakConfig", "configcalls.weakConfig", "weak.ts", 1, 1, "{}");
+        const cbm_gbuf_node_t *weak = cbm_gbuf_find_by_id(gbuf, weak_id);
+        CBMCall call = {.callee_name = "Getenv", .first_string_arg = "TOKEN"};
+        cbm_resolution_t resolution = {
+            .qualified_name = target->qualified_name, .strategy = "name_match",
+            .confidence = 0.5f, .candidate_count = 1};
+        CBMCallEvidence evidence = {0};
+        ASSERT_FALSE(cbm_pipeline_emit_service_edge(
+            gbuf, weak, target, &call, &resolution, "configcalls", "configcalls",
+            NULL, NULL, gbuf, NULL, NULL, 0, true, NULL, CBM_LANG_TYPESCRIPT, "weak.ts", &evidence));
+        ASSERT_EQ(count_edges_between_nodes(gbuf, weak, target, "CALLS"), 0);
+        ASSERT_NULL(evidence.emitted_target_qn);
+        cbm_gbuf_free(gbuf);
+    }
+    th_rmtree(tmp);
+    PASS();
+}
+
 SUITE(parallel) {
+    RUN_TEST(parallel_config_helpers_keep_calls_and_configures);
     RUN_TEST(parallel_php_external_row_replaces_only_its_exact_occurrence);
     RUN_TEST(parallel_php_vendor_types_never_bind_by_name_issue1186);
     RUN_TEST(parallel_php_lsp_types_imported_project_receivers_issue1186);
@@ -7684,6 +8689,7 @@ SUITE(parallel) {
     RUN_TEST(lsp_resolve_duplicate_exact_caller_rows_same_target_are_not_ambiguous);
     RUN_TEST(lsp_resolve_distinct_exact_caller_site_targets_are_ambiguous);
     RUN_TEST(lsp_resolve_project_prefixed_duplicate_is_not_ambiguous);
+    RUN_TEST(go_compiler_closure_with_url_emits_only_call);
     RUN_TEST(lsp_resolve_project_prefix_spellings_stay_ambiguous_when_both_nodes_exist);
     RUN_TEST(lsp_resolve_jvm_package_alias_of_materialized_target_is_not_ambiguous);
     RUN_TEST(lsp_resolve_jvm_two_tail_only_packages_stay_ambiguous);
@@ -7739,6 +8745,7 @@ SUITE(parallel) {
     RUN_TEST(parallel_typescript_import_namespace_exact_parity);
     RUN_TEST(parallel_tsx_import_namespace_exact_parity);
     RUN_TEST(parallel_cjs_destructured_require_exact_parity);
+    RUN_TEST(parallel_cjs_loader_sites_require_matching_source);
     RUN_TEST(parallel_csharp_same_name_class_binds_by_namespace);
     RUN_TEST(parallel_csharp_nested_type_and_global_namespace_binding);
     RUN_TEST(parallel_csharp_parse_damaged_namespace_is_not_global);
@@ -7753,6 +8760,17 @@ SUITE(parallel) {
     RUN_TEST(parallel_cpp_preprocessed_coordinate_collision_preserves_hidden_target);
     RUN_TEST(parallel_cuda_preprocessed_coordinate_collision_preserves_hidden_target);
     RUN_TEST(parallel_python_lsp_override_cross_file_emits_lsp_strategy_edges);
+    RUN_TEST(parallel_go_typed_route_names_and_recursion_keep_exact_targets);
+    RUN_TEST(parallel_go_native_owners_work_without_compiler_preparation);
+    RUN_TEST(parallel_go_same_file_declarations_use_the_occurrence_owner);
+    RUN_TEST(parallel_go_private_methods_follow_package_clauses);
+    RUN_TEST(parallel_go_wide_interface_requires_every_method);
+#if defined(CBM_MEM_TEST_API) && CBM_MEM_TEST_API
+    RUN_TEST(parallel_go_method_index_failure_falls_back);
+#endif
+    RUN_TEST(parallel_go_local_shadow_initializer_occurrences);
+    RUN_TEST(parallel_go_local_shadows_package_values_and_writes);
+    RUN_TEST(parallel_go_source_change_after_extract_preserves_live_owner);
     RUN_TEST(parallel_go_cross_package_field_chain_resolves);
     RUN_TEST(parallel_cross_file_reread_preserves_unretained_edges);
     RUN_TEST(cross_file_cpp_lsp_after_crlf_string_splice_issue1546);
@@ -7780,6 +8798,10 @@ SUITE(parallel) {
     RUN_TEST(parallel_post_extract_projection_spills_before_resolve);
     RUN_TEST(sequential_definitions_cache_drops_trees_and_compacts);
     RUN_TEST(sequential_definitions_configured_failure_releases_work_arena);
+    RUN_TEST(namespace_map_failure_aborts_both_routes);
+#if defined(CBM_MEM_TEST_API) && CBM_MEM_TEST_API
+    RUN_TEST(parallel_extract_merge_index_failure_aborts);
+#endif
     RUN_TEST(parallel_empty_files);
     RUN_TEST(parallel_args_json_no_overflow);
     RUN_TEST(parallel_wide_definition_keeps_fp_sp_bt_f14);

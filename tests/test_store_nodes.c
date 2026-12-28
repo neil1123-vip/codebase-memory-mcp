@@ -7,7 +7,9 @@
 #include "test_framework.h"
 #include <store/store.h>
 #include <foundation/constants.h>
+#include <foundation/mem_core.h>
 #include <cbm.h>
+#include <limits.h>
 #include <sqlite3.h>
 #include <string.h>
 #include <stdlib.h>
@@ -705,6 +707,57 @@ TEST(store_file_outline_is_filtered_stable_bounded_and_cancellable_issue469) {
     PASS();
 }
 
+TEST(store_file_outline_ties_empty_pages_and_partial_cancel) {
+    cbm_store_t *s = cbm_store_open_memory();
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(cbm_store_upsert_project(s, "p", "/tmp/p"), CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_exec(s, "INSERT INTO nodes(project,label,name,qualified_name,file_path,"
+                                "start_line,end_line) VALUES "
+                                "('p','Method','a','p.m','x',1,5),"
+                                "('p','Function','b','p.b','x',1,5),"
+                                "('p','Function','a','p.z','x',1,5),"
+                                "('p','Function','a','p.A','x',1,5),"
+                                "('p','Class','ignored','p.c','x',1,5);"),
+              CBM_STORE_OK);
+    const char *labels[] = {"Function", "Method", "Function"};
+    cbm_file_outline_row_t *rows = NULL;
+    int count = 0;
+    int total = 0;
+    file_outline_cancel_probe_t probe = {.cancel_on_call = 4};
+    size_t blocks = cbm_mem_class_live_blocks(CBM_MEM_CLASS_STORE);
+    ASSERT_EQ(cbm_store_get_file_outline(s, "p", "x", labels, 3, 4, 0, file_outline_cancel_probe,
+                                         &probe, &rows, &count, &total),
+              CBM_STORE_CANCELLED);
+    ASSERT_NULL(rows);
+    ASSERT_EQ(count, 0);
+    ASSERT_EQ(total, 0);
+    ASSERT_EQ(cbm_mem_class_live_blocks(CBM_MEM_CLASS_STORE), blocks);
+
+    ASSERT_EQ(
+        cbm_store_get_file_outline(s, "p", "x", labels, 3, 4, 1, NULL, NULL, &rows, &count, &total),
+        CBM_STORE_OK);
+    ASSERT_EQ(total, 4);
+    ASSERT_EQ(count, 3);
+    ASSERT_STR_EQ(rows[0].qualified_name, "p.z");
+    ASSERT_STR_EQ(rows[1].qualified_name, "p.b");
+    ASSERT_STR_EQ(rows[2].qualified_name, "p.m");
+    ASSERT_EQ(cbm_mem_class_live_blocks(CBM_MEM_CLASS_STORE), blocks + 1 + (size_t)count);
+    cbm_store_free_file_outline(rows, count);
+    ASSERT_EQ(cbm_mem_class_live_blocks(CBM_MEM_CLASS_STORE), blocks);
+    const int offsets[] = {4, INT_MAX};
+    for (size_t i = 0; i < sizeof(offsets) / sizeof(offsets[0]); i++) {
+        ASSERT_EQ(cbm_store_get_file_outline(s, "p", "x", labels, 3, 4, offsets[i], NULL, NULL,
+                                             &rows, &count, &total),
+                  CBM_STORE_OK);
+        ASSERT_EQ(total, 4);
+        ASSERT_EQ(count, 0);
+        ASSERT_NULL(rows);
+    }
+    ASSERT_EQ(sqlite3_txn_state(cbm_store_get_db(s), "main"), SQLITE_TXN_NONE);
+    cbm_store_close(s);
+    PASS();
+}
+
 TEST(store_file_outline_fails_closed_on_text_budget_issue469) {
     cbm_store_t *s = cbm_store_open_memory();
     ASSERT_NOT_NULL(s);
@@ -729,6 +782,27 @@ TEST(store_file_outline_fails_closed_on_text_budget_issue469) {
     int count = 99;
     int total = 99;
     ASSERT_EQ(cbm_store_get_file_outline(s, "outline-budget", "large.c", NULL, 0, 1, 0, NULL, NULL,
+                                         &rows, &count, &total),
+              CBM_STORE_SCAN_LIMIT);
+    ASSERT_NULL(rows);
+    ASSERT_EQ(count, 0);
+    ASSERT_EQ(total, 0);
+
+    /* A skipped oversized symbol must not spend the last page's text budget. */
+    node.qualified_name = "outline-budget.tail";
+    node.name = "tail";
+    node.start_line = 3;
+    node.end_line = 4;
+    ASSERT_GT(cbm_store_upsert_node(s, &node), 0);
+    ASSERT_EQ(cbm_store_get_file_outline(s, "outline-budget", "large.c", NULL, 0, 1, 1, NULL, NULL,
+                                         &rows, &count, &total),
+              CBM_STORE_OK);
+    ASSERT_EQ(total, 2);
+    ASSERT_EQ(count, 1);
+    ASSERT_STR_EQ(rows[0].name, "tail");
+    cbm_store_free_file_outline(rows, count);
+
+    ASSERT_EQ(cbm_store_get_file_outline(s, "outline-budget", "large.c", NULL, 0, 2, 0, NULL, NULL,
                                          &rows, &count, &total),
               CBM_STORE_SCAN_LIMIT);
     ASSERT_NULL(rows);
@@ -904,6 +978,9 @@ TEST(store_cascade_delete) {
 TEST(store_file_hash_crud) {
     cbm_store_t *s = cbm_store_open_memory();
     cbm_store_upsert_project(s, "test", "/tmp/test");
+    ASSERT_EQ(cbm_store_upsert_project(s, "peer", "/tmp/peer"), CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_upsert_file_hash(s, "peer", "main.go", "other", 0, 0), CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_count_file_hashes(s, "test"), 0);
 
     /* Upsert */
     int rc = cbm_store_upsert_file_hash(s, "test", "main.go", "abc123", 1000000, 512);
@@ -929,6 +1006,8 @@ TEST(store_file_hash_crud) {
     ASSERT_STR_EQ(hashes[0].sha256, "def456");
     ASSERT_EQ(hashes[0].mtime_ns, 2000000);
     cbm_store_free_file_hashes(hashes, count);
+    ASSERT_EQ(cbm_store_count_file_hashes(s, "test"), 1);
+    ASSERT_EQ(cbm_store_count_file_hashes(s, "peer"), 1);
 
     /* Delete single */
     rc = cbm_store_delete_file_hash(s, "test", "main.go");
@@ -936,6 +1015,7 @@ TEST(store_file_hash_crud) {
     rc = cbm_store_get_file_hashes(s, "test", &hashes, &count);
     ASSERT_EQ(count, 0);
     cbm_store_free_file_hashes(hashes, count);
+    ASSERT_EQ(cbm_store_count_file_hashes(s, "test"), 0);
 
     cbm_store_close(s);
     PASS();
@@ -1357,6 +1437,61 @@ TEST(store_find_by_qn_suffix_dot_boundary) {
     ASSERT_STR_EQ(nodes[0].name, "HandleRequest");
     cbm_store_free_nodes(nodes, count);
 
+    cbm_store_close(s);
+    PASS();
+}
+
+static int interrupt_list_files_scan(void *unused) {
+    (void)unused;
+    return 1;
+}
+
+TEST(store_list_files_prefers_canonical_paths) {
+    cbm_store_t *s = cbm_store_open_memory();
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(cbm_store_upsert_project(s, "test", "/tmp/test"), CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_exec(s, "INSERT INTO nodes(project,label,name,qualified_name,file_path) "
+                                "VALUES ('test','Function','sym','test.sym','manual.c'),"
+                                "('test','Folder','dir','test.dir','folder');"),
+              CBM_STORE_OK);
+
+    char **files = NULL;
+    int count = 0;
+    ASSERT_EQ(cbm_store_list_files(s, "test", &files, &count), CBM_STORE_OK);
+    ASSERT_EQ(count, 1);
+    ASSERT_STR_EQ(files[0], "manual.c");
+    free(files[0]);
+    free(files);
+
+    ASSERT_EQ(cbm_store_exec(s, "INSERT INTO nodes(project,label,name,qualified_name,file_path) "
+                                "VALUES ('test','File','null','test.null',NULL),"
+                                "('test','File','empty','test.empty','');"),
+              CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_list_files(s, "test", &files, &count), CBM_STORE_OK);
+    ASSERT_EQ(count, 0);
+    free(files);
+
+    ASSERT_EQ(cbm_store_exec(s, "INSERT INTO nodes(project,label,name,qualified_name,file_path) "
+                                "VALUES ('test','File','b','test.b','b.c'),"
+                                "('test','File','a','test.a','a.c'),"
+                                "('test','File','alias','test.alias','a.c');"
+                                "WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL "
+                                "SELECT n+1 FROM seq WHERE n<2048) "
+                                "INSERT INTO nodes(project,label,name,qualified_name,file_path) "
+                                "SELECT 'test','Function','f','test.f'||n,'symbol.c' FROM seq;"),
+              CBM_STORE_OK);
+    /* A scan over the unrelated symbols exceeds this VM instruction budget. */
+    sqlite3 *db = cbm_store_get_db(s);
+    sqlite3_progress_handler(db, 2000, interrupt_list_files_scan, NULL);
+    int rc = cbm_store_list_files(s, "test", &files, &count);
+    sqlite3_progress_handler(db, 0, NULL, NULL);
+    ASSERT_EQ(rc, CBM_STORE_OK);
+    ASSERT_EQ(count, 2);
+    ASSERT_STR_EQ(files[0], "a.c");
+    ASSERT_STR_EQ(files[1], "b.c");
+    free(files[0]);
+    free(files[1]);
+    free(files);
     cbm_store_close(s);
     PASS();
 }
@@ -2296,14 +2431,17 @@ TEST(store_count_failed_read_is_not_zero) {
     /* Sanity: a readable table still counts normally. */
     ASSERT_EQ(cbm_store_count_nodes(s, "test"), 1);
     ASSERT_TRUE(cbm_store_count_edges(s, "test") >= 0);
+    ASSERT_EQ(cbm_store_count_file_hashes(s, "test"), 0);
 
     /* Make the read fail. The statements are cached by the calls above, so the
      * step (not the prepare) is what fails once the tables are gone. */
     ASSERT_EQ(cbm_store_exec(s, "DROP TABLE nodes;"), 0);
     ASSERT_EQ(cbm_store_exec(s, "DROP TABLE edges;"), 0);
+    ASSERT_EQ(cbm_store_exec(s, "DROP TABLE file_hashes;"), 0);
 
     ASSERT_TRUE(cbm_store_count_nodes(s, "test") < 0);
     ASSERT_TRUE(cbm_store_count_edges(s, "test") < 0);
+    ASSERT_EQ(cbm_store_count_file_hashes(s, "test"), CBM_STORE_ERR);
 
     cbm_store_close(s);
     PASS();
@@ -2327,15 +2465,18 @@ TEST(store_coverage_roundtrip_prune_shadow) {
          * have hashes) — and must stay OUT of the shadow miss graph. */
         {.rel_path = "secret.py", .kind = "not_indexed_file", .detail = "gitignore"},
         {.rel_path = "generated", .kind = "not_indexed_dir", .detail = "excluded subtree"},
+        {.rel_path = ".compiler-facts", .kind = "compiler_facts",
+         .detail = "{\"status\":\"complete\"}"},
     };
-    ASSERT_EQ(cbm_store_coverage_replace(s, "test", rows, 4), CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_coverage_replace(s, "test", rows, 5), CBM_STORE_OK);
 
     cbm_coverage_row_t *got = NULL;
     int n = 0;
     ASSERT_EQ(cbm_store_coverage_get(s, "test", &got, &n), CBM_STORE_OK);
-    ASSERT_EQ(n, 3); /* gone.py pruned — no file_hashes row; by-design rows kept */
+    ASSERT_EQ(n, 4); /* gone.py pruned; exclusions and run metadata survive */
     int saw_partial = 0;
     int saw_by_design = 0;
+    int saw_compiler = 0;
     for (int i = 0; i < n; i++) {
         if (strcmp(got[i].kind, "parse_partial") == 0) {
             saw_partial++;
@@ -2343,9 +2484,15 @@ TEST(store_coverage_roundtrip_prune_shadow) {
         if (strncmp(got[i].kind, "not_indexed", 11) == 0) {
             saw_by_design++;
         }
+        if (strcmp(got[i].kind, "compiler_facts") == 0) {
+            saw_compiler++;
+            ASSERT_STR_EQ(got[i].rel_path, ".compiler-facts");
+            ASSERT_STR_EQ(got[i].detail, "{\"status\":\"complete\"}");
+        }
     }
     ASSERT_EQ(saw_partial, 1);
     ASSERT_EQ(saw_by_design, 2);
+    ASSERT_EQ(saw_compiler, 1);
     cbm_store_free_coverage(got, n);
 
     /* Shadow miss-graph materialized under "test::missed": FAILURES only —
@@ -2398,15 +2545,22 @@ TEST(store_coverage_targeted_path_and_scope_lookup) {
               CBM_STORE_OK);
     ASSERT_EQ(cbm_store_upsert_file_hash(s, "coverage-targeted", "src2/other.c", "", 12, 22),
               CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_upsert_file_hash(s, "coverage-targeted", "generated/known.c", "", 13, 23),
+              CBM_STORE_OK);
 
     cbm_coverage_row_t rows[] = {
         {.rel_path = "src/partial.c", .kind = "parse_partial", .detail = "7-9"},
         {.rel_path = "src/skipped.c", .kind = "oversized", .detail = "too large"},
         {.rel_path = "src2/other.c", .kind = "extract", .detail = "parser failed"},
         {.rel_path = "generated", .kind = "not_indexed_dir", .detail = "excluded subtree"},
+        {.rel_path = "generated/known.c", .kind = "parse_unusable", .detail = ""},
+        {.rel_path = "generated/known.c", .kind = "parse_partial", .detail = "2-5"},
+        {.rel_path = "generated/known.c", .kind = "test_declarations", .detail = ""},
         {.rel_path = "secret.c", .kind = "not_indexed_file", .detail = "gitignore"},
     };
-    ASSERT_EQ(cbm_store_coverage_replace(s, "coverage-targeted", rows, 5), CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_coverage_replace(s, "coverage-targeted", rows,
+                                         (int)(sizeof(rows) / sizeof(rows[0]))),
+              CBM_STORE_OK);
 
     cbm_coverage_row_t *got = NULL;
     int count = 0;
@@ -2427,6 +2581,25 @@ TEST(store_coverage_targeted_path_and_scope_lookup) {
     ASSERT_EQ(count, 1);
     ASSERT_STR_EQ(got[0].rel_path, "generated");
     ASSERT_STR_EQ(got[0].kind, "not_indexed_dir");
+    cbm_store_free_coverage(got, count);
+
+    ASSERT_EQ(
+        cbm_store_coverage_get_path(s, "coverage-targeted", "generated/known.c", &got, &count),
+        CBM_STORE_OK);
+    ASSERT_EQ(count, 4);
+    ASSERT_STR_EQ(got[0].kind, "parse_partial");
+    ASSERT_STR_EQ(got[1].kind, "parse_unusable");
+    ASSERT_STR_EQ(got[2].kind, "test_declarations");
+    ASSERT_STR_EQ(got[3].rel_path, "generated");
+    cbm_store_free_coverage(got, count);
+
+    ASSERT_EQ(cbm_store_coverage_get_parse_path(s, "coverage-targeted", "generated/known.c", &got,
+                                                &count),
+              CBM_STORE_OK);
+    ASSERT_EQ(count, 2);
+    ASSERT_STR_EQ(got[0].kind, "parse_partial");
+    ASSERT_STR_EQ(got[0].detail, "2-5");
+    ASSERT_STR_EQ(got[1].kind, "parse_unusable");
     cbm_store_free_coverage(got, count);
 
     /* Prefixes must stop at path-segment boundaries. */
@@ -2473,6 +2646,103 @@ TEST(store_coverage_targeted_path_and_scope_lookup) {
               CBM_STORE_NOT_FOUND);
     cbm_store_clear_file_hash(&hash);
 
+    cbm_store_close(s);
+    PASS();
+}
+
+static int interrupt_coverage_scan(void *unused) {
+    (void)unused;
+    return 1;
+}
+
+TEST(store_coverage_distinguishes_byte_ancestors) {
+    cbm_store_t *s = cbm_store_open_memory();
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(cbm_store_upsert_project(s, "bytes", "/tmp/bytes"), CBM_STORE_OK);
+    cbm_coverage_row_t gaps[] = {
+        {.rel_path = "a", .kind = "not_indexed_dir", .detail = "wrong"},
+        {.rel_path = "a\x80", .kind = "not_indexed_dir", .detail = "parent"},
+        {.rel_path = "a\x80/deep", .kind = "not_indexed_dir", .detail = "nearest"},
+    };
+    ASSERT_EQ(cbm_store_coverage_replace(s, "bytes", gaps, 3), CBM_STORE_OK);
+    cbm_coverage_row_t *rows = NULL;
+    int count = 0, total = 0;
+    const char *path = "a\x80/deep/f.go";
+    ASSERT_EQ(cbm_store_coverage_get_path(s, "bytes", path, &rows, &count), CBM_STORE_OK);
+    ASSERT_EQ(count, 2);
+    ASSERT_STR_EQ(rows[0].detail, "nearest");
+    ASSERT_STR_EQ(rows[1].detail, "parent");
+    cbm_store_free_coverage(rows, count);
+    ASSERT_EQ(cbm_store_coverage_get_scope_page(s, "bytes", path, 0, 3, &rows, &count, &total),
+              CBM_STORE_OK);
+    ASSERT_EQ(total, 2);
+    ASSERT_EQ(count, 2);
+    ASSERT_STR_EQ(rows[0].detail, "parent");
+    ASSERT_STR_EQ(rows[1].detail, "nearest");
+    cbm_store_free_coverage(rows, count);
+    cbm_store_close(s);
+    PASS();
+}
+
+TEST(store_coverage_looks_up_literal_segments_and_only_reads_paged_details) {
+    cbm_store_t *s = cbm_store_open_memory();
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(cbm_store_upsert_project(s, "scope", "/tmp/scope"), CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_exec(s, "INSERT INTO index_coverage VALUES"
+                                "('scope','lib','not_indexed_dir','top'),"
+                                "('scope','lib/λ','not_indexed_dir','middle'),"
+                                "('scope','lib/λ/%_','not_indexed_dir','nearest'),"
+                                "('scope','lib/λ/%_/a','parse_partial','2-4'),"
+                                "('scope','lib/λ/%_/z','unresolved_calls',zeroblob(8192)),"
+                                "('scope','lib/λ/%_0','extract','sibling'),"
+                                "('scope','lib/λ/ab/a','extract','wildcard'),"
+                                "('scope','lib/Λ/%_/a','extract','wrong case');"),
+              CBM_STORE_OK);
+    /* A scan over the unrelated directories exceeds this VM instruction budget. */
+    ASSERT_EQ(cbm_store_exec(s, "WITH RECURSIVE dirs(n) AS (VALUES(1) UNION ALL "
+                                "SELECT n+1 FROM dirs WHERE n < 2000) "
+                                "INSERT INTO index_coverage SELECT 'scope','other/'||n,"
+                                "'not_indexed_dir','ignored' FROM dirs;"),
+              CBM_STORE_OK);
+    sqlite3 *db = cbm_store_get_db(s);
+    sqlite3_progress_handler(db, 2000, interrupt_coverage_scan, NULL);
+    cbm_coverage_row_t *rows = NULL;
+    int count = 0, total = 0;
+    ASSERT_EQ(cbm_store_coverage_get_path(s, "scope", "lib/λ/%_/a", &rows, &count), CBM_STORE_OK);
+    ASSERT_EQ(count, 4);
+    ASSERT_STR_EQ(rows[0].kind, "parse_partial");
+    ASSERT_STR_EQ(rows[1].detail, "nearest");
+    ASSERT_STR_EQ(rows[2].detail, "middle");
+    ASSERT_STR_EQ(rows[3].detail, "top");
+    cbm_store_free_coverage(rows, count);
+
+    int saved = sqlite3_limit(db, SQLITE_LIMIT_LENGTH, 4096);
+    ASSERT_EQ(
+        cbm_store_coverage_get_scope_page(s, "scope", "lib/λ/%_", 2, 2, &rows, &count, &total),
+        CBM_STORE_OK);
+    sqlite3_progress_handler(db, 0, NULL, NULL);
+    ASSERT_EQ(total, 5);
+    ASSERT_EQ(count, 2);
+    ASSERT_STR_EQ(rows[0].detail, "nearest");
+    ASSERT_STR_EQ(rows[1].detail, "2-4");
+    cbm_store_free_coverage(rows, count);
+    /* A failed read of the next detail must not publish a partial page. */
+    ASSERT_EQ(
+        cbm_store_coverage_get_scope_page(s, "scope", "lib/λ/%_", 3, 2, &rows, &count, &total),
+        CBM_STORE_ERR);
+    ASSERT_NULL(rows);
+    ASSERT_EQ(count, 0);
+    ASSERT_EQ(total, 0);
+    /* A failed cached lookup must release the reader and accept a new path. */
+    ASSERT_EQ(cbm_store_coverage_get_path(s, "scope", "lib/λ/%_/z", &rows, &count), CBM_STORE_ERR);
+    ASSERT_NULL(rows);
+    ASSERT_EQ(count, 0);
+    ASSERT_EQ(sqlite3_txn_state(db, "main"), SQLITE_TXN_NONE);
+    sqlite3_limit(db, SQLITE_LIMIT_LENGTH, saved);
+    ASSERT_EQ(cbm_store_coverage_get_path(s, "scope", "lib/λ/%_0", &rows, &count), CBM_STORE_OK);
+    ASSERT_EQ(count, 3);
+    ASSERT_STR_EQ(rows[0].detail, "sibling");
+    cbm_store_free_coverage(rows, count);
     cbm_store_close(s);
     PASS();
 }
@@ -2622,6 +2892,15 @@ TEST(store_coverage_replace_rolls_back_when_shadow_rebuild_fails) {
     ASSERT_EQ(cbm_store_coverage_replace_ex(s, "coverage-shadow", &new_row, 1, &new_meta),
               CBM_STORE_ERR);
 
+    /* A stale fingerprint must never be committed with the new tree. */
+    ASSERT_EQ(cbm_store_exec(s, "DROP TRIGGER fail_missed_insert;"
+                                "CREATE TRIGGER fail_shadow_fp BEFORE INSERT ON store_meta "
+                                "WHEN NEW.k = 'coverage_shadow_fp:coverage-shadow' "
+                                "BEGIN SELECT RAISE(ABORT, 'forced fingerprint failure'); END;"),
+              CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_coverage_replace_ex(s, "coverage-shadow", NULL, 0, &new_meta),
+              CBM_STORE_ERR);
+
     cbm_coverage_row_t *rows = NULL;
     int count = 0;
     ASSERT_EQ(cbm_store_coverage_get(s, "coverage-shadow", &rows, &count), CBM_STORE_OK);
@@ -2683,13 +2962,15 @@ TEST(store_coverage_shadow_excludes_unresolved_calls) {
     cbm_coverage_row_t only_rows[] = {
         {.rel_path = "src/a.go", .kind = "unresolved_calls", .detail = "[{\"candidate\":\"a.f\"}]"},
         {.rel_path = "src/b.go", .kind = "unresolved_calls", .detail = "[{\"candidate\":\"b.g\"}]"},
+        {.rel_path = "src/a.go", .kind = "call_summary", .detail = "{}"},
+        {.rel_path = "@compiler", .kind = "compiler_facts", .detail = "{}"},
         {.rel_path = "vendor", .kind = "not_indexed_dir", .detail = "excluded subtree"},
     };
-    ASSERT_EQ(cbm_store_coverage_replace(s, only, only_rows, 3), CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_coverage_replace(s, only, only_rows, 5), CBM_STORE_OK);
     cbm_coverage_row_t *got = NULL;
     int n = 0;
     ASSERT_EQ(cbm_store_coverage_get(s, only, &got, &n), CBM_STORE_OK);
-    ASSERT_EQ(n, 3); /* the table keeps the evidence; only the view skips it */
+    ASSERT_EQ(n, 5); /* the table keeps the evidence; only the view skips it */
     cbm_store_free_coverage(got, n);
     ASSERT_EQ(cbm_store_count_nodes(s, "cov-unres-only::missed"), 0);
     cbm_project_t shadow = {0};
@@ -2739,6 +3020,32 @@ TEST(store_coverage_shadow_excludes_unresolved_calls) {
     ASSERT_TRUE(fp_plain[0] != '\0');
     ASSERT_STR_EQ(fp_mixed, fp_plain);
 
+    cbm_store_close(s);
+    PASS();
+}
+
+TEST(store_coverage_shadow_restores_repeated_failures_after_clear) {
+    cbm_store_t *s = cbm_store_open_memory();
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(cbm_store_upsert_project(s, "test", "/tmp/test"), CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_upsert_file_hash(s, "test", "src/a.c", "", 1, 1), CBM_STORE_OK);
+    cbm_coverage_row_t failure = {.rel_path = "src/a.c", .kind = "parse_partial", .detail = "1-2"};
+    ASSERT_EQ(cbm_store_coverage_replace(s, "test", &failure, 1), CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_count_nodes(s, "test::missed"), 3);
+    char fp[128], empty_fp[128];
+    coverage_shadow_fp(s, "test", fp, sizeof(fp));
+    ASSERT_TRUE(fp[0]);
+
+    ASSERT_EQ(cbm_store_coverage_replace(s, "test", NULL, 0), CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_count_nodes(s, "test::missed"), 0);
+    coverage_shadow_fp(s, "test", empty_fp, sizeof(empty_fp));
+    ASSERT_TRUE(empty_fp[0] && strcmp(empty_fp, fp) != 0);
+
+    /* Simulate an older index that retained the fingerprint after clearing. */
+    ASSERT_EQ(cbm_store_meta_put(s, "coverage_shadow_fp:test", fp), CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_coverage_replace(s, "test", &failure, 1), CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_count_nodes(s, "test::missed"), 3);
+    ASSERT_EQ(cbm_store_count_edges(s, "test::missed"), 2);
     cbm_store_close(s);
     PASS();
 }
@@ -2819,10 +3126,13 @@ SUITE(store_nodes) {
     RUN_TEST(store_qn_base_finds_overloads_only);
     RUN_TEST(store_coverage_roundtrip_prune_shadow);
     RUN_TEST(store_coverage_targeted_path_and_scope_lookup);
+    RUN_TEST(store_coverage_distinguishes_byte_ancestors);
+    RUN_TEST(store_coverage_looks_up_literal_segments_and_only_reads_paged_details);
     RUN_TEST(store_coverage_meta_zero_row_truncation_and_delete);
     RUN_TEST(store_coverage_replace_rejects_invalid_row_arguments);
     RUN_TEST(store_coverage_replace_rolls_back_when_shadow_rebuild_fails);
     RUN_TEST(store_coverage_shadow_excludes_unresolved_calls);
+    RUN_TEST(store_coverage_shadow_restores_repeated_failures_after_clear);
     RUN_TEST(store_coverage_meta_indexed_checkout_sha_roundtrip_and_rollback);
     RUN_TEST(sql_label_allowlists_match_cbm_label_is_type_like);
     RUN_TEST(sql_relation_labels_match_cbm_label_is_relation);
@@ -2847,6 +3157,7 @@ SUITE(store_nodes) {
     RUN_TEST(store_node_scan_streams_eager_scan_order);
     RUN_TEST(store_node_find_by_file);
     RUN_TEST(store_file_outline_is_filtered_stable_bounded_and_cancellable_issue469);
+    RUN_TEST(store_file_outline_ties_empty_pages_and_partial_cancel);
     RUN_TEST(store_file_outline_fails_closed_on_text_budget_issue469);
     RUN_TEST(store_node_find_not_found);
     RUN_TEST(store_node_count_empty);
@@ -2866,6 +3177,7 @@ SUITE(store_nodes) {
     RUN_TEST(store_find_by_qn_suffix_no_match);
     RUN_TEST(store_find_by_qn_suffix_multiple);
     RUN_TEST(store_find_by_qn_suffix_dot_boundary);
+    RUN_TEST(store_list_files_prefers_canonical_paths);
     RUN_TEST(store_node_degree);
     RUN_TEST(store_file_hash_batch);
     RUN_TEST(store_file_hash_batch_equals_loop);

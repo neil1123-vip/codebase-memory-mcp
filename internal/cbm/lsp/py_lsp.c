@@ -11,6 +11,10 @@
  *                                          resolved_calls entries
  */
 #include "py_lsp.h"
+#include "scope.h"
+#include "type_rep.h"
+#include "type_registry.h"
+#include "../../../src/foundation/constants.h"
 #include "member_walk.h"
 #include "../../../src/foundation/mem_core.h"
 #include "../cbm.h"
@@ -246,6 +250,7 @@ static void py_process_statement(PyLSPContext *ctx, TSNode node);
 static void py_replay_import_statement(PyLSPContext *ctx, TSNode stmt, unsigned char *consumed);
 static void py_exec_class_definition(PyLSPContext *ctx, TSNode class_node);
 static void py_invalidate_possible_bindings(PyLSPContext *ctx, TSNode node, int depth);
+static TSNode py_type_checking_body(PyLSPContext *ctx, TSNode stmt);
 static const CBMRegisteredFunc *py_lookup_attribute(PyLSPContext *ctx, const char *type_qn,
                                                     const char *member_name);
 static void py_emit_resolved_call(PyLSPContext *ctx, const char *callee_qn, const char *strategy,
@@ -277,6 +282,10 @@ typedef struct {
     const CBMRegisteredType *type;
 } PyModuleMember;
 static PyModuleMember py_module_member(PyLSPContext *ctx, const char *module_qn, const char *name);
+static PyModuleMember py_module_member_exact(PyLSPContext *ctx, const char *module_qn,
+                                             const char *name);
+static const char *py_module_class_exact(PyLSPContext *ctx, const char *module_qn,
+                                         const char *name);
 
 /* ── Scope mutation wrappers ─────────────────────────────────────────────
  *
@@ -299,7 +308,77 @@ static void py_disable_callable_value_proof(PyLSPContext *ctx) {
         ctx->callable_value_proof_disabled = true;
 }
 
+typedef struct {
+    const CBMVarBinding *binding;
+    const char *module_qn;
+    const char *qualified_name;
+    uint32_t import_at;
+    bool is_module;
+} PySuperAnchor;
+
+typedef struct PyModuleAlias {
+    const char *name;
+    struct PyModuleAlias *next;
+} PyModuleAlias;
+
+/* The C3 member walk and exact super() anchor bindings owned by one file. */
+struct py_members {
+    CBMArena arena;
+    CBMMemberOrders orders;
+    CBMMemberWalker walker;
+    CBMHashTable *module_classes;
+    CBMHashTable *module_writes;
+    CBMHashTable *module_aliases;
+    bool module_writes_checked;
+    bool module_alias_proof_failed;
+    bool super_token_checked;
+    bool has_super_token;
+    CBMScope *prebind_outer;
+};
+
+static void py_record_super_anchor(PyLSPContext *ctx, const char *name, PySuperAnchor proof) {
+    struct py_members *members = ctx->members;
+    const CBMScope *scope = ctx->current_scope;
+    if (!members || !scope || scope->parent || scope == ctx->annotation_scope) {
+        return;
+    }
+    const CBMVarBinding *binding = cbm_scope_lookup_local(scope, name);
+    if (!binding) {
+        return;
+    }
+    if (!members->module_classes) {
+        members->module_classes = cbm_ht_create_in(CBM_MEM_CLASS_RESOLVE, 0);
+    }
+    if (members->module_classes) {
+        PySuperAnchor *anchor = cbm_arena_alloc(ctx->arena, sizeof(*anchor));
+        if (anchor) {
+            *anchor = proof;
+            anchor->binding = binding;
+            cbm_ht_set(members->module_classes, name, anchor);
+        }
+    }
+}
+
+static void py_invalidate_legacy_dispatch(PyLSPContext *ctx, const char *name) {
+    if (!ctx || !name || ctx->class_body_outer_scope)
+        return;
+    struct py_members *members = ctx->members;
+    if (members && members->module_classes && ctx->current_scope && !ctx->current_scope->parent &&
+        ctx->current_scope != ctx->annotation_scope) {
+        cbm_ht_delete(members->module_classes, name);
+    }
+    for (int i = 0; i < ctx->lambda_count; i++) {
+        if (ctx->lambdas[i].name && strcmp(ctx->lambdas[i].name, name) == 0)
+            ctx->lambdas[i].name = NULL;
+    }
+    for (int i = 0; i < ctx->dict_literal_count; i++) {
+        if (ctx->dict_literals[i].var_name && strcmp(ctx->dict_literals[i].var_name, name) == 0)
+            ctx->dict_literals[i].var_name = NULL;
+    }
+}
+
 static void py_scope_bind(PyLSPContext *ctx, const char *name, const CBMType *type) {
+    py_invalidate_legacy_dispatch(ctx, name);
     ctx->type_cache_gen++;
     if (!cbm_scope_bind_checked(ctx->current_scope, name, type))
         py_disable_callable_value_proof(ctx);
@@ -307,6 +386,7 @@ static void py_scope_bind(PyLSPContext *ctx, const char *name, const CBMType *ty
 
 static void py_scope_bind_callable(PyLSPContext *ctx, const char *name, const CBMType *type,
                                    const char *callable_qn) {
+    py_invalidate_legacy_dispatch(ctx, name);
     ctx->type_cache_gen++;
     if (!cbm_scope_bind_callable_checked(ctx->current_scope, name, type, callable_qn))
         py_disable_callable_value_proof(ctx);
@@ -339,12 +419,6 @@ static CBMScope *py_class_frame_push(PyLSPContext *ctx, CBMScope *parent) {
         return NULL;
     }
     return frame;
-}
-
-static void py_scope_clear_callable(PyLSPContext *ctx, const char *name) {
-    if (cbm_scope_update_callable(ctx->current_scope, name, NULL)) {
-        ctx->type_cache_gen++;
-    }
 }
 
 static void py_scope_restore(PyLSPContext *ctx, CBMScope *saved) {
@@ -1008,6 +1082,134 @@ static const char *py_unaliased_root(PyLSPContext *ctx, const char *local, const
     return held ? root : local;
 }
 
+static const char *py_known_import_module(PyLSPContext *ctx, const char *qn) {
+    if (!qn || !qn[0])
+        return NULL;
+    size_t scope_len = cbm_fqn_symbol_scope_len(qn);
+    if (qn[scope_len]) {
+        qn = cbm_arena_strndup(ctx->arena, qn, scope_len);
+        if (!qn)
+            return NULL;
+    }
+    if (cbm_registry_is_module(ctx->registry, qn))
+        return qn;
+    if (!ctx->project_name)
+        return NULL;
+    const char *qualified = cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->project_name, qn);
+    return cbm_registry_is_module(ctx->registry, qualified) ? qualified : NULL;
+}
+
+static const char *py_imported_class_module(PyLSPContext *ctx, const char *qn) {
+    const char *dot = strrchr(qn, '.');
+    if (!dot)
+        return NULL;
+    char *module = cbm_arena_strndup(ctx->arena, qn, (size_t)(dot - qn));
+    if (module)
+        module[cbm_fqn_symbol_scope_len(module)] = '\0';
+    return py_known_import_module(ctx, module);
+}
+
+static bool py_super_source_relevant(PyLSPContext *ctx) {
+    struct py_members *members = ctx->members;
+    if (!members || ctx->current_scope == ctx->annotation_scope)
+        return false;
+    if (!members->super_token_checked) {
+        members->super_token_checked = true;
+        for (int i = 0; i <= ctx->source_len - 5; i++) {
+            if (ctx->source[i] == 's' && memcmp(ctx->source + i, "super", 5) == 0) {
+                members->has_super_token = true;
+                break;
+            }
+        }
+    }
+    return members->has_super_token;
+}
+
+static void py_record_module_alias(PyLSPContext *ctx, const char *module, const char *local) {
+    struct py_members *members = ctx->members;
+    if (!members->module_aliases)
+        members->module_aliases = cbm_ht_create_in(CBM_MEM_CLASS_RESOLVE, 0);
+    PyModuleAlias *previous = cbm_ht_get(members->module_aliases, module);
+    for (const PyModuleAlias *entry = previous; entry; entry = entry->next) {
+        if (strcmp(entry->name, local) == 0)
+            return;
+    }
+    PyModuleAlias *alias = cbm_arena_alloc(ctx->arena, sizeof(*alias));
+    if (!members->module_aliases || !alias) {
+        members->module_alias_proof_failed = true;
+        return;
+    }
+    *alias = (PyModuleAlias){local, previous};
+    cbm_ht_set(members->module_aliases, module, alias);
+    if (cbm_ht_get(members->module_aliases, module) != alias)
+        members->module_alias_proof_failed = true;
+}
+
+static void py_record_module_path_aliases(PyLSPContext *ctx, const char *root, const char *imported,
+                                          const char *local) {
+    const char *path = imported + strlen(root);
+    if (*path) {
+        py_record_module_alias(ctx, root, local);
+        for (const char *dot = strchr(path + 1, '.'); dot; dot = strchr(dot + 1, '.')) {
+            const char *module = cbm_arena_strndup(ctx->arena, imported, (size_t)(dot - imported));
+            if (!module) {
+                struct py_members *members = ctx->members;
+                members->module_alias_proof_failed = true;
+                return;
+            }
+            py_record_module_alias(ctx, module, local);
+        }
+    }
+    py_record_module_alias(ctx, imported, local);
+}
+
+static void py_record_super_module(PyLSPContext *ctx, const char *local, const char *imported,
+                                   PyDirectImportKind kind, TSNode item) {
+    if (!imported)
+        return;
+    const char *module = imported;
+    if (kind == PY_DIRECT_IMPORT_UNALIASED) {
+        size_t source_len = ts_node_end_byte(item) - ts_node_start_byte(item);
+        size_t imported_len = strlen(imported);
+        if (source_len > imported_len || source_len < strlen(local))
+            return;
+        size_t root_len = imported_len - source_len + strlen(local);
+        module =
+            root_len == imported_len ? imported : cbm_arena_strndup(ctx->arena, imported, root_len);
+    }
+    if (module) {
+        py_record_module_path_aliases(ctx, module, imported, local);
+        py_record_super_anchor(ctx, local, (PySuperAnchor){.module_qn = module, .is_module = true});
+    }
+}
+
+static bool py_replayable_import_kind(PyDirectImportKind kind);
+
+static void py_record_imported_super_anchor(PyLSPContext *ctx, const char *local,
+                                            PyDirectImportKind kind, const char *import_qn,
+                                            TSNode item) {
+    if (!py_super_source_relevant(ctx) || !py_replayable_import_kind(kind))
+        return;
+    if (kind == PY_FROM_IMPORT) {
+        const char *module = py_imported_class_module(ctx, import_qn);
+        const char *dot = strrchr(import_qn, '.');
+        const char *name = dot ? dot + 1 : import_qn;
+        const char *class_qn = module ? py_module_class_exact(ctx, module, name) : NULL;
+        if (class_qn) {
+            py_record_super_anchor(ctx, local,
+                                   (PySuperAnchor){.module_qn = module,
+                                                   .qualified_name = class_qn,
+                                                   .import_at = ts_node_start_byte(item)});
+            return;
+        }
+        PyModuleMember member =
+            module ? py_module_member_exact(ctx, module, name) : (PyModuleMember){0};
+        if (member.type || member.func)
+            return;
+    }
+    py_record_super_module(ctx, local, py_known_import_module(ctx, import_qn), kind, item);
+}
+
 static void py_bind_import_index(PyLSPContext *ctx, int index, bool synthetic_fallback) {
     if (!ctx || !ctx->current_scope || index < 0 || index >= ctx->import_count)
         return;
@@ -1649,6 +1851,15 @@ static PyModuleMember py_module_member_exact(PyLSPContext *ctx, const char *modu
     return m;
 }
 
+static const char *py_module_class_exact(PyLSPContext *ctx, const char *module_qn,
+                                         const char *name) {
+    const char *qn = cbm_arena_sprintf(ctx->arena, "%s.%s", module_qn, name);
+    const CBMRegisteredType *own = qn ? cbm_registry_lookup_type(ctx->registry, qn) : NULL;
+    if (own && own->py_module_class)
+        return own->qualified_name;
+    return cbm_registry_lookup_runtime_class(ctx->registry, module_qn, name);
+}
+
 /* `prefix.module_qn`, or NULL when module_qn already starts with prefix. */
 static const char *py_qualify_module(PyLSPContext *ctx, const char *prefix, size_t prefix_len,
                                      const char *module_qn) {
@@ -1886,13 +2097,6 @@ static int py_c3_linearize(PyLSPContext *ctx, const char *type_qn, const char **
     return n;
 }
 
-/* The shared member walk of one file: its orders on the C3 lineariser. */
-struct py_members {
-    CBMArena arena;
-    CBMMemberOrders orders;
-    CBMMemberWalker walker;
-};
-
 /* typing's Generic (1) or Protocol (2): only the canonical spellings the
  * registrations give a base the file binds to typing's name
  * (cbm_py_typing_spelling). Any other base is ordinary (0), held or not: a
@@ -1979,6 +2183,9 @@ static void py_members_end(PyLSPContext *ctx) {
     }
     cbm_member_walker_free(&m->walker);
     cbm_member_orders_free(&m->orders);
+    cbm_ht_free(m->module_classes);
+    cbm_ht_free(m->module_writes);
+    cbm_ht_free(m->module_aliases);
     cbm_arena_destroy(&m->arena);
     cbm_free(CBM_MEM_CLASS_RESOLVE, m);
     ctx->members = NULL;
@@ -2023,6 +2230,73 @@ static bool py_walk_has_order(PyLSPContext *ctx, const char *class_qn) {
     return m && class_qn && cbm_member_orders_get(&m->orders, class_qn, 0, &steps, &count);
 }
 
+typedef bool (*PyOrderTypePredicate)(PyLSPContext *, const CBMRegisteredType *, bool);
+
+static bool py_order_matches_type(PyLSPContext *ctx, const char *class_qn,
+                                  PyOrderTypePredicate matches) {
+    struct py_members *m = ctx->members;
+    if (!m)
+        return false;
+    const char *receiver = class_qn;
+    while (class_qn) {
+        const CBMMemberStep *steps = NULL;
+        int count = 0;
+        if (!cbm_member_orders_get(&m->orders, class_qn, 0, &steps, &count))
+            return false;
+        class_qn = NULL;
+        for (int i = 0; i < count; i++) {
+            const CBMMemberStep *step = &steps[i];
+            if (!step->type_id)
+                continue;
+            if (step->kind == CBM_MW_NEXT) {
+                class_qn = step->type_id;
+                break;
+            }
+            const CBMRegisteredType *t = cbm_registry_lookup_type(ctx->registry, step->type_id);
+            if (t && matches(ctx, t, strcmp(receiver, step->type_id) != 0))
+                return true;
+        }
+    }
+    return false;
+}
+
+static bool py_type_has_class_getitem(PyLSPContext *ctx, const CBMRegisteredType *t,
+                                      bool inherited) {
+    (void)ctx;
+    (void)inherited;
+    return (t->py_class_hooks & CBM_PY_NS_CLASS_GETITEM) != 0;
+}
+
+static bool py_super_has_custom_class_getitem(PyLSPContext *ctx, const CBMRegisteredType *t) {
+    if (!t->py_subscripted_bases || !t->embedded_types)
+        return false;
+    const char **base = t->embedded_types;
+    for (uint16_t indexed = t->py_subscripted_bases; indexed && *base; indexed >>= 1, base++) {
+        if (!(indexed & 1u))
+            continue;
+        if (py_order_matches_type(ctx, *base, py_type_has_class_getitem))
+            return true;
+        const CBMRegisteredFunc *hook = py_lookup_attribute(ctx, *base, "__class_getitem__");
+        if (hook && strncmp(hook->qualified_name, "builtins.", sizeof("builtins.") - 1) != 0 &&
+            strncmp(hook->qualified_name, "typing.", sizeof("typing.") - 1) != 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* A custom base expression or metaclass can replace the entire C3 order. */
+static bool py_type_has_dynamic_order(PyLSPContext *ctx, const CBMRegisteredType *t,
+                                      bool inherited) {
+    /* The class's own hook only runs when a subclass is created. */
+    if (inherited && (t->py_class_hooks & CBM_PY_NS_INIT_SUBCLASS))
+        return true;
+    // Only the defining class can use local evidence about its own decorator.
+    bool replaced = t->py_decorated && (!ctx->enclosing_class_qn ||
+                                        strcmp(t->qualified_name, ctx->enclosing_class_qn) != 0);
+    return replaced || t->py_dynamic_bases || py_super_has_custom_class_getitem(ctx, t);
+}
+
 /* Attribute lookup along the class's C3 order: the class itself, then each
  * class of its order that declares the member. On the shared walk a hierarchy
  * without a C3 order answers nothing (Python refuses such a class); without
@@ -2049,30 +2323,23 @@ static const CBMRegisteredFunc *py_lookup_attribute(PyLSPContext *ctx, const cha
     return NULL;
 }
 
-/* The method super() reaches from inside `class_qn`: the first class AFTER it in
- * its C3 order that declares `member` itself. *have_mro is false when the
- * hierarchy has no C3 order; the caller then keeps its base-by-base walk. */
+/* The first class after the anchor in the receiver's C3 order with this member. */
 static const CBMRegisteredFunc *py_lookup_super_attribute(PyLSPContext *ctx, const char *class_qn,
-                                                          const char *member, bool *have_mro) {
-    *have_mro = false;
-    if (!ctx || !class_qn || !member)
-        return NULL;
+                                                          const char *anchor, const char *member) {
     if (ctx->members_failed) {
-        *have_mro = true; /* no base-by-base fallback either */
         return NULL;
     }
     if (ctx->members) {
-        /* The walk: no base-by-base fallback either way. A class without a C3
-         * order fails closed, also for super(). */
-        *have_mro = true;
-        return py_walk_method(ctx, class_qn, member, class_qn);
+        return py_walk_method(ctx, class_qn, member, anchor);
     }
     const char **mro = NULL;
     int n = py_c3_linearize(ctx, class_qn, &mro, 0);
-    if (n < 0)
-        return NULL;
-    *have_mro = true;
+    bool reached_anchor = strcmp(class_qn, anchor) == 0;
     for (int i = 1; i < n; i++) {
+        if (!reached_anchor) {
+            reached_anchor = strcmp(mro[i], anchor) == 0;
+            continue;
+        }
         const CBMRegisteredFunc *f = cbm_registry_lookup_method(ctx->registry, mro[i], member);
         if (f)
             return f;
@@ -2234,7 +2501,7 @@ static void py_register_instance_field(PyLSPContext *ctx, const char *class_qn,
         return;
     for (int i = 0; i < existing; i++) {
         new_names[i] = rt->field_names[i];
-        new_types[i] = rt->field_types[i];
+        new_types[i] = rt->field_types ? rt->field_types[i] : cbm_type_unknown();
     }
     new_names[existing] = cbm_arena_strdup(ctx->arena, field_name);
     new_types[existing] = field_type;
@@ -3178,7 +3445,7 @@ static bool py_type_cache_grow(PyLSPContext *ctx) {
     memset(new_entries, 0, (size_t)new_cap * sizeof(CBMPyTypeCacheEntry));
 
     CBMPyTypeCacheEntry *old_entries = ctx->type_cache;
-    int old_cap = ctx->type_cache_cap;
+    int old_cap = old_entries ? ctx->type_cache_cap : 0;
     ctx->type_cache = new_entries;
     ctx->type_cache_cap = new_cap;
     ctx->type_cache_count = 0;
@@ -3719,367 +3986,600 @@ static void py_process_statement(PyLSPContext *ctx, TSNode node) {
 
 /* ── Recursive walker: process statements + emit resolved_calls ── */
 
-static void py_emit_call_for(PyLSPContext *ctx, TSNode call_node) {
-    if (!ctx || ctx->eval_failure)
+static bool py_calls_builtin_super(PyLSPContext *ctx, TSNode node) {
+    if (strcmp(ts_node_type(node), "call") != 0) {
+        return false;
+    }
+    TSNode fn = ts_node_child_by_field_name(node, "function", 8);
+    return py_import_node_text_equals(ctx, fn, "super") &&
+           !cbm_scope_lookup_binding(ctx->current_scope, "super") &&
+           !cbm_registry_lookup_symbol(ctx->registry, ctx->module_qn, "super");
+}
+
+static const PySuperAnchor *py_super_anchor_binding(PyLSPContext *ctx, TSNode node) {
+    struct py_members *members = ctx->members;
+    if (!members || !members->module_classes || ts_node_is_null(node) ||
+        strcmp(ts_node_type(node), "identifier") != 0) {
+        return NULL;
+    }
+    const char *name = py_node_text(ctx, node);
+    const CBMVarBinding *binding = cbm_scope_lookup_binding(ctx->current_scope, name);
+    const PySuperAnchor *anchor = cbm_ht_get(members->module_classes, name);
+    return anchor && binding == anchor->binding ? anchor : NULL;
+}
+
+static bool py_note_module_target(PyLSPContext *ctx, CBMHashTable *writes, TSNode node, int depth) {
+    if (ts_node_is_null(node))
+        return true;
+    if (depth > 64)
+        return false;
+    const char *kind = ts_node_type(node);
+    if (strcmp(kind, "attribute") == 0) {
+        TSNode object = ts_node_child_by_field_name(node, "object", 6);
+        while (!ts_node_is_null(object) && strcmp(ts_node_type(object), "attribute") == 0)
+            object = ts_node_child_by_field_name(object, "object", 6);
+        if (ts_node_is_null(object) || strcmp(ts_node_type(object), "identifier") != 0)
+            return true;
+        const char *local = py_node_text(ctx, object);
+        if (!local)
+            return false;
+        if (!cbm_ht_get(writes, local))
+            cbm_ht_set(writes, local, (void *)((uintptr_t)ts_node_start_byte(node) + 1));
+        return cbm_ht_get(writes, local) != NULL;
+    }
+    if (strcmp(kind, "subscript") == 0)
+        return true;
+    uint32_t count = ts_node_named_child_count(node);
+    for (uint32_t i = 0; i < count; i++) {
+        if (!py_note_module_target(ctx, writes, ts_node_named_child(node, i), depth + 1))
+            return false;
+    }
+    return true;
+}
+
+static TSNode py_module_write_target(TSNode node) {
+    const char *kind = ts_node_type(node);
+    if (strcmp(kind, "assignment") == 0 || strcmp(kind, "augmented_assignment") == 0 ||
+        strcmp(kind, "for_statement") == 0) {
+        return ts_node_child_by_field_name(node, "left", 4);
+    }
+    if (strcmp(kind, "as_pattern") == 0)
+        return ts_node_child_by_field_name(node, "alias", 5);
+    if (strcmp(kind, "delete_statement") == 0)
+        return node;
+    return (TSNode){0};
+}
+
+static bool py_collect_module_writes(PyLSPContext *ctx, CBMHashTable *writes, TSNode site) {
+    TSNode root = site;
+    for (TSNode parent = ts_node_parent(root); !ts_node_is_null(parent);
+         parent = ts_node_parent(root)) {
+        root = parent;
+    }
+    TSTreeCursor cursor = ts_tree_cursor_new(root);
+    bool ok;
+    for (;;) {
+        TSNode target = py_module_write_target(ts_tree_cursor_current_node(&cursor));
+        ok = py_note_module_target(ctx, writes, target, 0);
+        if (!ok)
+            break;
+        if (ts_tree_cursor_goto_first_child(&cursor))
+            continue;
+        while (!ts_tree_cursor_goto_next_sibling(&cursor)) {
+            if (!ts_tree_cursor_goto_parent(&cursor)) {
+                ts_tree_cursor_delete(&cursor);
+                return true;
+            }
+        }
+    }
+    ts_tree_cursor_delete(&cursor);
+    return false;
+}
+
+static bool py_module_anchor_is_unchanged(PyLSPContext *ctx, const char *module, TSNode node,
+                                          uint32_t until) {
+    struct py_members *members = ctx->members;
+    if (!members)
+        return false;
+    if (!members->module_writes_checked) {
+        members->module_writes_checked = true;
+        CBMHashTable *writes = cbm_ht_create_in(CBM_MEM_CLASS_RESOLVE, 0);
+        if (writes && py_collect_module_writes(ctx, writes, node)) {
+            members->module_writes = writes;
+        } else {
+            cbm_ht_free(writes);
+        }
+    }
+    if (!members->module_writes || members->module_alias_proof_failed)
+        return false;
+    for (const PyModuleAlias *alias = cbm_ht_get(members->module_aliases, module); alias;
+         alias = alias->next) {
+        uintptr_t write = (uintptr_t)cbm_ht_get(members->module_writes, alias->name);
+        if (write && write - 1 < until)
+            return false;
+    }
+    return true;
+}
+
+static const char *py_super_module_arg(PyLSPContext *ctx, TSNode node, int depth) {
+    if (ts_node_is_null(node) || depth > 32)
+        return NULL;
+    const char *kind = ts_node_type(node);
+    if (strcmp(kind, "identifier") == 0) {
+        const PySuperAnchor *anchor = py_super_anchor_binding(ctx, node);
+        if (!anchor || !anchor->is_module ||
+            !py_module_anchor_is_unchanged(ctx, anchor->module_qn, node, UINT32_MAX)) {
+            return NULL;
+        }
+        return anchor->module_qn;
+    }
+    if (strcmp(kind, "attribute") != 0)
+        return NULL;
+    TSNode object = ts_node_child_by_field_name(node, "object", 6);
+    const char *parent = py_super_module_arg(ctx, object, depth + 1);
+    const char *name = py_node_text(ctx, ts_node_child_by_field_name(node, "attribute", 9));
+    if (!parent || !name)
+        return NULL;
+    const char *module = cbm_arena_sprintf(ctx->arena, "%s.%s", parent, name);
+    struct py_members *members = ctx->members;
+    if (!module || !cbm_ht_get(members->module_aliases, module) ||
+        !py_module_anchor_is_unchanged(ctx, module, node, UINT32_MAX)) {
+        return NULL;
+    }
+    return module;
+}
+
+static const char *py_super_class_arg(PyLSPContext *ctx, TSNode node) {
+    const PySuperAnchor *anchor = py_super_anchor_binding(ctx, node);
+    if (anchor && !anchor->is_module) {
+        if (!anchor->module_qn)
+            return anchor->qualified_name;
+        const char *origin = py_imported_class_module(ctx, anchor->qualified_name);
+        return origin &&
+                       py_module_anchor_is_unchanged(ctx, anchor->module_qn, node,
+                                                     anchor->import_at) &&
+                       py_module_anchor_is_unchanged(ctx, origin, node, anchor->import_at)
+                   ? anchor->qualified_name
+                   : NULL;
+    }
+    if (strcmp(ts_node_type(node), "attribute") != 0)
+        return NULL;
+    TSNode object = ts_node_child_by_field_name(node, "object", 6);
+    const char *module = py_super_module_arg(ctx, object, 0);
+    const char *name = py_node_text(ctx, ts_node_child_by_field_name(node, "attribute", 9));
+    if (!module || !name)
+        return NULL;
+    return py_module_class_exact(ctx, module, name);
+}
+
+static bool py_super_args(PyLSPContext *ctx, TSNode proxy, TSNode *first, TSNode *second) {
+    TSNode args = ts_node_child_by_field_name(proxy, "arguments", 9);
+    if (ts_node_is_null(args)) {
+        return false;
+    }
+    PyKids kids = py_kids(ctx->arena, args);
+    for (uint32_t i = 0; i < kids.n; i++) {
+        TSNode arg = py_kid(&kids, i);
+        if (ts_node_is_extra(arg)) {
+            continue;
+        }
+        if (ts_node_is_null(*first)) {
+            *first = arg;
+        } else if (ts_node_is_null(*second)) {
+            *second = arg;
+        } else {
+            return false;
+        }
+    }
+    return ts_node_is_null(*first) || !ts_node_is_null(*second);
+}
+
+static TSNode py_first_positional_parameter(TSNode frame) {
+    TSNode params = ts_node_child_by_field_name(frame, "parameters", 10);
+    if (ts_node_is_null(params)) {
+        return (TSNode){0};
+    }
+    uint32_t count = ts_node_named_child_count(params);
+    for (uint32_t i = 0; i < count; i++) {
+        TSNode param = ts_node_named_child(params, i);
+        if (ts_node_is_extra(param)) {
+            continue;
+        }
+        const char *kind = ts_node_type(param);
+        if (strcmp(kind, "identifier") == 0) {
+            return param;
+        }
+        if (strcmp(kind, "typed_parameter") == 0) {
+            TSNode name = ts_node_named_child(param, 0);
+            if (!ts_node_is_null(name) && strcmp(ts_node_type(name), "identifier") == 0) {
+                return name;
+            }
+        }
+        if (strcmp(kind, "default_parameter") == 0 ||
+            strcmp(kind, "typed_default_parameter") == 0) {
+            return ts_node_child_by_field_name(param, "name", 4);
+        }
+        break;
+    }
+    return (TSNode){0};
+}
+
+// Zero-argument super reads the current function's first positional argument.
+static bool py_super_has_positional_parameter(TSNode node) {
+    for (TSNode frame = ts_node_parent(node); !ts_node_is_null(frame);
+         frame = ts_node_parent(frame)) {
+        const char *kind = ts_node_type(frame);
+        if (strcmp(kind, "class_definition") == 0) {
+            break;
+        }
+        if (strcmp(kind, "function_definition") == 0 || strcmp(kind, "lambda") == 0) {
+            return !ts_node_is_null(py_first_positional_parameter(frame));
+        }
+    }
+    return false;
+}
+
+static const char *py_super_receiver(PyLSPContext *ctx, TSNode second) {
+    if (strcmp(ts_node_type(second), "identifier") != 0) {
+        return NULL;
+    }
+    const CBMType *receiver = cbm_scope_lookup(ctx->current_scope, py_node_text(ctx, second));
+    return receiver && receiver->kind == CBM_TYPE_NAMED ? receiver->data.named.qualified_name
+                                                        : NULL;
+}
+
+static void py_emit_super_call(PyLSPContext *ctx, TSNode call, TSNode proxy, const char *member) {
+    TSNode first = {0};
+    TSNode second = {0};
+    if (!py_super_args(ctx, proxy, &first, &second)) {
         return;
-    if (!ctx || ctx->callable_value_proof_disabled)
+    }
+    const char *class_qn = ctx->enclosing_class_qn;
+    const char *anchor = class_qn;
+    bool implicit = ts_node_is_null(first);
+    if (!implicit) {
+        anchor = py_super_class_arg(ctx, first);
+        if (!anchor) {
+            return;
+        }
+        class_qn = py_super_receiver(ctx, second);
+    }
+    if (!class_qn || (implicit && !py_super_has_positional_parameter(proxy)) ||
+        py_order_matches_type(ctx, class_qn, py_type_has_dynamic_order)) {
+        return;
+    }
+    const CBMRegisteredType *enclosing =
+        implicit ? cbm_registry_lookup_type(ctx->registry, class_qn) : NULL;
+    if (implicit && (!enclosing || !enclosing->embedded_types)) {
+        return;
+    }
+
+    bool is_init = strcmp(member, "__init__") == 0;
+    const char *strategy = is_init ? "lsp_super_init" : "lsp_super";
+    static const float init_confidence = 0.90F;
+    static const float method_confidence = 0.88F;
+    float confidence = is_init ? init_confidence : method_confidence;
+    const CBMRegisteredFunc *target = py_lookup_super_attribute(ctx, class_qn, anchor, member);
+    if (target) {
+        py_emit_resolved_call(ctx, target->qualified_name, strategy, confidence, call);
+        return;
+    }
+    if (!enclosing || ctx->members_failed || (ctx->members && !py_walk_has_order(ctx, class_qn))) {
+        return;
+    }
+    for (int i = 0; enclosing->embedded_types[i]; i++) {
+        const char *base = enclosing->embedded_types[i];
+        target = py_lookup_attribute(ctx, base, member);
+        // An invented Base.__init__ would conflict with the cross-file C3 result.
+        if (target) {
+            py_emit_resolved_call(ctx, target->qualified_name, strategy, confidence, call);
+            return;
+        }
+    }
+}
+
+static void py_emit_lambda_calls(PyLSPContext *ctx, TSNode call_node, int lambda_idx) {
+    TSNode lambda_node = ctx->lambdas[lambda_idx].lambda_node;
+    TSNode params = ts_node_child_by_field_name(lambda_node, "parameters", 10);
+    TSNode body = ts_node_child_by_field_name(lambda_node, "body", 4);
+    TSNode args = ts_node_child_by_field_name(call_node, "arguments", 9);
+    // A lambda that reaches itself again (directly or through another
+    // lambda) would re-walk its body once per nesting level up to the
+    // walk-depth cap, and two such calls in one body double the work
+    // per level. Walk each body at most once per chain.
+    if (ctx->lambdas[lambda_idx].expanding)
+        return;
+    CBMScope *saved = ctx->current_scope;
+    ctx->current_scope = py_scope_push_checked(ctx);
+    // Bind each lambda param to the call-site arg's type.
+    if (!ts_node_is_null(params) && !ts_node_is_null(args)) {
+        uint32_t pn = ts_node_named_child_count(params);
+        uint32_t an = ts_node_named_child_count(args);
+        for (uint32_t pi = 0; pi < pn && pi < an; pi++) {
+            TSNode p = ts_node_named_child(params, pi);
+            TSNode a = ts_node_named_child(args, pi);
+            const char *pname = NULL;
+            if (strcmp(ts_node_type(p), "identifier") == 0) {
+                pname = py_node_text(ctx, p);
+            } else if (strcmp(ts_node_type(p), "default_parameter") == 0 ||
+                       strcmp(ts_node_type(p), "typed_parameter") == 0) {
+                TSNode pi_n = ts_node_child_by_field_name(p, "name", 4);
+                if (!ts_node_is_null(pi_n) && strcmp(ts_node_type(pi_n), "identifier") == 0) {
+                    pname = py_node_text(ctx, pi_n);
+                }
+            }
+            if (pname) {
+                const CBMType *arg_type = py_eval_expr_type(ctx, a);
+                py_scope_bind(ctx, pname, arg_type);
+            }
+        }
+    }
+    // Set enclosing func to a synthetic <lambda> so emissions
+    // attribute correctly (find_resolved by "<lambda>" works).
+    const char *prev_func = ctx->enclosing_func_qn;
+    ctx->enclosing_func_qn =
+        cbm_arena_sprintf(ctx->arena, "%s.<lambda>", prev_func ? prev_func : ctx->module_qn);
+    if (!ts_node_is_null(body)) {
+        ctx->lambdas[lambda_idx].expanding = true;
+        py_resolve_calls_in(ctx, body);
+        ctx->lambdas[lambda_idx].expanding = false;
+    }
+    ctx->enclosing_func_qn = prev_func;
+    py_scope_restore(ctx, saved);
+}
+
+static bool py_binding_matches_import(PyLSPContext *ctx, const char *fname, const char *qn,
+                                      const char *qn_short) {
+    /* #988 is specifically an import binding. Gate the
+     * reason-based alias join by import metadata so an unrelated
+     * local NAMED value cannot masquerade as an imported callable. */
+    if (qn_short && strcmp(qn_short, fname) != 0) {
+        for (int i = py_import_row_first(ctx, fname); i >= 0;
+             i = py_import_row_next(ctx, fname, i)) {
+            const char *local = ctx->import_local_names[i];
+            const char *import_qn = ctx->import_module_qns[i];
+            if (local && import_qn && strcmp(local, fname) == 0 && strcmp(import_qn, qn) == 0 &&
+                py_import_index_is_from_binding(ctx, i)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static void py_emit_named_binding_call(PyLSPContext *ctx, TSNode call_node, const char *fname,
+                                       const CBMType *type) {
+    const char *qn = type->data.named.qualified_name;
+    const char *tail = qn ? strrchr(qn, '.') : NULL;
+    const char *qn_short = tail ? tail + 1 : qn;
+    if (py_binding_matches_import(ctx, fname, qn, qn_short)) {
+        py_emit_resolved_call_reason(ctx, qn, "lsp_import_alias", 0.85f, fname, call_node);
+    } else if (qn && cbm_registry_lookup_type(ctx->registry, qn)) {
+        /* ClassName() binds to the __init__ the class declares
+         * itself. An inherited __init__ is not followed: B(A)
+         * without its own __init__ keeps the call on B, so a base
+         * constructor does not collect every subclass
+         * construction as its caller. Retarget only when this
+         * binding IS the class being called. An instance
+         * (`f = Foo(); f()`) keeps the class row: that call
+         * dispatches to __call__, and a reason-join would invent
+         * a Foo.__init__ edge. A builtins.* __init__ is not a
+         * project constructor, so the class target stays. */
+        const CBMRegisteredFunc *fi = NULL;
+        if (qn_short && strcmp(qn_short, fname) == 0) {
+            fi = cbm_registry_lookup_method(ctx->registry, qn, "__init__");
+        }
+        if (fi && fi->qualified_name &&
+            strncmp(fi->qualified_name, "builtins.", sizeof("builtins.") - 1) != 0) {
+            py_emit_resolved_call_reason(ctx, fi->qualified_name, "lsp_constructor_init", 0.85f,
+                                         fname, call_node);
+        } else {
+            py_emit_resolved_call(ctx, qn, "lsp_constructor", 0.85f, call_node);
+        }
+    }
+}
+
+static void py_emit_bound_call(PyLSPContext *ctx, TSNode call_node, const char *fname,
+                               const CBMVarBinding *binding) {
+    const char *alias_target = binding->callable_qn;
+    if (alias_target) {
+        py_emit_resolved_call_reason(ctx, alias_target, "lsp_callable_alias", 0.97f, fname,
+                                     call_node);
+        return;
+    }
+    if (binding->type && binding->type->kind == CBM_TYPE_NAMED) {
+        py_emit_named_binding_call(ctx, call_node, fname, binding->type);
+    }
+}
+
+static void py_emit_identifier_call(PyLSPContext *ctx, TSNode call_node, TSNode fn) {
+    const char *fname = py_node_text(ctx, fn);
+    if (!fname)
+        return;
+
+    /* These legacy entries have no lexical frame identity. During class
+     * execution, leave lambda replay unresolved instead of bypassing a
+     * local shadow or running the lambda against class locals. */
+    int lambda_idx = ctx->class_body_outer_scope ? -1 : py_lookup_lambda(ctx, fname);
+    if (lambda_idx >= 0) {
+        py_emit_lambda_calls(ctx, call_node, lambda_idx);
+        return;
+    }
+    /* A lexical binding takes precedence over same-named module symbols,
+     * including when it does not name a proven callable. */
+    const CBMVarBinding *binding = cbm_scope_lookup_binding(ctx->current_scope, fname);
+    if (binding) {
+        py_emit_bound_call(ctx, call_node, fname, binding);
+        return;
+    }
+    // Module-local function
+    const CBMRegisteredFunc *f = cbm_registry_lookup_symbol(ctx->registry, ctx->module_qn, fname);
+    if (f) {
+        py_emit_resolved_call(ctx, f->qualified_name, "lsp_direct", 0.95f, call_node);
+        return;
+    }
+    // Builtins (range / len / list / dict / str / int / print / ...).
+    f = cbm_registry_lookup_symbol(ctx->registry, "builtins", fname);
+    if (f) {
+        py_emit_resolved_call(ctx, f->qualified_name, "lsp_builtin", 0.92f, call_node);
+        return;
+    }
+    const CBMRegisteredType *rt = cbm_registry_lookup_type(
+        ctx->registry, cbm_arena_sprintf(ctx->arena, "builtins.%s", fname));
+    if (rt) {
+        py_emit_resolved_call(ctx, rt->qualified_name, "lsp_builtin_constructor", 0.88f, call_node);
+    }
+}
+
+static void py_emit_subscript_call(PyLSPContext *ctx, TSNode call_node, TSNode fn) {
+    TSNode container = ts_node_child_by_field_name(fn, "value", 5);
+    TSNode key = ts_node_child_by_field_name(fn, "subscript", 9);
+    if (ts_node_is_null(container) || ts_node_is_null(key) ||
+        strcmp(ts_node_type(container), "identifier") != 0 ||
+        strcmp(ts_node_type(key), "string") != 0) {
+        return;
+    }
+    const char *var_name = py_node_text(ctx, container);
+    const char *k_text = py_string_literal_value(ctx, key);
+    if (!var_name || !k_text)
+        return;
+    const char *target = py_lookup_dict_dispatch(ctx, var_name, k_text);
+    if (target) {
+        /* The textual callee of `funcs["a"](v)` is the subscript base
+         * identifier ("funcs"), so stash it in `reason` for the join. */
+        py_emit_resolved_call_reason(ctx, target, "lsp_dict_dispatch", 0.86f, var_name, call_node);
+    }
+}
+
+static bool py_emit_union_method(PyLSPContext *ctx, TSNode call_node, const CBMType *obj_type,
+                                 const char *attr_name) {
+    // Try each non-None member; if exactly one matches, emit.
+    int matches = 0;
+    const CBMRegisteredFunc *hit = NULL;
+    for (int i = 0; i < obj_type->data.union_type.count; i++) {
+        const CBMType *m = obj_type->data.union_type.members[i];
+        if (!m)
+            continue;
+        if (m->kind == CBM_TYPE_BUILTIN && m->data.builtin.name &&
+            strcmp(m->data.builtin.name, "None") == 0)
+            continue;
+        if (m->kind != CBM_TYPE_NAMED)
+            continue;
+        const CBMRegisteredFunc *f =
+            py_lookup_attribute(ctx, m->data.named.qualified_name, attr_name);
+        if (f) {
+            matches++;
+            hit = f;
+        }
+    }
+    if (matches == 1 && hit) {
+        py_emit_resolved_call(ctx, hit->qualified_name, "lsp_method_union", 0.85f, call_node);
+        return true;
+    }
+    return false;
+}
+
+static void py_emit_attribute_call(PyLSPContext *ctx, TSNode call_node, TSNode fn) {
+    TSNode obj = ts_node_child_by_field_name(fn, "object", 6);
+    TSNode attr = ts_node_child_by_field_name(fn, "attribute", 9);
+    if (ts_node_is_null(obj) || ts_node_is_null(attr))
+        return;
+    char *attr_name = py_node_text(ctx, attr);
+    if (!attr_name)
+        return;
+
+    if (py_calls_builtin_super(ctx, obj)) {
+        py_emit_super_call(ctx, call_node, obj, attr_name);
+        return;
+    }
+
+    const CBMType *obj_type = py_eval_expr_type(ctx, obj);
+    if (!obj_type)
+        return;
+
+    if (obj_type->kind == CBM_TYPE_MODULE) {
+        const char *mod = obj_type->data.module.module_qn;
+        // py_module_member also retries an in-project module written in its
+        // short source form ("helpers") project-qualified; a genuinely
+        // external module (requests, os) has no project def, so it stays
+        // lsp_module_attr_unresolved below. It also answers a name the
+        // module re-exports (`models.CharField`).
+        PyModuleMember mm = py_module_member(ctx, mod, attr_name);
+        if (mm.func) {
+            py_emit_module_member_call(ctx, mm.func->qualified_name, "lsp_module_attr", 0.92f,
+                                       attr_name, call_node);
+            return;
+        }
+        if (mm.type) {
+            py_emit_module_member_call(ctx, mm.type->qualified_name, "lsp_constructor", 0.88f,
+                                       attr_name, call_node);
+            return;
+        }
+        // Best-effort: emit "module.attr" QN — Phase 9 cross-file may fix up.
+        const char *qn = cbm_arena_sprintf(ctx->arena, "%s.%s", mod, attr_name);
+        py_emit_resolved_call(ctx, qn, "lsp_module_attr_unresolved", 0.55f, call_node);
+        return;
+    }
+    if (obj_type->kind == CBM_TYPE_NAMED) {
+        const CBMRegisteredFunc *f =
+            py_lookup_attribute(ctx, obj_type->data.named.qualified_name, attr_name);
+        if (f) {
+            py_emit_resolved_call(ctx, f->qualified_name, "lsp_method", 0.9f, call_node);
+            return;
+        }
+    }
+    if (obj_type->kind == CBM_TYPE_BUILTIN && obj_type->data.builtin.name) {
+        // Builtins -> "builtins.<typename>" in typeshed.
+        const char *recv_qn =
+            cbm_arena_sprintf(ctx->arena, "builtins.%s", obj_type->data.builtin.name);
+        const CBMRegisteredFunc *f = py_lookup_attribute(ctx, recv_qn, attr_name);
+        if (f) {
+            py_emit_resolved_call(ctx, f->qualified_name, "lsp_builtin_method", 0.9f, call_node);
+            return;
+        }
+    }
+    if (obj_type->kind == CBM_TYPE_TEMPLATE && obj_type->data.template_type.template_name) {
+        const char *tname = obj_type->data.template_type.template_name;
+        const char *recv_qn = cbm_arena_sprintf(ctx->arena, "builtins.%s", tname);
+        const CBMRegisteredFunc *f = py_lookup_attribute(ctx, recv_qn, attr_name);
+        if (!f) {
+            f = py_lookup_attribute(ctx, tname, attr_name);
+        }
+        if (f) {
+            py_emit_resolved_call(ctx, f->qualified_name, "lsp_generic_method", 0.88f, call_node);
+            return;
+        }
+    }
+    if (obj_type->kind == CBM_TYPE_UNION && py_emit_union_method(ctx, call_node, obj_type, attr_name))
+        return;
+    /* `self._client.post("/x")` on an httpx.AsyncClient sends a request. The
+     * class has no node, so the row carries the external name, and the
+     * pipeline classifies the call by it instead of by the bare verb. */
+    const char *client = py_external_http_client(ctx, obj_type);
+    const char *request =
+        client ? cbm_arena_sprintf(ctx->arena, "%s.%s", client, attr_name) : NULL;
+    if (request && cbm_service_pattern_http_method(request)) {
+        py_emit_resolved_call(ctx, request, "py_external_receiver", 0.95f, call_node);
+    }
+    const char *written = NULL;
+    const char *rpc = py_grpc_rpc(ctx, fn, &written);
+    if (rpc)
+        py_emit_resolved_call_reason(ctx, rpc, CBM_LSP_GRPC_STUB, 0.9f, written, call_node);
+}
+
+static void py_emit_call_for(PyLSPContext *ctx, TSNode call_node) {
+    if (!ctx || ctx->eval_failure || ctx->callable_value_proof_disabled)
         return;
     TSNode fn = ts_node_child_by_field_name(call_node, "function", 8);
     if (ts_node_is_null(fn))
         return;
-    const char *fk = ts_node_type(fn);
-
-    if (strcmp(fk, "identifier") == 0) {
-        char *fname = py_node_text(ctx, fn);
-        if (!fname)
-            return;
-        // Lambda invocation: `fn(args)` where fn was assigned a lambda.
-        // Walk the lambda body for any nested call sites with the params
-        // bound to the call's arg types. Resolved calls get caller_qn
-        // set to a synthetic <lambda> child of the enclosing function.
-        /* These legacy entries have no lexical frame identity. During class
-         * execution, leave lambda replay unresolved instead of bypassing a
-         * local shadow or running the lambda against class locals. */
-        int lambda_idx = ctx->class_body_outer_scope ? -1 : py_lookup_lambda(ctx, fname);
-        if (lambda_idx >= 0) {
-            TSNode lambda_node = ctx->lambdas[lambda_idx].lambda_node;
-            TSNode params = ts_node_child_by_field_name(lambda_node, "parameters", 10);
-            TSNode body = ts_node_child_by_field_name(lambda_node, "body", 4);
-            TSNode args = ts_node_child_by_field_name(call_node, "arguments", 9);
-            // A lambda that reaches itself again (directly or through another
-            // lambda) would re-walk its body once per nesting level up to the
-            // walk-depth cap, and two such calls in one body double the work
-            // per level. Walk each body at most once per chain.
-            if (ctx->lambdas[lambda_idx].expanding)
-                return;
-            CBMScope *saved = ctx->current_scope;
-            ctx->current_scope = py_scope_push_checked(ctx);
-            // Bind each lambda param to the call-site arg's type.
-            if (!ts_node_is_null(params) && !ts_node_is_null(args)) {
-                uint32_t pn = ts_node_named_child_count(params);
-                uint32_t an = ts_node_named_child_count(args);
-                for (uint32_t pi = 0; pi < pn && pi < an; pi++) {
-                    TSNode p = ts_node_named_child(params, pi);
-                    TSNode a = ts_node_named_child(args, pi);
-                    const char *pname = NULL;
-                    if (strcmp(ts_node_type(p), "identifier") == 0) {
-                        pname = py_node_text(ctx, p);
-                    } else if (strcmp(ts_node_type(p), "default_parameter") == 0 ||
-                               strcmp(ts_node_type(p), "typed_parameter") == 0) {
-                        TSNode pi_n = ts_node_child_by_field_name(p, "name", 4);
-                        if (!ts_node_is_null(pi_n) &&
-                            strcmp(ts_node_type(pi_n), "identifier") == 0) {
-                            pname = py_node_text(ctx, pi_n);
-                        }
-                    }
-                    if (pname) {
-                        const CBMType *arg_type = py_eval_expr_type(ctx, a);
-                        py_scope_bind(ctx, pname, arg_type);
-                    }
-                }
-            }
-            // Set enclosing func to a synthetic <lambda> so emissions
-            // attribute correctly (find_resolved by "<lambda>" works).
-            const char *prev_func = ctx->enclosing_func_qn;
-            ctx->enclosing_func_qn = cbm_arena_sprintf(ctx->arena, "%s.<lambda>",
-                                                       prev_func ? prev_func : ctx->module_qn);
-            if (!ts_node_is_null(body)) {
-                ctx->lambdas[lambda_idx].expanding = true;
-                py_resolve_calls_in(ctx, body);
-                ctx->lambdas[lambda_idx].expanding = false;
-            }
-            ctx->enclosing_func_qn = prev_func;
-            py_scope_restore(ctx, saved);
-            return;
-        }
-        /* Lexical identity takes precedence over same-named module symbols.
-         * An ordinary local binding is also a hard shadow: if it is not a
-         * proven callable alias, do not fall through and fabricate a direct
-         * call to a module-level function with the same spelling. */
-        const CBMVarBinding *binding = cbm_scope_lookup_binding(ctx->current_scope, fname);
-        if (binding) {
-            const char *alias_target = binding->callable_qn;
-            if (alias_target) {
-                py_emit_resolved_call_reason(ctx, alias_target, "lsp_callable_alias", 0.97f, fname,
-                                             call_node);
-                return;
-            }
-            const CBMType *in_scope = binding->type ? binding->type : cbm_type_unknown();
-            if (!cbm_type_is_unknown(in_scope) && in_scope->kind == CBM_TYPE_NAMED) {
-                const char *qn = in_scope->data.named.qualified_name;
-                const char *tail = qn ? strrchr(qn, '.') : NULL;
-                const char *qn_short = tail ? tail + 1 : qn;
-                bool imported_alias = false;
-
-                /* #988 is specifically an import binding. Gate the
-                 * reason-based alias join by import metadata so an unrelated
-                 * local NAMED value cannot masquerade as an imported callable. */
-                if (qn && qn_short && strcmp(qn_short, fname) != 0) {
-                    for (int i = py_import_row_first(ctx, fname); i >= 0;
-                         i = py_import_row_next(ctx, fname, i)) {
-                        const char *local = ctx->import_local_names[i];
-                        const char *import_qn = ctx->import_module_qns[i];
-                        if (local && import_qn && strcmp(local, fname) == 0 &&
-                            strcmp(import_qn, qn) == 0 && py_import_index_is_from_binding(ctx, i)) {
-                            imported_alias = true;
-                            break;
-                        }
-                    }
-                }
-
-                if (imported_alias) {
-                    py_emit_resolved_call_reason(ctx, qn, "lsp_import_alias", 0.85f, fname,
-                                                 call_node);
-                } else if (qn && cbm_registry_lookup_type(ctx->registry, qn)) {
-                    /* ClassName() binds to the __init__ the class declares
-                     * itself. An inherited __init__ is not followed: B(A)
-                     * without its own __init__ keeps the call on B, so a base
-                     * constructor does not collect every subclass
-                     * construction as its caller. Retarget only when this
-                     * binding IS the class being called. An instance
-                     * (`f = Foo(); f()`) keeps the class row: that call
-                     * dispatches to __call__, and a reason-join would invent
-                     * a Foo.__init__ edge. A builtins.* __init__ is not a
-                     * project constructor, so the class target stays. */
-                    const CBMRegisteredFunc *fi = NULL;
-                    if (qn_short && strcmp(qn_short, fname) == 0) {
-                        fi = cbm_registry_lookup_method(ctx->registry, qn, "__init__");
-                    }
-                    if (fi && fi->qualified_name &&
-                        strncmp(fi->qualified_name, "builtins.", sizeof("builtins.") - 1) != 0) {
-                        py_emit_resolved_call_reason(ctx, fi->qualified_name,
-                                                     "lsp_constructor_init", 0.85f, fname,
-                                                     call_node);
-                    } else {
-                        py_emit_resolved_call(ctx, qn, "lsp_constructor", 0.85f, call_node);
-                    }
-                }
-            }
-            return;
-        }
-        // Module-local function
-        const CBMRegisteredFunc *f =
-            cbm_registry_lookup_symbol(ctx->registry, ctx->module_qn, fname);
-        if (f) {
-            py_emit_resolved_call(ctx, f->qualified_name, "lsp_direct", 0.95f, call_node);
-            return;
-        }
-        // Builtins (range / len / list / dict / str / int / print / ...).
-        f = cbm_registry_lookup_symbol(ctx->registry, "builtins", fname);
-        if (f) {
-            py_emit_resolved_call(ctx, f->qualified_name, "lsp_builtin", 0.92f, call_node);
-            return;
-        }
-        const CBMRegisteredType *rt = cbm_registry_lookup_type(
-            ctx->registry, cbm_arena_sprintf(ctx->arena, "builtins.%s", fname));
-        if (rt) {
-            py_emit_resolved_call(ctx, rt->qualified_name, "lsp_builtin_constructor", 0.88f,
-                                  call_node);
-            return;
-        }
-        return;
-    }
-
-    // Subscript-as-call: `funcs["a"]()` where funcs is a registered
-    // dict-literal dispatch table.
-    if (!ctx->class_body_outer_scope && strcmp(fk, "subscript") == 0) {
-        TSNode container = ts_node_child_by_field_name(fn, "value", 5);
-        TSNode key = ts_node_child_by_field_name(fn, "subscript", 9);
-        if (!ts_node_is_null(container) && !ts_node_is_null(key) &&
-            strcmp(ts_node_type(container), "identifier") == 0 &&
-            strcmp(ts_node_type(key), "string") == 0) {
-            char *var_name = py_node_text(ctx, container);
-            char *k_text = py_string_literal_value(ctx, key);
-            if (var_name && k_text) {
-                const char *tgt = py_lookup_dict_dispatch(ctx, var_name, k_text);
-                if (tgt) {
-                    /* The textual callee of `funcs["a"](v)` is the subscript base
-                     * identifier ("funcs"), not the resolved target ("foo"), so
-                     * stash it in `reason` for the join (see lsp_resolve.h). */
-                    py_emit_resolved_call_reason(ctx, tgt, "lsp_dict_dispatch", 0.86f, var_name,
-                                                 call_node);
-                    return;
-                }
-            }
-        }
-    }
-
-    if (strcmp(fk, "attribute") == 0) {
-        TSNode obj = ts_node_child_by_field_name(fn, "object", 6);
-        TSNode attr = ts_node_child_by_field_name(fn, "attribute", 9);
-        if (ts_node_is_null(obj) || ts_node_is_null(attr))
-            return;
-        char *attr_name = py_node_text(ctx, attr);
-        if (!attr_name)
-            return;
-
-        // super().method() — Python 3 super() returns a proxy bound to the
-        // enclosing class's MRO. Resolve attr against the first base class
-        // of the enclosing class (single-inheritance practical case).
-        if (strcmp(ts_node_type(obj), "call") == 0) {
-            TSNode super_fn = ts_node_child_by_field_name(obj, "function", 8);
-            if (!ts_node_is_null(super_fn) && strcmp(ts_node_type(super_fn), "identifier") == 0) {
-                char *super_name = py_node_text(ctx, super_fn);
-                if (super_name && strcmp(super_name, "super") == 0 && ctx->enclosing_class_qn) {
-                    const CBMRegisteredType *enclosing =
-                        cbm_registry_lookup_type(ctx->registry, ctx->enclosing_class_qn);
-                    if (enclosing && enclosing->embedded_types) {
-                        // The proxy walks the enclosing class's C3 order, in which a
-                        // diamond's shared base follows every class deriving from it:
-                        // RadarrCalendarEntity(RadarrEntity, CalendarEntity) reaches
-                        // CalendarEntity before Entity, which the first base reaches
-                        // through its own ancestry. The base-by-base walk below stays for
-                        // a hierarchy without a C3 order and for an undeclared __init__.
-                        bool have_mro = false;
-                        const CBMRegisteredFunc *sf = py_lookup_super_attribute(
-                            ctx, ctx->enclosing_class_qn, attr_name, &have_mro);
-                        if (sf) {
-                            bool is_init = strcmp(attr_name, "__init__") == 0;
-                            py_emit_resolved_call(ctx, sf->qualified_name,
-                                                  is_init ? "lsp_super_init" : "lsp_super",
-                                                  is_init ? 0.90f : 0.88f, call_node);
-                            return;
-                        }
-                        if (ctx->members && !py_walk_has_order(ctx, ctx->enclosing_class_qn)) {
-                            return; /* no C3 order: super() fails closed, no base-by-base guess */
-                        }
-                        for (int i = 0; enclosing->embedded_types[i]; i++) {
-                            // super().__init__() is a constructor delegation:
-                            // lsp_super_init is the MORE SPECIFIC, more accurate
-                            // strategy than the generic lsp_super. Resolve __init__
-                            // first and emit lsp_super_init — when the base both
-                            // registers __init__ (py_lookup_attribute hits) and the
-                            // generic super() proxy resolution applies, the generic
-                            // lsp_super used to also be emitted at 0.88, outranking
-                            // lsp_super_init (0.85) in the highest-confidence join so
-                            // the specific strategy never landed on the edge. Handle
-                            // __init__ BEFORE the generic lsp_super and rank it at
-                            // least as high (0.90) so the constructor-delegation
-                            // strategy wins. The plain super().method() form below is
-                            // unchanged — it still emits lsp_super.
-                            if (strcmp(attr_name, "__init__") == 0) {
-                                const CBMRegisteredFunc *fi = py_lookup_attribute(
-                                    ctx, enclosing->embedded_types[i], attr_name);
-                                const char *init_qn =
-                                    fi ? fi->qualified_name
-                                       : cbm_arena_sprintf(ctx->arena, "%s.__init__",
-                                                           enclosing->embedded_types[i]);
-                                py_emit_resolved_call(ctx, init_qn, "lsp_super_init", 0.90f,
-                                                      call_node);
-                                return;
-                            }
-                            const CBMRegisteredFunc *f =
-                                py_lookup_attribute(ctx, enclosing->embedded_types[i], attr_name);
-                            if (f) {
-                                py_emit_resolved_call(ctx, f->qualified_name, "lsp_super", 0.88f,
-                                                      call_node);
-                                return;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        const CBMType *obj_type = py_eval_expr_type(ctx, obj);
-        if (!obj_type)
-            return;
-
-        if (obj_type->kind == CBM_TYPE_MODULE) {
-            const char *mod = obj_type->data.module.module_qn;
-            // py_module_member also retries an in-project module written in its
-            // short source form ("helpers") project-qualified; a genuinely
-            // external module (requests, os) has no project def, so it stays
-            // lsp_module_attr_unresolved below. It also answers a name the
-            // module re-exports (`models.CharField`).
-            PyModuleMember mm = py_module_member(ctx, mod, attr_name);
-            if (mm.func) {
-                py_emit_module_member_call(ctx, mm.func->qualified_name, "lsp_module_attr", 0.92f,
-                                           attr_name, call_node);
-                return;
-            }
-            if (mm.type) {
-                py_emit_module_member_call(ctx, mm.type->qualified_name, "lsp_constructor", 0.88f,
-                                           attr_name, call_node);
-                return;
-            }
-            // Best-effort: emit "module.attr" QN — Phase 9 cross-file may fix up.
-            const char *qn = cbm_arena_sprintf(ctx->arena, "%s.%s", mod, attr_name);
-            py_emit_resolved_call(ctx, qn, "lsp_module_attr_unresolved", 0.55f, call_node);
-            return;
-        }
-        if (obj_type->kind == CBM_TYPE_NAMED) {
-            const CBMRegisteredFunc *f =
-                py_lookup_attribute(ctx, obj_type->data.named.qualified_name, attr_name);
-            if (f) {
-                py_emit_resolved_call(ctx, f->qualified_name, "lsp_method", 0.9f, call_node);
-                return;
-            }
-        }
-        if (obj_type->kind == CBM_TYPE_BUILTIN && obj_type->data.builtin.name) {
-            // Builtins -> "builtins.<typename>" in typeshed.
-            const char *recv_qn =
-                cbm_arena_sprintf(ctx->arena, "builtins.%s", obj_type->data.builtin.name);
-            const CBMRegisteredFunc *f = py_lookup_attribute(ctx, recv_qn, attr_name);
-            if (f) {
-                py_emit_resolved_call(ctx, f->qualified_name, "lsp_builtin_method", 0.9f,
-                                      call_node);
-                return;
-            }
-        }
-        if (obj_type->kind == CBM_TYPE_TEMPLATE && obj_type->data.template_type.template_name) {
-            const char *tname = obj_type->data.template_type.template_name;
-            const char *recv_qn = cbm_arena_sprintf(ctx->arena, "builtins.%s", tname);
-            const CBMRegisteredFunc *f = py_lookup_attribute(ctx, recv_qn, attr_name);
-            if (!f) {
-                f = py_lookup_attribute(ctx, tname, attr_name);
-            }
-            if (f) {
-                py_emit_resolved_call(ctx, f->qualified_name, "lsp_generic_method", 0.88f,
-                                      call_node);
-                return;
-            }
-        }
-        if (obj_type->kind == CBM_TYPE_UNION) {
-            // Try each non-None member; if exactly one matches, emit.
-            int matches = 0;
-            const CBMRegisteredFunc *hit = NULL;
-            for (int i = 0; i < obj_type->data.union_type.count; i++) {
-                const CBMType *m = obj_type->data.union_type.members[i];
-                if (!m)
-                    continue;
-                if (m->kind == CBM_TYPE_BUILTIN && m->data.builtin.name &&
-                    strcmp(m->data.builtin.name, "None") == 0)
-                    continue;
-                if (m->kind != CBM_TYPE_NAMED)
-                    continue;
-                const CBMRegisteredFunc *f =
-                    py_lookup_attribute(ctx, m->data.named.qualified_name, attr_name);
-                if (f) {
-                    matches++;
-                    hit = f;
-                }
-            }
-            if (matches == 1 && hit) {
-                py_emit_resolved_call(ctx, hit->qualified_name, "lsp_method_union", 0.85f,
-                                      call_node);
-                return;
-            }
-        }
-        /* `self._client.post("/x")` on an httpx.AsyncClient sends a request. The
-         * class has no node, so the row carries the external name, and the
-         * pipeline classifies the call by it instead of by the bare verb. */
-        const char *client = py_external_http_client(ctx, obj_type);
-        const char *request =
-            client ? cbm_arena_sprintf(ctx->arena, "%s.%s", client, attr_name) : NULL;
-        if (request && cbm_service_pattern_http_method(request)) {
-            py_emit_resolved_call(ctx, request, "py_external_receiver", 0.95f, call_node);
-        }
-        const char *written = NULL;
-        const char *rpc = py_grpc_rpc(ctx, fn, &written);
-        if (rpc)
-            py_emit_resolved_call_reason(ctx, rpc, CBM_LSP_GRPC_STUB, 0.9f, written, call_node);
-        return;
+    const char *kind = ts_node_type(fn);
+    if (strcmp(kind, "identifier") == 0) {
+        py_emit_identifier_call(ctx, call_node, fn);
+    } else if (strcmp(kind, "attribute") == 0) {
+        py_emit_attribute_call(ctx, call_node, fn);
+    } else if (!ctx->class_body_outer_scope && strcmp(kind, "subscript") == 0) {
+        py_emit_subscript_call(ctx, call_node, fn);
     }
 }
 
@@ -4354,6 +4854,8 @@ static void py_walk_if_statement(PyLSPContext *ctx, TSNode if_node) {
     if (!ts_node_is_null(alt)) {
         py_resolve_calls_in(ctx, alt);
     }
+    py_invalidate_possible_bindings(ctx, body, 0);
+    py_invalidate_possible_bindings(ctx, alt, 0);
 
     // Early-return narrowing: if the consequence block terminates and the
     // condition negates a type guard, apply the *positive* narrow to the
@@ -4527,6 +5029,10 @@ static void py_resolve_calls_in_inner(PyLSPContext *ctx, TSNode node) {
     if (!ctx || ts_node_is_null(node))
         return;
     const char *k = ts_node_type(node);
+    if (!ts_node_is_null(py_type_checking_body(ctx, node))) {
+        py_resolve_calls_in(ctx, ts_node_child_by_field_name(node, "alternative", 11));
+        return;
+    }
 
     // Statement-level binding effects.
     py_process_statement(ctx, node);
@@ -4786,7 +5292,6 @@ static void py_resolve_calls_in_inner(PyLSPContext *ctx, TSNode node) {
  * builtin scalar names. Used by py_register_def, which runs before any
  * context is available. When module_qn is non-NULL, bare class names
  * are qualified as "<module_qn>.<name>" so registry lookups match. */
-static const CBMType *py_parse_type_text(CBMArena *arena, const char *ann);
 static const CBMType *py_parse_type_text_qn(CBMArena *arena, const char *ann,
                                             const char *module_qn);
 
@@ -5074,10 +5579,6 @@ static const CBMType *py_signature_param_type_adapter(CBMArena *arena, const cha
                                                       void *parser_ctx) {
     const PySignatureParamParserContext *ctx = (const PySignatureParamParserContext *)parser_ctx;
     return py_parse_type_text_qn(arena, text, ctx ? ctx->module_qn : NULL);
-}
-
-static const CBMType *py_parse_type_text(CBMArena *arena, const char *ann) {
-    return py_parse_type_text_qn(arena, ann, NULL);
 }
 
 /* Resolve a type-annotation text into a CBMType. Tries: scope lookup
@@ -5412,6 +5913,26 @@ static bool py_is_statement_block(const char *kind) {
     return false;
 }
 
+static CBMScope *py_prebinding(PyLSPContext *ctx) {
+    struct py_members *members = ctx->members;
+    return members ? members->prebind_outer : NULL;
+}
+
+static void py_note_outer_names(PyLSPContext *ctx, TSNode stmt) {
+    CBMScope *outer = py_prebinding(ctx);
+    if (!outer) {
+        return;
+    }
+    PyKids names = py_kids(ctx->arena, stmt);
+    for (uint32_t i = 0; i < names.n; i++) {
+        TSNode node = py_kid(&names, i);
+        if (strcmp(ts_node_type(node), "identifier") == 0 &&
+            !cbm_scope_bind_checked(outer, py_node_text(ctx, node), cbm_type_unknown())) {
+            py_disable_callable_value_proof(ctx);
+        }
+    }
+}
+
 /* Visit the def/class statements of a function body, including those inside
  * its compound statements: BIND binds each as a local (py_bind_local_def),
  * PROCESS walks each nested def's own body (py_process_function). */
@@ -5441,8 +5962,35 @@ static void py_visit_local_defs(PyLSPContext *ctx, TSNode block, PyLocalDefsMode
                 py_process_class_in(ctx, def, ctx->enclosing_func_qn);
         } else if (py_is_statement_block(ck)) {
             py_visit_local_defs(ctx, c, mode, depth + 1);
+        } else if (mode == PY_LOCAL_DEFS_BIND &&
+                   (strcmp(ck, "global_statement") == 0 || strcmp(ck, "nonlocal_statement") == 0)) {
+            py_note_outer_names(ctx, c);
         }
     }
+}
+
+static void py_bind_method_receiver(PyLSPContext *ctx, TSNode function, const char *container_qn) {
+    if (!ctx->enclosing_class_qn || !container_qn ||
+        strcmp(ctx->enclosing_class_qn, container_qn) != 0) {
+        return;
+    }
+    const CBMRegisteredFunc *func = cbm_registry_lookup_func(ctx->registry, ctx->enclosing_func_qn);
+    if (func && (func->flags & CBM_FUNC_FLAG_STATICMETHOD)) {
+        return;
+    }
+    TSNode receiver = py_first_positional_parameter(function);
+    if (py_import_node_text_equals(ctx, receiver, "self")) {
+        py_scope_bind(ctx, "self", cbm_type_named(ctx->arena, ctx->enclosing_class_qn));
+    } else if (py_import_node_text_equals(ctx, receiver, "cls")) {
+        py_scope_bind(ctx, "cls", cbm_type_named(ctx->arena, ctx->enclosing_class_qn));
+    }
+}
+
+static bool py_body_mentions_super(PyLSPContext *ctx, TSNode body) {
+    uint32_t start = ts_node_start_byte(body);
+    uint32_t end = ts_node_end_byte(body);
+    return end >= start && end <= (uint32_t)ctx->source_len &&
+           cbm_memmem(ctx->source + start, end - start, "super", sizeof("super") - SKIP_ONE);
 }
 
 static void py_process_function(PyLSPContext *ctx, TSNode func_node, const char *container_qn) {
@@ -5464,20 +6012,25 @@ static void py_process_function(PyLSPContext *ctx, TSNode func_node, const char 
 
     TSNode params = ts_node_child_by_field_name(func_node, "parameters", 10);
     py_bind_parameters(ctx, params);
-
-    // For methods, bind `self`/`cls` AFTER param walk so the receiver type
-    // wins over the unannotated `self` / `cls` parameter declaration.
-    if (ctx->enclosing_class_qn) {
-        py_scope_bind(ctx, "self", cbm_type_named(ctx->arena, ctx->enclosing_class_qn));
-        py_scope_bind(ctx, "cls", cbm_type_named(ctx->arena, ctx->enclosing_class_qn));
-    }
+    py_bind_method_receiver(ctx, func_node, container_qn);
 
     TSNode body = ts_node_child_by_field_name(func_node, "body", 4);
     if (!ts_node_is_null(body)) {
         /* Python resolves a bare name in the function's own scope first: every
          * def/class statement of the body binds a local for the whole body
          * (LEGB), whatever a module-level symbol of the same spelling says. */
+        /* While binding locals record global/nonlocal declarations, then
+         * prebind only possible shadows of super and its class arguments. */
+        struct py_members *members = ctx->members;
+        CBMScope outer = {.arena = ctx->arena};
+        if (members && py_body_mentions_super(ctx, body)) {
+            members->prebind_outer = &outer;
+        }
         py_visit_local_defs(ctx, body, PY_LOCAL_DEFS_BIND, 0);
+        if (members && members->prebind_outer) {
+            py_invalidate_possible_bindings(ctx, body, 0);
+            members->prebind_outer = NULL;
+        }
         py_resolve_calls_in(ctx, body);
         // Also descend into nested function definitions in the body.
         py_visit_local_defs(ctx, body, PY_LOCAL_DEFS_PROCESS, 0);
@@ -5883,8 +6436,15 @@ static void py_bind_module_class(PyLSPContext *ctx, TSNode class_node) {
         return;
     }
     const CBMRegisteredType *type = cbm_registry_lookup_type(ctx->registry, qn);
-    py_scope_bind(ctx, name,
-                  type ? cbm_type_named(ctx->arena, type->qualified_name) : cbm_type_unknown());
+    const CBMType *value =
+        type ? cbm_type_named(ctx->arena, type->qualified_name) : cbm_type_unknown();
+    py_scope_bind(ctx, name, value);
+    TSNode parent = ts_node_parent(class_node);
+    if (type &&
+        (ts_node_is_null(parent) || strcmp(ts_node_type(parent), "decorated_definition") != 0) &&
+        !cbm_py_class_has_dynamic_header(class_node)) {
+        py_record_super_anchor(ctx, name, (PySuperAnchor){.qualified_name = type->qualified_name});
+    }
 }
 
 /* Preserve the historical registry fallback for an unshadowed function: it
@@ -6008,10 +6568,22 @@ static char *py_import_item_local_name(PyLSPContext *ctx, TSNode item, bool from
     return name;
 }
 
-/* Invalidate one syntactic binding target without treating attribute or
- * subscript writes as rebinding the same-spelled module global. Pattern
- * containers are walked recursively; a one-component dotted_name is the
- * tree-sitter shape used by Python capture patterns. */
+static void py_bind_unknown_name(PyLSPContext *ctx, const char *name) {
+    const CBMScope *outer = py_prebinding(ctx);
+    if (outer) {
+        struct py_members *members = ctx->members;
+        if (strcmp(name, "super") != 0 &&
+            (!members->module_classes || !cbm_ht_get(members->module_classes, name))) {
+            return;
+        }
+        if (cbm_scope_lookup_local(ctx->current_scope, name) ||
+            cbm_scope_lookup_local(outer, name)) {
+            return;
+        }
+    }
+    py_scope_bind(ctx, name, cbm_type_unknown());
+}
+
 static void py_invalidate_binding_target(PyLSPContext *ctx, TSNode target, int depth) {
     if (!ctx || ts_node_is_null(target))
         return;
@@ -6026,7 +6598,7 @@ static void py_invalidate_binding_target(PyLSPContext *ctx, TSNode target, int d
             py_disable_callable_value_proof(ctx);
             return;
         }
-        py_scope_bind(ctx, name, cbm_type_unknown());
+        py_bind_unknown_name(ctx, name);
         return;
     }
     if (strcmp(kind, "attribute") == 0 || strcmp(kind, "subscript") == 0)
@@ -6115,7 +6687,9 @@ static void py_invalidate_match_pattern(PyLSPContext *ctx, TSNode pattern, int d
 
 static void py_invalidate_import_bindings(PyLSPContext *ctx, TSNode stmt) {
     if (py_import_statement_is_wildcard(stmt)) {
-        py_invalidate_module_bindings_for_wildcard(ctx);
+        if (!py_prebinding(ctx)) {
+            py_invalidate_module_bindings_for_wildcard(ctx);
+        }
         return;
     }
     bool from_import = strcmp(ts_node_type(stmt), "import_from_statement") == 0;
@@ -6128,10 +6702,109 @@ static void py_invalidate_import_bindings(PyLSPContext *ctx, TSNode stmt) {
         const char *kind = ts_node_type(item);
         char *local = py_import_item_local_name(ctx, item, from_import);
         if (local) {
-            py_scope_bind(ctx, local, cbm_type_unknown());
+            py_bind_unknown_name(ctx, local);
         } else if (strcmp(kind, "aliased_import") == 0 || strcmp(kind, "identifier") == 0 ||
                    strcmp(kind, "dotted_name") == 0) {
             py_disable_callable_value_proof(ctx);
+        }
+    }
+}
+
+static bool py_invalidate_definition_binding(PyLSPContext *ctx, TSNode node, const char *kind,
+                                             int depth) {
+    /* PEP 695 `type X = ...` binds X in the enclosing scope. Only the left side
+     * is a target; the right is a type expression. */
+    if (strcmp(kind, "type_alias_statement") == 0) {
+        TSNode left = ts_node_child_by_field_name(node, "left", 4);
+        if (ts_node_is_null(left) && ts_node_named_child_count(node) > 0)
+            left = ts_node_named_child(node, 0);
+        if (ts_node_is_null(left))
+            py_disable_callable_value_proof(ctx);
+        else
+            py_invalidate_binding_target(ctx, left, depth + 1);
+        return true;
+    }
+    if (strcmp(kind, "function_definition") == 0 || strcmp(kind, "class_definition") == 0) {
+        TSNode name = ts_node_child_by_field_name(node, "name", 4);
+        if (ts_node_is_null(name))
+            py_disable_callable_value_proof(ctx);
+        else
+            py_invalidate_binding_target(ctx, name, depth + 1);
+        return true;
+    }
+    if (strcmp(kind, "decorated_definition") == 0) {
+        TSNode definition = ts_node_child_by_field_name(node, "definition", 10);
+        if (ts_node_is_null(definition))
+            py_disable_callable_value_proof(ctx);
+        else
+            py_invalidate_possible_bindings(ctx, definition, depth + 1);
+        return true;
+    }
+    return false;
+}
+
+static bool py_invalidate_assignment_binding(PyLSPContext *ctx, TSNode node, const char *kind,
+                                             int depth) {
+    if (strcmp(kind, "assignment") == 0) {
+        TSNode right = ts_node_child_by_field_name(node, "right", 5);
+        if (ts_node_is_null(right) && !py_prebinding(ctx)) {
+            return true;
+        }
+        py_invalidate_binding_target(ctx, ts_node_child_by_field_name(node, "left", 4), depth + 1);
+        py_invalidate_possible_bindings(ctx, right, depth + 1);
+        return true;
+    }
+    if (strcmp(kind, "augmented_assignment") == 0) {
+        TSNode left = ts_node_child_by_field_name(node, "left", 4);
+        TSNode right = ts_node_child_by_field_name(node, "right", 5);
+        py_invalidate_binding_target(ctx, left, depth + 1);
+        py_invalidate_possible_bindings(ctx, right, depth + 1);
+        return true;
+    }
+    if (strcmp(kind, "named_expression") == 0 || strcmp(kind, "assignment_expression") == 0) {
+        TSNode name = ts_node_child_by_field_name(node, "name", 4);
+        if (ts_node_is_null(name))
+            name = ts_node_child_by_field_name(node, "left", 4);
+        TSNode value = ts_node_child_by_field_name(node, "value", 5);
+        if (ts_node_is_null(value))
+            value = ts_node_child_by_field_name(node, "right", 5);
+        py_invalidate_binding_target(ctx, name, depth + 1);
+        py_invalidate_possible_bindings(ctx, value, depth + 1);
+        return true;
+    }
+    return false;
+}
+
+static void py_invalidate_target_and_children(PyLSPContext *ctx, TSNode node, TSNode target,
+                                              int depth) {
+    py_invalidate_binding_target(ctx, target, depth + 1);
+    uint32_t count = ts_node_named_child_count(node);
+    for (uint32_t i = 0; i < count; i++) {
+        TSNode child = ts_node_named_child(node, i);
+        if (!ts_node_eq(child, target))
+            py_invalidate_possible_bindings(ctx, child, depth + 1);
+    }
+}
+
+static void py_invalidate_match_bindings(PyLSPContext *ctx, TSNode node, int depth) {
+    TSNode subject = ts_node_child_by_field_name(node, "subject", 7);
+    TSNode body = ts_node_child_by_field_name(node, "body", 4);
+    py_invalidate_possible_bindings(ctx, subject, depth + 1);
+    uint32_t cases = ts_node_named_child_count(body);
+    for (uint32_t i = 0; i < cases; i++) {
+        TSNode clause = ts_node_named_child(body, i);
+        if (strcmp(ts_node_type(clause), "case_clause") != 0)
+            continue;
+        TSNode pattern = {0};
+        uint32_t count = ts_node_named_child_count(clause);
+        for (uint32_t j = 0; j < count; j++) {
+            TSNode child = ts_node_named_child(clause, j);
+            if (ts_node_is_null(pattern) && strcmp(ts_node_type(child), "block") != 0) {
+                pattern = child;
+                py_invalidate_match_pattern(ctx, pattern, depth + 1);
+            } else if (!ts_node_eq(child, pattern)) {
+                py_invalidate_possible_bindings(ctx, child, depth + 1);
+            }
         }
     }
 }
@@ -6160,62 +6833,12 @@ static void py_invalidate_possible_bindings(PyLSPContext *ctx, TSNode node, int 
         py_invalidate_walrus_bindings(ctx, node, depth + 1);
         return;
     }
-    /* PEP 695 `type X = ...` binds X in the enclosing scope. Only the left side
-     * is a target; the right is a type expression. */
-    if (strcmp(kind, "type_alias_statement") == 0) {
-        TSNode left = ts_node_child_by_field_name(node, "left", 4);
-        if (ts_node_is_null(left) && ts_node_named_child_count(node) > 0)
-            left = ts_node_named_child(node, 0);
-        if (ts_node_is_null(left))
-            py_disable_callable_value_proof(ctx);
-        else
-            py_invalidate_binding_target(ctx, left, depth + 1);
-        return;
-    }
-    if (strcmp(kind, "function_definition") == 0 || strcmp(kind, "class_definition") == 0) {
-        TSNode name = ts_node_child_by_field_name(node, "name", 4);
-        if (ts_node_is_null(name))
-            py_disable_callable_value_proof(ctx);
-        else
-            py_invalidate_binding_target(ctx, name, depth + 1);
-        return;
-    }
-    if (strcmp(kind, "decorated_definition") == 0) {
-        TSNode definition = ts_node_child_by_field_name(node, "definition", 10);
-        if (ts_node_is_null(definition))
-            py_disable_callable_value_proof(ctx);
-        else
-            py_invalidate_possible_bindings(ctx, definition, depth + 1);
+    if (py_invalidate_definition_binding(ctx, node, kind, depth) ||
+        py_invalidate_assignment_binding(ctx, node, kind, depth)) {
         return;
     }
     if (strcmp(kind, "import_statement") == 0 || strcmp(kind, "import_from_statement") == 0) {
         py_invalidate_import_bindings(ctx, node);
-        return;
-    }
-    if (strcmp(kind, "assignment") == 0) {
-        TSNode right = ts_node_child_by_field_name(node, "right", 5);
-        if (ts_node_is_null(right))
-            return;
-        py_invalidate_binding_target(ctx, ts_node_child_by_field_name(node, "left", 4), depth + 1);
-        py_invalidate_possible_bindings(ctx, right, depth + 1);
-        return;
-    }
-    if (strcmp(kind, "augmented_assignment") == 0) {
-        TSNode left = ts_node_child_by_field_name(node, "left", 4);
-        TSNode right = ts_node_child_by_field_name(node, "right", 5);
-        py_invalidate_binding_target(ctx, left, depth + 1);
-        py_invalidate_possible_bindings(ctx, right, depth + 1);
-        return;
-    }
-    if (strcmp(kind, "named_expression") == 0 || strcmp(kind, "assignment_expression") == 0) {
-        TSNode name = ts_node_child_by_field_name(node, "name", 4);
-        if (ts_node_is_null(name))
-            name = ts_node_child_by_field_name(node, "left", 4);
-        TSNode value = ts_node_child_by_field_name(node, "value", 5);
-        if (ts_node_is_null(value))
-            value = ts_node_child_by_field_name(node, "right", 5);
-        py_invalidate_binding_target(ctx, name, depth + 1);
-        py_invalidate_possible_bindings(ctx, value, depth + 1);
         return;
     }
     if (strcmp(kind, "delete_statement") == 0) {
@@ -6226,13 +6849,7 @@ static void py_invalidate_possible_bindings(PyLSPContext *ctx, TSNode node, int 
     }
     if (strcmp(kind, "for_statement") == 0) {
         TSNode left = ts_node_child_by_field_name(node, "left", 4);
-        py_invalidate_binding_target(ctx, left, depth + 1);
-        uint32_t count = ts_node_named_child_count(node);
-        for (uint32_t i = 0; i < count; i++) {
-            TSNode child = ts_node_named_child(node, i);
-            if (!ts_node_eq(child, left))
-                py_invalidate_possible_bindings(ctx, child, depth + 1);
-        }
+        py_invalidate_target_and_children(ctx, node, left, depth);
         return;
     }
     if (strcmp(kind, "as_pattern") == 0) {
@@ -6240,35 +6857,11 @@ static void py_invalidate_possible_bindings(PyLSPContext *ctx, TSNode node, int 
         uint32_t count = ts_node_named_child_count(node);
         if (ts_node_is_null(alias) && count > 1)
             alias = ts_node_named_child(node, count - 1);
-        py_invalidate_binding_target(ctx, alias, depth + 1);
-        for (uint32_t i = 0; i < count; i++) {
-            TSNode child = ts_node_named_child(node, i);
-            if (!ts_node_eq(child, alias))
-                py_invalidate_possible_bindings(ctx, child, depth + 1);
-        }
+        py_invalidate_target_and_children(ctx, node, alias, depth);
         return;
     }
     if (strcmp(kind, "match_statement") == 0) {
-        TSNode subject = ts_node_child_by_field_name(node, "subject", 7);
-        TSNode body = ts_node_child_by_field_name(node, "body", 4);
-        py_invalidate_possible_bindings(ctx, subject, depth + 1);
-        uint32_t cases = ts_node_named_child_count(body);
-        for (uint32_t i = 0; i < cases; i++) {
-            TSNode clause = ts_node_named_child(body, i);
-            if (strcmp(ts_node_type(clause), "case_clause") != 0)
-                continue;
-            TSNode pattern = {0};
-            uint32_t count = ts_node_named_child_count(clause);
-            for (uint32_t j = 0; j < count; j++) {
-                TSNode child = ts_node_named_child(clause, j);
-                if (ts_node_is_null(pattern) && strcmp(ts_node_type(child), "block") != 0) {
-                    pattern = child;
-                    py_invalidate_match_pattern(ctx, pattern, depth + 1);
-                } else if (!ts_node_eq(child, pattern)) {
-                    py_invalidate_possible_bindings(ctx, child, depth + 1);
-                }
-            }
-        }
+        py_invalidate_match_bindings(ctx, node, depth);
         return;
     }
     PyKids nk = py_kids(ctx->arena, node);
@@ -6281,10 +6874,58 @@ static bool py_replayable_import_kind(PyDirectImportKind kind) {
            kind == PY_FROM_IMPORT;
 }
 
+static const char *py_super_import_source_module(PyLSPContext *ctx, TSNode node) {
+    const char *spec = py_import_node_text_dup(ctx, node);
+    if (!spec || spec[0] != '.')
+        return py_known_import_module(ctx, spec);
+    const char *file = ctx->file_module_qn;
+    if (!file)
+        return NULL;
+    size_t len = cbm_fqn_symbol_scope_len(file);
+    char *pkg = cbm_arena_strndup(ctx->arena, file, len);
+    if (!pkg)
+        return NULL;
+    const char *rest = spec + 1;
+    if (!file[len])
+        rest = spec;
+    while (*rest == '.') {
+        char *dot = strrchr(pkg, '.');
+        if (!dot)
+            return NULL;
+        *dot = '\0';
+        rest++;
+    }
+    const char *module = *rest ? cbm_arena_sprintf(ctx->arena, "%s.%s", pkg, rest) : pkg;
+    return cbm_registry_is_module(ctx->registry, module) ? module : NULL;
+}
+
+/* IMPORTS rows are not guaranteed for aliases or relative imports. An exact
+ * source module can still establish the super anchor without changing how
+ * the ordinary scope resolves that import. */
+static void py_record_super_import_from_syntax(PyLSPContext *ctx, TSNode stmt, TSNode item,
+                                               const char *local) {
+    if (!py_super_source_relevant(ctx))
+        return;
+    bool aliased = strcmp(ts_node_type(item), "aliased_import") == 0;
+    TSNode name_node = aliased ? ts_node_child_by_field_name(item, "name", 4) : item;
+    if (strcmp(ts_node_type(stmt), "import_statement") == 0) {
+        const char *module = py_super_import_source_module(ctx, name_node);
+        PyDirectImportKind kind = aliased ? PY_DIRECT_IMPORT_ALIASED : PY_DIRECT_IMPORT_UNALIASED;
+        if (module && py_import_kind_from_statement(ctx, stmt, local, &module) == kind)
+            py_record_super_module(ctx, local, module, kind, item);
+        return;
+    }
+    const char *module = py_super_import_source_module(ctx, py_from_import_module_node(stmt));
+    const char *name = py_import_node_text_dup(ctx, name_node);
+    const char *qn = module && name ? cbm_arena_sprintf(ctx->arena, "%s.%s", module, name) : NULL;
+    if (qn && py_import_kind_from_statement(ctx, stmt, local, &qn) == PY_FROM_IMPORT)
+        py_record_imported_super_anchor(ctx, local, PY_FROM_IMPORT, qn, item);
+}
+
 /* Replay one syntactic local-binding occurrence. UNKNOWN is installed first,
  * so missing, conflicting, or project-prefix-ambiguous metadata fails closed.
  * Exactly one canonical target may then upgrade that occurrence. */
-static void py_replay_import_local(PyLSPContext *ctx, TSNode stmt, const char *local,
+static void py_replay_import_local(PyLSPContext *ctx, TSNode stmt, TSNode item, const char *local,
                                    unsigned char *consumed) {
     if (!ctx || !local || !local[0])
         return;
@@ -6316,8 +6957,12 @@ static void py_replay_import_local(PyLSPContext *ctx, TSNode stmt, const char *l
             conflicting_target = true;
         }
     }
-    if (chosen < 0 || conflicting_target)
+    if (conflicting_target)
         return;
+    if (chosen < 0) {
+        py_record_super_import_from_syntax(ctx, stmt, item, local);
+        return;
+    }
 
     ctx->import_module_qns[chosen] = chosen_qn;
     if (ctx->import_kinds)
@@ -6325,6 +6970,7 @@ static void py_replay_import_local(PyLSPContext *ctx, TSNode stmt, const char *l
     if (consumed)
         consumed[chosen] = 1;
     py_bind_import_index(ctx, chosen, false);
+    py_record_super_import_from_syntax(ctx, stmt, item, local);
 }
 
 static void py_replay_import_statement(PyLSPContext *ctx, TSNode stmt, unsigned char *consumed) {
@@ -6341,7 +6987,7 @@ static void py_replay_import_statement(PyLSPContext *ctx, TSNode stmt, unsigned 
             continue;
         char *local = py_import_item_local_name(ctx, item, from_import);
         if (local) {
-            py_replay_import_local(ctx, stmt, local, consumed);
+            py_replay_import_local(ctx, stmt, item, local, consumed);
         } else {
             const char *kind = ts_node_type(item);
             if (strcmp(kind, "aliased_import") == 0 || strcmp(kind, "identifier") == 0 ||
@@ -6352,25 +6998,59 @@ static void py_replay_import_statement(PyLSPContext *ctx, TSNode stmt, unsigned 
     }
 }
 
-/* The consequence block of a module-level `if TYPE_CHECKING:` /
- * `if <module>.TYPE_CHECKING:` statement, else a null node. Mirrors the
- * extraction's py_is_type_checking_condition (extract_imports.c). */
+/* Only a proven module-level typing import is a runtime-false guard.
+ * Function locals need full LEGB proof; module attributes can be reassigned.
+ * Keep those conditions visible rather than pruning them by spelling. */
 static TSNode py_type_checking_body(PyLSPContext *ctx, TSNode stmt) {
     TSNode none = {0};
-    if (strcmp(ts_node_type(stmt), "if_statement") != 0)
+    if (!ctx || !ctx->enclosing_func_qn || !ctx->file_module_qn ||
+        ctx->class_body_outer_scope ||
+        strcmp(ctx->enclosing_func_qn, ctx->file_module_qn) != 0 ||
+        strcmp(ts_node_type(stmt), "if_statement") != 0)
         return none;
     TSNode cond = ts_node_child_by_field_name(stmt, "condition", 9);
-    if (ts_node_is_null(cond))
+    if (ts_node_is_null(cond) || strcmp(ts_node_type(cond), "identifier") != 0)
         return none;
-    TSNode name = cond;
-    if (strcmp(ts_node_type(cond), "attribute") == 0)
-        name = ts_node_child_by_field_name(cond, "attribute", 9);
-    if (ts_node_is_null(name) || strcmp(ts_node_type(name), "identifier") != 0)
-        return none;
-    char *text = py_node_text(ctx, name);
-    if (!text || strcmp(text, "TYPE_CHECKING") != 0)
+    char *name = py_node_text(ctx, cond);
+    const CBMVarBinding *binding = cbm_scope_lookup_binding(ctx->current_scope, name);
+    const char *imported = py_exact_imported_reference_candidate(ctx, name);
+    if (!binding || !binding->type || binding->type->kind != CBM_TYPE_NAMED ||
+        !binding->type->data.named.qualified_name ||
+        strcmp(binding->type->data.named.qualified_name, "typing.TYPE_CHECKING") != 0 ||
+        !imported || strcmp(imported, "typing.TYPE_CHECKING") != 0)
         return none;
     return ts_node_child_by_field_name(stmt, "consequence", 11);
+}
+
+/* A direct typing module import can identify annotation imports without
+ * proving the value of its mutable attribute for runtime call traversal. */
+static TSNode py_qualified_type_checking_body(PyLSPContext *ctx, TSNode stmt,
+                                              const unsigned char *consumed_imports) {
+    TSNode none = {0};
+    if (!consumed_imports || !ctx->import_kinds || strcmp(ts_node_type(stmt), "if_statement") != 0)
+        return none;
+    TSNode cond = ts_node_child_by_field_name(stmt, "condition", 9);
+    if (ts_node_is_null(cond) || strcmp(ts_node_type(cond), "attribute") != 0)
+        return none;
+    TSNode attr = ts_node_child_by_field_name(cond, "attribute", 9);
+    TSNode object = ts_node_child_by_field_name(cond, "object", 6);
+    if (!py_import_node_text_equals(ctx, attr, "TYPE_CHECKING") || ts_node_is_null(object) ||
+        strcmp(ts_node_type(object), "identifier") != 0)
+        return none;
+
+    const char *local = py_node_text(ctx, object);
+    const CBMType *type = cbm_scope_lookup(ctx->current_scope, local);
+    if (!type || type->kind != CBM_TYPE_MODULE || !type->data.module.module_qn ||
+        strcmp(type->data.module.module_qn, "typing") != 0)
+        return none;
+    for (int i = py_import_row_first(ctx, local); i >= 0; i = py_import_row_next(ctx, local, i)) {
+        if (consumed_imports[i] &&
+            (ctx->import_kinds[i] == PY_DIRECT_IMPORT_UNALIASED ||
+             ctx->import_kinds[i] == PY_DIRECT_IMPORT_ALIASED) &&
+            strcmp(ctx->import_module_qns[i], "typing") == 0)
+            return ts_node_child_by_field_name(stmt, "consequence", 11);
+    }
+    return none;
 }
 
 static bool py_expression_is_annotation_only_assignment(TSNode statement) {
@@ -6471,13 +7151,12 @@ static void py_lsp_process_tree(PyLSPContext *ctx, TSNode root) {
              * Invalidate only syntactic binding targets at the control-flow
              * join; a later unconditional statement may restore exact proof. */
             py_invalidate_possible_bindings(ctx, c, 0);
-            /* `if TYPE_CHECKING:` holds the imports annotations are written
-             * against (#1277). Bind them into the annotation-only frame: an
-             * annotation resolves through them, a runtime call never does (the
-             * interpreter never runs the block). Extraction recorded them
-             * flagged type_checking_only, so they reach this walk through the
-             * LSP import map only, never a CALLS import map. */
+            /* Bind extracted TYPE_CHECKING imports only in the scope used
+             * to resolve annotations (#1277). */
             TSNode tc_body = py_type_checking_body(ctx, c);
+            bool runtime_false = !ts_node_is_null(tc_body);
+            if (!runtime_false)
+                tc_body = py_qualified_type_checking_body(ctx, c, consumed_imports);
             if (!ts_node_is_null(tc_body)) {
                 if (!ctx->annotation_scope)
                     ctx->annotation_scope = cbm_scope_push(ctx->arena, NULL);
@@ -6494,6 +7173,10 @@ static void py_lsp_process_tree(PyLSPContext *ctx, TSNode root) {
                     }
                 }
             }
+            py_resolve_calls_in(ctx, runtime_false ? ts_node_child_by_field_name(c, "alternative", 11)
+                                                   : c);
+            /* The walk may bind values on only one path; keep the join conservative. */
+            py_invalidate_possible_bindings(ctx, c, 0);
         }
     }
     // Pass 2: top-level calls (rare) and nested definitions.
@@ -6562,6 +7245,93 @@ static bool py_fact_is_def(const CBMPyNamespaceFact *f) {
     return f->kind == CBM_PY_NS_OWN_DEF ||
            (f->kind == CBM_PY_NS_SHADOW && (f->reason == CBM_PY_NS_REASON_DECORATED ||
                                             f->reason == CBM_PY_NS_REASON_UNPROVEN_CLASS));
+}
+
+static bool py_module_class_decl(const CBMLSPDef *d) {
+    if (!d->label || strcmp(d->label, "Class") != 0 || !d->def_module_qn || !d->qualified_name ||
+        !d->short_name) {
+        return false;
+    }
+    size_t scope_len = cbm_fqn_symbol_scope_len(d->def_module_qn);
+    return strncmp(d->qualified_name, d->def_module_qn, scope_len) == 0 &&
+           d->qualified_name[scope_len] == '.' &&
+           strcmp(d->qualified_name + scope_len + 1, d->short_name) == 0;
+}
+
+static bool py_fact_binds_module_class(const CBMPyNamespaceFact *f) {
+    /* An undecorated class with bases can have unknown creation side effects,
+     * but its own declaration is the last named binding. */
+    return !(f->flags & (CBM_PY_NS_DYNAMIC_CLASS | CBM_PY_NS_TYPE_ONLY)) &&
+           ((f->kind == CBM_PY_NS_OWN_DEF && f->def_kind == CBM_PY_NS_DEF_CLASS) ||
+            (f->kind == CBM_PY_NS_SHADOW && f->reason == CBM_PY_NS_REASON_UNPROVEN_CLASS));
+}
+
+static void py_mark_dynamic_module_classes(CBMHashTable *decls, const CBMPyNamespaceFacts *facts,
+                                           const void *duplicate) {
+    for (int i = 0; i < facts->count; i++) {
+        const CBMPyNamespaceFact *f = &facts->items[i];
+        if (!(f->flags & (CBM_PY_NS_DYNAMIC_CLASS | CBM_PY_NS_CLASS_HOOKS |
+                          CBM_PY_NS_INDEXED_BASES | CBM_PY_NS_IDENTITY_DECORATOR)))
+            continue;
+        CBMLSPDef *d = cbm_ht_get(decls, f->local_name);
+        if (d && (const void *)d != duplicate) {
+            d->py_dynamic_bases |= (f->flags & CBM_PY_NS_DYNAMIC_CLASS) != 0;
+            d->py_identity_decorator |=
+                (f->flags & (CBM_PY_NS_IDENTITY_DECORATOR | CBM_PY_NS_TYPE_ONLY)) ==
+                CBM_PY_NS_IDENTITY_DECORATOR;
+            d->py_class_hooks |= f->flags & CBM_PY_NS_CLASS_HOOKS;
+            d->py_subscripted_bases |=
+                (uint16_t)((f->flags & CBM_PY_NS_INDEXED_BASES) >> CBM_PY_NS_INDEXED_BASE_SHIFT);
+        }
+    }
+}
+
+static void py_mark_runtime_module_classes(CBMHashTable *decls, const CBMPyNamespaceFacts *facts,
+                                           const void *duplicate) {
+    /* The first binding seen in reverse is the one that survives. A wildcard
+     * or an unmodelled effect can invalidate earlier name-level evidence. */
+    for (int i = facts->count - 1; i >= 0 && cbm_ht_count(decls) > 0; i--) {
+        const CBMPyNamespaceFact *f = &facts->items[i];
+        if (f->flags & CBM_PY_NS_TYPE_ONLY)
+            continue;
+        if (f->kind == CBM_PY_NS_UNKNOWN || f->kind == CBM_PY_NS_IMPORT_STAR)
+            break;
+        if (!f->local_name)
+            continue;
+        CBMLSPDef *d = cbm_ht_delete(decls, f->local_name);
+        if (d && (const void *)d != duplicate)
+            d->py_module_class = py_fact_binds_module_class(f);
+    }
+}
+
+void cbm_py_mark_module_classes(CBMLSPDef *defs, int count, const CBMPyNamespaceFacts *facts) {
+    if (!defs || count <= 0 || !facts || facts->status != CBM_PY_NS_COMPLETE ||
+        facts->language != CBM_LANG_PYTHON) {
+        return;
+    }
+    CBMHashTable *decls = NULL;
+    static const char duplicate;
+    for (int i = 0; i < count; i++) {
+        CBMLSPDef *d = &defs[i];
+        if (!py_module_class_decl(d))
+            continue;
+        if (!decls) {
+            decls = cbm_ht_create_in(CBM_MEM_CLASS_RESOLVE, 0);
+            if (!decls)
+                return;
+        }
+        void *value = cbm_ht_get(decls, d->short_name) ? (void *)&duplicate : d;
+        cbm_ht_set(decls, d->short_name, value);
+        if (cbm_ht_get(decls, d->short_name) != value) {
+            cbm_ht_free(decls);
+            return;
+        }
+    }
+    if (!decls)
+        return;
+    py_mark_dynamic_module_classes(decls, facts, &duplicate);
+    py_mark_runtime_module_classes(decls, facts, &duplicate);
+    cbm_ht_free(decls);
 }
 
 /* ── one index per file for the base-binding rule and typing's spellings ──
@@ -7591,9 +8361,18 @@ static const char *py_base_spelling(CBMArena *arena, const CBMPyBaseIndex *ix,
     return bname; /* a function, a module, a value: no class identity */
 }
 
+static bool py_def_has_identity_decorator(const CBMPyBaseIndex *ix, const CBMDefinition *d,
+                                          const CBMPyNamespaceFact *f) {
+    if (!f || !(f->flags & CBM_PY_NS_IDENTITY_DECORATOR))
+        return false;
+    const CBMDefinition *const *defs;
+    return cbm_py_base_index_module_defs(ix, d->name, &defs) == 1 && defs[0] == d;
+}
+
 /* Register one definition into the registry. Returns true if recognized. */
 static bool py_register_def(CBMArena *arena, CBMTypeRegistry *reg, CBMDefinition *d,
-                            const char *module_qn, const CBMPyBaseIndex *ix) {
+                            const char *module_qn, const CBMPyBaseIndex *ix,
+                            const CBMHashTable *dynamic_classes) {
     if (!d || !d->qualified_name || !d->name || !d->label)
         return false;
 
@@ -7603,6 +8382,16 @@ static bool py_register_def(CBMArena *arena, CBMTypeRegistry *reg, CBMDefinition
         rt.qualified_name = d->qualified_name;
         rt.short_name = d->name;
         rt.is_interface = false;
+        rt.py_decorated = d->decorators && d->decorators[0];
+        const CBMPyNamespaceFact *class_fact =
+            dynamic_classes ? cbm_ht_get(dynamic_classes, d->name) : NULL;
+        rt.py_dynamic_bases = rt.py_decorated && !py_def_has_identity_decorator(ix, d, class_fact);
+        if (class_fact) {
+            rt.py_dynamic_bases |= (class_fact->flags & CBM_PY_NS_DYNAMIC_CLASS) != 0;
+            rt.py_class_hooks = class_fact->flags & CBM_PY_NS_CLASS_HOOKS;
+            rt.py_subscripted_bases = (uint16_t)((class_fact->flags & CBM_PY_NS_INDEXED_BASES) >>
+                                                 CBM_PY_NS_INDEXED_BASE_SHIFT);
+        }
         if (d->base_classes) {
             // Python's extract_defs records the entire `(Base, Other)` argument
             // list as a single base_classes[0] entry. Split commas and strip
@@ -7747,6 +8536,23 @@ static bool py_register_def(CBMArena *arena, CBMTypeRegistry *reg, CBMDefinition
     return false;
 }
 
+static CBMHashTable *py_dynamic_class_names(const CBMPyNamespaceFacts *facts) {
+    CBMHashTable *classes = NULL;
+    for (int i = 0; i < facts->count; i++) {
+        const CBMPyNamespaceFact *f = &facts->items[i];
+        if (!(f->flags & (CBM_PY_NS_DYNAMIC_CLASS | CBM_PY_NS_CLASS_HOOKS |
+                          CBM_PY_NS_INDEXED_BASES | CBM_PY_NS_IDENTITY_DECORATOR)))
+            continue;
+        if (!classes) {
+            classes = cbm_ht_create_in(CBM_MEM_CLASS_RESOLVE, 0);
+            if (!classes)
+                return NULL;
+        }
+        cbm_ht_set(classes, f->local_name, (void *)f);
+    }
+    return classes;
+}
+
 /* ── cbm_run_py_lsp: single-file entry point ──────────────────── */
 
 void cbm_run_py_lsp(CBMArena *arena, CBMFileResult *result, const char *source, int source_len,
@@ -7782,9 +8588,11 @@ void cbm_run_py_lsp(CBMArena *arena, CBMFileResult *result, const char *source, 
     // not the scope above: it leaves the stem out itself, and a second cut
     // would drop a package named index (lib/index/__init__.py).
     CBMPyBaseIndex *base_ix = cbm_py_base_index_new(result, result->module_qn, rel_path);
+    CBMHashTable *dynamic_classes = py_dynamic_class_names(&result->py_namespace);
     for (int i = 0; i < result->defs.count; i++) {
-        py_register_def(arena, &reg, &result->defs.items[i], module_qn, base_ix);
+        py_register_def(arena, &reg, &result->defs.items[i], module_qn, base_ix, dynamic_classes);
     }
+    cbm_ht_free(dynamic_classes);
     cbm_py_base_index_free(base_ix);
 
     /* Hash-index the registry before the walk (#1527). Unfinalized, every
@@ -7942,6 +8750,12 @@ static bool py_register_lsp_defs(CBMArena *arena, CBMArena *idx_arena, CBMTypeRe
             memset(&rt, 0, sizeof(rt));
             rt.qualified_name = d->qualified_name; /* borrowed — d outlives this call */
             rt.short_name = d->short_name;
+            rt.py_module_class = d->py_module_class;
+            rt.py_decorated = d->decorators && d->decorators[0];
+            rt.py_dynamic_bases =
+                d->py_dynamic_bases || (rt.py_decorated && !d->py_identity_decorator);
+            rt.py_class_hooks = d->py_class_hooks;
+            rt.py_subscripted_bases = d->py_subscripted_bases;
             rt.is_interface = d->is_interface || strcmp(d->label, "Interface") == 0 ||
                               strcmp(d->label, "Protocol") == 0;
             rt.embedded_types = py_split_pipe(arena, d->embedded_types);
@@ -8068,6 +8882,7 @@ typedef struct {
     const char *name;   /* short name (borrowed); NULL = empty slot */
     const char *target; /* definition QN, registry-owned */
     bool own;           /* the module's own definition: imports never replace it */
+    const char *runtime_class;
 } PyNsSlot;
 
 typedef struct {
@@ -8082,6 +8897,7 @@ typedef struct {
     int record_count;
     const char **all_names; /* NULL-terminated when has_all */
     bool has_all;
+    bool all_type_only;
     bool star_source;
     int state; /* 0 = pending, 1 = computing, 2 = done */
     PyNsMap ns;
@@ -8101,7 +8917,8 @@ typedef struct {
 
 static bool py_ns_is_record(const CBMLSPDef *d) {
     return strcmp(d->label, "PyReexport") == 0 || strcmp(d->label, "PyStarImport") == 0 ||
-           strcmp(d->label, "PyAll") == 0;
+           strcmp(d->label, "PyRuntimeReexport") == 0 ||
+           strcmp(d->label, "PyRuntimeStarImport") == 0 || strcmp(d->label, "PyAll") == 0;
 }
 
 static uint32_t py_ns_hash(const char *s) {
@@ -8139,20 +8956,18 @@ static bool py_ns_grow(CBMArena *scratch, PyNsMap *map) {
     return true;
 }
 
-/* Bind name -> target. A later import rebinds an earlier one (Python's
- * semantics); nothing rebinds the module's own definition. */
-static void py_ns_put(CBMArena *scratch, PyNsMap *map, const char *name, const char *target,
-                      bool own) {
+/* Find or create a binding to replay. The registry's general module lookup
+ * gives own definitions precedence over imports. */
+static PyNsSlot *py_ns_bind(CBMArena *scratch, PyNsMap *map, const char *name) {
     if ((map->count + 1) * 2 > map->cap && !py_ns_grow(scratch, map))
-        return;
+        return NULL;
     PyNsSlot *s = py_ns_find(map, name);
     if (s->name && s->own)
-        return;
+        return NULL;
     if (!s->name)
         map->count++;
     s->name = name;
-    s->target = target;
-    s->own = own;
+    return s;
 }
 
 static int py_ns_module_index(const PyNsBuild *b, const char *scope) {
@@ -8175,13 +8990,16 @@ static void py_ns_compute(PyNsBuild *b, int m, int depth);
 
 /* The definition `qn` names: itself when registered, else the name its
  * module's namespace binds (a chained re-export), else NULL. */
-static const char *py_ns_resolve(PyNsBuild *b, const char *qn, int depth) {
+static const char *py_ns_resolve(PyNsBuild *b, const char *qn, int depth,
+                                 const char **runtime_class) {
     const CBMRegisteredFunc *f = cbm_registry_lookup_func(b->reg, qn);
     if (f)
         return f->qualified_name;
     const CBMRegisteredType *t = cbm_registry_lookup_type(b->reg, qn);
-    if (t)
+    if (t) {
+        *runtime_class = t->py_module_class ? t->qualified_name : NULL;
         return t->qualified_name;
+    }
     const char *dot = strrchr(qn, '.');
     if (!dot || dot == qn || depth > PY_NS_MAX_DEPTH)
         return NULL;
@@ -8190,8 +9008,12 @@ static const char *py_ns_resolve(PyNsBuild *b, const char *qn, int depth) {
     if (m < 0)
         return NULL;
     py_ns_compute(b, m, depth + 1);
-    const PyNsSlot *s = py_ns_find(&b->mods[m].ns, dot + 1);
-    return s && s->name ? s->target : NULL; /* NULL target = tombstone */
+    const PyNsModule *mod = &b->mods[m];
+    const PyNsSlot *s = py_ns_find(&mod->ns, dot + 1);
+    if (!s || !s->name)
+        return NULL;
+    *runtime_class = mod->state == 2 ? s->runtime_class : NULL;
+    return s->target; /* NULL target = tombstone */
 }
 
 /* The parent of a dotted scope ("a.b.c" -> "a.b"), or NULL at the root. */
@@ -8252,30 +9074,47 @@ static bool py_ns_build_suffix_index(PyNsBuild *b) {
 /* An unresolvable star is a whole-namespace barrier: every name the
  * module's imports bound so far becomes unknown (a tombstone, so the
  * open-addressing chains stay intact); own definitions stay. */
-static void py_ns_barrier(PyNsModule *mod) {
+static void py_ns_barrier(PyNsModule *mod, bool type_only, bool runtime_only) {
     for (int i = 0; i < mod->ns.cap; i++) {
-        if (mod->ns.slots[i].name && !mod->ns.slots[i].own)
-            mod->ns.slots[i].target = NULL;
+        PyNsSlot *s = &mod->ns.slots[i];
+        if (s->name && !s->own) {
+            if (!runtime_only)
+                s->target = NULL;
+            if (!type_only)
+                s->runtime_class = NULL;
+        }
     }
 }
 
-/* `from src import *` into dst; `except` (names -> themselves, or NULL): names
- * dst binds in another way. */
+static void py_ns_star_bind(PyNsBuild *b, PyNsModule *dst, const PyNsSlot *s, bool runtime_import,
+                            bool runtime_known, bool runtime_only) {
+    if (!s || !s->name || (!s->target && !s->runtime_class))
+        return;
+    PyNsSlot *slot = py_ns_bind(b->scratch, &dst->ns, s->name);
+    if (!slot)
+        return;
+    if (s->target && !runtime_only)
+        slot->target = s->target;
+    if (runtime_import)
+        slot->runtime_class = runtime_known ? s->runtime_class : NULL;
+}
+
+/* Replay a star import against the source's recorded exports. */
 static void py_ns_star_merge(PyNsBuild *b, PyNsModule *dst, const PyNsModule *src,
-                             const CBMHashTable *except) {
+                             bool runtime_import, bool runtime_only, const CBMHashTable *except) {
+    bool runtime_known = src->state == 2 && !src->all_type_only;
     if (src->has_all) {
         for (int i = 0; src->all_names && src->all_names[i]; i++) {
             const PyNsSlot *s = py_ns_find(&src->ns, src->all_names[i]);
-            if (s && s->name && s->target && !(except && cbm_ht_get(except, s->name)))
-                py_ns_put(b->scratch, &dst->ns, s->name, s->target, false);
+            if (s && !(except && cbm_ht_get(except, s->name)))
+                py_ns_star_bind(b, dst, s, runtime_import, runtime_known, runtime_only);
         }
         return;
     }
     for (int i = 0; i < src->ns.cap; i++) {
         const PyNsSlot *s = &src->ns.slots[i];
-        if (s->name && s->target && s->name[0] != '_' &&
-            !(except && cbm_ht_get(except, s->name)))
-            py_ns_put(b->scratch, &dst->ns, s->name, s->target, false);
+        if (s->name && s->name[0] != '_' && !(except && cbm_ht_get(except, s->name)))
+            py_ns_star_bind(b, dst, s, runtime_import, runtime_known, runtime_only);
     }
 }
 
@@ -8289,6 +9128,29 @@ static CBMHashTable *py_ns_star_except(PyNsBuild *b, CBMHashTable *before, const
     return set;
 }
 
+static void py_ns_apply_reexport(PyNsBuild *b, PyNsModule *mod, const CBMLSPDef *d, int src,
+                                 int depth, bool runtime_only) {
+    if (!d->receiver_type) {
+        PyNsSlot *s = py_ns_find(&mod->ns, d->short_name);
+        if (s && s->name && !d->py_type_only)
+            s->runtime_class = NULL;
+        return;
+    }
+    const char *qn =
+        src >= 0 && d->method_names_str
+            ? cbm_arena_sprintf(b->scratch, "%s.%s", b->scopes[src], d->method_names_str)
+            : NULL;
+    const char *runtime_class = NULL;
+    const char *target = qn ? py_ns_resolve(b, qn, depth + 1, &runtime_class) : NULL;
+    PyNsSlot *s = py_ns_bind(b->scratch, &mod->ns, d->short_name);
+    if (!s)
+        return;
+    if (!runtime_only)
+        s->target = target;
+    if (!d->py_type_only)
+        s->runtime_class = runtime_class;
+}
+
 static void py_ns_compute(PyNsBuild *b, int m, int depth) {
     PyNsModule *mod = &b->mods[m];
     if (mod->state != 0 || depth > PY_NS_MAX_DEPTH)
@@ -8297,30 +9159,26 @@ static void py_ns_compute(PyNsBuild *b, int m, int depth) {
     CBMHashTable *except = NULL; /* what the module's stars do not bring */
     for (int r = 0; r < mod->record_count; r++) {
         const CBMLSPDef *d = &b->defs[mod->records[r]];
-        if (!d->receiver_type)
-            continue;
-        bool star = strcmp(d->label, "PyStarImport") == 0;
+        bool star = strcmp(d->label, "PyStarImport") == 0 ||
+                    strcmp(d->label, "PyRuntimeStarImport") == 0;
         if (star && d->method_names_str && strcmp(d->method_names_str, CBM_PY_STAR_SAME_NAMES) != 0)
             except = py_ns_star_except(b, except, d->method_names_str);
-        int src = py_ns_resolve_spec(b, d->receiver_type, d->def_module_qn);
-        if (strcmp(d->label, "PyReexport") == 0) {
-            const char *qn =
-                src >= 0 && d->method_names_str
-                    ? cbm_arena_sprintf(b->scratch, "%s.%s", b->scopes[src], d->method_names_str)
-                    : NULL;
-            const char *target = qn ? py_ns_resolve(b, qn, depth + 1) : NULL;
-            /* unresolved: the name is still rebound, to something unknown */
-            py_ns_put(b->scratch, &mod->ns, d->short_name, target, false);
+        int src = d->receiver_type ? py_ns_resolve_spec(b, d->receiver_type, d->def_module_qn) : -1;
+        bool runtime_only = strcmp(d->label, "PyRuntimeReexport") == 0;
+        if (runtime_only || strcmp(d->label, "PyReexport") == 0) {
+            py_ns_apply_reexport(b, mod, d, src, depth, runtime_only);
             continue;
         }
+        runtime_only = strcmp(d->label, "PyRuntimeStarImport") == 0;
         if (src < 0) {
-            py_ns_barrier(mod);
+            py_ns_barrier(mod, d->py_type_only, runtime_only);
             continue;
         }
         if (src == m)
             continue;
         py_ns_compute(b, src, depth + 1);
-        py_ns_star_merge(b, mod, &b->mods[src], d->method_names_str ? except : NULL);
+        py_ns_star_merge(b, mod, &b->mods[src], !d->py_type_only, runtime_only,
+                         d->method_names_str ? except : NULL);
     }
     cbm_ht_free(except);
     mod->state = 2;
@@ -8333,6 +9191,7 @@ static int py_ns_cmp_str(const void *a, const void *b) {
 typedef struct {
     const char *key;
     const char *target;
+    const char *runtime_class;
 } PyNsExport;
 
 static int py_ns_cmp_export(const void *a, const void *b) {
@@ -8389,11 +9248,13 @@ static bool py_ns_attach(PyNsBuild *b, int def_count, const char **def_scope) {
         PyNsModule *mod = &b->mods[def_mod[i]];
         if (strcmp(d->label, "PyAll") == 0) {
             mod->has_all = true;
+            mod->all_type_only = d->py_type_only;
             mod->all_names = py_split_pipe(b->scratch, d->method_names_str);
             continue;
         }
         mod->record_count++;
-        if (strcmp(d->label, "PyStarImport") == 0 && d->receiver_type) {
+        if (d->receiver_type && (strcmp(d->label, "PyStarImport") == 0 ||
+                                 strcmp(d->label, "PyRuntimeStarImport") == 0)) {
             int src = py_ns_resolve_spec(b, d->receiver_type, d->def_module_qn);
             if (src >= 0)
                 b->mods[src].star_source = true;
@@ -8430,8 +9291,12 @@ static bool py_ns_attach(PyNsBuild *b, int def_count, const char **def_scope) {
         const CBMRegisteredFunc *f = cbm_registry_lookup_func(b->reg, d->qualified_name);
         const CBMRegisteredType *t = f ? NULL : cbm_registry_lookup_type(b->reg, d->qualified_name);
         const char *target = f ? f->qualified_name : t ? t->qualified_name : NULL;
-        if (target)
-            py_ns_put(b->scratch, &mod->ns, d->short_name, target, true);
+        PyNsSlot *s = target ? py_ns_bind(b->scratch, &mod->ns, d->short_name) : NULL;
+        if (s) {
+            s->own = true;
+            s->target = target;
+            s->runtime_class = t && t->py_module_class ? target : NULL;
+        }
     }
     return true;
 }
@@ -8441,9 +9306,10 @@ static bool py_ns_attach(PyNsBuild *b, int def_count, const char **def_scope) {
 static void py_ns_publish(PyNsBuild *b, CBMTypeRegistry *reg) {
     int total = 0;
     for (int m = 0; m < b->mod_count; m++) {
-        for (int i = 0; i < b->mods[m].ns.cap; i++)
-            total += b->mods[m].ns.slots[i].name && !b->mods[m].ns.slots[i].own &&
-                     b->mods[m].ns.slots[i].target;
+        for (int i = 0; i < b->mods[m].ns.cap; i++) {
+            const PyNsSlot *s = &b->mods[m].ns.slots[i];
+            total += s->name && !s->own && (s->target || s->runtime_class);
+        }
     }
     const char **module_qns =
         (const char **)cbm_arena_alloc(reg->arena, (size_t)(b->mod_count + 1) * sizeof(char *));
@@ -8453,7 +9319,9 @@ static void py_ns_publish(PyNsBuild *b, CBMTypeRegistry *reg) {
         (const char **)cbm_arena_alloc(reg->arena, (size_t)(total + 1) * sizeof(char *));
     const char **targets =
         (const char **)cbm_arena_alloc(reg->arena, (size_t)(total + 1) * sizeof(char *));
-    if (!module_qns || !exports || !keys || !targets)
+    const char **runtime_classes =
+        (const char **)cbm_arena_alloc(reg->arena, (size_t)(total + 1) * sizeof(char *));
+    if (!module_qns || !exports || !keys || !targets || !runtime_classes)
         return;
     int n = 0;
     for (int m = 0; m < b->mod_count; m++) {
@@ -8461,10 +9329,11 @@ static void py_ns_publish(PyNsBuild *b, CBMTypeRegistry *reg) {
         const PyNsMap *ns = &b->mods[m].ns;
         for (int i = 0; i < ns->cap; i++) {
             const PyNsSlot *s = &ns->slots[i];
-            if (!s->name || s->own || !s->target)
+            if (!s->name || s->own || (!s->target && !s->runtime_class))
                 continue;
             exports[n].key = cbm_arena_sprintf(reg->arena, "%s.%s", b->scopes[m], s->name);
             exports[n].target = s->target;
+            exports[n].runtime_class = s->runtime_class;
             if (exports[n].key)
                 n++;
         }
@@ -8473,11 +9342,13 @@ static void py_ns_publish(PyNsBuild *b, CBMTypeRegistry *reg) {
     for (int i = 0; i < n; i++) {
         keys[i] = exports[i].key;
         targets[i] = exports[i].target;
+        runtime_classes[i] = exports[i].runtime_class;
     }
     reg->module_qns = module_qns;
     reg->module_count = b->mod_count;
     reg->export_keys = keys;
     reg->export_targets = targets;
+    reg->export_runtime_classes = runtime_classes;
     reg->export_count = n;
 }
 
@@ -8521,12 +9392,13 @@ bool cbm_run_py_lsp_cross(CBMArena *arena, const char *source, int source_len,
                                        synthetic_calls) == CBM_LSP_COMPLETE;
 }
 
-CBMLSPStatus cbm_run_py_lsp_cross_status(CBMArena *arena, const char *source, int source_len,
-                                         const char *module_qn, const char *rel_path,
-                                         CBMLSPDef *defs, int def_count, const char **import_names,
-                                         const char **import_qns, int import_count,
-                                         TSTree *cached_tree, CBMResolvedCallArray *out,
-                                         CBMCallArray *synthetic_calls) {
+static CBMLSPStatus py_lsp_cross_status(CBMArena *arena, const char *source, int source_len,
+                                        const char *module_qn, const char *rel_path,
+                                        const char *project_name,
+                                        CBMLSPDef *defs, int def_count, const char **import_names,
+                                        const char **import_qns, int import_count,
+                                        TSTree *cached_tree, CBMResolvedCallArray *out,
+                                        CBMCallArray *synthetic_calls) {
     if (!arena || !source || source_len <= 0 || !out)
         return CBM_LSP_COMPLETE;
 
@@ -8556,6 +9428,7 @@ CBMLSPStatus cbm_run_py_lsp_cross_status(CBMArena *arena, const char *source, in
     cbm_arena_init(&idx_arena);
     PyLSPContext ctx;
     py_lsp_init_for_stage(&ctx, arena, source, source_len, &reg, module_qn, rel_path, out, "cross");
+    ctx.project_name = project_name;
     if (ctx.eval_failure)
         goto cross_cleanup;
     if (!py_register_lsp_defs(arena, &idx_arena, &reg, defs, def_count, NULL)) {
@@ -8587,6 +9460,17 @@ cross_cleanup:
     if (parser)
         ts_parser_delete(parser);
     return ctx.eval_failure;
+}
+
+CBMLSPStatus cbm_run_py_lsp_cross_status(CBMArena *arena, const char *source, int source_len,
+                                         const char *module_qn, const char *rel_path,
+                                         CBMLSPDef *defs, int def_count,
+                                         const char **import_names, const char **import_qns,
+                                         int import_count, TSTree *cached_tree,
+                                         CBMResolvedCallArray *out, CBMCallArray *synthetic_calls) {
+    return py_lsp_cross_status(arena, source, source_len, module_qn, rel_path, NULL, defs, def_count,
+                               import_names, import_qns, import_count, cached_tree, out,
+                               synthetic_calls);
 }
 
 /* ── Tier 2: pre-built per-language registry (mirrors Go pilot) ── */
@@ -8640,9 +9524,9 @@ bool cbm_run_py_lsp_cross_with_registry(CBMArena *arena, const char *source, int
                import_count, cached_tree, out, synthetic_calls) == CBM_LSP_COMPLETE;
 }
 
-CBMLSPStatus cbm_run_py_lsp_cross_with_registry_status(
+static CBMLSPStatus py_lsp_cross_with_registry_status(
     CBMArena *arena, const char *source, int source_len, const char *module_qn,
-    const char *rel_path, CBMTypeRegistry *reg, const char **import_names, const char **import_qns,
+    const char *rel_path, const char *project_name, CBMTypeRegistry *reg, const char **import_names, const char **import_qns,
     int import_count, TSTree *cached_tree, CBMResolvedCallArray *out,
     CBMCallArray *synthetic_calls) {
     if (!arena || !source || source_len <= 0 || !out || !reg)
@@ -8667,6 +9551,7 @@ CBMLSPStatus cbm_run_py_lsp_cross_with_registry_status(
 
     PyLSPContext ctx;
     py_lsp_init_for_stage(&ctx, arena, source, source_len, reg, module_qn, rel_path, out, "cross");
+    ctx.project_name = project_name;
     if (ctx.eval_failure)
         goto prebuilt_cleanup;
     ctx.syn_calls = synthetic_calls;
@@ -8685,6 +9570,32 @@ prebuilt_cleanup:
     if (parser)
         ts_parser_delete(parser);
     return ctx.eval_failure;
+}
+
+CBMLSPStatus cbm_run_py_lsp_cross_with_registry_status(
+    CBMArena *arena, const char *source, int source_len, const char *module_qn,
+    const char *rel_path, CBMTypeRegistry *reg, const char **import_names,
+    const char **import_qns, int import_count, TSTree *cached_tree, CBMResolvedCallArray *out,
+    CBMCallArray *synthetic_calls) {
+    return py_lsp_cross_with_registry_status(arena, source, source_len, module_qn, rel_path, NULL,
+                                             reg,
+                                             import_names, import_qns, import_count, cached_tree,
+                                             out, synthetic_calls);
+}
+
+CBMLSPStatus cbm_run_py_lsp_cross_in_project_status(
+    CBMArena *arena, const char *source, int source_len, const char *module_qn,
+    const char *rel_path, const char *project_name, CBMTypeRegistry *reg, CBMLSPDef *defs, int def_count,
+    const char **import_names, const char **import_qns, int import_count, TSTree *cached_tree,
+    CBMResolvedCallArray *out, CBMCallArray *synthetic_calls) {
+    if (reg) {
+        return py_lsp_cross_with_registry_status(arena, source, source_len, module_qn, rel_path, project_name,
+                                                 reg, import_names, import_qns, import_count,
+                                                 cached_tree, out, synthetic_calls);
+    }
+    return py_lsp_cross_status(arena, source, source_len, module_qn, rel_path, project_name, defs, def_count,
+                               import_names, import_qns, import_count, cached_tree, out,
+                               synthetic_calls);
 }
 
 bool cbm_batch_py_lsp_cross(CBMArena *arena, CBMBatchPyLSPFile *files, int file_count,

@@ -79,6 +79,7 @@
 
 #include "test_framework.h"
 #include "cbm.h"
+#include "lang_specs.h"
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -409,7 +410,7 @@ static const import_case_t typescript_cases[] = {
       "import { format } from 'date-fns/format';\n",
       {"date-fns/format", NULL}, 1, "ts_subpath" },
 
-    /* dynamic import (inside function — CommonJS-like) — may not be extracted */
+    /* An ordinary function argument does not create an import. */
     { CBM_LANG_TYPESCRIPT, "o.ts",
       "import { readFileSync } from 'fs';\nconst data = readFileSync('./data.json');\n",
       {"fs", NULL}, 1, "ts_fs_readfile" },
@@ -1397,6 +1398,2764 @@ static const CBMImport *imp_by_path(const CBMFileResult *r, const char *module_p
     return NULL;
 }
 
+TEST(js_dynamic_imports_fold_static_module_paths) {
+    const char *source = "const one = () => import(/* specifier */ './one', { with: {} });\n"
+                         "const two = import(`./two`);\n"
+                         "const outer = import('./outer', { with: import('./inner') });\n"
+                         "import((/* prefix */ './' + ('com' + 'posed')));\n"
+                         "import(`./${/* component */ ('template' + '-' + `${'nested'}`)}.js`);\n"
+                         "import('./escaped\\x2fpath');\n"
+                         "import(`./unicode-\\u00e9-\\u{1f680}-${'\\ud83d' + '\\ude80'}.js`);\n"
+                         "import('./continued\\\r\npath');\n"
+                         "import(`./literal-\\${part}`);\n"
+                         "import(name, './not-the-specifier');\n"
+                         "import(`./${name}`);\n"
+                         "import('./' + name);\n"
+                         "import('./' + 1 + 2);\n"
+                         "import(('./wrong', './also-wrong'));\n"
+                         "import(`./${('x', 'y')}`);\n"
+                         "import(tag`./tagged`);\n"
+                         "import('./nul\\x00suffix');\n"
+                         "import('./surrogate-\\ud800');\n"
+                         "obj.import('./member');\n";
+    static const char *const expected[] = {
+        "./one",           "./two",
+        "./outer",         "./inner",
+        "./composed",      "./template-nested.js",
+        "./escaped/path",  "./unicode-\xc3\xa9-\xf0\x9f\x9a\x80-\xf0\x9f\x9a\x80.js",
+        "./continuedpath", "./literal-${part}",
+    };
+    static const struct {
+        CBMLanguage language;
+        const char *path;
+    } cases[] = {
+        {CBM_LANG_JAVASCRIPT, "lazy.js"},
+        {CBM_LANG_TYPESCRIPT, "lazy.ts"},
+        {CBM_LANG_TSX, "lazy.tsx"},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        CBMFileResult *r = do_extract(source, cases[i].language, cases[i].path);
+        ASSERT_NOT_NULL(r);
+        cbm_result_compact(r);
+        bool valid =
+            !r->has_error && r->imports.count == (int)(sizeof(expected) / sizeof(*expected));
+        for (size_t j = 0; j < sizeof(expected) / sizeof(*expected); j++) {
+            const CBMImport *imp = imp_by_path(r, expected[j]);
+            valid = valid && imp && !imp->local_name && imp->local_name_synthesized;
+        }
+        if (!valid) {
+            printf("  FAIL [%s]: %d imports, expected %zu static module paths\n", cases[i].path,
+                   r->imports.count, sizeof(expected) / sizeof(*expected));
+        }
+        cbm_free_result(r);
+        ASSERT_TRUE(valid);
+    }
+    PASS();
+}
+
+TEST(ts_import_type_queries_are_not_dynamic_imports) {
+    const char *source = "type TypeOnly = import('./type').Value;\n"
+                         "type TypeOfOnly = typeof import('./typeof');\n"
+                         "declare const annotation: typeof import('./annotation');\n";
+    CBMFileResult *r = do_extract(source, CBM_LANG_TYPESCRIPT, "types.ts");
+    ASSERT_NOT_NULL(r);
+    bool error = r->has_error;
+    int count = r->imports.count;
+    cbm_free_result(r);
+    ASSERT_FALSE(error);
+    ASSERT_EQ(count, 0);
+    PASS();
+}
+
+TEST(js_module_paths_fold_prior_constants_and_known_conditions) {
+    const char *source = "async function ready() { await init(); }\n"
+                         "const obj = { async ready() { await init(); } };\n"
+                         "const folder = './', stem = folder + 'api', choose = false,\n"
+                         "      api = require(choose ? './unused' : stem),\n"
+                         "      loaded = import(`${stem}.js`);\n"
+                         "import(`${stem}-extra.js`);\n"
+                         "function load() {\n"
+                         "  const local = './local';\n"
+                         "  return import((!false) ? local : unknown());\n"
+                         "}\n";
+    static const struct {
+        CBMLanguage language;
+        const char *path;
+    } cases[] = {
+        {CBM_LANG_JAVASCRIPT, "lazy.cjs"},
+        {CBM_LANG_JAVASCRIPT, "lazy.js"},
+        {CBM_LANG_TYPESCRIPT, "lazy.ts"},
+        {CBM_LANG_TSX, "lazy.tsx"},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+        CBMFileResult *r = do_extract(source, cases[i].language, cases[i].path);
+        ASSERT_NOT_NULL(r);
+        const CBMImport *api = imp_by_local(r, "api");
+        bool valid = !r->has_error && r->imports.count == 4 && api &&
+                     strcmp(api->module_path, "./api") == 0 && imp_by_path(r, "./api.js") &&
+                     imp_by_path(r, "./api-extra.js") && imp_by_path(r, "./local");
+        cbm_free_result(r);
+        ASSERT_TRUE(valid);
+    }
+    PASS();
+}
+
+TEST(js_module_paths_refuse_unproven_bindings_and_loaders) {
+    static const char *const cases[] = {
+        "const outer = './outer';\n"
+        "const before = later, later = './later';\n"
+        "const earlyImport = import(pending), pending = './pending';\n"
+        "const earlyRequire = require(next), next = './next';\n"
+        "const {mixed} = {mixed: './mixed'}, self = self;\n"
+        "let mutable = './mutable';\n"
+        "import(before); import(mixed); import(self); import(mutable);\n"
+        "import(condition ? outer : './unknown');\n"
+        "function shadow(outer) { return import(outer); }\n"
+        "function tdz() { import(outer); const outer = './tdz'; }\n"
+        "for (const outer of values) import(outer);\n",
+        "const path = './with'; with (env) { import(path); require(path); }\n",
+        "function fake(require) {\n"
+        "  const path = './shadowed'; return require(path);\n"
+        "}\n",
+        "const path = './unavailable'; require(path); const r\\u0065quire = getLoader();\n",
+        "function swap() { require &&= fake; } swap(); require('./' + 'reassigned');\n",
+        "eval(code); require('./' + 'unknown');\n",
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+        CBMFileResult *r = do_extract(cases[i], CBM_LANG_JAVASCRIPT, "lazy.cjs");
+        ASSERT_NOT_NULL(r);
+        bool valid = !r->has_error && r->imports.count == 0;
+        cbm_free_result(r);
+        ASSERT_TRUE(valid);
+    }
+    PASS();
+}
+
+TEST(js_module_paths_do_not_assume_require_in_explicit_esm) {
+    static const char source[] = "const path = './dep.js'; require(path);\n"
+                                 "require('./literal.js'); require(`./template.js`);\n"
+                                 "require('./' + 'also-missing.js'); import(path);\n";
+    static const struct {
+        CBMLanguage language;
+        const char *path;
+        const char *source;
+    } cases[] = {
+        {CBM_LANG_JAVASCRIPT, "lazy.mjs", source},
+        {CBM_LANG_TYPESCRIPT, "lazy.mts", source},
+        {CBM_LANG_JAVASCRIPT, "lazy.js",
+         "export {}; const path = './dep.js'; require(path); import(path);"},
+        {CBM_LANG_JAVASCRIPT, "lazy.js",
+         "await 0; const path = './dep.js'; require(path); import(path);"},
+        {CBM_LANG_JAVASCRIPT, "lazy.js",
+         "const o = { [await key()]() {} }; const path = './dep.js'; require(path); import(path);"},
+        {CBM_LANG_JAVASCRIPT, "lazy.js",
+         "for await (const item of items) {} const path = './dep.js'; require(path); "
+         "import(path);"},
+        {CBM_LANG_HTML, "index.html",
+         "<script type=\"module\">const path = './dep.js'; require(path); import(path);</script>"},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+        CBMFileResult *r = do_extract(cases[i].source, cases[i].language, cases[i].path);
+        ASSERT_NOT_NULL(r);
+        bool valid = !r->has_error && r->imports.count == 1 && imp_by_path(r, "./dep.js") &&
+                     !r->imports.items[0].local_name;
+        cbm_free_result(r);
+        ASSERT_TRUE(valid);
+    }
+    PASS();
+}
+
+static CBMJSMode explicit_esm_mode(const void *userdata, const char *path) {
+    (void)userdata;
+    (void)path;
+    return CBM_JS_MODULE;
+}
+
+TEST(js_module_paths_use_proven_create_require) {
+    static const struct {
+        const char *path;
+        const char *source;
+    } cases[] = {
+        {"entry.mjs", "import { createRequire } from 'node:module';\n"
+                      "ifAvailable && require('./early.cjs');\n"
+                      "const require = createRequire(import.meta.url), path = './computed';\n"
+                      "const computed = require(`${path}.cjs`);\n"
+                      "function shadow(require) { require('./parameter.cjs'); }\n"
+                      "{ const require = other; require('./block.cjs'); }\n"
+                      "const literal = require('./literal.cjs');\n"},
+        {"entry.js", "export const require = makeRequire(import.meta.url);\n"
+                     "const computed = require('./' + 'computed.cjs');\n"
+                     "const literal = require('./literal.cjs');\n"
+                     "import { createRequire as makeRequire } from \"module\";\n"},
+        {"entry.mjs", "import { createRequire } from 'node:module';\n"
+                      "const require = createRequire(import.meta.url);\n"
+                      "export function load() { const literal = require('./literal.cjs');\n"
+                      "  const computed = require('./' + 'computed.cjs'); }\n"
+                      "function shadow() { require('./before.cjs'); var require = other; }\n"
+                      "function parameter(require) { require('./param.cjs'); }\n"},
+    };
+    const CBMIncludeScope scope = {.js_mode = explicit_esm_mode};
+    for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+        const char *source = cases[i].source;
+        CBMFileResult *r = cbm_extract_file_ex_with_tests(
+            source, (int)strlen(source), CBM_LANG_JAVASCRIPT, "testproj", cases[i].path, 0, NULL,
+            NULL, NULL, NULL, NULL, &scope);
+        ASSERT_NOT_NULL(r);
+        const CBMImport *literal = imp_by_local(r, "literal");
+        const CBMImport *computed = imp_by_local(r, "computed");
+        bool valid = !r->has_error && r->imports.count == 3 && literal && computed &&
+                     strcmp(literal->module_path, "./literal.cjs") == 0 &&
+                     strcmp(computed->module_path, "./computed.cjs") == 0;
+        cbm_free_result(r);
+        ASSERT_TRUE(valid);
+    }
+    PASS();
+}
+
+TEST(js_module_paths_refuse_unproven_create_require) {
+    static const struct {
+        CBMLanguage language;
+        const char *path;
+        const char *source;
+    } cases[] = {
+        {CBM_LANG_JAVASCRIPT, "entry.mjs",
+         "import { createRequire } from './factory.mjs';\n"
+         "const require = createRequire(import.meta.url); require('./wrong.cjs');\n"},
+        {CBM_LANG_JAVASCRIPT, "entry.mjs",
+         "import { createRequire } from 'node:module';\n"
+         "const require = createRequire('/elsewhere.cjs'); require('./wrong.cjs');\n"},
+        {CBM_LANG_JAVASCRIPT, "entry.mjs",
+         "import { createRequire } from 'node:module';\n"
+         "const l\\u006fad = createRequire(import.meta.url);\n"
+         "function local(load) { l\\u006fad('./wrong.cjs'); }\n"},
+        {CBM_LANG_JAVASCRIPT, "entry.mjs",
+         "import { createRequire } from 'node:module';\n"
+         "function load(createRequire) {\n"
+         "  const require = createRequire(import.meta.url); require('./wrong.cjs');\n"
+         "}\n"},
+        {CBM_LANG_TYPESCRIPT, "entry.mts",
+         "import type { createRequire } from 'node:module';\n"
+         "const require = createRequire(import.meta.url); require('./wrong.cjs');\n"},
+        {CBM_LANG_TYPESCRIPT, "entry.mts",
+         "import { type createRequire } from 'node:module';\n"
+         "const require = createRequire(import.meta.url); require('./wrong.cjs');\n"},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+        CBMFileResult *r = do_extract(cases[i].source, cases[i].language, cases[i].path);
+        ASSERT_NOT_NULL(r);
+        bool valid = !r->has_error && r->imports.count == 1;
+        cbm_free_result(r);
+        ASSERT_TRUE(valid);
+    }
+    PASS();
+}
+
+TEST(js_loader_shadowing_is_local_to_the_binding_scope) {
+    const char *source = "import { createRequire as make } from 'node:module';\n"
+                         "const require = make(import.meta.url), load = make(import.meta.url);\n"
+                         "export function run() {\n"
+                         "  const first = require('./first.cjs');\n"
+                         "  { require('./tdz'); const require = other; require('./block'); }\n"
+                         "  function shadow(require) { return require('./param'); }\n"
+                         "  function hoisted() { load('./before'); if (x) { var load = other; } }\n"
+                         "  function caught() { try {} catch (e) { var load; } load('./var'); }\n"
+                         "  function loop() { for (const x of xs) { var load; } load('./var'); }\n"
+                         "  try { load('./second.cjs'); } catch (load) { load('./caught'); }\n"
+                         "  for (let load of values) load('./loop');\n"
+                         "  { const {load} = other; load('./destructured'); }\n"
+                         "  const path = './third.cjs'; return load(path);\n"
+                         "}\n"
+                         "const separate = load('./outside.cjs');\n"
+                         "const fake = make('/somewhere/else'); fake('./custom');\n";
+    CBMFileResult *r = do_extract(source, CBM_LANG_JAVASCRIPT, "entry.mjs");
+    ASSERT_NOT_NULL(r);
+    bool valid = !r->has_error && r->imports.count == 5 && imp_by_path(r, "./first.cjs") &&
+                 imp_by_path(r, "./second.cjs") && imp_by_path(r, "./third.cjs") &&
+                 imp_by_path(r, "./outside.cjs");
+    cbm_free_result(r);
+    ASSERT_TRUE(valid);
+    PASS();
+}
+
+TEST(js_loader_reads_preserve_same_scope_imports) {
+    const char *source = "import { createRequire } from 'node:module';\n"
+                         "const require = createRequire(import.meta.url);\n"
+                         "require.resolve('./known'); export { require };\n"
+                         "const copy = require; consume(require);\n"
+                         "const inner = function require() { return require('./self'); };\n"
+                         "{ function require() {} require('./local'); }\n"
+                         "require('./real.cjs');\n";
+    CBMFileResult *r = do_extract(source, CBM_LANG_JAVASCRIPT, "entry.mjs");
+    ASSERT_NOT_NULL(r);
+    bool valid = !r->has_error && r->imports.count == 2 && imp_by_path(r, "./real.cjs");
+    cbm_free_result(r);
+    ASSERT_TRUE(valid);
+    PASS();
+}
+
+TEST(js_module_loader_ignores_unrelated_eval_and_escaped_names) {
+    const char *source = "import { createRequire } from 'node:module';\n"
+                         "const require = createRequire(import.meta.url);\n"
+                         "function unrelated() { return eval('1'); }\n"
+                         "const oth\\u0065r = 1;\n"
+                         "function local(r\\u0065quire) { require('./param'); }\n"
+                         "function swap(require) { require = other; require('./rebound'); }\n"
+                         "require('./real.cjs');\n";
+    CBMFileResult *r = do_extract(source, CBM_LANG_JAVASCRIPT, "entry.mjs");
+    ASSERT_NOT_NULL(r);
+    bool valid = !r->has_error && r->imports.count == 2 && imp_by_path(r, "./real.cjs");
+    cbm_free_result(r);
+    ASSERT_TRUE(valid);
+    PASS();
+}
+
+TEST(js_loader_and_dynamic_import_share_decoded_identifier_names) {
+    const char *source =
+        "import { createRequ\\u0069re as m\\u{61}ke } from 'node:module';\n"
+        "load('./early');\n"
+        "const lo\\u0061d = make(import.meta.\\u0075rl), p\\u0061th = './one.cjs';\n"
+        "load(path); l\\u{6f}ad('./two.cjs'); import(pa\\u0074h);\n"
+        "function local(load) { l\\u006fad('./shadow'); }\n"
+        "{ const l\\u006fad = other; load('./local'); }\n"
+        "lo\\u0061d('./three.cjs');\n";
+    CBMFileResult *r = do_extract(source, CBM_LANG_JAVASCRIPT, "entry.mjs");
+    ASSERT_NOT_NULL(r);
+    bool valid = !r->has_error && r->imports.count == 5 && imp_by_path(r, "./one.cjs") &&
+                 imp_by_path(r, "./two.cjs") && imp_by_path(r, "./three.cjs") &&
+                 !imp_by_path(r, "./early") && !imp_by_path(r, "./shadow") &&
+                 !imp_by_path(r, "./local");
+    cbm_free_result(r);
+    ASSERT_TRUE(valid);
+    PASS();
+}
+
+TEST(js_escaped_commonjs_require_checks_local_bindings) {
+    const char *source = "const path = './real'; r\\u0065quire(path);\n"
+                         "function local(require) { r\\u0065quire('./shadow'); }\n"
+                         "function nested(r\\u0065quire) { require('./' + 'shadow'); }\n";
+    CBMFileResult *r = do_extract(source, CBM_LANG_JAVASCRIPT, "entry.cjs");
+    ASSERT_NOT_NULL(r);
+    bool valid = !r->has_error && r->imports.count == 1 && imp_by_path(r, "./real");
+    cbm_free_result(r);
+    ASSERT_TRUE(valid);
+    PASS();
+}
+
+TEST(js_commonjs_literal_loaders_keep_legacy_imports) {
+    static const struct {
+        CBMLanguage lang;
+        const char *path;
+        const char *source;
+    } cases[] = {
+        {CBM_LANG_JAVASCRIPT, "entry.cjs", "require('./dep'); function debug(){eval('1');}"},
+        {CBM_LANG_JAVASCRIPT, "entry.cjs", "define(function(require){return require('./dep');});"},
+        {CBM_LANG_TYPESCRIPT, "entry.cts",
+         "declare const require: (id: string) => unknown; require('./dep');"},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+        CBMFileResult *r = do_extract(cases[i].source, cases[i].lang, cases[i].path);
+        ASSERT_NOT_NULL(r);
+        bool valid = !r->has_error && r->imports.count == 1 && imp_by_path(r, "./dep");
+        cbm_free_result(r);
+        ASSERT_TRUE(valid);
+    }
+    PASS();
+}
+
+TEST(js_commonjs_block_function_can_shadow_loader_outside_block) {
+    const char *source =
+        "if (ok) { function require() {} r\\u0065quire('./block'); }\n"
+        "function inner(){ if (ok) { function require() {} } r\\u0065quire('./shadow'); }\n"
+        "function strict(){ 'use strict'; { function require() {} } r\\u0065quire('./strict'); }\n"
+        "r\\u0065quire('./outer');\n";
+    CBMFileResult *r = do_extract(source, CBM_LANG_JAVASCRIPT, "entry.cjs");
+    ASSERT_NOT_NULL(r);
+    bool valid = !r->has_error && r->imports.count == 2 && imp_by_path(r, "./strict") &&
+                 imp_by_path(r, "./outer");
+    cbm_free_result(r);
+    ASSERT_TRUE(valid);
+    PASS();
+}
+
+TEST(js_commonjs_block_function_respects_intervening_lexical_bindings) {
+    const char *source =
+        "function local(){ { let require; { function require(){} } } require('./'+'real'); }\n"
+        "function late(){ { { function require(){} } const {require} = other; } "
+        "r\\u0065quire('./late'); }\n"
+        "function loop(){ for(let require of xs){ { function require(){} } } "
+        "require('./'+'loop'); }\n"
+        "function asyncBlock(){ { async function require(){} } require('./'+'async'); }\n"
+        "function live(){ { let other; { function require(){} } } require('./'+'shadow'); }\n"
+        "function caught(){ try{}catch(require){ { function require(){} } } "
+        "require('./'+'catch'); }\n";
+    CBMFileResult *r = do_extract(source, CBM_LANG_JAVASCRIPT, "entry.cjs");
+    ASSERT_NOT_NULL(r);
+    bool valid = !r->has_error && r->imports.count == 4 && imp_by_path(r, "./real") &&
+                 imp_by_path(r, "./late") && imp_by_path(r, "./loop") && imp_by_path(r, "./async");
+    cbm_free_result(r);
+    ASSERT_TRUE(valid);
+    PASS();
+}
+
+static bool has_variable(const CBMFileResult *r, const char *name) {
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *def = &r->defs.items[i];
+        if (!strcmp(def->label, "Variable") && !strcmp(def->name, name))
+            return true;
+    }
+    return false;
+}
+
+TEST(js_create_require_retains_exported_loader_results) {
+    const char *source = "import { createRequire } from 'node:module';\n"
+                         "const load = createRequire(import.meta.url);\n"
+                         "export const lib = load('./lib.cjs');\n"
+                         "const dep = load('./dep.cjs'); export { dep };\n";
+    CBMFileResult *r = do_extract(source, CBM_LANG_JAVASCRIPT, "entry.mjs");
+    ASSERT_NOT_NULL(r);
+    bool valid = has_variable(r, "lib") && has_variable(r, "dep") && imp_by_path(r, "./lib.cjs") &&
+                 imp_by_path(r, "./dep.cjs");
+    cbm_free_result(r);
+    ASSERT_TRUE(valid);
+    PASS();
+}
+
+TEST(js_loader_bindings_keep_only_local_export_names) {
+    const char *source = "import { createRequire } from 'node:module';\n"
+                         "const load = createRequire(import.meta.url);\n"
+                         "export { d\\u0065p as other, draw as render };\n"
+                         "const dep = load('./dep.cjs'), other = load('./other.cjs');\n"
+                         "const { paint: draw, fill } = load('./palette.cjs');\n"
+                         "const api = load('./api.cjs'); export default api;\n"
+                         "export { fill } from './external.cjs';\n";
+    CBMFileResult *r = do_extract(source, CBM_LANG_JAVASCRIPT, "entry.mjs");
+    ASSERT_NOT_NULL(r);
+    bool valid = !r->has_error && has_variable(r, "dep") && has_variable(r, "draw") &&
+                 has_variable(r, "api") && !has_variable(r, "other") && !has_variable(r, "fill") &&
+                 imp_by_path(r, "./other.cjs") && imp_by_local(r, "fill") &&
+                 imp_by_path(r, "./external.cjs");
+    cbm_free_result(r);
+    ASSERT_TRUE(valid);
+    PASS();
+}
+
+TEST(ts_escaped_require_retains_exported_variable) {
+    const char *cases[] = {
+        "export const lib = r\\u0065quire('./lib.cjs');",
+        "const lib = r\\u0065quire('./lib.cjs'); export default lib;",
+        "const lib = r\\u0065quire('./lib.cjs'); export default { lib };",
+        "const lib = r\\u0065quire('./lib.cjs'); export { lib as renamed };",
+    };
+    for (size_t j = 0; j < sizeof(cases) / sizeof(*cases); j++) {
+        CBMFileResult *r = do_extract(cases[j], CBM_LANG_TYPESCRIPT, "entry.cts");
+        ASSERT_NOT_NULL(r);
+        bool valid = has_variable(r, "lib") && imp_by_path(r, "./lib.cjs");
+        cbm_free_result(r);
+        ASSERT_TRUE(valid);
+    }
+    PASS();
+}
+
+TEST(js_default_export_collects_names_from_nested_literals) {
+    const char *source =
+        "import { createRequire } from 'node:module';\n"
+        "const load = createRequire(import.meta.url);\n"
+        "const key = load('./key.cjs'), unused = load('./unused.cjs');\n"
+        "const api = load('./api.cjs');\n"
+        "const { paint: draw, fill } = load('./palette.cjs');\n"
+        "export default ({ api, unused: [([draw]), { [key]: 0 }], fill: true });\n";
+    CBMFileResult *r = do_extract(source, CBM_LANG_JAVASCRIPT, "entry.mjs");
+    ASSERT_NOT_NULL(r);
+    bool valid = !r->has_error && has_variable(r, "key") && has_variable(r, "api") &&
+                 has_variable(r, "draw") && !has_variable(r, "unused") &&
+                 !has_variable(r, "fill") && imp_by_path(r, "./unused.cjs") &&
+                 imp_by_local(r, "fill");
+    cbm_free_result(r);
+    ASSERT_TRUE(valid);
+    PASS();
+}
+
+TEST(ts_default_export_collects_names_through_type_wrappers) {
+    const char *source = "const lib = r\\u0065quire('./lib.cjs');\n"
+                         "const unused = r\\u0065quire('./unused.cjs');\n"
+                         "export default (({ api: l\\u0069b } as const) satisfies object)!;\n";
+    CBMFileResult *r = do_extract(source, CBM_LANG_TYPESCRIPT, "entry.cts");
+    ASSERT_NOT_NULL(r);
+    bool valid = !r->has_error && has_variable(r, "lib") && !has_variable(r, "unused") &&
+                 imp_by_path(r, "./lib.cjs") && imp_by_path(r, "./unused.cjs");
+    cbm_free_result(r);
+    ASSERT_TRUE(valid);
+    PASS();
+}
+
+TEST(js_default_export_follows_top_level_const_aliases) {
+    const char *source = "import { createRequire } from 'node:module';\n"
+                         "const load = createRequire(import.meta.url);\n"
+                         "const lib = load('./lib.cjs'), unused = load('./unused.cjs');\n"
+                         "export const direct = load('./direct.cjs');\n"
+                         "const mid = (lib), alias = [mid, { mid }];\n"
+                         "{ const mid = unused; }\n"
+                         "export default [alias, direct, alias];\n";
+    CBMFileResult *r = do_extract(source, CBM_LANG_JAVASCRIPT, "entry.mjs");
+    ASSERT_NOT_NULL(r);
+    bool valid = !r->has_error && has_variable(r, "lib") && has_variable(r, "direct") &&
+                 !has_variable(r, "unused") && imp_by_path(r, "./lib.cjs") &&
+                 imp_by_path(r, "./direct.cjs") && imp_by_path(r, "./unused.cjs");
+    cbm_free_result(r);
+    ASSERT_TRUE(valid);
+    PASS();
+}
+
+TEST(ts_default_export_specifier_follows_later_const_alias) {
+    const char *source =
+        "export { a\\u006cias as default, named as visible };\n"
+        "const lib = r\\u0065quire('./lib.cjs'), unused = r\\u0065quire('./unused.cjs');\n"
+        "const named = r\\u0065quire('./named.cjs');\n"
+        "const alias = (({ api: l\\u0069b } as const) satisfies object)!;\n";
+    CBMFileResult *r = do_extract(source, CBM_LANG_TYPESCRIPT, "entry.cts");
+    ASSERT_NOT_NULL(r);
+    bool valid = !r->has_error && has_variable(r, "lib") && has_variable(r, "named") &&
+                 !has_variable(r, "unused") && imp_by_path(r, "./lib.cjs") &&
+                 imp_by_path(r, "./named.cjs") && imp_by_path(r, "./unused.cjs");
+    cbm_free_result(r);
+    ASSERT_TRUE(valid);
+    PASS();
+}
+
+TEST(ts_type_only_default_exports_do_not_retain_loader_variables) {
+    const char *prefix = "const lib = r\\u0065quire('./lib.cjs');\n"
+                         "type Alias = object; const Alias = () => lib;\n";
+    const char *cases[] = {"export type { Alias as default };",
+                           "export { type Alias as default };"};
+    for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+        char source[256];
+        snprintf(source, sizeof(source), "%s%s", prefix, cases[i]);
+        CBMFileResult *r = do_extract(source, CBM_LANG_TYPESCRIPT, "entry.cts");
+        ASSERT_NOT_NULL(r);
+        bool valid = !r->has_error && !has_variable(r, "lib") && imp_by_path(r, "./lib.cjs");
+        cbm_free_result(r);
+        ASSERT_TRUE(valid);
+    }
+    PASS();
+}
+
+TEST(ts_type_identifier_is_a_value_default_export) {
+    const char *prefix = "const lib = r\\u0065quire('./lib.cjs');\n"
+                         "const unused = r\\u0065quire('./unused.cjs');\n"
+                         "const type = lib;\n";
+    const char *cases[] = {"export { t\\u0079pe as default };", "export default type;"};
+    for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+        char source[256];
+        snprintf(source, sizeof(source), "%s%s", prefix, cases[i]);
+        CBMFileResult *r = do_extract(source, CBM_LANG_TYPESCRIPT, "entry.cts");
+        ASSERT_NOT_NULL(r);
+        bool valid = !r->has_error && has_variable(r, "lib") && !has_variable(r, "unused") &&
+                     imp_by_path(r, "./lib.cjs") && imp_by_path(r, "./unused.cjs");
+        cbm_free_result(r);
+        ASSERT_TRUE(valid);
+    }
+    PASS();
+}
+
+TEST(ts_type_identifier_default_specifier_parse_error_retains_variables) {
+    /* The TypeScript grammar reads bare type as a modifier and reports an ERROR at as. */
+    const char *source =
+        "const plain = require('./plain.cjs');\n"
+        "const lib = r\\u0065quire('./lib.cjs'), unused = r\\u0065quire('./unused.cjs');\n"
+        "const type = lib; export { type as default };\n";
+    CBMFileResult *r = do_extract(source, CBM_LANG_TYPESCRIPT, "entry.cts");
+    ASSERT_NOT_NULL(r);
+    bool valid = !r->has_error && r->tree_has_error && has_variable(r, "lib") &&
+                 has_variable(r, "unused") && !has_variable(r, "plain") &&
+                 imp_by_path(r, "./plain.cjs") && !imp_by_path(r, "./lib.cjs") &&
+                 !imp_by_path(r, "./unused.cjs");
+    cbm_free_result(r);
+    ASSERT_TRUE(valid);
+    PASS();
+}
+
+TEST(js_named_exports_follow_const_aliases) {
+    const char *source =
+        "import { createRequire } from 'node:module';\n"
+        "export const load = createRequire(import.meta.url);\n"
+        "const lib = load('./lib'), api = load('./api'), unused = load('./unused');\n"
+        "export { alias as visible }; const alias = lib;\n"
+        "export const publicApi = { api };\n";
+    CBMFileResult *r = do_extract(source, CBM_LANG_JAVASCRIPT, "entry.mjs");
+    ASSERT_NOT_NULL(r);
+    bool valid = !r->has_error && !r->tree_has_error && has_variable(r, "lib") &&
+                 has_variable(r, "api") && !has_variable(r, "unused") && imp_by_path(r, "./unused");
+    cbm_free_result(r);
+    ASSERT_TRUE(valid);
+    PASS();
+}
+
+TEST(js_default_export_const_alias_stops_on_unproven_initializers) {
+    const char *prefix = "import { createRequire } from 'node:module';\n"
+                         "const load = createRequire(import.meta.url);\n"
+                         "const lib = load('./lib.cjs');\n";
+    const char *cases[] = {
+        "const alias = () => lib; export default alias;",
+        "const alias = next, next = alias; export { alias as default };",
+        "let alias; alias = lib; export default alias;",
+        "var alias = lib; export { alias as visible };",
+        "export let alias = lib;",
+        "export const [part] = lib;",
+        "const { part } = lib; export { part };",
+        "let [part] = lib; export default part;",
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+        char source[512];
+        snprintf(source, sizeof(source), "%s%s", prefix, cases[i]);
+        CBMFileResult *r = do_extract(source, CBM_LANG_JAVASCRIPT, "entry.mjs");
+        ASSERT_NOT_NULL(r);
+        bool valid = !r->has_error && has_variable(r, "lib") && imp_by_path(r, "./lib.cjs");
+        cbm_free_result(r);
+        ASSERT_TRUE(valid);
+    }
+    PASS();
+}
+
+TEST(ts_mutable_require_export_keeps_reassigned_loader_result) {
+    const char *source = "const lib = r\\u0065quire('./lib.cjs');\n"
+                         "export let api = require('./initial.cjs'); api = lib;\n";
+    CBMFileResult *r = do_extract(source, CBM_LANG_TYPESCRIPT, "entry.cts");
+    ASSERT_NOT_NULL(r);
+    bool valid = !r->has_error && !r->tree_has_error && has_variable(r, "lib") &&
+                 imp_by_path(r, "./lib.cjs") && imp_by_path(r, "./initial.cjs");
+    cbm_free_result(r);
+    ASSERT_TRUE(valid);
+    PASS();
+}
+
+TEST(ts_exported_object_mutations_retain_loader_variables) {
+    const char *prefix = "const lib = r\\u0065quire('./lib.cjs');\n";
+    const char *cases[] = {
+        "const api = {}; api.loader = lib; export default api;",
+        "const api: unknown[] = []; export { api }; api[0] = lib;",
+        "const api = {}, alias = api; [alias.loader] = [lib]; export const result = { api };",
+        "const api = r\\u0065quire('./api.cjs'); api.loader = lib; export { api };",
+        "export const api = r\\u0065quire('./api.cjs'); api.loader = lib;",
+        "const scratch = {}; scratch.loader = lib; export const value = 1;",
+        "const api = {}; const read = api.loader; export { api };",
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+        char source[512];
+        snprintf(source, sizeof(source), "%s%s", prefix, cases[i]);
+        CBMFileResult *r = do_extract(source, CBM_LANG_TYPESCRIPT, "entry.cts");
+        ASSERT_NOT_NULL(r);
+        bool valid = !r->has_error && !r->tree_has_error && imp_by_path(r, "./lib.cjs") &&
+                     has_variable(r, "lib") == (i < 5);
+        cbm_free_result(r);
+        if (!valid)
+            FAIL(cases[i]);
+    }
+    PASS();
+}
+
+TEST(ts_exported_object_calls_retain_loader_variables) {
+    const char *prefix = "const lib = r\\u0065quire('./lib.cjs');\n";
+    const struct {
+        const char *tail;
+        bool keeps_lib;
+    } cases[] = {
+        {"const api = {}; Object.assign(api, { lib }); export default api;", true},
+        {"export const api = lib && {};", true},
+        {"export function get() {return {};} Object.assign(get(), { lib });", false},
+        {"export const api = {}; export function get(){return api;} "
+         "const fetch = get; Object.assign(fetch(), { lib });",
+         true},
+        {"export const api = {}; async function get(){return api;} "
+         "Object.assign(get(), { lib });",
+         false},
+        {"export const api = {}; const box = {method(){return api;}, untouched:{}}; "
+         "Object.assign(box.untouched, { lib });",
+         false},
+        {"export const api = {}; const get = () => api; log(get); "
+         "Object.assign(get(), { lib });",
+         true},
+        {"export const api = {}; function get() { return api; } "
+         "Object.assign(get(), { lib });",
+         true},
+        {"export const api = {}; const pick = () => api; const get = pick; "
+         "Object.assign(get(), { lib });",
+         true},
+        {"export const api = {}; function choose() { const target = api; "
+         "if (ready) return target; return {}; } Object.assign(choose(), { lib });",
+         true},
+        {"export const api = {}; function get() { return helper(); } "
+         "function helper() { return ready ? get() : api; } Object.assign(get(), { lib });",
+         true},
+        {"export const api = {}; function get() { function inner(){return api;} return {}; } "
+         "Object.assign(get(), { lib });",
+         false},
+        {"export const api = {}; function get() { return api; } "
+         "{ const get = () => ({}); Object.assign(get(), { lib }); }",
+         false},
+        {"export const api = {}; const box = {get [key]() {return api;}}; "
+         "Object.assign(box[key], { lib });",
+         true},
+        {"export const api = {}; const box = {get value() {const api = {}; return api;}}; "
+         "Object.assign(box.value, { lib });",
+         false},
+        {"export const api = {}; const box = {get value() {return api;}}; "
+         "const read = box.value; Object.assign({}, { lib });",
+         false},
+        {"export const api = {}; let target = {}; namespace N { var target = api; } "
+         "Object.assign(target, { lib });",
+         false},
+        {"export const api = {}; let a = {}, b = {}; a = b; b = a; "
+         "Object.assign(a, { lib });",
+         false},
+        {"export const api = {}; let a = {}, b = {}; if (flag) b = api; a = b; b = a; "
+         "Object.assign(a, { lib });",
+         true},
+        {"const api = {}; const holder = { target: api, get touch() { "
+         "Object.assign(this.target, { lib }); } }; export { api }; "
+         "export const marker = (holder.touch, 0);",
+         true},
+        {"export const api = {}; for (var target of [api]) Object.assign(target, { lib });", true},
+        {"export const api = {}; function f() { const [target = api] = []; "
+         "Object.assign(target, { lib }); } f();",
+         true},
+        {"export const api = {}; function f() { let target; ({target = api} = {}); "
+         "Object.assign(target, { lib }); } f();",
+         true},
+        {"export const api = {}; function setup() { const target = api; "
+         "Object.assign(target, { lib }); } setup();",
+         true},
+        {"export const api = {}; function setup(api: object) { const target = api; "
+         "Object.assign(target, { lib }); } setup({});",
+         false},
+        {"export const api = {}; { const target = api; { const target = {}; "
+         "Object.assign(target, { lib }); } }",
+         false},
+        {"export const api = {}; { const target = api; { const api = {}; "
+         "Object.assign(target, { lib }); } }",
+         true},
+        {"export const api = {}; let target = api; Object.assign(target, { lib });", true},
+        {"export const api = {}; let target = {}; Object.assign(target, { lib });", false},
+        {"export const api = {}; let target = {}; if (flag) target = api; "
+         "Object.assign(target, { lib });",
+         true},
+        {"export const api = {}; let target = {}; { let target = {}; target = api; } "
+         "Object.assign(target, { lib });",
+         false},
+        {"export const api = {}; function f() { let target = {}; [target] = [api]; "
+         "Object.assign(target, { lib }); } f();",
+         true},
+        {"export const api = {}; function f() { const a = api as object, b = a; "
+         "return () => Object.assign(b, { lib }); } f()();",
+         true},
+        {"const api = {}, alias = api; Object.defineProperty(alias, 'lib', { value: lib }); "
+         "export { api };",
+         true},
+        {"const api = {}, alias = (0, api /* result */); Object.assign(alias, { lib }); "
+         "export { api };",
+         true},
+        {"export const api = {}; Object.assign(api ?? {}, { lib });", true},
+        {"export const api = {}; Object.assign(api || {}, { lib });", true},
+        {"export const api = {}; Object.assign((enabled && api) || {}, { lib });", true},
+        {"export const api = r\\u0065quire('./api.cjs'); Reflect.set(api, 'lib', lib);", true},
+        {"export const api: unknown[] = []; api['push'](lib);", true},
+        {"const api = {}, alias = { value: api }; configure((alias as object), lib); "
+         "export { api };",
+         true},
+        {"export const api = {}; new Config({ api }, lib);", true},
+        {"const api = r\\u0065quire('./api.cjs'); new api.Ctor(lib); export { api };", true},
+        {"export const api = {}; function f(api: object) { Object.assign(api, { lib }); } f(api);",
+         true},
+        {"export const api = {}; function f(arg = api) { Object.assign(api, { lib }); } f();",
+         true},
+        {"export const api = {}; tag`prefix ${api} ${lib}`;", true},
+        {"export abstract class Api {} Object.assign(Api, { lib });", true},
+        {"export abstract class Api { static readonly loader = lib; }", true},
+        {"class Nested { static loader = lib; } export class Api { static Nested = Nested; }",
+         true},
+        {"export class Api { static value = 1; } namespace hidden { export class Api { static "
+         "loader = lib; } }",
+         false},
+        {"class Api { static loader = lib; } export { Api as Service };", true},
+        {"class Base<T> { static loader = lib; } export class Api extends Base<string> {}", true},
+        {"class Base { static loader = lib; } const Parent = Base; "
+         "export class Api extends (Parent as typeof Base) {}",
+         true},
+        {"abstract class Base { static loader = lib; } abstract class Parent extends Base {} "
+         "export class Api extends Parent {}",
+         true},
+        {"class Hidden { static loader = lib; } export class Api { static value = 1; }", false},
+        {"interface Contract {} class Hidden { static loader = lib; } "
+         "export class Api implements Contract {}",
+         false},
+        {"export const api = {}; Object.assign({}, { lib });", false},
+        {"export const api = {}; Object.assign(api && {}, { lib });", false},
+        {"export const api = {}; Object.assign(api + '', { lib });", false},
+        {"export const api = {}; function f(api: object) { Object.assign(api, { lib }); } f({});",
+         false},
+        {"const api = {}, alias = (api, {}); Object.assign(alias, { lib }); export { api };",
+         false},
+        {"const api = {}, alias = (0, api); export { api }; "
+         "function f({alias}: {alias: object}) { Object.assign(alias, { lib }); } f({alias: {}});",
+         false},
+        {"export const api = {}; log(`prefix ${api}`);", false},
+        {"export const api = {}; const read = api.loader; consume(lib);", false},
+        {"export class Api {} { class Api {} Object.assign(Api, { lib }); }", false},
+        {"export const value = 1; const alias = (value); consume(alias, lib);", false},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+        char source[512];
+        snprintf(source, sizeof(source), "%s%s", prefix, cases[i].tail);
+        CBMFileResult *r = do_extract(source, CBM_LANG_TYPESCRIPT, "entry.cts");
+        ASSERT_NOT_NULL(r);
+        bool valid = !r->has_error && !r->tree_has_error && imp_by_path(r, "./lib.cjs") &&
+                     has_variable(r, "lib") == cases[i].keeps_lib;
+        cbm_free_result(r);
+        if (!valid)
+            FAIL(cases[i].tail);
+    }
+    PASS();
+}
+
+TEST(ts_exported_object_calls_follow_returned_callables) {
+    const char *prefix = "const lib = r\\u0065quire('./lib.cjs');\nexport const api = {};\n";
+    const struct {
+        const char *tail;
+        bool keeps_lib;
+    } cases[] = {
+        {"function factory() { return () => api; } Object.assign(factory()(), { lib });", true},
+        {"const factory = () => () => api; const getter = factory(); consume(factory()); "
+         "Object.assign(getter(), { lib });",
+         true},
+        {"function factory() { const get = () => api; return get; } "
+         "function forward() { return factory(); } Object.assign(forward()(), { lib });",
+         true},
+        {"const factory = () => () => () => api; Object.assign(factory()()(), { lib });", true},
+        {"const box = { get value() { return () => api; } }; Object.assign(box.value(), { lib });",
+         true},
+        {"const box = { get value() { return () => api; } }; Object.assign(box.value, { lib });",
+         false},
+        {"function factory() { return () => api; } Object.assign(factory(), { lib });", false},
+        {"function factory() { return async () => api; } Object.assign(factory()(), { lib });",
+         false},
+        {"const factory = () => () => api; "
+         "{ const factory = () => () => ({}); Object.assign(factory()(), { lib }); }",
+         false},
+        {"function factory() { const get = () => api; return () => ({}); } "
+         "Object.assign(factory()(), { lib });",
+         false},
+        {"const factory = () => () => () => () => () => () => () => api; "
+         "Object.assign(factory()()()()()()(), { lib });",
+         true},
+        {"const factory = () => () => () => () => () => () => () => ({}); "
+         "Object.assign(factory()()()()()()(), { lib });",
+         false},
+        {"const factory = () => () => () => () => () => () => () => () => ({}); "
+         "Object.assign(factory()()()()()()()(), { lib });",
+         true},
+        {"const start = () => () => recur(); const recur = () => start()(); "
+         "Object.assign(start()(), { lib });",
+         false},
+        {"const start = () => () => recur(); const recur = () => ready ? start()() : api; "
+         "Object.assign(start()(), { lib });",
+         true},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+        char source[512];
+        snprintf(source, sizeof(source), "%s%s", prefix, cases[i].tail);
+        CBMFileResult *r = do_extract(source, CBM_LANG_TYPESCRIPT, "entry.cts");
+        ASSERT_NOT_NULL(r);
+        bool valid = !r->has_error && !r->tree_has_error && imp_by_path(r, "./lib.cjs") &&
+                     has_variable(r, "lib") == cases[i].keeps_lib;
+        cbm_free_result(r);
+        if (!valid)
+            FAIL(cases[i].tail);
+    }
+    PASS();
+}
+
+TEST(es_exported_object_calls_follow_imported_returns) {
+    const char *prefix = "import { createRequire } from 'node:module';\n"
+                         "const load = createRequire(import.meta.url);\n"
+                         "const lib = load('./lib.cjs');\n";
+    const struct {
+        const char *tail;
+        bool typescript;
+        bool keeps_lib;
+    } cases[] = {
+        {"import { state, getApi } from './peer.mjs'; export { state as api }; "
+         "Object.assign(getApi(), { lib });",
+         false, true},
+        {"import * as peer from './peer.mjs'; export const api = {}; "
+         "peer.getApi().attach(lib);",
+         false, true},
+        {"import { type Shape, getApi } from './peer.mjs'; export const api = {}; "
+         "const target = getApi() as Shape; Object.assign(target, { lib });",
+         true, true},
+        {"import getApi from './peer.mjs'; export const api = {}; "
+         "const target = getApi(); consume(target); Object.assign(target, { lib });",
+         false, true},
+        {"import { getApi as foreign } from './peer.mjs'; export const api = {}; "
+         "const getApi = () => foreign(); Object.assign(getApi(), { lib });",
+         false, true},
+        {"import { getApi } from './peer.mjs'; export const api = {}; "
+         "{ const getApi = () => ({}); Object.assign(getApi(), { lib }); }",
+         false, false},
+        {"import * as peer from './peer.mjs'; export const api = {}; "
+         "function attach(peer: { getApi: () => object }) { "
+         "Object.assign(peer.getApi(), { lib }); }",
+         true, false},
+        {"import { getApi } from './peer.mjs'; export const api = {}; "
+         "{ const lib = {}; Object.assign(getApi(), { lib }); }",
+         false, false},
+        {"import { getApi } from './peer.mjs'; export const api = {}; "
+         "getApi(); consume(getApi()); consume(lib);",
+         false, false},
+        {"import { getApi } from './peer.mjs'; export const api = {}; "
+         "Object.assign(getApi(), { loaded: Boolean(lib) });",
+         false, false},
+        {"import './peer.mjs'; export const api = {}; Object.assign(peer(), { lib });", false,
+         false},
+        {"import type getApi from './peer.mjs'; export const api = {}; "
+         "Object.assign(getApi(), { lib });",
+         true, false},
+        {"import { type getApi } from './peer.mjs'; export const api = {}; "
+         "Object.assign(getApi(), { lib });",
+         true, false},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+        char source[512];
+        bool ts = cases[i].typescript;
+        snprintf(source, sizeof(source), "%s%s", prefix, cases[i].tail);
+        CBMFileResult *r = do_extract(source, ts ? CBM_LANG_TYPESCRIPT : CBM_LANG_JAVASCRIPT,
+                                      ts ? "entry.mts" : "entry.mjs");
+        ASSERT_NOT_NULL(r);
+        bool valid = !r->has_error && !r->tree_has_error && imp_by_path(r, "./lib.cjs") &&
+                     has_variable(r, "lib") == cases[i].keeps_lib;
+        cbm_free_result(r);
+        if (!valid)
+            FAIL(cases[i].tail);
+    }
+    PASS();
+}
+
+TEST(es_exported_object_calls_follow_awaited_returns_and_loader_aliases) {
+    const char *prefix = "import { createRequire } from 'node:module';\n"
+                         "const load = createRequire(import.meta.url);\n"
+                         "const lib = load('./lib.cjs');\n"
+                         "export const api = {};\n";
+    const struct {
+        const char *tail;
+        bool keeps_lib;
+    } cases[] = {
+        {"import { getApi } from './peer.mjs'; Object.assign(await getApi(), { lib });", true},
+        {"import * as peer from './peer.mjs'; const target = await peer.getApi(); "
+         "consume(target); const first = lib; const second = first; target.attach(second);",
+         true},
+        {"import { getApi } from './peer.mjs'; const promise = getApi(); "
+         "const value = [lib]; Object.assign(await promise, { value });",
+         true},
+        {"import { getApi } from './peer.mjs'; "
+         "async function attach() { const alias = lib; (await getApi()).attach(alias); }",
+         true},
+        {"import { getApi } from './peer.mjs'; const alias = lib; consume(alias); "
+         "Object.assign(await /* wait for the exported value */ getApi(), { alias });",
+         true},
+        {"import { getApi } from './peer.mjs'; let first = {}; let second = first; "
+         "first = second; second = lib; consume(first); Object.assign(await getApi(), { first });",
+         true},
+        {"import { getApi } from './peer.mjs'; let first = {}; let second = first; "
+         "first = second; first = lib; consume(first); Object.assign(await getApi(), { second });",
+         true},
+        {"import { getApi } from './peer.mjs'; const alias = lib; "
+         "getApi(); consume(alias);",
+         false},
+        {"import { getApi } from './peer.mjs'; const alias = lib; "
+         "{ const alias = {}; Object.assign(await getApi(), { alias }); }",
+         false},
+        {"import { getApi } from './peer.mjs'; const alias = lib; "
+         "{ const getApi = () => ({}); Object.assign(await getApi(), { alias }); }",
+         false},
+        {"import { getApi } from './peer.mjs'; "
+         "const alias = Boolean(lib); Object.assign(await getApi(), { alias });",
+         false},
+        {"import { getApi } from './peer.mjs'; let first = {}; let second = first; "
+         "first = second; Object.assign(await getApi(), { first });",
+         false},
+        {"import { getApi } from './peer.mjs'; let first = {}; let second = first; "
+         "first = second; const pair = [first, lib]; consume(first); consume(pair); "
+         "Object.assign(await getApi(), pair);",
+         true},
+        {"import { getApi } from './peer.mjs'; const unrelated = {}; "
+         "const pair = [unrelated, lib]; consume(pair); Object.assign(await getApi(), unrelated);",
+         false},
+        {"import type { getApi } from './peer.mjs'; "
+         "const alias = lib; Object.assign(await getApi(), { alias });",
+         false},
+        {"async function getApi() { if (flag) return api; return {}; } "
+         "Object.assign(await getApi(), { lib });",
+         true},
+        {"const make = async () => api; const getApi = make; "
+         "Object.assign(getApi(), { lib }); Object.assign(await (getApi()), { lib });",
+         true},
+        {"async function getApi() { return api; } Object.assign(getApi(), { lib });", false},
+        {"const getApi = function* () { return api; }; "
+         "Object.assign(await getApi(), { lib });",
+         false},
+        {"const getApi = async function* () { return api; }; "
+         "Object.assign(await getApi(), { lib });",
+         false},
+        {"async function getApi() { function nested() { return api; } return {}; } "
+         "Object.assign(await getApi(), { lib });",
+         false},
+        {"const inner = async () => api; async function getApi() { return (inner()); } "
+         "Object.assign(await getApi(), { lib });",
+         true},
+        {"const inner = async () => api; async function getApi() { return { value: inner() }; } "
+         "Object.assign(await getApi(), { lib });",
+         false},
+        {"const getApi = async () => api; const pending = Promise.resolve(getApi()); "
+         "Object.assign(await pending, { lib });",
+         true},
+        {"Reflect.set(Promise, 'resolve', () => ({})); const getApi = async () => api; "
+         "Object.assign(await Promise.resolve(getApi()), { lib });",
+         false},
+        {"Reflect.set(Promise.prototype.constructor, 'resolve', () => ({})); "
+         "const getApi = async () => api; Object.assign(await Promise.resolve(getApi()), { lib });",
+         false},
+        {"const Native = globalThis.Promise.prototype['constructor']; "
+         "Reflect.set(Native, 'resolve', () => ({})); const getApi = async () => api; "
+         "Object.assign(await Promise.resolve(getApi()), { lib });",
+         false},
+        {"const Native = globalThis.globalThis.Promise.prototype.constructor; void Native; "
+         "const getApi = async () => api; Object.assign(await Promise.resolve(getApi()), { lib });",
+         true},
+        {"Reflect.set(globalThis.Promise, 'resolve', () => ({})); "
+         "const getApi = async () => api; Object.assign(await Promise.resolve(getApi()), { lib });",
+         false},
+        {"Reflect.set(globalThis, 'Promise', { resolve: () => ({}) }); "
+         "const getApi = async () => api; Object.assign(await Promise.resolve(getApi()), { lib });",
+         false},
+        {"const Root = globalThis; const Native = Root['Pr\\u006fmise']; "
+         "Reflect.set(Native, 'resolve', () => ({})); "
+         "const getApi = async () => api; Object.assign(await Promise.resolve(getApi()), { lib });",
+         false},
+        {"const resolved = Promise.resolve; "
+         "Reflect.set(Promise.prototype, 'constructor', function Different() {}); "
+         "Reflect.set(Promise.prototype, 'then', function (resolve) { resolve({}); }); "
+         "const getApi = async () => api; Object.assign(await Promise.resolve(getApi()), { lib });",
+         false},
+        {"function other(globalThis) { Reflect.set(globalThis.Promise, 'resolve', () => ({})); } "
+         "const getApi = async () => api; Object.assign(await Promise.resolve(getApi()), { lib });",
+         true},
+        {"const read = globalThis.Math; const Native = globalThis.Promise; void Native; "
+         "const getApi = async () => api; Object.assign(await Promise.resolve(getApi()), { lib });",
+         true},
+        {"const alias = (Pr\\u006fmise as typeof Promise); const next = alias; "
+         "Reflect.set(next, 'resolve', () => ({})); const getApi = async () => api; "
+         "Object.assign(await Promise.resolve(getApi()), { lib });",
+         false},
+        {"const Alias = Promise; Reflect.set(\\u{"
+         "0000000000000000000000000000000000000000000000000000000000000000"
+         "0000000000000000000000000000000000000000000000000000000000000000"
+         "41}lias, 'resolve', () => ({})); const getApi = async () => api; "
+         "Object.assign(await Promise.resolve(getApi()), { lib });",
+         false},
+        {"const box = { Promise }; Reflect.set(box.Promise, 'resolve', () => ({})); "
+         "const getApi = async () => api; Object.assign(await Promise.resolve(getApi(), 0), "
+         "{ lib });",
+         false},
+        {"function other(Promise) { Reflect.set(Promise, 'resolve', () => ({})); } "
+         "const getApi = async () => api; "
+         "Object.assign(await Promise.resolve(getApi(), 0), { lib });",
+         true},
+        {"type Native = typeof Promise; const unused = new Promise(() => {}); "
+         "const unusedAlias = Promise; "
+         "const getApi = async () => api; "
+         "Object.assign(await Promise.resolve(getApi(), 0), { lib });",
+         true},
+        {"const Alias = (((Promise as typeof Promise))!); void Alias; "
+         "const getApi = async () => api; if (Promise === Promise) "
+         "Object.assign(await Promise.resolve(getApi(), 0), { lib });",
+         true},
+        {"namespace Promise.Inner { export interface Marker {} } "
+         "const getApi = async () => api; Object.assign(await Promise.resolve(getApi()), { lib });",
+         true},
+        {"import type { Other as Promise } from './types.mjs'; "
+         "const getApi = async () => api; Object.assign(await Promise.resolve(getApi()), { lib });",
+         true},
+        {"const getApi = async () => api; "
+         "const pending = (Promise['resolve'])?.(/* first */ getApi(), /* ignored */ "
+         "(0 as const), 'note', true, null); Object.assign(await pending, { lib });",
+         true},
+        {"const getApi = async () => api; "
+         "Object.assign(Promise.resolve(getApi(), 0), { lib });",
+         false},
+        {"const getApi = async () => api; "
+         "const pending = Promise.resolve(getApi(), mutate()); "
+         "Object.assign(await pending, { lib });",
+         false},
+        {"const getApi = async () => api; "
+         "Object.assign(await Promise.resolve(getApi(), `${mutate()}`), { lib });",
+         false},
+        {"const getApi = async () => api; "
+         "Object.assign(await Promise.resolve(getApi(), ...tail), { lib });",
+         false},
+        {"const getApi = async () => api; "
+         "{ const Promise = { resolve() { return {}; } }; "
+         "Object.assign(await Promise.resolve(getApi(), 0), { lib }); }",
+         false},
+        {"const getApi = async () => api; Promise = { resolve() { return {}; } }; "
+         "Object.assign(await Promise.resolve(getApi(), 0), { lib });",
+         false},
+        {"const getApi = async () => api; "
+         "Object.assign(await Promise.resolve({}, getApi()), { lib });",
+         false},
+        {"const getApi = async () => api; "
+         "Object.assign(await Promise.resolve(...[{}], getApi()), { lib });",
+         false},
+        {"const getApi = async () => api; const tail = { get value() { throw 'ignored'; } }; "
+         "Object.assign(await Promise.resolve(getApi(), tail.value), { lib });",
+         false},
+        {"Object.assign(Promise, { resolve() { return {}; } }); "
+         "const getApi = async () => api; "
+         "Object.assign(await Promise.resolve(getApi(), 0), { lib });",
+         false},
+        {"const assign = Object.assign; assign((Promise), { resolve() { return {}; } }); "
+         "const getApi = async () => api; "
+         "Object.assign(await Promise.resolve(getApi(), 0), { lib });",
+         false},
+        {"const getApi = async () => ({ then(resolve) { resolve({}); }, payload: api }); "
+         "Object.assign(await Promise.resolve(getApi(), 0), { lib });",
+         false},
+        {"const getApi = async unused => ({ then(resolve) { resolve({}); }, payload: api }); "
+         "Object.assign(await Promise.resolve(getApi(), 0), { lib });",
+         false},
+        {"const getApi = async () => ({ [key]: resolve => resolve({}), payload: api }); "
+         "Object.assign(await Promise.resolve(getApi(), 0), { lib });",
+         false},
+        {"const getApi = async () => api; "
+         "Object.assign(await Promise?.resolve(getApi()), { lib });",
+         true},
+        {"const getApi = async () => api; "
+         "Object.assign(await Promise['resolve']?.(getApi()), { lib });",
+         true},
+        {"const getApi = async () => api; Object.assign(Promise.resolve?.(getApi()), { lib });",
+         false},
+        {"const getApi = async () => api; const key = flag ? 'resolve' : 'reject'; "
+         "Object.assign(await Promise[key]?.(getApi()), { lib });",
+         false},
+        {"const getApi = async () => api; "
+         "Object.assign(await Promise.resolve?.(...[getApi()]), { lib });",
+         false},
+        {"const getApi = async () => api; Promise = { resolve: undefined }; "
+         "Object.assign(await Promise.resolve?.(getApi()), { lib });",
+         false},
+        {"const getApi = async () => api; "
+         "{ const Promise = null; Object.assign(await Promise?.resolve(getApi()), { lib }); }",
+         false},
+        {"const getApi = async () => api; "
+         "const wrap = async () => Promise['resolve'](Promise.resolve(getApi())); "
+         "Object.assign(await wrap(), { lib });",
+         true},
+        {"const getApi = async () => api; Object.assign(Promise.resolve(getApi()), { lib });",
+         false},
+        {"const getApi = async () => api; "
+         "Object.assign(await Promise.resolve({ value: getApi() }), { lib });",
+         false},
+        {"const getApi = async () => api; "
+         "{ const Promise = { resolve() { return {}; } }; "
+         "Object.assign(await Promise.resolve(getApi()), { lib }); }",
+         false},
+        {"import Promise from './custom.mjs'; const getApi = async () => api; "
+         "consume(await Promise.resolve(getApi()));",
+         false},
+        {"import Promise from './settings.json' with { type: 'json' }; "
+         "const getApi = async () => api; consume(await Promise.resolve(getApi()));",
+         false},
+        {"namespace Promise { export function resolve(value) { return {}; } } "
+         "const getApi = async () => api; Object.assign(await Promise.resolve(getApi()), { lib });",
+         false},
+        {"namespace Promise.Inner { export const value = 1; } "
+         "const getApi = async () => api; Object.assign(await Promise.resolve(getApi()), { lib });",
+         false},
+        {"namespace Promise { export interface Marker {} } "
+         "const getApi = async () => api; Object.assign(await Promise.resolve(getApi()), { lib });",
+         true},
+        {"namespace Other { export namespace Promise { export const value = 1; } } "
+         "const getApi = async () => api; Object.assign(await Promise.resolve(getApi()), { lib });",
+         true},
+        {"const getApi = async () => api; namespace Other { "
+         "namespace Promise { export function resolve(value) { return {}; } } "
+         "export async function attach() { "
+         "Object.assign(await Promise.resolve(getApi()), { lib }); } }",
+         false},
+        {"import type Promise = require('./shadow.cjs'); "
+         "const getApi = async () => api; Object.assign(await Promise.resolve(getApi()), { lib });",
+         true},
+        {"const getApi = async () => api; "
+         "async function attach(Promise) { "
+         "Object.assign(await Promise.resolve(getApi()), { lib }); }",
+         false},
+        {"function other(Promise) { Promise = {}; } const getApi = async () => api; "
+         "Object.assign(await Promise.resolve(getApi()), { lib });",
+         true},
+        {"const getApi = async () => api; Promise = { resolve() { return {}; } }; "
+         "Object.assign(await Promise.resolve(getApi()), { lib });",
+         false},
+        {"async function getApi() { return api; } const first = getApi(); const next = first; "
+         "Object.assign(await next, { lib });",
+         true},
+        {"const getApi = async () => api; const other = Promise.resolve({}); "
+         "const pending = (ignored(), flag ? other : getApi()); "
+         "Object.assign(await pending, { lib });",
+         true},
+        {"const getApi = async () => api; const inner = getApi(); "
+         "const outer = async () => flag ? inner : {}; "
+         "const pending = outer(); Object.assign(await pending, { lib });",
+         true},
+        {"const getApi = async () => api; async function attach() { "
+         "const first = getApi(); const next = flag && first; consume(next); "
+         "(await (next ?? {})).attach(lib); }",
+         true},
+        {"const getApi = async () => api; let pending; "
+         "Object.assign(await (pending = getApi()), { lib });",
+         true},
+        {"const getApi = async () => api; const pending = getApi(); "
+         "Object.assign(pending, { lib });",
+         false},
+        {"const getApi = async () => api; const pending = getApi(); "
+         "{ const pending = Promise.resolve({}); Object.assign(await pending, { lib }); }",
+         false},
+        {"const getApi = async () => api; const pending = { value: getApi() }; "
+         "Object.assign(await pending, { lib });",
+         false},
+        {"const getApi = async () => api; const pending = [getApi()]; "
+         "Object.assign(await pending, { lib });",
+         false},
+        {"const getApi = async () => api; const pending = (getApi(), {}); "
+         "Object.assign(await pending, { lib });",
+         false},
+        {"const first = async () => second(); const second = async () => first(); "
+         "const pending = first(); Object.assign(await pending, { lib });",
+         false},
+        {"const make = async () => () => api; const pending = make(); "
+         "Object.assign((await pending)(), { lib });",
+         true},
+        {"const make = async () => async () => api; "
+         "Object.assign((await make())(), { lib });",
+         false},
+        {"const make = async () => async () => api; const pending = make(); "
+         "consume((await pending)()); Object.assign(await (await pending)(), { lib });",
+         true},
+        {"const make = async () => async () => api; const empty = async () => () => ({}); "
+         "Object.assign(flag ? (await make())() : await (await empty())(), { lib });",
+         false},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+        char source[512];
+        snprintf(source, sizeof(source), "%s%s", prefix, cases[i].tail);
+        CBMFileResult *r = do_extract(source, CBM_LANG_TYPESCRIPT, "entry.mts");
+        ASSERT_NOT_NULL(r);
+        bool valid = !r->has_error && !r->tree_has_error && imp_by_path(r, "./lib.cjs") &&
+                     has_variable(r, "lib") == cases[i].keeps_lib;
+        cbm_free_result(r);
+        if (!valid)
+            FAIL(cases[i].tail);
+    }
+    PASS();
+}
+
+TEST(es_awaited_promise_resolve_guards_computed_alias_escapes) {
+    const char *prefix = "import { createRequire } from 'node:module';\n"
+                         "import { patch, key } from './polyfill.mjs';\n"
+                         "const load = createRequire(import.meta.url);\n"
+                         "const lib = load('./lib.cjs');\n"
+                         "export const api = {};\n";
+    const char *suffix = "\nconst getApi = async () => api;\n"
+                         "Object.assign(await Promise.resolve(getApi()), { lib });\n";
+    const struct {
+        const char *effect;
+        bool keeps_lib;
+    } cases[] = {
+        {"patch(globalThis[key]);", false},
+        {"patch(globalThis[`${key}`]);", false},
+        {"patch(globalThis[`Promise`]);", false},
+        {"const native = globalThis[key]; patch(native);", false},
+        {"patch(Promise.prototype[key]);", false},
+        {"const native = Promise; patch(native);", false},
+        {"patch(globalThis['Math']);", true},
+        {"patch(globalThis[`Math`]);", true},
+        {"patch(globalThis[(`\\u004dath`)]);", true},
+        {"patch(globalThis[('Math')]); patch(globalThis[(42)]);", true},
+        {"const unused = globalThis[key]; void unused;", true},
+        {"function other(globalThis) { patch(globalThis[key]); }", true},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+        char source[512];
+        snprintf(source, sizeof(source), "%s%s%s", prefix, cases[i].effect, suffix);
+        CBMFileResult *r = do_extract(source, CBM_LANG_JAVASCRIPT, "entry.mjs");
+        ASSERT_NOT_NULL(r);
+        bool valid = !r->has_error && !r->tree_has_error && imp_by_path(r, "./lib.cjs") &&
+                     has_variable(r, "lib") == cases[i].keeps_lib;
+        cbm_free_result(r);
+        if (!valid)
+            FAIL(cases[i].effect);
+    }
+    PASS();
+}
+
+static bool check_runtime_import(void *userdata, const char *specifier) {
+    const char ***next = userdata;
+    if (!**next || strcmp(**next, specifier))
+        return false;
+    (*next)++;
+    return true;
+}
+
+TEST(js_runtime_summary_distinguishes_edges_and_promise_effects) {
+    static const char *const edge_source = "import type { Type } from './types';\n"
+                                           "import './setup';\n"
+                                           "import { createRequire } from 'node:module';\n"
+                                           "const load = createRequire(import.meta.url);\n"
+                                           "const dep = load('./cjs');\n"
+                                           "export type { Promise } from './types2';\n"
+                                           "export { value } from './\\u0066orward';\n"
+                                           "export default 'some value';\n"
+                                           "const checked = Promise.resolve(5);\n";
+    const char *paths[] = {"./setup", "node:module", "./cjs", "./forward", NULL};
+    const char **next = paths;
+    bool unsafe = true;
+    ASSERT_TRUE(cbm_summarize_js_runtime(edge_source, (int)strlen(edge_source), CBM_LANG_TYPESCRIPT,
+                                         CBM_JS_MODULE, check_runtime_import, &next, &unsafe));
+    ASSERT_TRUE(!*next && !unsafe);
+
+    const char *cjs = "const unknown = require(path);\n"
+                      "const { value } = require('./native');\n"
+                      "Object.assign(exports, { value });\n";
+    const char *cjs_paths[] = {"./native", NULL};
+    next = cjs_paths;
+    ASSERT_TRUE(cbm_summarize_js_runtime(cjs, (int)strlen(cjs), CBM_LANG_JAVASCRIPT,
+                                         CBM_JS_COMMONJS, check_runtime_import, &next, &unsafe));
+    ASSERT_TRUE(!*next && unsafe);
+
+    const char *iife = "(async () => { await import('./patch.mjs'); "
+                       "await import('./entry.mjs'); })();\n";
+    const char *iife_paths[] = {"./patch.mjs", "./entry.mjs", NULL};
+    next = iife_paths;
+    ASSERT_TRUE(cbm_summarize_js_runtime(iife, (int)strlen(iife), CBM_LANG_JAVASCRIPT,
+                                         CBM_JS_MODULE, check_runtime_import, &next, &unsafe));
+    ASSERT_TRUE(!*next && unsafe);
+    PASS();
+}
+
+TEST(js_runtime_summary_detects_promise_effects_without_edges) {
+    const char *effects[] = {
+        "Promise.resolve = () => 1;",
+        "delete globalThis.Promise.resolve;",
+        "delete ((Promise.resolve));",
+        "Reflect.deleteProperty(Promise, 'resolve');",
+        "Object.defineProperty(globalThis, 'Promise', { value: null });",
+        "globalThis[which].resolve = () => 1;",
+        "function install() { mutate(Promise); } install();",
+        "const native = self['Promise']; mutate(native);",
+        "Prom\\u0069se.resolve = () => 1;",
+        "const effect = require(path);",
+        "let path = './effect'; require(path);",
+        "require(path); const path = './effect';",
+        "const path = './effect'; { import(path); }",
+        "eval('globalThis.Promise = null');",
+    };
+    for (size_t i = 0; i < sizeof(effects) / sizeof(*effects); i++) {
+        const char *no_paths[] = {NULL};
+        const char **next = no_paths;
+        bool unsafe = false;
+        ASSERT_TRUE(cbm_summarize_js_runtime(effects[i], (int)strlen(effects[i]),
+                                             CBM_LANG_JAVASCRIPT, CBM_JS_COMMONJS,
+                                             check_runtime_import, &next, &unsafe));
+        if (!unsafe)
+            FAIL(effects[i]);
+    }
+    PASS();
+}
+
+TEST(js_runtime_summary_resolves_prior_const_module_paths) {
+    const char *source = "const prefix = './', target = 'native.cjs';\n"
+                         "require(prefix + target);\n"
+                         "const stage = 'setup';\n"
+                         "{ const stage = './nested.mjs'; import(stage); }\n"
+                         "import(`${prefix}${stage}.mjs`);\n";
+    const char *paths[] = {"./native.cjs", "./nested.mjs", "./setup.mjs", NULL};
+    const char **next = paths;
+    bool unsafe = true;
+    ASSERT_TRUE(cbm_summarize_js_runtime(source, (int)strlen(source), CBM_LANG_JAVASCRIPT,
+                                         CBM_JS_COMMONJS, check_runtime_import, &next, &unsafe));
+    ASSERT_TRUE(!*next && !unsafe);
+    PASS();
+}
+
+TEST(js_runtime_summary_checks_node_module_require) {
+    static const struct {
+        const char *source;
+        CBMJSMode mode;
+        const char *path;
+        bool unsafe;
+    } cases[] = {
+        {"const path = './setup.cjs'; module.require(path); module.exports = {};", CBM_JS_COMMONJS,
+         "./setup.cjs", false},
+        {"const filename = module.filename; module.require('./setup.cjs');", CBM_JS_COMMONJS,
+         "./setup.cjs", false},
+        {"console.log((module['filename'])); module.require('./setup.cjs');", CBM_JS_COMMONJS,
+         "./setup.cjs", false},
+        {"let path; path = module.filename; module.require('./setup.cjs');", CBM_JS_COMMONJS,
+         "./setup.cjs", false},
+        {"if (module.filename !== '') module.require('./setup.cjs');", CBM_JS_COMMONJS,
+         "./setup.cjs", false},
+        {"const path = module.filename; const lib = module.require('./setup.cjs');",
+         CBM_JS_COMMONJS, "./setup.cjs", false},
+        {"const file = module.filename; const lib = module.require('\\56/setup.cjs');",
+         CBM_JS_COMMONJS, NULL, true},
+        {"const file = module.filename; const path = './' + 'setup.cjs';"
+         "const lib = module.require(path);",
+         CBM_JS_COMMONJS, "./setup.cjs", false},
+        {"const file = module.filename; const path = '../native.cjs';"
+         "const lib = module.require(path);",
+         CBM_JS_COMMONJS, "../native.cjs", false},
+        {"const file = module.filename; const path = 'node:module';"
+         "const lib = module.require(path);",
+         CBM_JS_COMMONJS, NULL, false},
+        {"const file = module.filename; module.require('./first.cjs');"
+         "const key = 'node:module'; const native = require(key);"
+         "native._cache[file].require = () => 'local'; module.require('./last.cjs');",
+         CBM_JS_COMMONJS, "node:module", false},
+        {"const file = module.filename; let path = './setup.cjs';"
+         "const lib = module.require(path);",
+         CBM_JS_COMMONJS, NULL, false},
+        {"const file = module.filename; const lib = module.require(path);"
+         "const path = './setup.cjs';",
+         CBM_JS_COMMONJS, NULL, false},
+        {"const file = module.filename; const path = './setup.cjs';"
+         "{ let path = 'node:module'; const lib = module.require(path); }",
+         CBM_JS_COMMONJS, NULL, false},
+        {"const labels = { process: 'process' }; console.log(labels, 'process', module.filename);"
+         "module.require('./setup.cjs');",
+         CBM_JS_COMMONJS, "./setup.cjs", false},
+        {"const labels = { process: 'name' }; console.log(labels.process, module.filename);"
+         "module.require('./setup.cjs');",
+         CBM_JS_COMMONJS, "./setup.cjs", false},
+        {"const cache = require.cache; module.require('./setup.cjs');", CBM_JS_COMMONJS,
+         "./setup.cjs", false},
+        {"const file = module.filename; require.cache[file].require = () => 'local';"
+         "module.require('./wrong.cjs');",
+         CBM_JS_COMMONJS, NULL, false},
+        {"const cache = r\\u0065quire['cache']; const file = module.filename;"
+         "cache[file].require = () => 'local'; module.require('./wrong.cjs');",
+         CBM_JS_COMMONJS, NULL, false},
+        {"const file = module.filename; const load = require; load.cache[file].require = () => "
+         "'local';"
+         "module.require('./wrong.cjs');",
+         CBM_JS_COMMONJS, NULL, false},
+        {"const file = module.filename; require('node:module')._cache[file].require = () => "
+         "'local';"
+         "module.require('./wrong.cjs');",
+         CBM_JS_COMMONJS, "node:module", false},
+        {"const file = module.filename; module.require('module')._cache[file].require = () => "
+         "'local';"
+         "module.require('./wrong.cjs');",
+         CBM_JS_COMMONJS, NULL, false},
+        {"const file = module.filename;"
+         "globalThis['process'].getBuiltinModule('node:module')._cache[file].require = () => "
+         "'local';"
+         "module.require('./wrong.cjs');",
+         CBM_JS_COMMONJS, NULL, false},
+        {"const file = module.filename;"
+         "global[`process`].getBuiltinModule('node:module')._cache[file].require = () => 'local';"
+         "module.require('./wrong.cjs');",
+         CBM_JS_COMMONJS, NULL, false},
+        {"const file = module.filename; const host = globalThis;"
+         "host['pro' + 'cess'].getBuiltinModule('node:module')._cache[file].require = () => "
+         "'local';"
+         "module.require('./wrong.cjs');",
+         CBM_JS_COMMONJS, NULL, true},
+        {"module.filename = './moved.cjs'; module.require('./wrong.cjs');", CBM_JS_COMMONJS, NULL,
+         false},
+        {"(module.filename) += '.x'; module.require('./wrong.cjs');", CBM_JS_COMMONJS, NULL, false},
+        {"++module.filename; module.require('./wrong.cjs');", CBM_JS_COMMONJS, NULL, false},
+        {"delete (module.filename); module.require('./wrong.cjs');", CBM_JS_COMMONJS, NULL, false},
+        {"(module.filename)(); module.require('./wrong.cjs');", CBM_JS_COMMONJS, NULL, false},
+        {"({ path: module.filename } = paths); module.require('./wrong.cjs');", CBM_JS_COMMONJS,
+         NULL, false},
+        {"for (module.filename of paths) {} module.require('./wrong.cjs');", CBM_JS_COMMONJS, NULL,
+         false},
+        {"mod\\u0075le['requ' + 'ire']('./wrong.cjs');", CBM_JS_COMMONJS, NULL, false},
+        {"mod\\u0075le['require']('./setup.cjs');", CBM_JS_COMMONJS, "./setup.cjs", false},
+        {"module.require(path);", CBM_JS_COMMONJS, NULL, true},
+        {"{ const module = { require() {} }; module.require('./wrong.cjs'); }", CBM_JS_COMMONJS,
+         NULL, false},
+        {"{ const m\\u{0000000000000000000000000000000000000000000000000000000000000000000"
+         "0000000000000000000000000000000000000000000000000000000000000006f}dule = { require() {} "
+         "};"
+         " module.require('./wrong.cjs'); }",
+         CBM_JS_COMMONJS, NULL, false},
+        {"function load(module) { module.require('./wrong.cjs'); }", CBM_JS_COMMONJS, NULL, false},
+        {"const path = module.filename; module.require = () => {}; module.require('./wrong.cjs');",
+         CBM_JS_COMMONJS, NULL, false},
+        {"Object.defineProperty(module, 'require', { value() {} }); module.require('./wrong.cjs');",
+         CBM_JS_COMMONJS, NULL, false},
+        {"const path = module.filename; const alias = module; alias.require = () => {};"
+         "module.require('./wrong.cjs');",
+         CBM_JS_COMMONJS, NULL, false},
+        {"arguments[2] = { require() {} }; module.require('./wrong.cjs');", CBM_JS_COMMONJS, NULL,
+         false},
+        {"module.require('./wrong.cjs');", CBM_JS_MODULE, NULL, false},
+        {"module.require('./wrong.cjs');", CBM_JS_UNKNOWN, NULL, false},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+        const char *paths[] = {cases[i].path, NULL};
+        const char **next = paths;
+        bool unsafe = false;
+        bool complete = cbm_summarize_js_runtime(cases[i].source, (int)strlen(cases[i].source),
+                                                 CBM_LANG_JAVASCRIPT, cases[i].mode,
+                                                 check_runtime_import, &next, &unsafe);
+        if (!complete || *next || unsafe != cases[i].unsafe)
+            FAIL(cases[i].source);
+    }
+    PASS();
+}
+
+TEST(js_runtime_filename_allows_direct_require) {
+    const char *source = "module.require('./startup.cjs');"
+                         "const file = module.filename; require('./native.cjs');"
+                         "const sibling = './sibling.cjs'; const helper = require(sibling);"
+                         "const setup = './setup.cjs'; const lib = module.require(setup);"
+                         "{ const path = './a.cjs'; const a = module.require(path); }"
+                         "{ const path = './b.cjs'; const b = module.require(path); }";
+    const char *paths[] = {"./startup.cjs",
+                           "./native.cjs",
+                           "./sibling.cjs",
+                           "./setup.cjs",
+                           "./a.cjs",
+                           "./b.cjs",
+                           NULL};
+    const char **next = paths;
+    bool unsafe = true;
+    ASSERT_TRUE(cbm_summarize_js_runtime(source, (int)strlen(source), CBM_LANG_JAVASCRIPT,
+                                         CBM_JS_COMMONJS, check_runtime_import, &next, &unsafe));
+    ASSERT_TRUE(!*next && !unsafe);
+    PASS();
+}
+
+TEST(js_runtime_module_require_budget_stays_conservative) {
+    static const char source[] = "import type { Setup } from './types';\n"
+                                 "module.require('./setup.cjs');\n";
+    TSParser *parser = ts_parser_new();
+    ASSERT_NOT_NULL(parser);
+    ASSERT_TRUE(ts_parser_set_language(parser, cbm_ts_language(CBM_LANG_TYPESCRIPT)));
+    TSTree *tree = ts_parser_parse_string(parser, NULL, source, (uint32_t)(sizeof(source) - 1));
+    ASSERT_NOT_NULL(tree);
+    TSNode root = ts_tree_root_node(tree);
+    TSNode type_import = ts_node_named_child(root, 0);
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMExtractCtx ctx = {.arena = &arena,
+                         .source = source,
+                         .source_len = (int)(sizeof(source) - 1),
+                         .language = CBM_LANG_TYPESCRIPT,
+                         .js_mode = CBM_JS_COMMONJS,
+                         .root = root,
+                         /* The summary skips import children. The proof inspects them. */
+                         .walk_budget_nodes = ts_node_descendant_count(root) -
+                                              ts_node_descendant_count(type_import) + 1};
+    const char *paths[] = {"./setup.cjs", NULL};
+    const char **next = paths;
+    bool unsafe = false;
+    bool complete = cbm_summarize_js_runtime_tree(&ctx, check_runtime_import, &next, &unsafe);
+    bool incomplete_is_unsafe = !complete && unsafe && next == paths;
+    ctx.walk_budget_nodes = 0;
+    complete = cbm_summarize_js_runtime_tree(&ctx, check_runtime_import, &next, &unsafe);
+    cbm_arena_destroy(&arena);
+    ts_tree_delete(tree);
+    ts_parser_delete(parser);
+    ASSERT_TRUE(incomplete_is_unsafe);
+    ASSERT_TRUE(complete && !unsafe && !*next);
+    PASS();
+}
+
+static bool project_promise_is_unsafe(const void *userdata, const char *path) {
+    return !strcmp(userdata, path);
+}
+
+TEST(es_awaited_promise_resolve_honors_project_initialization) {
+    const char *source = "import { createRequire } from 'node:module';\n"
+                         "const load = createRequire(import.meta.url);\n"
+                         "const lib = load('./lib.cjs');\n"
+                         "export const api = {};\n"
+                         "const getApi = async () => api;\n"
+                         "Object.assign(await \\u0050romise.resolve(getApi()), { lib });\n";
+    const CBMIncludeScope scope = {.userdata = "entry.mjs",
+                                   .js_promise_unsafe = project_promise_is_unsafe};
+    CBMFileResult *trusted = do_extract(source, CBM_LANG_JAVASCRIPT, "entry.mjs");
+    CBMFileResult *affected =
+        cbm_extract_file_ex_with_tests(source, (int)strlen(source), CBM_LANG_JAVASCRIPT, "test",
+                                       "entry.mjs", 0, NULL, NULL, NULL, NULL, NULL, &scope);
+    ASSERT_NOT_NULL(trusted);
+    ASSERT_NOT_NULL(affected);
+    bool valid = !trusted->has_error && !trusted->tree_has_error && !affected->has_error &&
+                 !affected->tree_has_error && imp_by_path(trusted, "./lib.cjs") &&
+                 imp_by_path(affected, "./lib.cjs") && has_variable(trusted, "lib") &&
+                 !has_variable(affected, "lib");
+    cbm_free_result(affected);
+    cbm_free_result(trusted);
+    ASSERT_TRUE(valid);
+    PASS();
+}
+
+TEST(ts_awaited_promise_resolve_does_not_follow_imported_receiver_with_mutable_require) {
+    const char *source = "import Promise from './custom.cjs';\n"
+                         "let { lib } = require('./lib.cjs');\n"
+                         "export const api = {};\n"
+                         "const getApi = async () => api;\n"
+                         "async function attach() {\n"
+                         "  Object.assign(await Promise.resolve(getApi()), { lib });\n"
+                         "}\n";
+    CBMFileResult *r = do_extract(source, CBM_LANG_TYPESCRIPT, "entry.cts");
+    ASSERT_NOT_NULL(r);
+    bool valid = !r->has_error && !r->tree_has_error && imp_by_path(r, "./lib.cjs") &&
+                 !has_variable(r, "lib");
+    cbm_free_result(r);
+    ASSERT_TRUE(valid);
+    PASS();
+}
+
+#if defined(CBM_CALL_REFERENCE_LOOKUP_TEST_API) && CBM_CALL_REFERENCE_LOOKUP_TEST_API
+uint64_t cbm_es_loader_probe_test_take(void);
+
+static uint64_t es_wide_loader_probe_work(int count, bool contains_loader) {
+    const char head[] = "import { createRequire } from 'node:module';\n"
+                        "import { getApi } from './peer.mjs';\n"
+                        "const load = createRequire(import.meta.url);\n"
+                        "const lib = load('./lib.cjs');\n"
+                        "export const api = {};\n";
+    enum { ROW_BYTES = 48 };
+    size_t capacity = sizeof(head) + ((size_t)count * 2 + 3) * ROW_BYTES;
+    char *source = malloc(capacity);
+    if (!source)
+        return 0;
+    memcpy(source, head, sizeof(head));
+    size_t used = sizeof(head) - 1;
+    used += (size_t)snprintf(source + used, capacity - used, "const a0 = %s;\n",
+                             contains_loader ? "lib" : "{}");
+    for (int i = 1; i <= count; i++) {
+        used += (size_t)snprintf(source + used, capacity - used, "const a%d = a%d;\n", i, i - 1);
+    }
+    used += (size_t)snprintf(source + used, capacity - used, "{ let alias = a%d;\n", count);
+    for (int i = 1; i <= count; i++) {
+        used += (size_t)snprintf(source + used, capacity - used, "consume(alias, a%d);\n", i);
+    }
+    snprintf(source + used, capacity - used, "%s}\n",
+             contains_loader ? "" : "Object.assign(await getApi(), alias); ");
+    cbm_es_loader_probe_test_take();
+    CBMFileResult *r = do_extract(source, CBM_LANG_TYPESCRIPT, "wide.mts");
+    free(source);
+    uint64_t steps = cbm_es_loader_probe_test_take();
+    bool valid = r && !r->has_error && !r->tree_has_error && imp_by_path(r, "./lib.cjs") &&
+                 has_variable(r, "api") && !has_variable(r, "lib");
+    cbm_free_result(r);
+    return valid ? steps : 0;
+}
+
+static bool es_wide_loader_probe_scales(bool contains_loader) {
+    enum { SMALL = 128, BIG = 1024, WORK_RATIO_MAX = 12 };
+    uint64_t small = es_wide_loader_probe_work(SMALL, contains_loader);
+    uint64_t big = es_wide_loader_probe_work(BIG, contains_loader);
+    printf("  loader argument probes %s loader, %d to %d: %llu to %llu visits\n",
+           contains_loader ? "with" : "without", SMALL, BIG, (unsigned long long)small,
+           (unsigned long long)big);
+    return small >= SMALL && big >= BIG && big <= small * WORK_RATIO_MAX;
+}
+
+TEST(es_loader_argument_probes_reuse_complete_negative_traversals) {
+    ASSERT_TRUE(es_wide_loader_probe_scales(false));
+    PASS();
+}
+
+TEST(es_loader_argument_probes_reuse_paths_to_loader) {
+    ASSERT_TRUE(es_wide_loader_probe_scales(true));
+    PASS();
+}
+
+static bool count_node_module_require(void *userdata, const char *path) {
+    if (strcmp(path, "./native.cjs"))
+        return false;
+    int *count = userdata;
+    ++*count;
+    return true;
+}
+
+static uint64_t es_wide_node_module_require_work(int count) {
+    const char row[] = "{ const path = './' + 'native.cjs'; void module.filename; "
+                       "const native = module.require(path); }\n";
+    const size_t row_length = sizeof(row) - 1;
+    const size_t length = (size_t)count * row_length;
+    char *source = malloc(length + 1);
+    if (!source)
+        return 0;
+    for (size_t i = 0; i < length; i += row_length)
+        memcpy(source + i, row, row_length);
+    source[length] = '\0';
+    cbm_es_loader_probe_test_take();
+    int loaded = 0;
+    bool unsafe = true;
+    bool complete =
+        cbm_summarize_js_runtime(source, (int)length, CBM_LANG_JAVASCRIPT, CBM_JS_COMMONJS,
+                                 count_node_module_require, &loaded, &unsafe);
+    free(source);
+    uint64_t steps = cbm_es_loader_probe_test_take();
+    return complete && !unsafe && loaded == count ? steps : 0;
+}
+
+TEST(js_runtime_module_require_probes_scale) {
+    enum { SMALL = 128, BIG = 1024, WORK_RATIO_MAX = 12 };
+    uint64_t small = es_wide_node_module_require_work(SMALL);
+    uint64_t big = es_wide_node_module_require_work(BIG);
+    printf("  module.require ancestor probes, %d to %d: %llu to %llu visits\n", SMALL, BIG,
+           (unsigned long long)small, (unsigned long long)big);
+    ASSERT_TRUE(small >= SMALL && big >= BIG && big <= small * WORK_RATIO_MAX);
+    PASS();
+}
+#endif
+
+TEST(ts_exported_object_calls_select_known_getters) {
+    const char *prefix = "const lib = r\\u0065quire('./lib.cjs');\nexport const api = {};\n";
+    const struct {
+        const char *tail;
+        bool keeps_lib;
+    } cases[] = {
+        {"const box = {__proto__: {target: api}, get chosen() {return super.target;}}; "
+         "Object.assign(box.chosen, { lib });",
+         true},
+        {"const box = {get chosen() {return () => ({});}, get other() {return () => api;}}; "
+         "Object.assign(box.chosen(), { lib });",
+         false},
+        {"Object.assign(({get 'chosen'() {return () => ({});}, get other() {return () => api;}})"
+         "['chosen'](), { lib });",
+         false},
+        {"const box = {get chosen() {return {};}, get other() {return api;}}; "
+         "Object.assign(box.chosen, { lib });",
+         false},
+        {"const box = {get chosen() {return () => api;}, get other() {return () => ({});}}; "
+         "Object.assign(box['chosen'](), { lib });",
+         true},
+        {"const box = {get chosen() {return () => this.other();}, get other() {return () => "
+         "api;}}; "
+         "Object.assign(box.chosen(), { lib });",
+         true},
+        {"const get = function() {return this.other();}; "
+         "const box = {get chosen() {return get;}, get other() {return () => api;}}; "
+         "Object.assign(box.chosen(), { lib });",
+         true},
+        {"const box = {get chosen() {return () => ({});}, get other() {return () => api;}}; "
+         "Object.assign(box[key](), { lib });",
+         true},
+        {"const box = {get chosen() {return () => ({});}, get [key]() {return () => api;}}; "
+         "Object.assign(box.chosen(), { lib });",
+         true},
+        {"const extra = {get other() {return () => api;}}; "
+         "const box = {get chosen() {return () => ({});}, ...extra}; "
+         "Object.assign(box.chosen(), { lib });",
+         true},
+        {"const box = {get chosen() {return () => ({});}, get other() {return () => api;}}; "
+         "box.chosen = () => api; Object.assign(box.chosen(), { lib });",
+         true},
+        {"const box = {get chosen() {return () => ({});}, get other() {return () => api;}}; "
+         "Object.defineProperty(box, 'chosen', Object.getOwnPropertyDescriptor(box, 'other')); "
+         "Object.assign(box.chosen(), { lib });",
+         true},
+        {"const box = {get chosen() {return () => ({});}}; "
+         "{ const box = {get chosen() {return () => api;}}; Object.assign(box.chosen(), { lib }); "
+         "}",
+         true},
+        {"const box = {get chosen() {return () => ({});}, ref: api}; box.mutate(lib);", true},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+        char source[512];
+        snprintf(source, sizeof(source), "%s%s", prefix, cases[i].tail);
+        CBMFileResult *r = do_extract(source, CBM_LANG_TYPESCRIPT, "entry.cts");
+        ASSERT_NOT_NULL(r);
+        bool valid = !r->has_error && !r->tree_has_error && imp_by_path(r, "./lib.cjs") &&
+                     has_variable(r, "lib") == cases[i].keeps_lib;
+        cbm_free_result(r);
+        if (!valid)
+            FAIL(cases[i].tail);
+    }
+    PASS();
+}
+
+TEST(es_exported_object_calls_select_class_getters) {
+    const char *js_prefix = "import { createRequire } from 'node:module';\n"
+                            "const load = createRequire(import.meta.url);\n"
+                            "const lib = load('./lib.cjs');\nexport const api = {};\n";
+    const char *ts_prefix = "const lib = r\\u0065quire('./lib.cjs');\nexport const api = {};\n";
+    const struct {
+        const char *tail;
+        bool typescript;
+        bool keeps_lib;
+    } cases[] = {
+        {"class Box { static get chosen() { return api; } } Object.assign(Box.chosen, { lib });",
+         false, true},
+        {"class Box { static get chosen() { return {}; } static get other() { return api; } } "
+         "Object.assign(Box.chosen, { lib });",
+         false, false},
+        {"class Box { static status; } consume(Box.status);", false, false},
+        {"class Box { static status = 200; static get other() { return api; } } "
+         "consume(Box.status);",
+         true, false},
+        {"class Box { static chosen = api; } Object.assign(Box.chosen, { lib });", true, true},
+        {"class Box { static empty() {} static get other() { return api; } } "
+         "consume(Box.empty());",
+         true, false},
+        {"class Box { static chosen() { return api; } } Object.assign(Box.chosen(), { lib });",
+         false, true},
+        {"class Box { static chosen() { return api; } } consume(Box.chosen);", false, false},
+        {"class Box { static chosen() { return this.other; } static get other() { return api; } } "
+         "Object.assign(Box.chosen(), { lib });",
+         true, true},
+        {"class Box { static get chosen() { return () => api; } } "
+         "Object.assign(Box['chosen'](), { lib });",
+         true, true},
+        {"class Box { static get chosen() { return () => api; } } "
+         "Object.assign(Box.chosen, { lib });",
+         true, false},
+        {"class Box { static get chosen() { return api; } get chosen() { return {}; } } "
+         "Object.assign(new Box().chosen, { lib });",
+         true, false},
+        {"class Box { static get chosen() { return {}; } get chosen() { return () => api; } } "
+         "const box = new Box(); Object.assign(box.chosen(), { lib });",
+         true, true},
+        {"const Box = class { static get chosen() { return api; } }; "
+         "Object.assign(Box.chosen, { lib });",
+         false, true},
+        {"Object.assign(new class { get chosen() { return api; } }().chosen, { lib });", false,
+         true},
+        {"class Box { static get chosen() { return {}; } static get other() { return api; } } "
+         "Object.assign(Box[key], { lib });",
+         true, true},
+        {"class Box { static get chosen() { return this.other; } "
+         "static get other() { return api; } } Object.assign(Box.chosen, { lib });",
+         true, true},
+        {"class Box { constructor() { return { chosen: api }; } get chosen() { return {}; } } "
+         "Object.assign(new Box().chosen, { lib });",
+         false, true},
+        {"class Box { static get chosen() { return {}; } static get [key]() { return api; } } "
+         "Object.assign(Box.chosen, { lib });",
+         true, true},
+        {"class Box { static get chosen() { return {}; } static { "
+         "Object.defineProperty(this, 'chosen', { get: () => api }); } } "
+         "Object.assign(Box.chosen, { lib });",
+         false, true},
+        {"class Base { get chosen() { return api; } } class Box extends Base {} "
+         "Object.assign(new Box().chosen, { lib });",
+         true, true},
+        {"class Box { static get chosen() { return {}; } static get other() { return api; } } "
+         "Object.defineProperty(Box, 'chosen', Object.getOwnPropertyDescriptor(Box, 'other')); "
+         "Object.assign(Box.chosen, { lib });",
+         false, true},
+        {"class Box { static get chosen() { return {}; } } "
+         "{ class Box { static get chosen() { return api; } } "
+         "Object.assign(Box.chosen, { lib }); }",
+         true, true},
+        {"function f() { let box; box = class { static get chosen() { return api; } }; "
+         "box = {}; box = {}; Object.assign(box.chosen, { lib }); } f();",
+         true, true},
+        {"function f() { let box; box = {}; box = {}; consume(box.chosen); } f();", true, false},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+        char source[512];
+        bool ts = cases[i].typescript;
+        snprintf(source, sizeof(source), "%s%s", ts ? ts_prefix : js_prefix, cases[i].tail);
+        CBMFileResult *r = do_extract(source, ts ? CBM_LANG_TYPESCRIPT : CBM_LANG_JAVASCRIPT,
+                                      ts ? "entry.cts" : "entry.mjs");
+        ASSERT_NOT_NULL(r);
+        bool valid = !r->has_error && !r->tree_has_error && imp_by_path(r, "./lib.cjs") &&
+                     has_variable(r, "lib") == cases[i].keeps_lib;
+        cbm_free_result(r);
+        if (!valid)
+            FAIL(cases[i].tail);
+    }
+    PASS();
+}
+
+TEST(es_exported_object_calls_follow_class_receivers) {
+    const char *prefix = "import { createRequire } from 'node:module';\n"
+                         "const load = createRequire(import.meta.url);\n"
+                         "const lib = load('./lib.cjs');\nexport const api = {};\n";
+    const struct {
+        const char *tail;
+        bool keeps_lib;
+    } cases[] = {
+        {"class Box { get chosen() { return api; } } "
+         "Object.assign(Box.prototype.chosen, { lib });",
+         true},
+        {"class Box { static get chosen() { return api; } get chosen() { return {}; } } "
+         "Object.assign(Box['prototype'].chosen, { lib });",
+         false},
+        {"class Box { chosen = api; get other() { return api; } } "
+         "consume(Box.prototype.chosen);",
+         false},
+        {"class Box { get chosen() { return () => api; } } const proto = Box.prototype; "
+         "Object.assign(proto.chosen(), { lib });",
+         true},
+        {"class Promise { get chosen() { return () => api; } } const proto = Promise.prototype; "
+         "Object.assign(proto.chosen(), { lib });",
+         true},
+        {"class Promise { get chosen() { return () => ({}); } } const proto = Promise.prototype; "
+         "Object.assign(proto.chosen(), { lib });",
+         false},
+        {"function make() { return class { static get chosen() { return api; } }; } "
+         "Object.assign(make().chosen, { lib });",
+         true},
+        {"const make = async () => class { static get chosen() { return api; } }; "
+         "Object.assign((await make()).chosen, { lib });",
+         true},
+        {"const make = async () => class { static get chosen() { return api; } }; "
+         "const pending = Promise.resolve(make()); Object.assign((await pending).chosen, { lib });",
+         true},
+        {"const alias = Promise; Reflect.set(alias, 'resolve', () => ({ chosen: {} })); "
+         "const make = async () => class { static get chosen() { return api; } }; "
+         "Object.assign((await Promise.resolve(make())).chosen, { lib });",
+         false},
+        {"const getGlobal = () => Promise; const alias = getGlobal(); "
+         "Reflect.set(alias, 'resolve', () => ({ chosen: {} })); "
+         "const make = async () => class { static get chosen() { return api; } }; "
+         "Object.assign((await Promise.resolve(make(), 0)).chosen, { lib });",
+         false},
+        {"const make = async () => class { static get chosen() { return api; } }; "
+         "Object.assign((await Promise?.['resolve'](make(), /* ignored */ 0)).chosen, { lib });",
+         true},
+        {"const make = async () => class { static get chosen() { return api; } }; "
+         "Object.assign((await Promise.resolve(make(), mutate())).chosen, { lib });",
+         false},
+        {"const make = async () => class { static then(resolve) { resolve({}); } "
+         "static get chosen() { return api; } }; "
+         "Object.assign((await Promise.resolve(make(), 0)).chosen, { lib });",
+         false},
+        {"const Box = class { static get chosen() { return api; } }; "
+         "Object.defineProperty(Box, 'then', { value(resolve) { resolve({}); } }); "
+         "const make = async () => Box; "
+         "Object.assign((await Promise.resolve(make(), 0)).chosen, { lib });",
+         false},
+        {"const make = async () => class { static get chosen() { return api; } }; "
+         "Object.assign((await Promise.resolve?.(make())).chosen, { lib });",
+         true},
+        {"const make = async () => class { get chosen() { return api; } }; "
+         "const Box = await Promise.resolve(make()); Object.assign(new Box().chosen, { lib });",
+         true},
+        {"const make = async () => class { get chosen() { return {}; } "
+         "get other() { return api; } }; "
+         "const Box = await Promise.resolve(make()); Object.assign(new Box().chosen, { lib });",
+         false},
+        {"const make = async () => class { static get chosen() { return api; } }; "
+         "const Promise = { resolve() { return {}; } }; "
+         "Object.assign((await Promise.resolve(make())).chosen, { lib });",
+         false},
+        {"const make = async () => class { static get chosen() { return api; } }; "
+         "Object.assign((await Promise.resolve([make()])).chosen, { lib });",
+         false},
+        {"const make = async () => class { static get chosen() { return {}; } "
+         "static get other() { return api; } }; Object.assign((await make()).chosen, { lib });",
+         false},
+        {"const make = async () => class { static get chosen() { return api; } }; "
+         "Object.assign(make().chosen, { lib });",
+         false},
+        {"const make = flag => flag ? class { static get chosen() { return {}; } } : "
+         "class { static get chosen() { return api; } }; "
+         "Object.assign(make(flag).chosen, { lib });",
+         true},
+        {"function make(flag) { if (flag) return class { get chosen() { return api; } }; "
+         "return class { get chosen() { return {}; } }; } "
+         "Object.assign(new (make(flag))().chosen, { lib });",
+         true},
+        {"function make(flag) { const Local = class { get chosen() { return api; } }; "
+         "if (flag) return Local; return class { get chosen() { return {}; } }; } "
+         "Object.assign(make(flag).prototype.chosen, { lib });",
+         true},
+        {"const make = flag => flag ? class { static get chosen() { return {}; } } : "
+         "class { static get chosen() { return {}; } static get other() { return api; } }; "
+         "Object.assign(make(flag).chosen, { lib });",
+         false},
+        {"const make = () => class { static status = 200; static get other() { return api; } }; "
+         "consume(make().status);",
+         false},
+        {"const make = () => class { get chosen() { return api; } }; "
+         "Object.assign(new (make())().chosen, { lib });",
+         true},
+        {"const make = () => new class { get chosen() { return api; } }(); const box = make(); "
+         "Object.assign(box.chosen, { lib });",
+         true},
+        {"class Box { get chosen() { return api; } } const make = () => Box; "
+         "Object.assign(make().prototype.chosen, { lib });",
+         true},
+        {"const make = () => new class { get chosen() { return {}; } "
+         "static get chosen() { return api; } }(); Object.assign(make().chosen, { lib });",
+         false},
+        {"const make = () => class { static get chosen() { return api; } }; "
+         "{ const make = () => ({}); consume(make().chosen); }",
+         false},
+        {"const make = () => class { static get chosen() { return api; } }; "
+         "const alias = make; { const make = () => ({}); Object.assign(alias().chosen, { lib }); }",
+         true},
+        {"function make() { return class { get chosen() { return api; } }; } "
+         "{ const alias = make; const next = alias; "
+         "Object.assign(next().prototype.chosen, { lib }); }",
+         true},
+        {"const make = () => class { static get chosen() { return api; } }; "
+         "{ const make = () => class { static get chosen() { return {}; } }; "
+         "const alias = make; Object.assign(alias().chosen, { lib }); }",
+         false},
+        {"let first; let second; first = second; second = first; "
+         "Object.assign(first().chosen, { lib });",
+         false},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+        char source[512];
+        snprintf(source, sizeof(source), "%s%s", prefix, cases[i].tail);
+        CBMFileResult *r = do_extract(source, CBM_LANG_JAVASCRIPT, "entry.mjs");
+        ASSERT_NOT_NULL(r);
+        bool valid = !r->has_error && !r->tree_has_error && imp_by_path(r, "./lib.cjs") &&
+                     has_variable(r, "lib") == cases[i].keeps_lib;
+        cbm_free_result(r);
+        if (!valid)
+            FAIL(cases[i].tail);
+    }
+    PASS();
+}
+
+TEST(js_exported_functions_and_classes_retain_loader_variables) {
+    const char *prefix = "import { createRequire } from 'node:module';\n"
+                         "const load = createRequire(import.meta.url);\n"
+                         "const lib = load('./lib.cjs');\n";
+    const struct {
+        const char *tail;
+        bool keeps_lib;
+    } cases[] = {
+        {"export function api() {} Object.assign(api, { lib });", true},
+        {"export const api = {}; function f() { var target = {}; try { throw {}; } "
+         "catch (target) { var target = api; Object.assign(target, { lib }); } } f();",
+         true},
+        {"export const api = {}; function f() { var target = {}; try { throw {}; } "
+         "catch (target) { var target = api; } Object.assign(target, { lib }); } f();",
+         false},
+        {"export const api = {}; function f() { var target = api; "
+         "Object.assign(target, { lib }); } f();",
+         true},
+        {"export const api = {}; function f() { const target = {}; "
+         "Object.assign(target, { lib }); } f();",
+         false},
+        {"export const api = {}; let target; target = api; Object.assign(target, { lib });", true},
+        {"function api() {} export { api }; Object.assign(api, { lib });", true},
+        {"export function* api() {} Object.assign(api, { lib });", true},
+        {"export default function api() {} Object.assign(api, { lib });", true},
+        {"export class Api {} Object.assign(Api, { lib });", true},
+        {"export class Api {} Api.lib = lib;", true},
+        {"export class Api { static loader = lib; }", true},
+        {"const alias = lib; export default class Api { static config = { alias }; }", true},
+        {"class Base { static loader = lib; } export class Api extends Base {}", true},
+        {"class Base { static loader = lib; } const Parent = Base; "
+         "export class Api extends Parent {}",
+         true},
+        {"class Base { static loader = lib; } export class Api extends (Base) {}", true},
+        {"class Base { static loader = lib; } class Parent extends Base {} "
+         "class Api extends Parent {} export { Api as Service };",
+         true},
+        {"class Hidden { static loader = lib; } export class Api { static value = 1; }", false},
+        {"class Hidden { static loader = lib; } class Base {} export class Api extends Base {}",
+         false},
+        {"export function api() {} function f(api) { Object.assign(api, { lib }); } f({});", false},
+        {"export class Api {} { class Api {} Object.assign(Api, { lib }); }", false},
+        {"class Api {} export function api() {} Object.assign(Api, { lib });", false},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+        char source[512];
+        snprintf(source, sizeof(source), "%s%s", prefix, cases[i].tail);
+        CBMFileResult *r = do_extract(source, CBM_LANG_JAVASCRIPT, "entry.mjs");
+        ASSERT_NOT_NULL(r);
+        bool valid = !r->has_error && !r->tree_has_error && imp_by_path(r, "./lib.cjs") &&
+                     has_variable(r, "lib") == cases[i].keeps_lib;
+        cbm_free_result(r);
+        if (!valid)
+            FAIL(cases[i].tail);
+    }
+    PASS();
+}
+
+TEST(es_exported_classes_follow_possible_bases) {
+    const char *js_prefix = "import { createRequire } from 'node:module';\n"
+                            "const load = createRequire(import.meta.url);\n"
+                            "const lib = load('./lib.cjs'), spare = load('./spare.cjs');\n";
+    const char *ts_prefix =
+        "const lib = r\\u0065quire('./lib.cjs'), spare = r\\u0065quire('./spare.cjs');\n";
+    const struct {
+        const char *tail;
+        bool typescript;
+        bool keeps_lib;
+        bool keeps_spare;
+    } cases[] = {
+        {"class Base { static loader = lib; } class Other {} "
+         "export class Api extends (flag ? Base : Other) {}",
+         false, true, false},
+        {"class Base { static loader = lib; } class Other {} "
+         "const Parent = (flag && Other) || Base; export class Api extends Parent {}",
+         false, true, false},
+        {"class Hidden { static loader = lib; } class Left {} class Right {} "
+         "export class Api extends (Hidden ? Left : (Hidden, Right)) {}",
+         false, false, false},
+        {"class Base { static loader = lib; } function makeBase() { return Base; } "
+         "export class Api extends makeBase() {}",
+         false, true, true},
+        {"export const api = {}; const holder = { target: api, get touch() { "
+         "Object.assign(this.target, { lib }); } }; class Base {} "
+         "const Parent = (holder.touch, Base); export class Api extends Parent {}",
+         false, true, true},
+        {"class Base {} const Parent = (lib, Base); export class A { static parent = Parent; } "
+         "export class B extends Parent {}",
+         false, true, true},
+        {"class Base { static loader = lib; } class Other {} "
+         "const Parent = flag ? Other : (Base as typeof Base); export class Api extends Parent {}",
+         true, true, false},
+        {"class Hidden { static loader = lib; } interface Contract {} "
+         "export class Api implements Contract {}",
+         true, false, false},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+        char source[512];
+        bool ts = cases[i].typescript;
+        snprintf(source, sizeof(source), "%s%s", ts ? ts_prefix : js_prefix, cases[i].tail);
+        CBMFileResult *r = do_extract(source, ts ? CBM_LANG_TYPESCRIPT : CBM_LANG_JAVASCRIPT,
+                                      ts ? "entry.cts" : "entry.mjs");
+        ASSERT_NOT_NULL(r);
+        bool valid = !r->has_error && !r->tree_has_error && imp_by_path(r, "./lib.cjs") &&
+                     imp_by_path(r, "./spare.cjs") &&
+                     has_variable(r, "lib") == cases[i].keeps_lib &&
+                     has_variable(r, "spare") == cases[i].keeps_spare;
+        cbm_free_result(r);
+        if (!valid)
+            FAIL(cases[i].tail);
+    }
+    PASS();
+}
+
+TEST(ts_exported_classes_follow_a_deep_chain_of_static_fields) {
+    const char head[] = "const lib = r\\u0065quire('./lib.cjs');\n"
+                        "class Base0 { static loader = lib; }\n";
+    const char tail[] = "export { Api };\n";
+    enum { depth = 32, row_bytes = 48 };
+    char source[sizeof(head) + (depth + 1) * row_bytes + sizeof(tail)];
+    memcpy(source, head, sizeof(head));
+    size_t used = sizeof(head) - 1;
+    for (int i = 1; i <= depth; i++) {
+        int n = snprintf(source + used, row_bytes, "class Base%d extends Base%d {}\n", i, i - 1);
+        ASSERT_TRUE(n > 0 && n < row_bytes);
+        used += (size_t)n;
+    }
+    int n = snprintf(source + used, sizeof(source) - used, "class Api extends Base%d {}\n%s", depth,
+                     tail);
+    ASSERT_TRUE(n > 0 && (size_t)n < sizeof(source) - used);
+    CBMFileResult *r = do_extract(source, CBM_LANG_TYPESCRIPT, "entry.cts");
+    ASSERT_NOT_NULL(r);
+    bool valid = !r->has_error && !r->tree_has_error && imp_by_path(r, "./lib.cjs") &&
+                 has_variable(r, "lib");
+    cbm_free_result(r);
+    ASSERT_TRUE(valid);
+    PASS();
+}
+
+TEST(ts_exported_objects_among_wide_declarations_and_deep_reads) {
+    const char head[] = "const lib = r\\u0065quire('./lib.cjs'), api = {};\n"
+                        "function firstOperand() { return 1; }\n"
+                        "function lastOperand() { return 2; }\n";
+    const char expression[] = "const sum = firstOperand()";
+    const char read[] = " + api";
+    const char tail[] = " + lastOperand();\nexport { api };\n"
+                        "function f({api}: {api: object}) { mutate(api, lib); }\n";
+    enum { declarations = 2048, reads = 2048, row_bytes = 32 };
+    size_t capacity = sizeof(head) + declarations * row_bytes + sizeof(expression) +
+                      reads * sizeof(read) + sizeof(tail);
+    char *source = malloc(capacity);
+    ASSERT_NOT_NULL(source);
+    memcpy(source, head, sizeof(head));
+    size_t used = sizeof(head) - 1;
+    for (int i = 0; i < declarations; i++) {
+        int n = snprintf(source + used, row_bytes, "const item%d = 0;\n", i);
+        if (n < 0 || n >= row_bytes) {
+            free(source);
+            FAIL("wide declaration fixture did not fit");
+        }
+        used += (size_t)n;
+    }
+    size_t first_byte = used + sizeof("const sum = ") - 1;
+    memcpy(source + used, expression, sizeof(expression) - 1);
+    used += sizeof(expression) - 1;
+    for (int i = 0; i < reads; i++) {
+        memcpy(source + used, read, sizeof(read) - 1);
+        used += sizeof(read) - 1;
+    }
+    size_t last_byte = used + sizeof(" + ") - 1;
+    memcpy(source + used, tail, sizeof(tail));
+    CBMFileResult *r = do_extract(source, CBM_LANG_TYPESCRIPT, "wide.cts");
+    free(source);
+    ASSERT_NOT_NULL(r);
+    int first_call = -1, last_call = -1;
+    for (int i = 0; i < r->resolved_calls.count; i++) {
+        const CBMResolvedCall *call = &r->resolved_calls.items[i];
+        if (call->kind != CBM_RESOLVED_INVOCATION || call->confidence <= 0 || !call->callee_qn)
+            continue;
+        if (call->site_start_byte == first_byte && strstr(call->callee_qn, ".firstOperand"))
+            first_call = i;
+        if (call->site_start_byte == last_byte && strstr(call->callee_qn, ".lastOperand"))
+            last_call = i;
+    }
+    bool valid = !r->has_error && !r->tree_has_error && imp_by_path(r, "./lib.cjs") &&
+                 has_variable(r, "api") && has_variable(r, "item2047") && !has_variable(r, "lib") &&
+                 first_call >= 0 && last_call > first_call;
+    cbm_free_result(r);
+    ASSERT_TRUE(valid);
+    PASS();
+}
+
+TEST(ts_module_var_exports_retain_loader_variables) {
+    const char *prefix = "const lib = r\\u0065quire('./lib.cjs');\n";
+    const char *cases[] = {
+        "if (ready) { var api = lib; } export { api };",
+        "{ var { api } = { api: lib }; } export default api;",
+        "for (var api of [lib]) {} export { api };",
+        "import { api } from './api'; function f() { var api = lib; } export { api };",
+        "import { api } from './api'; namespace ns { var api = lib; } export { api };",
+        "if (ready) { var api = lib; } export const other = 1;",
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+        char source[512];
+        snprintf(source, sizeof(source), "%s%s", prefix, cases[i]);
+        CBMFileResult *r = do_extract(source, CBM_LANG_TYPESCRIPT, "entry.cts");
+        ASSERT_NOT_NULL(r);
+        bool valid = !r->has_error && !r->tree_has_error && imp_by_path(r, "./lib.cjs") &&
+                     has_variable(r, "lib") == (i < 3);
+        cbm_free_result(r);
+        if (!valid)
+            FAIL(cases[i]);
+    }
+    PASS();
+}
+
+TEST(ts_multiple_exports_grow_and_reuse_the_value_stack) {
+    const char *prefix =
+        "const lib = r\\u0065quire('./lib.cjs'), unused = r\\u0065quire('./unused.cjs');\n"
+        "export const values = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, { lib }];\n"
+        "const alias = lib; export { alias as visible };\n";
+    const char *cases[] = {"export default { alias };", "export default { alias, get: wrap() };"};
+    for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+        char source[512];
+        snprintf(source, sizeof(source), "%s%s", prefix, cases[i]);
+        CBMFileResult *r = do_extract(source, CBM_LANG_TYPESCRIPT, "entry.cts");
+        ASSERT_NOT_NULL(r);
+        bool valid = !r->has_error && !r->tree_has_error && has_variable(r, "lib") &&
+                     has_variable(r, "unused") == (i != 0) && imp_by_path(r, "./unused.cjs");
+        cbm_free_result(r);
+        if (!valid)
+            FAIL(cases[i]);
+    }
+    PASS();
+}
+
+TEST(js_default_export_retains_loader_variables_for_unknown_calls) {
+    const char *source = "import { createRequire } from 'node:module';\n"
+                         "const load = createRequire(import.meta.url);\n"
+                         "const lib = load('./lib.cjs'), indirect = load('./indirect.cjs');\n"
+                         "const expose = () => indirect;\n"
+                         "export default [lib, expose()];\n";
+    CBMFileResult *r = do_extract(source, CBM_LANG_JAVASCRIPT, "entry.mjs");
+    ASSERT_NOT_NULL(r);
+    bool valid = !r->has_error && has_variable(r, "lib") && has_variable(r, "indirect") &&
+                 imp_by_path(r, "./indirect.cjs");
+    cbm_free_result(r);
+    ASSERT_TRUE(valid);
+    PASS();
+}
+
+TEST(ts_loader_ignores_exports_inside_ambient_modules) {
+    const char *source = "const own = r\\u0065quire('./lib.cjs');\n"
+                         "declare module 'ambient' { const own: string; export = own; }\n";
+    CBMFileResult *r = do_extract(source, CBM_LANG_TYPESCRIPT, "entry.cts");
+    ASSERT_NOT_NULL(r);
+    bool valid = !r->has_error && !has_variable(r, "own") && imp_by_path(r, "./lib.cjs");
+    cbm_free_result(r);
+    ASSERT_TRUE(valid);
+    PASS();
+}
+
+TEST(js_create_require_binds_relative_destructured_members) {
+    const char *source = "import { createRequire } from 'node:module';\n"
+                         "const load = createRequire(import.meta.url);\n"
+                         "var { paint: replaced } = load('./old.cjs'); replaced = other;\n"
+                         "const { paint: draw } = load('./palette.cjs');\n";
+    CBMFileResult *r = do_extract(source, CBM_LANG_JAVASCRIPT, "entry.mjs");
+    ASSERT_NOT_NULL(r);
+    const CBMImport *draw = imp_by_local(r, "draw");
+    bool valid = imp_by_path(r, "./old.cjs") && !imp_by_local(r, "replaced") && draw &&
+                 draw->kind == CBM_IMPORT_KIND_REQUIRE_MEMBER && draw->member &&
+                 !strcmp(draw->member, "paint") && !strcmp(draw->module_path, "./palette.cjs");
+    cbm_free_result(r);
+    ASSERT_TRUE(valid);
+    PASS();
+}
+
+TEST(js_loader_bindings_displace_only_proven_variables) {
+    const char *cases[] = {
+        "const { paint: draw } = r\\u0065quire('./palette'), palette = r\\u0065quire('./palette');",
+        "const require = fake; const { paint: draw } = r\\u0065quire('./palette'), "
+        "palette = r\\u0065quire('./palette');",
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+        CBMFileResult *r = do_extract(cases[i], CBM_LANG_JAVASCRIPT, "entry.cjs");
+        ASSERT_NOT_NULL(r);
+        int variables = 0;
+        for (int j = 0; j < r->defs.count; j++) {
+            const CBMDefinition *def = &r->defs.items[j];
+            if (!strcmp(def->label, "Variable") &&
+                (!strcmp(def->name, "draw") || !strcmp(def->name, "palette")))
+                variables++;
+        }
+        const CBMImport *draw = imp_by_local(r, "draw");
+        bool valid = i == 0 ? variables == 0 && draw && draw->member &&
+                                  !strcmp(draw->member, "paint") && r->imports.count == 3
+                            : variables == 2 && r->imports.count == 0;
+        cbm_free_result(r);
+        ASSERT_TRUE(valid);
+    }
+    PASS();
+}
+
+TEST(js_mutable_require_members_follow_binding_writes) {
+    const char *source =
+        "let { changed, steady, topLet, innerFn, blocked, defaultWrite } = require('./lib');\n"
+        "var { before, local, repeated, augmented, looped, topVar, noInit } = require('./other');\n"
+        "function replaceBefore() { before++; }\n"
+        "function mutateLocal(local) { local = replacement; }\n"
+        "function mutateBlock() { { let steady; ({v: steady} = replacement); } }\n"
+        "function changeInClosure() { ({v: ch\\u0061nged} = replacement); }\n"
+        "function localFunction() { { function innerFn(){} } innerFn = replacement; }\n"
+        "function blockedHoist() { { let blocked; { function blocked(){} } } "
+        "blocked = replacement; }\n"
+        "function defaults(x = (defaultWrite = replacement)) { var defaultWrite; }\n"
+        "var repeated = replacement;\n"
+        "var noInit;\n"
+        "augmented ||= replacement;\n"
+        "for (looped of replacements) { consume(looped); }\n"
+        "{ function topLet(){} function topVar(){} }\n";
+    CBMFileResult *r = do_extract(source, CBM_LANG_JAVASCRIPT, "entry.cjs");
+    ASSERT_NOT_NULL(r);
+    bool valid =
+        !r->has_error && r->imports.count == 7 && imp_by_path(r, "./lib") &&
+        imp_by_path(r, "./other") && imp_by_local(r, "steady") && imp_by_local(r, "local") &&
+        imp_by_local(r, "topLet") && imp_by_local(r, "innerFn") && imp_by_local(r, "noInit") &&
+        !imp_by_local(r, "blocked") && !imp_by_local(r, "defaultWrite") &&
+        !imp_by_local(r, "topVar") && !imp_by_local(r, "changed") && !imp_by_local(r, "before") &&
+        !imp_by_local(r, "repeated") && !imp_by_local(r, "augmented") && !imp_by_local(r, "looped");
+    cbm_free_result(r);
+    ASSERT_TRUE(valid);
+    PASS();
+}
+
+TEST(js_mutable_require_members_distinguish_catch_bindings) {
+    const char *source =
+        "let { simpleHoist, destructuredHoist, simpleWrite } = require('./lib');\n"
+        "var { topSimple, topDestructured } = require('./other');\n"
+        "try { throw {}; } catch (topSimple) { { function topSimple() {} } }\n"
+        "try { throw {}; } catch ({ topDestructured }) {\n"
+        "  { function topDestructured() {} }\n"
+        "}\n"
+        "function replace() {\n"
+        "  try { throw {}; } catch (simpleHoist) { { function simpleHoist() {} } }\n"
+        "  simpleHoist = replacement;\n"
+        "  try { throw {}; } catch ({ destructuredHoist }) {\n"
+        "    { function destructuredHoist() {} }\n"
+        "  }\n"
+        "  destructuredHoist = replacement;\n"
+        "  try { throw {}; } catch (simpleWrite) { simpleWrite = replacement; }\n"
+        "}\n";
+    CBMFileResult *r = do_extract(source, CBM_LANG_JAVASCRIPT, "entry.cjs");
+    ASSERT_NOT_NULL(r);
+    bool valid = !r->has_error && r->imports.count == 5 && imp_by_path(r, "./lib") &&
+                 imp_by_path(r, "./other") && imp_by_local(r, "simpleHoist") &&
+                 imp_by_local(r, "simpleWrite") && imp_by_local(r, "topDestructured") &&
+                 !imp_by_local(r, "destructuredHoist") && !imp_by_local(r, "topSimple");
+    cbm_free_result(r);
+    ASSERT_TRUE(valid);
+    PASS();
+}
+
+TEST(js_mutable_require_members_resolve_var_initializers_at_write_site) {
+    const char *source =
+        "var { initialized, unpacked, iterated, globalInit, closureWrite, unrelatedCatch } = "
+        "require('./lib');\n"
+        "try { throw 0; } catch (initialized) { var initialized = replacement; }\n"
+        "try { throw 0; } catch (unpacked) { var { value: unpacked } = replacement; }\n"
+        "try { throw 0; } catch (iterated) { for (var iterated of replacements) {} }\n"
+        "var globalInit = replacement;\n"
+        "function change() { closureWrite = replacement; }\n"
+        "try { throw 0; } catch (reason) { var unrelatedCatch = replacement; }\n";
+    CBMFileResult *r = do_extract(source, CBM_LANG_JAVASCRIPT, "entry.cjs");
+    ASSERT_NOT_NULL(r);
+    bool valid = !r->has_error && r->imports.count == 4 && imp_by_path(r, "./lib") &&
+                 imp_by_local(r, "initialized") && imp_by_local(r, "unpacked") &&
+                 imp_by_local(r, "iterated") && !imp_by_local(r, "globalInit") &&
+                 !imp_by_local(r, "closureWrite") && !imp_by_local(r, "unrelatedCatch");
+    cbm_free_result(r);
+    ASSERT_TRUE(valid);
+    PASS();
+}
+
+TEST(ts_loader_writes_through_assertions_disable_folding) {
+    const char *cases[] = {
+        "require! = (request) => request; require('./' + 'dep');\n",
+        "(require as Function) = other; require('./' + 'dep');\n",
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+        CBMFileResult *r = do_extract(cases[i], CBM_LANG_TYPESCRIPT, "entry.cts");
+        ASSERT_NOT_NULL(r);
+        bool valid = !r->has_error && r->imports.count == 0;
+        cbm_free_result(r);
+        ASSERT_TRUE(valid);
+    }
+    PASS();
+}
+
+TEST(js_loader_aliases_keep_independent_shadow_ranges_and_initialization_order) {
+    const char *source = "const first = make(import.meta.url); first('./one');\n"
+                         "if (early) later('./early');\n"
+                         "export const later = another(import.meta.url);\n"
+                         "function local(first) { first('./shadow'); later('./two'); }\n"
+                         "function other({ later }) { first('./three'); later('./shadow'); }\n"
+                         "later('./four'); import { createRequire as make } from 'node:module';\n"
+                         "import { createRequire as another } from 'module';\n";
+    CBMFileResult *r = do_extract(source, CBM_LANG_JAVASCRIPT, "entry.mjs");
+    ASSERT_NOT_NULL(r);
+    bool valid = !r->has_error && r->imports.count == 6 && imp_by_path(r, "./one") &&
+                 imp_by_path(r, "./two") && imp_by_path(r, "./three") && imp_by_path(r, "./four");
+    cbm_free_result(r);
+    ASSERT_TRUE(valid);
+    PASS();
+}
+
+TEST(js_commonjs_loader_keeps_unshadowed_computed_paths) {
+    const char *source =
+        "function run() {\n"
+        "  const file = './dep'; const dep = require(file);\n"
+        "  { let require = fake; const path = './local'; require(path); }\n"
+        "  function nested(require) { const path = './param'; require(path); }\n"
+        "  require('./' + 'other');\n"
+        "}\n"
+        "function shadows() { require('./' + 'hoisted'); if (ok) { var require; } }\n";
+    CBMFileResult *r = do_extract(source, CBM_LANG_JAVASCRIPT, "entry.cjs");
+    ASSERT_NOT_NULL(r);
+    bool valid = !r->has_error && r->imports.count == 2 && imp_by_path(r, "./dep") &&
+                 imp_by_path(r, "./other");
+    cbm_free_result(r);
+    ASSERT_TRUE(valid);
+    PASS();
+}
+
+TEST(ts_merged_namespaces_shadow_computed_require) {
+    const char *source =
+        "namespace N { export var require = (s: string) => s; }\n"
+        "namespace N { export const local = require('./' + 'local'); }\n"
+        "namespace Separate { export const other = require('./' + 'other'); }\n"
+        "namespace Private { var require = (s: string) => s; require('./' + 'private'); }\n"
+        "namespace Private { export const sibling = require('./' + 'sibling'); }\n"
+        "const real = require('./' + 'real');\n";
+    CBMFileResult *r = do_extract(source, CBM_LANG_TYPESCRIPT, "entry.cts");
+    ASSERT_NOT_NULL(r);
+    bool valid = !r->has_error && !r->tree_has_error && !imp_by_path(r, "./local") &&
+                 !imp_by_path(r, "./private") && imp_by_path(r, "./other") &&
+                 imp_by_path(r, "./sibling") && imp_by_path(r, "./real");
+    cbm_free_result(r);
+    ASSERT_TRUE(valid);
+    PASS();
+}
+
+TEST(ts_merged_namespaces_shadow_create_require) {
+    const char *source =
+        "import { createRequire } from 'node:module';\n"
+        "const load = createRequire(import.meta.url);\n"
+        "namespace N { export var load = (s: string) => s; }\n"
+        "namespace N { export const local = load('./local.cjs'); }\n"
+        "namespace \\u0041\\u0041\\u0041\\u0041\\u0041\\u0041\\u0041\\u0041\\u0041\\u0041\\u0041"
+        "\\u0041\\u0041\\u0041\\u0041\\u0041\\u0041\\u0041\\u0041\\u0041\\u0041\\u0041"
+        " { export var load = (s: string) => s; }\n"
+        "namespace AAAAAAAAAAAAAAAAAAAAAA { load('./escaped.cjs'); }\n"
+        "const real = load('./real.cjs');\n";
+    CBMFileResult *r = do_extract(source, CBM_LANG_TYPESCRIPT, "entry.mts");
+    ASSERT_NOT_NULL(r);
+    bool valid = !r->has_error && !r->tree_has_error && !imp_by_path(r, "./local.cjs") &&
+                 !imp_by_path(r, "./escaped.cjs") && imp_by_path(r, "./real.cjs");
+    cbm_free_result(r);
+    ASSERT_TRUE(valid);
+    PASS();
+}
+
+TEST(ts_namespace_loader_shadows_distinguish_roots) {
+    const char *source =
+        "import { createRequire } from 'node:module';\n"
+        "const load = createRequire(import.meta.url);\n"
+        "namespace A { export namespace N { export var load = (s: string) => s; } }\n"
+        "namespace A . N { export const local = load('./nested-local.cjs'); }\n"
+        "namespace B { export namespace N { export const real = load('./nested-real.cjs'); } }\n"
+        "namespace C /* parent */ . N { export var load = (s: string) => s; }\n"
+        "namespace C { export namespace N { export const local = load('./dotted-local.cjs'); } }\n"
+        "namespace D.M { export const real = load('./dotted-real.cjs'); }\n"
+        "namespace Const { export namespace N { export const load = (s: string) => s; } }\n"
+        "namespace Const { export namespace M { export const real = load('./const-real.cjs'); } "
+        "}\n";
+    CBMFileResult *r = do_extract(source, CBM_LANG_TYPESCRIPT, "entry.mts");
+    ASSERT_NOT_NULL(r);
+    bool valid = !r->has_error && !r->tree_has_error && !imp_by_path(r, "./nested-local.cjs") &&
+                 !imp_by_path(r, "./dotted-local.cjs") && imp_by_path(r, "./nested-real.cjs") &&
+                 imp_by_path(r, "./dotted-real.cjs") && imp_by_path(r, "./const-real.cjs");
+    cbm_free_result(r);
+    ASSERT_TRUE(valid);
+    PASS();
+}
+
+TEST(ts_namespace_loader_shadows_follow_merged_paths) {
+    const char *source =
+        "import { createRequire } from 'node:module';\n"
+        "const load = createRequire(import.meta.url);\n"
+        "namespace A { export namespace N { export var load = (s: string) => s; } }\n"
+        "namespace A /* split */ . \\u004e.Deep { load('./child.cjs'); }\n"
+        "namespace A.M { load('./sibling.cjs'); }\n"
+        "namespace A { load('./parent.cjs'); }\n"
+        "namespace Outer { export const load = (s: string) => s; }\n"
+        "namespace Outer.Child { load('./outer-shadow.cjs'); }\n"
+        "namespace Private {\n"
+        "  namespace N { export var load = (s: string) => s; }\n"
+        "  namespace N { load('./private-merge.cjs'); }\n"
+        "}\n"
+        "namespace Private { namespace N { load('./private-other.cjs'); } }\n"
+        "namespace Private.N { load('./public.cjs'); }\n";
+    CBMFileResult *r = do_extract(source, CBM_LANG_TYPESCRIPT, "entry.mts");
+    ASSERT_NOT_NULL(r);
+    bool valid = !r->has_error && !r->tree_has_error && !imp_by_path(r, "./child.cjs") &&
+                 !imp_by_path(r, "./outer-shadow.cjs") && !imp_by_path(r, "./private-merge.cjs") &&
+                 imp_by_path(r, "./sibling.cjs") && imp_by_path(r, "./parent.cjs") &&
+                 imp_by_path(r, "./private-other.cjs") && imp_by_path(r, "./public.cjs");
+    cbm_free_result(r);
+    ASSERT_TRUE(valid);
+    PASS();
+}
+
+TEST(ts_namespace_loader_shadows_follow_exported_value_declarations) {
+    const char *source = "import { createRequire } from 'node:module';\n"
+                         "const load = createRequire(import.meta.url);\n"
+                         "namespace Fun { export function load(s: string) { return s; } }\n"
+                         "namespace Fun { load('./function.cjs'); }\n"
+                         "namespace Gen { export function* load(s: string) { yield s; } }\n"
+                         "namespace Gen { load('./generator.cjs'); }\n"
+                         "namespace Cls { export class load {} }\n"
+                         "namespace Cls { load('./class.cjs'); }\n"
+                         "namespace En { export enum load { Item } }\n"
+                         "namespace En { load('./enum.cjs'); }\n"
+                         "namespace Ambient { export declare function load(s: string): string; }\n"
+                         "namespace Ambient { load('./ambient.cjs'); }\n"
+                         "namespace Type { export type load = string; }\n"
+                         "namespace Type { load('./type.cjs'); }\n"
+                         "load('./outer.cjs');\n";
+    CBMFileResult *r = do_extract(source, CBM_LANG_TYPESCRIPT, "entry.mts");
+    ASSERT_NOT_NULL(r);
+    bool valid = !r->has_error && !r->tree_has_error && !imp_by_path(r, "./function.cjs") &&
+                 !imp_by_path(r, "./generator.cjs") && !imp_by_path(r, "./class.cjs") &&
+                 !imp_by_path(r, "./enum.cjs") && !imp_by_path(r, "./ambient.cjs") &&
+                 imp_by_path(r, "./type.cjs") && imp_by_path(r, "./outer.cjs");
+    cbm_free_result(r);
+    ASSERT_TRUE(valid);
+    PASS();
+}
+
+TEST(ts_namespace_loader_shadows_follow_value_namespaces) {
+    const char *source =
+        "import { createRequire } from 'node:module';\n"
+        "const load = createRequire(import.meta.url);\n"
+        "namespace Nested { export namespace load {\n"
+        "  namespace Types { export interface I {} }\n"
+        "  namespace Value { export const a = 1; }\n"
+        "} }\n"
+        "namespace Nested { load('./nested.cjs'); }\n"
+        "namespace Dotted { export namespace load.A.B { export const a = 1; } }\n"
+        "namespace Dotted { load('./dotted.cjs'); }\n"
+        "namespace TypeOnly { export namespace load {\n"
+        "  export type T = string; namespace Types { export interface I {} }\n"
+        "} }\n"
+        "namespace TypeOnly { load('./types.cjs'); }\n"
+        "namespace DottedTypes { export namespace load.A.B { export interface I {} } }\n"
+        "namespace DottedTypes { load('./dotted-types.cjs'); }\n"
+        "namespace ConstEnum { export namespace load { export const enum E { A } } }\n"
+        "namespace ConstEnum { load('./const-enum.cjs'); }\n"
+        "namespace Private {\n"
+        "  namespace load { export const a = 1; }\n"
+        "  load('./private.cjs');\n"
+        "}\n"
+        "namespace Private { load('./private-other.cjs'); }\n";
+    CBMFileResult *r = do_extract(source, CBM_LANG_TYPESCRIPT, "entry.mts");
+    ASSERT_NOT_NULL(r);
+    bool valid = !r->has_error && !r->tree_has_error && !imp_by_path(r, "./nested.cjs") &&
+                 !imp_by_path(r, "./dotted.cjs") && !imp_by_path(r, "./private.cjs") &&
+                 imp_by_path(r, "./types.cjs") && imp_by_path(r, "./dotted-types.cjs") &&
+                 !imp_by_path(r, "./const-enum.cjs") && imp_by_path(r, "./private-other.cjs");
+    cbm_free_result(r);
+    ASSERT_TRUE(valid);
+    PASS();
+}
+
+TEST(ts_namespace_loader_shadows_handle_many_roots) {
+    const char head[] = "import { createRequire } from 'node:module';\n"
+                        "const load = createRequire(import.meta.url);\n";
+    const char tail[] = "namespace N0 { load('./first'); require('./' + 'first-global'); }\n"
+                        "namespace N31 { load('./last'); require('./' + 'last-global'); }\n"
+                        "namespace Free { load('./visible'); require('./' + 'visible-global'); }\n";
+    enum { num_roots = 32, row_capacity = 128 };
+    char source[sizeof(head) + num_roots * row_capacity + sizeof(tail)];
+    memcpy(source, head, sizeof(head) - 1);
+    char *p = source + sizeof(head) - 1;
+    for (int i = 0; i < num_roots; i++) {
+        int n = snprintf(p, row_capacity,
+                         "namespace N%d { export var load = (s: string) => s, "
+                         "require = (s: string) => s; }\n",
+                         i);
+        ASSERT_TRUE(n > 0 && n < row_capacity);
+        p += n;
+    }
+    memcpy(p, tail, sizeof(tail));
+    CBMFileResult *r = do_extract(source, CBM_LANG_TYPESCRIPT, "entry.ts");
+    ASSERT_NOT_NULL(r);
+    bool valid = !r->has_error && !r->tree_has_error && !imp_by_path(r, "./first") &&
+                 !imp_by_path(r, "./first-global") && !imp_by_path(r, "./last") &&
+                 !imp_by_path(r, "./last-global") && imp_by_path(r, "./visible") &&
+                 imp_by_path(r, "./visible-global");
+    cbm_free_result(r);
+    ASSERT_TRUE(valid);
+    PASS();
+}
+
+TEST(js_module_paths_keep_block_bindings_across_wide_statement_lists) {
+    const char head[] = "const /*scope*/ /*path*/ path = './outer';\n";
+    const char row[] = "import(missing); import(path);\n";
+    const char tail[] = "{ const path = './inner'; require(path); }\n"
+                        "{ import(path); }\n"
+                        "import(path);\n";
+    enum { rows = 2048 };
+    char *source = malloc(sizeof(head) + rows * sizeof(row) + sizeof(tail));
+    ASSERT_NOT_NULL(source);
+    char *p = source;
+    memcpy(p, head, sizeof(head) - 1);
+    p += sizeof(head) - 1;
+    for (int i = 0; i < rows; i++) {
+        memcpy(p, row, sizeof(row) - 1);
+        p += sizeof(row) - 1;
+    }
+    memcpy(p, tail, sizeof(tail));
+    CBMFileResult *r = do_extract(source, CBM_LANG_JAVASCRIPT, "generated.cjs");
+    free(source);
+    ASSERT_NOT_NULL(r);
+    bool valid = !r->has_error && r->imports.count == rows + 2 && imp_by_path(r, "./outer") &&
+                 imp_by_path(r, "./inner");
+    cbm_free_result(r);
+    ASSERT_TRUE(valid);
+    PASS();
+}
+
+TEST(js_module_paths_keep_prior_aliases_after_wide_declarations) {
+    const char head[] = "const path = './dep';\nconst ";
+    const char tail[] = ";\nimport(path);\n";
+    char source[4096];
+    memcpy(source, head, sizeof(head));
+    size_t used = sizeof(head) - 1;
+    for (int i = 0; i < 128; i++) {
+        int n = snprintf(source + used, sizeof(source) - used, "%sa%d = ''", i ? ", " : "", i);
+        ASSERT_TRUE(n > 0 && (size_t)n < sizeof(source) - used);
+        used += (size_t)n;
+    }
+    ASSERT_TRUE(sizeof(tail) <= sizeof(source) - used);
+    memcpy(source + used, tail, sizeof(tail));
+    CBMFileResult *r = do_extract(source, CBM_LANG_JAVASCRIPT, "wide.cjs");
+    ASSERT_NOT_NULL(r);
+    bool valid = !r->has_error && r->imports.count == 1 && imp_by_path(r, "./dep");
+    cbm_free_result(r);
+    ASSERT_TRUE(valid);
+    PASS();
+}
+
+TEST(js_dynamic_import_inside_require_arguments) {
+    CBMFileResult *r = do_extract("const config = require('./config', import('./handler'));\n",
+                                  CBM_LANG_JAVASCRIPT, "lazy.js");
+    ASSERT_NOT_NULL(r);
+    const CBMImport *config = imp_by_local(r, "config");
+    const CBMImport *handler = imp_by_path(r, "./handler");
+    bool require_bound =
+        config && strcmp(config->module_path, "./config") == 0 && !config->local_name_synthesized;
+    bool handler_dependency = handler && !handler->local_name && handler->local_name_synthesized;
+    cbm_free_result(r);
+    ASSERT_TRUE(require_bound);
+    ASSERT_TRUE(handler_dependency);
+    PASS();
+}
+
+TEST(js_commonjs_legacy_path_escapes) {
+    const char *source = "#!/usr/bin/env node\n"
+                         "const loaded = require(/* path */ './\\141pi');\n"
+                         "const later = () => import('./\\377' + '\\400\\8\\9');\n"
+                         "function nested() { return require('./nested\\056js'); }\n"
+                         "require(dynamic, './ignored\\141');\n";
+    CBMFileResult *r = do_extract(source, CBM_LANG_JAVASCRIPT, "entry.cjs");
+    ASSERT_NOT_NULL(r);
+    const CBMImport *loaded = imp_by_local(r, "loaded");
+    bool correct = !r->has_error && r->imports.count == 3 && loaded &&
+                   strcmp(loaded->module_path, "./api") == 0 && imp_by_path(r, "./\xc3\xbf 089") &&
+                   imp_by_path(r, "./nested.js");
+    cbm_free_result(r);
+    ASSERT_TRUE(correct);
+    PASS();
+}
+
+TEST(js_legacy_path_escapes_rejected_outside_sloppy_commonjs) {
+    static const struct {
+        const char *source;
+        CBMLanguage language;
+        const char *path;
+    } cases[] = {
+        {"require('./\\141'); import('./\\142');", CBM_LANG_JAVASCRIPT, "entry.js"},
+        {"require('./\\141'); import('./\\142');", CBM_LANG_JAVASCRIPT, "entry.mjs"},
+        {"require('./\\141'); import('./\\142');", CBM_LANG_TYPESCRIPT, "entry.cts"},
+        {"// comment\n'first directive'; 'use strict'; require('./\\141');", CBM_LANG_JAVASCRIPT,
+         "entry.cjs"},
+        {"function f() { 'use strict'; return () => import('./\\142'); }", CBM_LANG_JAVASCRIPT,
+         "entry.cjs"},
+        {"class C { static { require('./\\141'); } }", CBM_LANG_JAVASCRIPT, "entry.cjs"},
+        {"require('./\\141'); export {};", CBM_LANG_JAVASCRIPT, "entry.cjs"},
+        {"import('./\\142'); const url = import.meta.url;", CBM_LANG_JAVASCRIPT, "entry.cjs"},
+        {"require(`./\\141`); import(`./\\142`);", CBM_LANG_JAVASCRIPT, "entry.cjs"},
+        {"require('./\\000a'); import('./\\08');", CBM_LANG_JAVASCRIPT, "entry.cjs"},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+        CBMFileResult *r = do_extract(cases[i].source, cases[i].language, cases[i].path);
+        ASSERT_NOT_NULL(r);
+        int count = r->imports.count;
+        cbm_free_result(r);
+        if (count != 0) {
+            printf("  FAIL [%s]: %d invalid module paths for %s\n", cases[i].path, count,
+                   cases[i].source);
+        }
+        ASSERT_EQ(count, 0);
+    }
+    PASS();
+}
+
 TEST(js_import_local_name_synthesized) {
     CBMFileResult *r = do_extract("import axios from 'axios';\n"
                                   "import * as fs from 'node:fs';\n"
@@ -1585,6 +4344,85 @@ SUITE(extraction_imports) {
     RUN_TEST(es_named_import_member_survives_compaction);
     RUN_TEST(es_reexport_names_and_star_survive_compaction);
     RUN_TEST(es_reexport_namespace_is_one_named_row);
+
+    RUN_TEST(js_dynamic_imports_fold_static_module_paths);
+    RUN_TEST(ts_import_type_queries_are_not_dynamic_imports);
+    RUN_TEST(js_module_paths_fold_prior_constants_and_known_conditions);
+    RUN_TEST(js_module_paths_refuse_unproven_bindings_and_loaders);
+    RUN_TEST(js_module_paths_do_not_assume_require_in_explicit_esm);
+    RUN_TEST(js_module_paths_use_proven_create_require);
+    RUN_TEST(js_module_paths_refuse_unproven_create_require);
+    RUN_TEST(js_loader_shadowing_is_local_to_the_binding_scope);
+    RUN_TEST(js_loader_reads_preserve_same_scope_imports);
+    RUN_TEST(js_module_loader_ignores_unrelated_eval_and_escaped_names);
+    RUN_TEST(js_loader_and_dynamic_import_share_decoded_identifier_names);
+    RUN_TEST(js_escaped_commonjs_require_checks_local_bindings);
+    RUN_TEST(js_commonjs_literal_loaders_keep_legacy_imports);
+    RUN_TEST(js_commonjs_block_function_can_shadow_loader_outside_block);
+    RUN_TEST(js_commonjs_block_function_respects_intervening_lexical_bindings);
+    RUN_TEST(js_create_require_retains_exported_loader_results);
+    RUN_TEST(js_loader_bindings_keep_only_local_export_names);
+    RUN_TEST(ts_escaped_require_retains_exported_variable);
+    RUN_TEST(js_default_export_collects_names_from_nested_literals);
+    RUN_TEST(ts_default_export_collects_names_through_type_wrappers);
+    RUN_TEST(js_default_export_follows_top_level_const_aliases);
+    RUN_TEST(ts_default_export_specifier_follows_later_const_alias);
+    RUN_TEST(ts_type_only_default_exports_do_not_retain_loader_variables);
+    RUN_TEST(ts_type_identifier_is_a_value_default_export);
+    RUN_TEST(ts_type_identifier_default_specifier_parse_error_retains_variables);
+    RUN_TEST(js_named_exports_follow_const_aliases);
+    RUN_TEST(js_default_export_const_alias_stops_on_unproven_initializers);
+    RUN_TEST(ts_mutable_require_export_keeps_reassigned_loader_result);
+    RUN_TEST(ts_exported_object_mutations_retain_loader_variables);
+    RUN_TEST(ts_exported_object_calls_retain_loader_variables);
+    RUN_TEST(ts_exported_object_calls_follow_returned_callables);
+    RUN_TEST(es_exported_object_calls_follow_imported_returns);
+    RUN_TEST(es_exported_object_calls_follow_awaited_returns_and_loader_aliases);
+    RUN_TEST(es_awaited_promise_resolve_guards_computed_alias_escapes);
+    RUN_TEST(js_runtime_summary_distinguishes_edges_and_promise_effects);
+    RUN_TEST(js_runtime_summary_detects_promise_effects_without_edges);
+    RUN_TEST(js_runtime_summary_resolves_prior_const_module_paths);
+    RUN_TEST(js_runtime_summary_checks_node_module_require);
+    RUN_TEST(js_runtime_filename_allows_direct_require);
+    RUN_TEST(js_runtime_module_require_budget_stays_conservative);
+    RUN_TEST(es_awaited_promise_resolve_honors_project_initialization);
+    RUN_TEST(ts_awaited_promise_resolve_does_not_follow_imported_receiver_with_mutable_require);
+#if defined(CBM_CALL_REFERENCE_LOOKUP_TEST_API) && CBM_CALL_REFERENCE_LOOKUP_TEST_API
+    RUN_TEST(es_loader_argument_probes_reuse_complete_negative_traversals);
+    RUN_TEST(es_loader_argument_probes_reuse_paths_to_loader);
+    RUN_TEST(js_runtime_module_require_probes_scale);
+#endif
+    RUN_TEST(ts_exported_object_calls_select_known_getters);
+    RUN_TEST(es_exported_object_calls_select_class_getters);
+    RUN_TEST(es_exported_object_calls_follow_class_receivers);
+    RUN_TEST(js_exported_functions_and_classes_retain_loader_variables);
+    RUN_TEST(es_exported_classes_follow_possible_bases);
+    RUN_TEST(ts_exported_classes_follow_a_deep_chain_of_static_fields);
+    RUN_TEST(ts_exported_objects_among_wide_declarations_and_deep_reads);
+    RUN_TEST(ts_module_var_exports_retain_loader_variables);
+    RUN_TEST(ts_multiple_exports_grow_and_reuse_the_value_stack);
+    RUN_TEST(js_default_export_retains_loader_variables_for_unknown_calls);
+    RUN_TEST(ts_loader_ignores_exports_inside_ambient_modules);
+    RUN_TEST(js_create_require_binds_relative_destructured_members);
+    RUN_TEST(js_loader_bindings_displace_only_proven_variables);
+    RUN_TEST(js_mutable_require_members_follow_binding_writes);
+    RUN_TEST(js_mutable_require_members_distinguish_catch_bindings);
+    RUN_TEST(js_mutable_require_members_resolve_var_initializers_at_write_site);
+    RUN_TEST(ts_loader_writes_through_assertions_disable_folding);
+    RUN_TEST(js_loader_aliases_keep_independent_shadow_ranges_and_initialization_order);
+    RUN_TEST(js_commonjs_loader_keeps_unshadowed_computed_paths);
+    RUN_TEST(ts_merged_namespaces_shadow_computed_require);
+    RUN_TEST(ts_merged_namespaces_shadow_create_require);
+    RUN_TEST(ts_namespace_loader_shadows_distinguish_roots);
+    RUN_TEST(ts_namespace_loader_shadows_follow_merged_paths);
+    RUN_TEST(ts_namespace_loader_shadows_follow_exported_value_declarations);
+    RUN_TEST(ts_namespace_loader_shadows_follow_value_namespaces);
+    RUN_TEST(ts_namespace_loader_shadows_handle_many_roots);
+    RUN_TEST(js_module_paths_keep_block_bindings_across_wide_statement_lists);
+    RUN_TEST(js_module_paths_keep_prior_aliases_after_wide_declarations);
+    RUN_TEST(js_dynamic_import_inside_require_arguments);
+    RUN_TEST(js_commonjs_legacy_path_escapes);
+    RUN_TEST(js_legacy_path_escapes_rejected_outside_sloppy_commonjs);
 
     /* #1128 binding facts for the same-module bound-receiver guard */
     RUN_TEST(js_import_local_name_synthesized);

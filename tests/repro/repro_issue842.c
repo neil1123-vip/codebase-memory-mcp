@@ -251,6 +251,7 @@ static int collect_edge_sources(const RFile *files, int nfiles, const char *node
             continue;
         }
         if (!src_node.file_path || !src_node.file_path[0]) {
+            cbm_node_free_fields(&src_node);
             continue;
         }
         /* Set semantics: skip a file_path already collected. */
@@ -261,10 +262,10 @@ static int collect_edge_sources(const RFile *files, int nfiles, const char *node
                 break;
             }
         }
-        if (dup) {
-            continue;
+        if (!dup) {
+            out[found++] = strdup(src_node.file_path);
         }
-        out[found++] = strdup(src_node.file_path);
+        cbm_node_free_fields(&src_node);
     }
 
     cbm_store_free_edges(edges, nedges);

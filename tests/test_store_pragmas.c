@@ -490,6 +490,47 @@ TEST(query_open_busy_does_not_fallback_to_immutable_issue3464) {
     PASS();
 }
 
+TEST(coverage_queries_keep_the_snapshot_of_the_report_metadata) {
+    char *td = th_mktempdir("cbm_coverage_snapshot");
+    ASSERT_NOT_NULL(td);
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/report.db", td);
+    cbm_store_t *writer = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(writer);
+    ASSERT_EQ(cbm_store_upsert_project(writer, "p", td), CBM_STORE_OK);
+    cbm_store_t *reader = cbm_store_open_path_query(db_path);
+    ASSERT_NOT_NULL(reader);
+    ASSERT_TRUE(cbm_store_read_batch_begin(reader));
+    cbm_project_t project = {0};
+    ASSERT_EQ(cbm_store_get_project(reader, "p", &project), CBM_STORE_OK);
+    cbm_project_free_fields(&project);
+
+    /* Another WAL connection publishes a gap while the tool verifies source files. */
+    ASSERT_EQ(cbm_store_exec(writer, "INSERT INTO index_coverage VALUES"
+                                     "('p','src/a.c','parse_partial','1-2');"),
+              CBM_STORE_OK);
+    cbm_store_read_batch_expire_for_test(reader);
+    cbm_coverage_row_t *rows = NULL;
+    int count = 0, total = 0;
+    ASSERT_EQ(cbm_store_coverage_get_path(reader, "p", "src/a.c", &rows, &count), CBM_STORE_OK);
+    ASSERT_EQ(count, 0);
+    cbm_store_free_coverage(rows, count);
+    ASSERT_EQ(cbm_store_coverage_get_scope_page(reader, "p", "src", 0, 1, &rows, &count, &total),
+              CBM_STORE_OK);
+    ASSERT_EQ(total, 0);
+    cbm_store_free_coverage(rows, count);
+
+    cbm_store_read_batch_end(reader);
+    ASSERT_EQ(cbm_store_coverage_get_path(reader, "p", "src/a.c", &rows, &count), CBM_STORE_OK);
+    ASSERT_EQ(count, 1);
+    ASSERT_STR_EQ(rows[0].detail, "1-2");
+    cbm_store_free_coverage(rows, count);
+    cbm_store_close(reader);
+    cbm_store_close(writer);
+    th_rmtree(td);
+    PASS();
+}
+
 #ifndef _WIN32
 static bool g_immutable_wal_warn_seen;
 static void capture_immutable_wal_warn(const char *line) {
@@ -590,6 +631,7 @@ TEST(query_open_immutable_fallback_warns_on_nonempty_wal_issue3464) {
 }
 
 SUITE(store_pragmas) {
+    RUN_TEST(coverage_queries_keep_the_snapshot_of_the_report_metadata);
     RUN_TEST(store_read_batch_snapshot_renews);
     RUN_TEST(journal_size_limit_bounds_wal_issue1083);
     RUN_TEST(store_role_pragmas_issue1419);

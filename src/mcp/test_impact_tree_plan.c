@@ -229,6 +229,7 @@ bool tpt_plan(tpt_context *c, const cbm_pinned_tree_options_t *o,
             return false;
         t->objects[i].handle = TPT_INVALID_HANDLE;
     }
+    t->object_handles_initialized = true;
     t->objects[0].path = t->basename;
     t->objects[0].length = 41;
     t->objects[0].parent = SIZE_MAX;

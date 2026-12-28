@@ -2479,7 +2479,7 @@ static void handle_k8s_manifest(cbm_pipeline_ctx_t *ctx, const char *rel_path, c
     }
 
     /* Compute file node QN for DEFINES edges */
-    char *file_qn = cbm_pipeline_fqn_compute(ctx->project_name, rel_path, "__file__");
+    char *file_qn = cbm_pipeline_fqn_file(ctx->project_name, rel_path);
     const cbm_gbuf_node_t *file_node = file_qn ? cbm_gbuf_find_by_qn(ctx->gbuf, file_qn) : NULL;
     free(file_qn);
 
@@ -2814,7 +2814,7 @@ static int64_t k8s_chart_upsert(cbm_pipeline_ctx_t *ctx, const char *rel_path, c
         cbm_gbuf_upsert_node(ctx->gbuf, "Chart", name, chart_qn, rel_path, SKIP_ONE, 0, props);
     free(chart_qn);
 
-    char *file_qn = cbm_pipeline_fqn_compute(ctx->project_name, rel_path, "__file__");
+    char *file_qn = cbm_pipeline_fqn_file(ctx->project_name, rel_path);
     const cbm_gbuf_node_t *file_node = file_qn ? cbm_gbuf_find_by_qn(ctx->gbuf, file_qn) : NULL;
     if (file_node && chart_id > 0) {
         cbm_gbuf_insert_edge(ctx->gbuf, file_node->id, chart_id, "DEFINES", "{}");
@@ -3090,7 +3090,7 @@ static void handle_dep_manifest(cbm_pipeline_ctx_t *ctx, const char *rel_path, c
     if (!source) {
         return;
     }
-    char *file_qn = cbm_pipeline_fqn_compute(ctx->project_name, rel_path, "__file__");
+    char *file_qn = cbm_pipeline_fqn_file(ctx->project_name, rel_path);
     const cbm_gbuf_node_t *src = file_qn ? cbm_gbuf_find_by_qn(ctx->gbuf, file_qn) : NULL;
     free(file_qn);
     if (!src) {
@@ -4192,8 +4192,10 @@ static const cbm_helm_defines_t *k8s_helm_defines(cbm_pipeline_ctx_t *ctx, k8s_b
                     continue;
                 }
                 k8s_chart_family(b, dir, fam, sizeof(fam));
-                h->tpls[h->ntpl++] =
-                    (k8s_htpl_t){cbm_arena_strdup(&h->a, fp), cbm_arena_strdup(&h->a, fam)};
+                k8s_htpl_t tpl = {cbm_arena_strdup(&h->a, fp), cbm_arena_strdup(&h->a, fam)};
+                if (tpl.file && tpl.family) {
+                    h->tpls[h->ntpl++] = tpl;
+                }
             }
         }
     }
@@ -4201,7 +4203,7 @@ static const cbm_helm_defines_t *k8s_helm_defines(cbm_pipeline_ctx_t *ctx, k8s_b
     if (!d) {
         return NULL;
     }
-    for (int i = 0; i < h->ntpl; i++) {
+    for (int i = 0; h->tpls && i < h->ntpl; i++) {
         if (strcmp(h->tpls[i].family, family) != 0) {
             continue;
         }
@@ -4780,8 +4782,8 @@ static bool k8s_helm_has_host(const char *ref) {
 static void k8s_helm_convention(cbm_pipeline_ctx_t *ctx, k8s_helm_t *h, int64_t src,
                                 const char *via, yyjson_mut_val *v, const char *path,
                                 k8s_himgs_t *emitted) {
-    size_t idx, max;
     if (yyjson_mut_is_arr(v)) {
+        size_t idx, max;
         yyjson_mut_val *it;
         yyjson_mut_arr_foreach(v, idx, max, it) {
             k8s_helm_convention(ctx, h, src, via, it,
@@ -4834,9 +4836,9 @@ static void k8s_helm_convention(cbm_pipeline_ctx_t *ctx, k8s_helm_t *h, int64_t 
             }
         }
     }
-    yyjson_mut_val *k;
-    yyjson_mut_val *child;
-    yyjson_mut_obj_foreach(v, idx, max, k, child) {
+    yyjson_mut_obj_iter iter = yyjson_mut_obj_iter_with(v);
+    for (yyjson_mut_val *k; (k = yyjson_mut_obj_iter_next(&iter)) != NULL;) {
+        yyjson_mut_val *child = yyjson_mut_obj_iter_get_val(k);
         if (!yyjson_mut_is_obj(child) && !yyjson_mut_is_arr(child)) {
             continue;
         }
@@ -5146,15 +5148,69 @@ static char *k8s_keys_union(char *a, yyjson_val *bv, bool *lost) {
     return a;
 }
 
+typedef struct {
+    k8s_cimg_t *v;
+    int n;
+    int cap;
+} k8s_cimgs_t;
+
+static k8s_cimg_t *k8s_chart_image(k8s_cimgs_t *images, int64_t chart, int64_t img) {
+    for (int i = images->n - SKIP_ONE; i >= 0; i--) {
+        if (images->v[i].chart == chart && images->v[i].img == img) {
+            return &images->v[i];
+        }
+    }
+    if (!k8s_grow((void **)&images->v, &images->cap, images->n, sizeof(*images->v))) {
+        return NULL;
+    }
+    k8s_cimg_t *entry = &images->v[images->n++];
+    *entry = (k8s_cimg_t){.chart = chart, .img = img};
+    return entry;
+}
+
+static void k8s_collect_object_images(cbm_pipeline_ctx_t *ctx, int64_t chart, int64_t object,
+                                      k8s_cimgs_t *images) {
+    const cbm_gbuf_edge_t **use = NULL;
+    int nu = 0;
+    if (cbm_gbuf_find_edges_by_source_type(ctx->gbuf, object, "USAGE", &use, &nu) != 0) {
+        return;
+    }
+    for (int u = 0; u < nu; u++) {
+        const cbm_gbuf_node_t *img = cbm_gbuf_find_by_id(ctx->gbuf, use[u]->target_id);
+        const char *up = use[u]->properties_json;
+        if (!img || !img->label || strcmp(img->label, "Image") != 0 || !up ||
+            !strstr(up, "\"ref\":\"image\"")) {
+            continue;
+        }
+        k8s_cimg_t *entry = k8s_chart_image(images, chart, img->id);
+        if (!entry) {
+            break;
+        }
+        /* the USAGE's default_of, read as JSON (a key path may hold `]`) */
+        yyjson_doc *ud = yyjson_read(up, strlen(up), 0);
+        if (!ud) {
+            entry->lost = true;
+            continue;
+        }
+        yyjson_val *dv = yyjson_obj_get(yyjson_doc_get_root(ud), "default_of");
+        if (!dv) {
+            entry->literal = true;
+        } else if (yyjson_is_arr(dv)) {
+            entry->keys = k8s_keys_union(entry->keys, dv, &entry->lost);
+        } else {
+            entry->lost = true;
+        }
+        yyjson_doc_free(ud);
+    }
+}
+
 static void k8s_link_chart_images(cbm_pipeline_ctx_t *ctx) {
     const cbm_gbuf_node_t **charts = NULL;
     int nc = 0;
     if (cbm_gbuf_find_by_label(ctx->gbuf, "Chart", &charts, &nc) != 0 || nc == 0) {
         return;
     }
-    k8s_cimg_t *v = NULL;
-    int n = 0;
-    int cap = 0;
+    k8s_cimgs_t images = {0};
     for (int c = 0; c < nc; c++) {
         const cbm_gbuf_edge_t **dep = NULL;
         int nd = 0;
@@ -5167,59 +5223,22 @@ static void k8s_link_chart_images(cbm_pipeline_ctx_t *ctx) {
             if (!dp || !strstr(dp, "\"via\":\"chart\"") || strstr(dp, "\"ref\":")) {
                 continue;
             }
-            const cbm_gbuf_edge_t **use = NULL;
-            int nu = 0;
-            if (cbm_gbuf_find_edges_by_source_type(ctx->gbuf, dep[d]->target_id, "USAGE", &use,
-                                                   &nu) != 0) {
-                continue;
-            }
-            for (int u = 0; u < nu; u++) {
-                const cbm_gbuf_node_t *img = cbm_gbuf_find_by_id(ctx->gbuf, use[u]->target_id);
-                const char *up = use[u]->properties_json;
-                if (!img || !img->label || strcmp(img->label, "Image") != 0 || !up ||
-                    !strstr(up, "\"ref\":\"image\"")) {
-                    continue;
-                }
-                int at = -SKIP_ONE;
-                for (int i = n - SKIP_ONE; i >= 0 && at < 0; i--) {
-                    at = v[i].chart == charts[c]->id && v[i].img == img->id ? i : at;
-                }
-                if (at < 0) {
-                    if (!k8s_grow((void **)&v, &cap, n, sizeof(*v))) {
-                        break;
-                    }
-                    v[n] = (k8s_cimg_t){charts[c]->id, img->id, false, false, NULL};
-                    at = n++;
-                }
-                /* the USAGE's default_of, read as JSON (a key path may hold `]`) */
-                yyjson_doc *ud = yyjson_read(up, strlen(up), 0);
-                yyjson_val *dv = ud ? yyjson_obj_get(yyjson_doc_get_root(ud), "default_of") : NULL;
-                if (!ud) {
-                    v[at].lost = true;
-                } else if (!dv) {
-                    v[at].literal = true;
-                } else if (yyjson_is_arr(dv)) {
-                    v[at].keys = k8s_keys_union(v[at].keys, dv, &v[at].lost);
-                } else {
-                    v[at].lost = true;
-                }
-                if (ud) {
-                    yyjson_doc_free(ud);
-                }
-            }
+            k8s_collect_object_images(ctx, charts[c]->id, dep[d]->target_id, &images);
         }
     }
-    for (int i = 0; i < n; i++) {
+    k8s_cimg_t *v = images.v;
+    for (int i = 0; i < images.n; i++) {
         bool marked = !v[i].literal && v[i].keys;
         if (!v[i].literal && v[i].lost) {
             cbm_free(CBM_MEM_CLASS_OTHER, v[i].keys);
             continue; /* the mark is not whole: no edge rather than an unmarked one */
         }
-        size_t pn = (marked ? strlen(v[i].keys) : 0) + CBM_SZ_64;
+        const char *keys = marked ? v[i].keys : "";
+        size_t pn = strlen(keys) + CBM_SZ_64;
         char *props = cbm_alloc(CBM_MEM_CLASS_OTHER, pn);
         if (props) {
             snprintf(props, pn, "{\"via\":\"chart\",\"ref\":\"image\"%s%s}",
-                     marked ? ",\"default_of\":" : "", marked ? v[i].keys : "");
+                     marked ? ",\"default_of\":" : "", keys);
             cbm_gbuf_insert_edge(ctx->gbuf, v[i].chart, v[i].img, "DEPLOYS", props);
             cbm_free(CBM_MEM_CLASS_OTHER, props);
         }
@@ -5242,11 +5261,14 @@ static void k8s_link_chart_refs(k8s_dep_link_t *l, const k8s_hr_t *oci) {
     while (start > 0 && url[start - SKIP_ONE] != '/') {
         start--;
     }
-    if (start == 0 || start == end || end - start >= CBM_SZ_256) {
+    if (start == 0 || start == end) {
         return;
     }
     char name[CBM_SZ_256];
-    snprintf(name, sizeof(name), "%.*s", (int)(end - start), url + start);
+    int written = snprintf(name, sizeof(name), "%.*s", (int)(end - start), url + start);
+    if (written < 0 || (size_t)written >= sizeof(name)) {
+        return;
+    }
     char esc_name[CBM_SZ_512];
     char esc_url[CBM_SZ_1K];
     cbm_json_escape(esc_name, (int)sizeof(esc_name), name);

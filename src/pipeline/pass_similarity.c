@@ -26,6 +26,7 @@ enum {
 };
 #include "pipeline/worker_pool.h"
 
+#include <limits.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -112,6 +113,20 @@ static int cmp_fp_entry_by_qn(const void *pa, const void *pb) {
     return 0;
 }
 
+static fp_entry_t *grow_fp_entries(fp_entry_t *entries, int *cap) {
+    if (*cap > INT_MAX / FP_ENTRY_GROW ||
+        (size_t)*cap > SIZE_MAX / FP_ENTRY_GROW / sizeof(*entries)) {
+        return NULL;
+    }
+    int new_cap = *cap < FP_ENTRY_INIT_CAP ? FP_ENTRY_INIT_CAP : *cap * FP_ENTRY_GROW;
+    fp_entry_t *grown =
+        cbm_realloc(CBM_MEM_CLASS_SEMANTIC, entries, (size_t)new_cap * sizeof(*entries));
+    if (grown) {
+        *cap = new_cap;
+    }
+    return grown;
+}
+
 /* Collect all Function/Method nodes with fingerprints from graph buffer. */
 static int collect_fp_entries(cbm_gbuf_t *gbuf, fp_entry_t **out_entries) {
     fp_entry_t *entries = NULL;
@@ -134,14 +149,12 @@ static int collect_fp_entries(cbm_gbuf_t *gbuf, fp_entry_t **out_entries) {
                 continue;
             }
             if (count >= cap) {
-                int new_cap = cap < FP_ENTRY_INIT_CAP ? FP_ENTRY_INIT_CAP : cap * FP_ENTRY_GROW;
-                fp_entry_t *grown = cbm_realloc(CBM_MEM_CLASS_SEMANTIC, entries,
-                                                (size_t)new_cap * sizeof(fp_entry_t));
+                fp_entry_t *grown = grow_fp_entries(entries, &cap);
                 if (!grown) {
-                    break;
+                    cbm_free(CBM_MEM_CLASS_SEMANTIC, entries);
+                    return CBM_PIPELINE_ABORT_PRESERVE_DB;
                 }
                 entries = grown;
-                cap = new_cap;
             }
             entries[count++] = (fp_entry_t){
                 .node_id = n->id,
@@ -178,20 +191,25 @@ typedef struct {
     int cap;
 } sim_edge_buf_t;
 
-static void sim_edge_buf_push(sim_edge_buf_t *buf, int64_t src, int64_t tgt, double jaccard,
+static bool sim_edge_buf_push(sim_edge_buf_t *buf, int64_t src, int64_t tgt, double jaccard,
                               bool same_file) {
     if (buf->count >= buf->cap) {
+        if (buf->cap > INT_MAX / SIM_EDGE_GROW ||
+            (size_t)buf->cap > SIZE_MAX / SIM_EDGE_GROW / sizeof(*buf->edges)) {
+            return false;
+        }
         int nc = buf->cap < SIM_EDGE_INIT_CAP ? SIM_EDGE_INIT_CAP : buf->cap * SIM_EDGE_GROW;
         sim_deferred_edge_t *grown = cbm_realloc(CBM_MEM_CLASS_SEMANTIC, buf->edges,
                                                  (size_t)nc * sizeof(sim_deferred_edge_t));
         if (!grown) {
-            return;
+            return false;
         }
         buf->edges = grown;
         buf->cap = nc;
     }
     buf->edges[buf->count++] = (sim_deferred_edge_t){
         .source_id = src, .target_id = tgt, .jaccard = jaccard, .same_file = same_file};
+    return true;
 }
 
 typedef struct {
@@ -200,10 +218,34 @@ typedef struct {
     const cbm_lsh_index_t *lsh;
     sim_edge_buf_t *worker_bufs;
     _Atomic int next_idx;
-    _Atomic int *edge_counts; /* shared atomic array, one per entry */
+    _Atomic bool failed;
 } sim_query_ctx_t;
 
 enum { SIM_CAND_CAP = 4096 };
+
+static bool sim_collect_edges(sim_edge_buf_t *buf, const fp_entry_t *src,
+                              const cbm_lsh_entry_t **cands, int cand_count) {
+    int emitted = 0;
+    for (int c = 0; c < cand_count && emitted < CBM_MINHASH_MAX_EDGES_PER_NODE; c++) {
+        const cbm_lsh_entry_t *cand = cands[c];
+        /* Pair ownership follows stable QN order so the edge cap is deterministic. */
+        if (cand->node_id == src->node_id || strcmp(src->ext, cand->file_ext) != 0 || !src->qn ||
+            !cand->qualified_name || strcmp(src->qn, cand->qualified_name) >= 0) {
+            continue;
+        }
+        double jaccard = cbm_minhash_jaccard(&src->fp, cand->fingerprint);
+        if (jaccard < CBM_MINHASH_JACCARD_THRESHOLD) {
+            continue;
+        }
+        bool same_file =
+            src->file_path && cand->file_path && strcmp(src->file_path, cand->file_path) == 0;
+        if (!sim_edge_buf_push(buf, src->node_id, cand->node_id, jaccard, same_file)) {
+            return false;
+        }
+        emitted++;
+    }
+    return true;
+}
 
 static void sim_query_worker(int worker_id, void *ctx_ptr) {
     sim_query_ctx_t *sc = ctx_ptr;
@@ -214,78 +256,98 @@ static void sim_query_worker(int worker_id, void *ctx_ptr) {
     const cbm_lsh_entry_t *cands[SIM_CAND_CAP];
     cbm_lsh_seen_t *seen = cbm_lsh_seen_new();
     if (!seen) {
-        return; /* the other workers claim the entries this one leaves */
+        atomic_store_explicit(&sc->failed, true, memory_order_relaxed);
+        return;
     }
 
-    while (true) {
+    while (!atomic_load_explicit(&sc->failed, memory_order_relaxed)) {
         int i = atomic_fetch_add_explicit(&sc->next_idx, SKIP_ONE, memory_order_relaxed);
         if (i >= sc->entry_count) {
             break;
         }
 
-        int ec = atomic_load_explicit(&sc->edge_counts[i], memory_order_relaxed);
-        if (ec >= CBM_MINHASH_MAX_EDGES_PER_NODE) {
-            continue;
-        }
-
         const fp_entry_t *src = &sc->entries[i];
         int cand_count = cbm_lsh_query_into_seen(sc->lsh, &src->fp, cands, SIM_CAND_CAP, seen);
-
-        int emitted = 0;
-        for (int c = 0; c < cand_count; c++) {
-            const cbm_lsh_entry_t *cand = cands[c];
-            if (cand->node_id == src->node_id) {
-                continue;
-            }
-            if (strcmp(src->ext, cand->file_ext) != 0) {
-                continue;
-            }
-            /* Pair ownership by canonical QN order, not node id: ids are
-             * assigned in parallel-merge order and vary run to run, which
-             * flipped which side owned a pair and (with the per-source edge
-             * cap) flickered the emitted set (determinism). */
-            if (!src->qn || !cand->qualified_name || strcmp(src->qn, cand->qualified_name) >= 0) {
-                continue;
-            }
-
-            int cur = atomic_load_explicit(&sc->edge_counts[i], memory_order_relaxed);
-            if (cur + emitted >= CBM_MINHASH_MAX_EDGES_PER_NODE) {
-                break;
-            }
-
-            double jaccard = cbm_minhash_jaccard(&src->fp, cand->fingerprint);
-            if (jaccard < CBM_MINHASH_JACCARD_THRESHOLD) {
-                continue;
-            }
-
-            bool same_file =
-                src->file_path && cand->file_path && strcmp(src->file_path, cand->file_path) == 0;
-            sim_edge_buf_push(my_buf, src->node_id, cand->node_id, jaccard, same_file);
-            emitted++;
-        }
-        if (emitted > 0) {
-            atomic_fetch_add_explicit(&sc->edge_counts[i], emitted, memory_order_relaxed);
+        if (!sim_collect_edges(my_buf, src, cands, cand_count)) {
+            atomic_store_explicit(&sc->failed, true, memory_order_relaxed);
+            break;
         }
     }
     cbm_lsh_seen_free(seen);
 }
 
-/* Merge worker edge buffers into gbuf. Returns total edge count. Frees worker buffers. */
-static int merge_sim_edges(cbm_gbuf_t *gbuf, sim_edge_buf_t *worker_bufs, int worker_count) {
+/* Merge into the staging graph only after all workers finish successfully. */
+static int merge_sim_edges(cbm_gbuf_t *gbuf, const sim_edge_buf_t *worker_bufs, int worker_count) {
     int total = 0;
     for (int w = 0; w < worker_count; w++) {
         for (int e = 0; e < worker_bufs[w].count; e++) {
-            sim_deferred_edge_t *de = &worker_bufs[w].edges[e];
+            const sim_deferred_edge_t *de = &worker_bufs[w].edges[e];
             char props[PROPS_BUF_LEN];
             snprintf(props, sizeof(props), "{\"jaccard\":%.3f,\"same_file\":%s}", de->jaccard,
                      de->same_file ? "true" : "false");
-            cbm_gbuf_insert_edge(gbuf, de->source_id, de->target_id, "SIMILAR_TO", props);
+            if (cbm_gbuf_insert_edge(gbuf, de->source_id, de->target_id, "SIMILAR_TO", props) <=
+                0) {
+                return CBM_PIPELINE_ABORT_PRESERVE_DB;
+            }
             total++;
         }
+    }
+    return total;
+}
+
+static int query_sim_edges(cbm_gbuf_t *gbuf, const cbm_lsh_index_t *lsh, const fp_entry_t *entries,
+                           int entry_count) {
+    CBM_PROF_START(t_query_emit);
+    int worker_count = cbm_default_worker_count(false);
+    sim_edge_buf_t *worker_bufs =
+        cbm_calloc_array(CBM_MEM_CLASS_SEMANTIC, (size_t)worker_count, sizeof(*worker_bufs));
+    if (!worker_bufs) {
+        return CBM_PIPELINE_ABORT_PRESERVE_DB;
+    }
+
+    sim_query_ctx_t sc = {
+        .entries = entries,
+        .entry_count = entry_count,
+        .lsh = lsh,
+        .worker_bufs = worker_bufs,
+    };
+    atomic_init(&sc.next_idx, 0);
+    atomic_init(&sc.failed, false);
+    cbm_parallel_for_opts_t opts = {.max_workers = worker_count, .force_pthreads = false};
+    cbm_parallel_for(worker_count, sim_query_worker, &sc, opts);
+    CBM_PROF_END_N("similarity", "3_query_parallel", t_query_emit, entry_count);
+
+    CBM_PROF_START(t_merge);
+    int total = atomic_load_explicit(&sc.failed, memory_order_relaxed)
+                    ? CBM_PIPELINE_ABORT_PRESERVE_DB
+                    : merge_sim_edges(gbuf, worker_bufs, worker_count);
+    CBM_PROF_END_N("similarity", "4_edge_merge_seq", t_merge, total);
+    for (int w = 0; w < worker_count; w++) {
         cbm_free(CBM_MEM_CLASS_SEMANTIC, worker_bufs[w].edges);
     }
     cbm_free(CBM_MEM_CLASS_SEMANTIC, worker_bufs);
     return total;
+}
+
+static cbm_lsh_index_t *build_sim_lsh(const fp_entry_t *entries, int entry_count) {
+    cbm_lsh_index_t *lsh = cbm_lsh_new();
+    if (!lsh) {
+        return NULL;
+    }
+    for (int i = 0; i < entry_count; i++) {
+        cbm_lsh_entry_t entry = {
+            .node_id = entries[i].node_id,
+            .fingerprint = &entries[i].fp,
+            .file_path = entries[i].file_path,
+            .file_ext = entries[i].ext,
+            .qualified_name = entries[i].qn,
+        };
+        if (!cbm_lsh_insert(lsh, &entry)) {
+            cbm_lsh_free(lsh);
+            return NULL;
+        }
+    }
+    return lsh;
 }
 
 /* ── Pass entry point ────────────────────────────────────────────── */
@@ -300,6 +362,9 @@ int cbm_pipeline_pass_similarity(cbm_pipeline_ctx_t *ctx) {
     fp_entry_t *entries = NULL;
     int entry_count = collect_fp_entries(gbuf, &entries);
     CBM_PROF_END_N("similarity", "1_collect_fp", t_collect, entry_count);
+    if (entry_count < 0) {
+        return entry_count;
+    }
 
     cbm_log_info("pass.similarity.collected", "nodes_with_fp", itoa_log(entry_count));
 
@@ -309,63 +374,16 @@ int cbm_pipeline_pass_similarity(cbm_pipeline_ctx_t *ctx) {
         return 0;
     }
 
-    /* Phase 2: Build LSH index (sequential — cbm_lsh_insert mutates shared state) */
     CBM_PROF_START(t_lsh_build);
-    cbm_lsh_index_t *lsh = cbm_lsh_new();
-    cbm_lsh_entry_t *lsh_entries =
-        cbm_alloc(CBM_MEM_CLASS_SEMANTIC, (size_t)entry_count * sizeof(cbm_lsh_entry_t));
-    if (!lsh_entries) {
-        cbm_free(CBM_MEM_CLASS_SEMANTIC, entries);
-        cbm_lsh_free(lsh);
-        return CBM_NOT_FOUND;
-    }
-
-    for (int i = 0; i < entry_count; i++) {
-        lsh_entries[i] = (cbm_lsh_entry_t){
-            .node_id = entries[i].node_id,
-            .fingerprint = &entries[i].fp,
-            .file_path = entries[i].file_path,
-            .file_ext = entries[i].ext,
-            .qualified_name = entries[i].qn,
-        };
-        cbm_lsh_insert(lsh, &lsh_entries[i]);
-    }
+    cbm_lsh_index_t *lsh = build_sim_lsh(entries, entry_count);
     CBM_PROF_END_N("similarity", "2_lsh_build_seq", t_lsh_build, entry_count);
-
-    /* Phase 3: Query LSH + emit edges (PARALLEL via cbm_lsh_query_into).
-     * Each worker claims entries, queries, scores candidates, stashes edges
-     * in its own deferred buffer. Shared edge_counts is atomic.
-     * Final merge into gbuf is sequential (gbuf not thread-safe). */
-    CBM_PROF_START(t_query_emit);
-    _Atomic int *edge_counts =
-        cbm_calloc(CBM_MEM_CLASS_SEMANTIC, (size_t)((size_t)entry_count) * (sizeof(_Atomic int)));
-    int worker_count = cbm_default_worker_count(false);
-    sim_edge_buf_t *worker_bufs = cbm_calloc(
-        CBM_MEM_CLASS_SEMANTIC, (size_t)((size_t)worker_count) * (sizeof(sim_edge_buf_t)));
-
-    {
-        sim_query_ctx_t sc = {
-            .entries = entries,
-            .entry_count = entry_count,
-            .lsh = lsh,
-            .worker_bufs = worker_bufs,
-            .edge_counts = edge_counts,
-        };
-        atomic_init(&sc.next_idx, 0);
-        cbm_parallel_for_opts_t opts = {.max_workers = worker_count, .force_pthreads = false};
-        cbm_parallel_for(worker_count, sim_query_worker, &sc, opts);
-    }
-    CBM_PROF_END_N("similarity", "3_query_parallel", t_query_emit, entry_count);
-
-    CBM_PROF_START(t_merge);
-    int total_edges = merge_sim_edges(gbuf, worker_bufs, worker_count);
-    CBM_PROF_END_N("similarity", "4_edge_merge_seq", t_merge, total_edges);
-
-    cbm_log_info("pass.done", "pass", "similarity", "edges", itoa_log(total_edges));
-
-    cbm_free(CBM_MEM_CLASS_SEMANTIC, edge_counts);
-    cbm_free(CBM_MEM_CLASS_SEMANTIC, lsh_entries);
-    cbm_free(CBM_MEM_CLASS_SEMANTIC, entries);
+    int total_edges =
+        lsh ? query_sim_edges(gbuf, lsh, entries, entry_count) : CBM_PIPELINE_ABORT_PRESERVE_DB;
     cbm_lsh_free(lsh);
+    cbm_free(CBM_MEM_CLASS_SEMANTIC, entries);
+    if (total_edges < 0) {
+        return total_edges;
+    }
+    cbm_log_info("pass.done", "pass", "similarity", "edges", itoa_log(total_edges));
     return 0;
 }

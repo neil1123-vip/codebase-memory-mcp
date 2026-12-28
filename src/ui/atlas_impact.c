@@ -6,6 +6,7 @@
 #include "foundation/compat_thread.h"
 #include "foundation/constants.h"
 #include "foundation/json_writer.h"
+#include "mcp/compact_out.h"
 #include "ui/atlas.h"
 #include "cli/cli.h"
 #include "foundation/compat_fs.h"
@@ -40,58 +41,41 @@ static const char *ia_text(sqlite3_stmt *st, int col) {
     return s ? s : "";
 }
 
-static bool ia_path_valid(const char *file) {
-    if (!file || !*file || strlen(file) >= 1024 || file[0] == '/' || file[0] == '\\')
-        return false;
-    for (const char *p = file; *p; p++) {
-        if (*p == '\\' || *p == ':' || (unsigned char)*p < 32)
-            return false;
-        if ((p == file || p[-1] == '/') && p[0] == '.' && p[1] == '.' && (p[2] == '/' || !p[2]))
-            return false;
-    }
-    return true;
-}
-
 typedef struct {
     int64_t id, edge_id;
-    int parent, distance, line;
-    char name[192], qn[768], file[1024], type[24];
+    int parent, distance;
+    bool test_candidate;
+    yyjson_mut_val *identity;
+    char type[24];
 } ia_node_t;
 
-static void ia_read_node(ia_node_t *node, sqlite3_stmt *st) {
+static bool ia_read_node(yyjson_mut_doc *doc, ia_node_t *node, sqlite3_stmt *st) {
     node->id = sqlite3_column_int64(st, 0);
-    snprintf(node->name, sizeof(node->name), "%s", ia_text(st, 1));
-    snprintf(node->qn, sizeof(node->qn), "%s", ia_text(st, 2));
-    snprintf(node->file, sizeof(node->file), "%s", ia_text(st, 3));
-    node->line = sqlite3_column_int(st, 4);
     node->parent = -1;
-}
-
-static yyjson_mut_val *ia_node_json(yyjson_mut_doc *doc, const ia_node_t *node) {
-    yyjson_mut_val *obj = yyjson_mut_obj(doc);
-    yyjson_mut_obj_add_int(doc, obj, "id", node->id);
-    yyjson_mut_obj_add_strcpy(doc, obj, "name", node->name);
-    yyjson_mut_obj_add_strcpy(doc, obj, "qualified_name", node->qn);
-    yyjson_mut_obj_add_strcpy(doc, obj, "file_path", node->file);
-    yyjson_mut_obj_add_int(doc, obj, "line", node->line);
-    return obj;
+    node->test_candidate = cbm_is_test_file_path(ia_text(st, 3));
+    yyjson_mut_val *obj = node->identity = yyjson_mut_obj(doc);
+    return yyjson_mut_obj_add_int(doc, obj, "id", node->id) &&
+           cbm_atlas_add_identity(doc, obj, "name", ia_text(st, 1)) &&
+           cbm_atlas_add_identity(doc, obj, "qualified_name", ia_text(st, 2)) &&
+           cbm_atlas_add_identity(doc, obj, "file_path", ia_text(st, 3)) &&
+           yyjson_mut_obj_add_int(doc, obj, "line", sqlite3_column_int(st, 4));
 }
 
 /* Every displayed finding carries an actual edge-id path directed from the
  * dependent to the selection. IMPORTS is a dependency, never a data flow. */
 static yyjson_mut_val *ia_finding(yyjson_mut_doc *doc, ia_node_t *nodes, int index) {
     ia_node_t *node = &nodes[index];
-    yyjson_mut_val *obj = ia_node_json(doc, node);
+    yyjson_mut_val *obj = yyjson_mut_val_mut_copy(doc, node->identity);
     yyjson_mut_obj_add_int(doc, obj, "distance", node->distance);
-    yyjson_mut_obj_add_bool(doc, obj, "test_candidate", cbm_is_test_file_path(node->file));
+    yyjson_mut_obj_add_bool(doc, obj, "test_candidate", node->test_candidate);
     yyjson_mut_val *path = yyjson_mut_arr(doc);
     for (int cursor = index; nodes[cursor].parent >= 0; cursor = nodes[cursor].parent) {
         ia_node_t *from = &nodes[cursor], *to = &nodes[from->parent];
         yyjson_mut_val *edge = yyjson_mut_obj(doc);
         yyjson_mut_obj_add_int(doc, edge, "edge_id", from->edge_id);
         yyjson_mut_obj_add_strcpy(doc, edge, "type", from->type);
-        yyjson_mut_obj_add_val(doc, edge, "from", ia_node_json(doc, from));
-        yyjson_mut_obj_add_val(doc, edge, "to", ia_node_json(doc, to));
+        yyjson_mut_obj_add_val(doc, edge, "from", yyjson_mut_val_mut_copy(doc, from->identity));
+        yyjson_mut_obj_add_val(doc, edge, "to", yyjson_mut_val_mut_copy(doc, to->identity));
         yyjson_mut_arr_append(path, edge);
     }
     yyjson_mut_obj_add_val(doc, obj, "path", path);
@@ -137,7 +121,11 @@ static void ia_structural(cbm_store_t *store, const char *project, const char *f
             capped = true;
             break;
         }
-        ia_read_node(&nodes[count++], st);
+        if (!ia_read_node(doc, &nodes[count], st)) {
+            failed = true;
+            break;
+        }
+        count++;
     }
     if (rc != SQLITE_DONE && rc != SQLITE_ROW)
         failed = true;
@@ -178,14 +166,17 @@ static void ia_structural(cbm_store_t *store, const char *project, const char *f
                 continue;
             }
             ia_node_t *next = &nodes[count];
-            ia_read_node(next, edges);
+            if (!ia_read_node(doc, next, edges)) {
+                failed = true;
+                goto finish;
+            }
             next->parent = head;
             next->distance = nodes[head].distance + 1;
             next->edge_id = sqlite3_column_int64(edges, 5);
             snprintf(next->type, sizeof(next->type), "%s", ia_text(edges, 6));
             if (next->distance == 1)
                 direct++;
-            if (cbm_is_test_file_path(next->file))
+            if (next->test_candidate)
                 test_count++;
             count++;
         }
@@ -527,7 +518,7 @@ static void ia_history(const char *root_path, const char *file, yyjson_mut_doc *
             }
     for (int i = 0; i < cocount && i < 15; i++) {
         yyjson_mut_val *row = yyjson_mut_obj(doc), *refs = yyjson_mut_arr(doc);
-        yyjson_mut_obj_add_strcpy(doc, row, "file_path", cofiles[i].file);
+        cbm_atlas_add_identity(doc, row, "file_path", cofiles[i].file);
         yyjson_mut_obj_add_int(doc, row, "shared_commits", cofiles[i].count);
         for (int j = 0; j < cofiles[i].ref_count; j++)
             yyjson_mut_arr_add_strcpy(doc, refs, cofiles[i].commits[j]);
@@ -552,7 +543,7 @@ finish:
 
 char *cbm_atlas_impact_analysis_json(cbm_store_t *store, const char *project, const char *file,
                                      int64_t node_id, const char *qn) {
-    if (!store || !project || !ia_path_valid(file))
+    if (!store || !project || !cbm_indexed_path_valid(file, false))
         return NULL;
     sqlite3 *db = cbm_store_get_db(store);
     if (sqlite3_exec(db, "BEGIN", NULL, NULL, NULL) != SQLITE_OK)
@@ -567,7 +558,7 @@ char *cbm_atlas_impact_analysis_json(cbm_store_t *store, const char *project, co
     yyjson_mut_doc_set_root(doc, root);
     yyjson_mut_obj_add_str(doc, root, "status", "ready");
     yyjson_mut_obj_add_strcpy(doc, root, "project", project);
-    yyjson_mut_obj_add_strcpy(doc, root, "file_path", file);
+    cbm_atlas_add_identity(doc, root, "file_path", file);
     yyjson_mut_obj_add_str(doc, root, "scope", node_id >= 0 || (qn && *qn) ? "symbol" : "file");
     yyjson_mut_obj_add_int(doc, root, "computed_at", time(NULL));
     yyjson_mut_obj_add_int(doc, root, "cache_seconds", IA_CACHE_SECONDS);
@@ -590,7 +581,9 @@ char *cbm_atlas_impact_analysis_json(cbm_store_t *store, const char *project, co
     sqlite3_progress_handler(db, 10000, ia_deadline, &deadline);
     if (sqlite3_prepare_v2(
             db,
-            "SELECT kind,count(*) FROM index_coverage WHERE project=?1 GROUP BY kind ORDER BY kind",
+            "SELECT kind,count(*) FROM index_coverage WHERE project=?1 "
+            "AND kind NOT IN ('call_summary','compiler_facts') "
+            "GROUP BY kind ORDER BY kind",
             -1, &st, NULL) == SQLITE_OK) {
         sqlite3_bind_text(st, 1, project, -1, SQLITE_STATIC);
         int coverage_rc;
@@ -614,7 +607,7 @@ char *cbm_atlas_impact_analysis_json(cbm_store_t *store, const char *project, co
     sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
     ia_history(info.root_path ? info.root_path : "", file, doc, root, deadline);
     cbm_project_free_fields(&info);
-    char *json = yyjson_mut_write_opts(doc, 0, cbm_json_writer_allocator(), NULL, NULL);
+    char *json = cbm_json_write_text(doc, cbm_json_writer_allocator(), NULL);
     yyjson_mut_doc_free(doc);
     return json;
 }
@@ -655,7 +648,7 @@ static void *ia_worker(void *unused) {
 
 static void ia_clear_completed_locked(void) {
     if (ia_job.started)
-        cbm_thread_join(&ia_job.thread);
+        cbm_thread_join_required(&ia_job.thread);
     cbm_free(CBM_MEM_CLASS_OTHER, ia_job.key);
     cbm_free(CBM_MEM_CLASS_OTHER, ia_job.json);
     cbm_free(CBM_MEM_CLASS_OTHER, ia_job.db_path);
@@ -667,7 +660,7 @@ static void ia_clear_completed_locked(void) {
 
 char *cbm_atlas_impact_analysis_request(cbm_store_t *store, const char *project, const char *file,
                                         int64_t node_id, const char *qn, bool refresh) {
-    if (!store || !project || !ia_path_valid(file))
+    if (!store || !project || !cbm_indexed_path_valid(file, false))
         return cbm_mem_strdup(
             CBM_MEM_CLASS_OTHER,
             "{\"status\":\"failed\",\"error\":\"A relative indexed file path is required.\"}");
@@ -682,18 +675,19 @@ char *cbm_atlas_impact_analysis_request(cbm_store_t *store, const char *project,
         return cbm_mem_strdup(CBM_MEM_CLASS_OTHER,
                               "{\"status\":\"failed\",\"error\":\"Persistent index required.\"}");
     }
-    size_t key_size = strlen(db_path) + strlen(project) + strlen(file) + strlen(indexed_at) +
-                      (qn ? strlen(qn) : 0) + sizeof(generation) + 64;
+    size_t key_size = strlen(indexed_at) + sizeof(generation) + 1;
     char *key = cbm_alloc(CBM_MEM_CLASS_OTHER, key_size);
     if (!key) {
         cbm_project_free_fields(&info);
         return NULL;
     }
-    snprintf(key, key_size, "%s|%s|%s|%s|%s|%lld|%s", db_path, project, generation, indexed_at,
-             file, (long long)node_id, qn ? qn : "");
+    snprintf(key, key_size, "%s|%s", generation, indexed_at);
     cbm_project_free_fields(&info);
     pthread_mutex_lock(&ia_mu);
-    bool same = ia_job.key && strcmp(ia_job.key, key) == 0;
+    /* File paths and qualified names can themselves contain the separator. */
+    bool same = ia_job.key && strcmp(ia_job.key, key) == 0 && ia_job.node_id == node_id &&
+                !strcmp(ia_job.db_path, db_path) && !strcmp(ia_job.project, project) &&
+                !strcmp(ia_job.file, file) && !strcmp(ia_job.qn, qn ? qn : "");
     if (ia_job.running) {
         pthread_mutex_unlock(&ia_mu);
         cbm_free(CBM_MEM_CLASS_OTHER, key);
@@ -731,7 +725,7 @@ void cbm_atlas_impact_analysis_shutdown(void) {
     bool running = ia_job.running, started = ia_job.started;
     pthread_mutex_unlock(&ia_mu);
     if (running && started) {
-        cbm_thread_join(&ia_job.thread);
+        cbm_thread_join_required(&ia_job.thread);
         pthread_mutex_lock(&ia_mu);
         ia_job.started = false;
         pthread_mutex_unlock(&ia_mu);

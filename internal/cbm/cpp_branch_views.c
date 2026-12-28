@@ -145,7 +145,7 @@ int cbm_cpp_branch_view_count(CBMArena *a, const char *src, int len) {
 // The current line belongs to the view: every enclosing group sits in the
 // branch the view keeps.
 static bool cpp_view_keeps(const cpp_nest_t *n, const int *branches, int view) {
-    if (n->depth == 0) {
+    if (n->depth == 0 || !branches) {
         return true;
     }
     const cpp_frame_t *top = &n->frames[n->depth - 1];

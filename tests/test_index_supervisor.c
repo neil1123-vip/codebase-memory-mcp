@@ -12,6 +12,8 @@
 #include "foundation/constants.h"
 #include "mcp/index_supervisor.h"
 #include "mcp/mcp.h"
+#include "mcp/mcp_internal.h"
+#include "store/store.h"
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -52,7 +54,7 @@ static bool index_supervisor_test_poll_terminal(cbm_index_worker_handle_t *handl
         if (state == CBM_INDEX_WORKER_POLL_ERROR) {
             return false;
         }
-        index_supervisor_test_pause();
+        cbm_index_worker_wait_for_poll(handle);
     } while (cbm_now_ms() < deadline);
     return cbm_index_worker_poll(handle, result_out) == CBM_INDEX_WORKER_POLL_TERMINAL;
 }
@@ -634,6 +636,19 @@ TEST(index_supervisor_sync_wrapper_forwards_cancel_and_drains_tree) {
     PASS();
 }
 
+static int index_supervisor_start_with_limit_event(const char *args,
+                                                   cbm_index_worker_handle_t **handle) {
+    const size_t budget = (size_t)1024U * 1024U * 1024U;
+#ifdef _WIN32
+    cbm_subprocess_inject_job_limit_for_testing(true);
+#endif
+    int rc = cbm_index_worker_start(args, budget, false, NULL, NULL, handle);
+#ifdef _WIN32
+    cbm_subprocess_inject_job_limit_for_testing(false);
+#endif
+    return rc;
+}
+
 static bool index_supervisor_test_run_probe(const char *mode, bool profiling,
                                             cbm_proc_outcome_t *outcome_out, bool *has_response_out,
                                             bool *log_exists_out, bool *response_path_exists_out) {
@@ -641,8 +656,7 @@ static bool index_supervisor_test_run_probe(const char *mode, bool profiling,
     (void)snprintf(args, sizeof(args), "{\"__cbm_test_worker\":\"%s\"}", mode);
     cbm_profile_active = profiling;
     cbm_index_worker_handle_t *handle = NULL;
-    const size_t budget = (size_t)1024U * 1024U * 1024U;
-    if (cbm_index_worker_start(args, budget, false, NULL, NULL, &handle) != 0 || !handle) {
+    if (index_supervisor_start_with_limit_event(args, &handle) != 0 || !handle) {
         return false;
     }
     char log_path[INDEX_SUPERVISOR_TEST_PATH_CAP];
@@ -658,6 +672,10 @@ static bool index_supervisor_test_run_probe(const char *mode, bool profiling,
         *has_response_out = result->response != NULL;
         *log_exists_out = cbm_file_size(log_path) >= 0;
         *response_path_exists_out = cbm_file_size(response_path) >= 0;
+#ifdef _WIN32
+        size_t expected = result->outcome == CBM_PROC_CLEAN ? 0 : (size_t)1536 * 1024 * 1024;
+        terminal = result->denied_job_memory_limit_bytes == expected && !result->memory_exhausted;
+#endif
         cbm_index_worker_destroy(handle);
     } else {
         index_supervisor_test_dump("probe worker log", log_path);
@@ -668,6 +686,253 @@ static bool index_supervisor_test_run_probe(const char *mode, bool profiling,
         (void)cbm_unlink(log_path);
     }
     return terminal;
+}
+
+TEST(index_supervisor_windows_memory_exhaustion_exit_is_separate_from_job_denial) {
+#ifndef _WIN32
+    SKIP_PLATFORM("Windows NTSTATUS exit codes");
+#else
+    char cache[INDEX_SUPERVISOR_TEST_PATH_CAP];
+    (void)snprintf(cache, sizeof(cache), "%s/cbm-index-oom-XXXXXX", cbm_tmpdir());
+    ASSERT_NOT_NULL(cbm_mkdtemp(cache));
+    const char *old_cache = getenv("CBM_CACHE_DIR");
+    char *saved_cache = old_cache ? cbm_strdup(old_cache) : NULL;
+    (void)cbm_setenv("CBM_CACHE_DIR", cache, 1);
+
+    const char *args[] = {
+        "{\"__cbm_test_worker\":\"status-no-memory\"}",
+        "{\"__cbm_test_worker\":\"status-commitment-limit\"}",
+        "{\"__cbm_test_worker\":\"server-allocation-failure\"}",
+    };
+    const unsigned exit_statuses[] = {0xC0000017u, 0xC000012Du, 0xC0000017u};
+    bool classified[3] = {false};
+    for (size_t i = 0; i < sizeof(args) / sizeof(args[0]); i++) {
+        cbm_index_worker_handle_t *handle = NULL;
+        const size_t budget = (size_t)1024 * 1024 * 1024;
+        int start_rc = cbm_index_worker_start(args[i], budget, false, NULL, NULL, &handle);
+        const cbm_index_worker_result_t *result = NULL;
+        if (start_rc == 0 && handle &&
+            index_supervisor_test_poll_terminal(handle, INDEX_SUPERVISOR_TEST_TERMINAL_MS,
+                                                &result)) {
+            classified[i] = result->outcome == CBM_PROC_CRASH &&
+                            (unsigned)result->exit_code == exit_statuses[i] &&
+                            result->tree_quiesced && !result->supervision_failed &&
+                            !result->cancellation_requested && result->memory_exhausted &&
+                            !result->denied_job_memory_limit_bytes && !result->response;
+            cbm_index_worker_destroy(handle);
+        } else {
+            index_supervisor_test_cleanup_handle(handle);
+        }
+    }
+    index_supervisor_test_restore_env("CBM_CACHE_DIR", saved_cache);
+    (void)th_rmtree(cache);
+
+    ASSERT_TRUE(classified[0]);
+    ASSERT_TRUE(classified[1]);
+    ASSERT_TRUE(classified[2]);
+    PASS();
+#endif
+}
+
+static bool index_supervisor_response_fixture_published(const char *cache, const char *project) {
+    char db[INDEX_SUPERVISOR_TEST_PATH_CAP];
+    (void)snprintf(db, sizeof(db), "%s/%s.db", cache, project);
+    cbm_store_t *store = cbm_store_open_path_query(db);
+    if (!store)
+        return false;
+
+    char qn[CBM_SZ_128];
+    (void)snprintf(qn, sizeof(qn), "%s.main.published", project);
+    cbm_node_t node = {0};
+    bool found = cbm_store_find_node_by_qn(store, project, qn, &node) == CBM_STORE_OK;
+    cbm_node_free_fields(&node);
+    cbm_store_close(store);
+    return found;
+}
+
+typedef enum {
+    INDEX_RESPONSE_ERROR_ENVELOPE,
+    INDEX_RESPONSE_MEMORY_EXHAUSTED,
+    INDEX_RESPONSE_IO_FAILURE,
+    INDEX_RESPONSE_GENERIC_EXIT,
+    INDEX_RESPONSE_PARTIAL_MISSING,
+    INDEX_RESPONSE_FALLBACK_FAILED,
+} index_response_expectation_t;
+
+static bool index_supervisor_reports_response_io(const char *args,
+                                                 const cbm_index_worker_result_t *result) {
+    if (cbm_mcp_supervised_result_disposition(0, result) != CBM_MCP_SUPERVISED_RESULT_FALLBACK ||
+        result->exit_code != CBM_INDEX_WORKER_EXIT_RESPONSE_IO || !result->response_missing ||
+        result->response || !result->worker_log[0] || cbm_file_size(result->worker_log) <= 0 ||
+        strcmp(result->last_phase, "index.worker.response_io_failed") != 0)
+        return false;
+
+    char *response = cbm_mcp_index_worker_no_response_failure(args, result);
+    bool observed = response && strstr(response, "\"isError\":true") &&
+                    strstr(response, "no_response") && strstr(response, "exit_nonzero") &&
+                    strstr(response, "could not deliver") && !strstr(response, "exit 0") &&
+                    !strstr(response, "worker_memory_exhausted");
+    free(response);
+    return observed;
+}
+
+static bool index_supervisor_response_recovery(const char *args,
+                                               index_response_expectation_t expected) {
+    const char *old = getenv("CBM_INDEX_MAX_RESTARTS");
+    char *saved = old ? cbm_strdup(old) : NULL;
+    (void)cbm_setenv("CBM_INDEX_MAX_RESTARTS", "2", 1);
+    int before = cbm_index_supervisor_spawn_count();
+    char *response = cbm_mcp_index_run_supervised_for_test(args);
+    int starts = cbm_index_supervisor_spawn_count() - before;
+    index_supervisor_test_restore_env("CBM_INDEX_MAX_RESTARTS", saved);
+    bool partial = expected == INDEX_RESPONSE_PARTIAL_MISSING;
+    const char *phase = partial ? "index.partial.silent" : "index.worker.response_io_failed";
+    if (expected == INDEX_RESPONSE_FALLBACK_FAILED)
+        phase = "index.response_failed";
+    bool ok = response && strstr(response, "no_response") && strstr(response, "worker_log") &&
+              strstr(response, phase);
+#ifdef _WIN32
+    if (expected == INDEX_RESPONSE_FALLBACK_FAILED)
+        ok = response && strstr(response, "worker_memory_exhausted");
+#endif
+    free(response);
+    return ok && starts == (partial ? 4 : 1);
+}
+
+static bool index_supervisor_response_fixture(const char *repo, const char *project,
+                                              const char *probe,
+                                              index_response_expectation_t expected) {
+    cbm_index_resource_policy_t policy;
+    cbm_index_policy_init(&policy);
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    bool prepared = root && yyjson_mut_obj_add_str(doc, root, "repo_path", repo) &&
+                    yyjson_mut_obj_add_str(doc, root, "name", project) &&
+                    yyjson_mut_obj_add_str(doc, root, "mode", "fast") &&
+                    yyjson_mut_obj_add_str(doc, root, "__cbm_test_worker", probe) &&
+                    cbm_mcp_index_policy_add_to_args(doc, root, &policy);
+    char *args = prepared ? yyjson_mut_write(doc, 0, NULL) : NULL;
+    yyjson_mut_doc_free(doc);
+    if (!args)
+        return false;
+    if (expected == INDEX_RESPONSE_PARTIAL_MISSING || expected == INDEX_RESPONSE_FALLBACK_FAILED) {
+        bool recovered = index_supervisor_response_recovery(args, expected);
+        free(args);
+        return recovered;
+    }
+    cbm_index_worker_handle_t *handle = NULL;
+    const cbm_index_worker_result_t *result = NULL;
+    if (cbm_index_worker_start(args, 0, false, NULL, NULL, &handle) != 0 ||
+        !index_supervisor_test_poll_terminal(handle, INDEX_SUPERVISOR_TEST_TERMINAL_MS, &result)) {
+        index_supervisor_test_cleanup_handle(handle);
+        free(args);
+        return false;
+    }
+
+    bool observed = result->tree_quiesced && !result->supervision_failed &&
+                    !result->cancellation_requested && !result->denied_job_memory_limit_bytes &&
+                    result->resource_violation.resource == CBM_INDEX_RESOURCE_NONE &&
+                    result->memory_exhausted == (expected == INDEX_RESPONSE_MEMORY_EXHAUSTED);
+    if (expected == INDEX_RESPONSE_IO_FAILURE) {
+        observed = observed && result->outcome == CBM_PROC_EXIT_NONZERO &&
+                   index_supervisor_reports_response_io(args, result);
+    } else if (expected == INDEX_RESPONSE_GENERIC_EXIT) {
+        observed = observed && result->outcome == CBM_PROC_EXIT_NONZERO && result->exit_code == 1 &&
+                   !result->response_missing && !result->response &&
+                   cbm_mcp_supervised_result_disposition(0, result) ==
+                       CBM_MCP_SUPERVISED_RESULT_CONTAINED_FAILURE;
+    } else if (expected == INDEX_RESPONSE_MEMORY_EXHAUSTED) {
+        observed = observed && !result->response && (unsigned)result->exit_code == 0xC0000017u &&
+                   !result->response_missing &&
+                   cbm_mcp_supervised_result_disposition(0, result) ==
+                       CBM_MCP_SUPERVISED_RESULT_RESOURCE_FAILURE;
+        char *response = cbm_mcp_index_worker_resource_response(args, result, NULL);
+        observed = observed && response && strstr(response, "\"worker_memory_exhausted\"") &&
+                   !strstr(response, "configured_job_limit_bytes") &&
+                   !strstr(response, "serving_index_preserved");
+        free(response);
+    } else {
+        observed = observed && result->outcome == CBM_PROC_CLEAN && result->response &&
+                   !result->response_missing && strstr(result->response, "\"isError\":true") &&
+                   strstr(result->response, "Could not generate the indexing response.");
+    }
+    if (!observed)
+        index_supervisor_test_dump("index response worker log", cbm_index_worker_log_path(handle));
+    cbm_index_worker_destroy(handle);
+    if (expected == INDEX_RESPONSE_IO_FAILURE && observed)
+        observed = index_supervisor_response_recovery(args, expected);
+    free(args);
+    return observed;
+}
+
+#ifdef __linux__
+TEST(index_worker_response_rejects_full_device) {
+    /* Exercise both buffered output flushed at close and a direct large write. */
+    struct stat st;
+    ASSERT_EQ(stat("/dev/full", &st), 0);
+    ASSERT_TRUE(S_ISCHR(st.st_mode));
+    char large[BUFSIZ * 4];
+    memset(large, 'x', sizeof(large) - 1);
+    large[sizeof(large) - 1] = '\0';
+    ASSERT_EQ(cbm_index_worker_write_response("/dev/full", "{}"),
+              CBM_INDEX_WORKER_EXIT_RESPONSE_IO);
+    ASSERT_EQ(cbm_index_worker_write_response("/dev/full", large),
+              CBM_INDEX_WORKER_EXIT_RESPONSE_IO);
+    PASS();
+}
+#endif
+
+TEST(index_supervisor_response_failures_after_publication) {
+    char temp[INDEX_SUPERVISOR_TEST_PATH_CAP];
+    (void)snprintf(temp, sizeof(temp), "%s/cbm-index-response-XXXXXX", cbm_tmpdir());
+    ASSERT_NOT_NULL(cbm_mkdtemp(temp));
+    char cache[INDEX_SUPERVISOR_TEST_PATH_CAP];
+    (void)snprintf(cache, sizeof(cache), "%s/cache", temp);
+    char repo[INDEX_SUPERVISOR_TEST_PATH_CAP];
+    (void)snprintf(repo, sizeof(repo), "%s/repo", temp);
+    cbm_normalize_path_sep(repo);
+    ASSERT_EQ(th_write_file(TH_PATH(repo, "main.c"), "int published(void) { return 42; }\n"), 0);
+    const char *old_cache = getenv("CBM_CACHE_DIR");
+    char *saved_cache = old_cache ? cbm_strdup(old_cache) : NULL;
+    (void)cbm_setenv("CBM_CACHE_DIR", cache, 1);
+
+#ifdef _WIN32
+    const index_response_expectation_t expect_alloc = INDEX_RESPONSE_MEMORY_EXHAUSTED;
+#else
+    const index_response_expectation_t expect_alloc = INDEX_RESPONSE_ERROR_ENVELOPE;
+#endif
+    const struct {
+        const char *probe;
+        index_response_expectation_t expected;
+    } cases[] = {{"index-response-allocation", expect_alloc},
+                 {"index-response-normalize", expect_alloc},
+                 {"index-response-envelope", expect_alloc},
+                 {"index-response-encoding", INDEX_RESPONSE_ERROR_ENVELOPE},
+                 {"index-response-fallback", INDEX_RESPONSE_FALLBACK_FAILED},
+                 {"index-response-io", INDEX_RESPONSE_IO_FAILURE}};
+    const char *failed = NULL;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        const char *probe = cases[i].probe;
+        if (!index_supervisor_response_fixture(repo, probe, probe, cases[i].expected) ||
+            !index_supervisor_response_fixture_published(cache, probe)) {
+            failed = probe;
+            break;
+        }
+    }
+    bool partial = index_supervisor_response_fixture(
+        repo, "response-partial", "index-response-partial", INDEX_RESPONSE_PARTIAL_MISSING);
+    bool generic = index_supervisor_response_fixture(
+        repo, "response-nonzero", "index-response-nonzero", INDEX_RESPONSE_GENERIC_EXIT);
+    index_supervisor_test_restore_env("CBM_CACHE_DIR", saved_cache);
+    int cleaned = th_rmtree(temp);
+
+    if (failed)
+        FAIL(failed);
+    ASSERT_TRUE(partial);
+    ASSERT_TRUE(generic);
+    ASSERT_EQ(cleaned, 0);
+    PASS();
 }
 
 static char g_index_supervisor_memory_log[1024];
@@ -729,26 +994,22 @@ TEST(index_supervisor_terminal_log_lifecycle_matches_outcome_and_profiling) {
     index_supervisor_test_restore_env("CBM_CACHE_DIR", saved_cache);
     (void)th_rmtree(cache);
 
-    ASSERT_TRUE(clean_terminal);
-    ASSERT_EQ(clean_outcome, CBM_PROC_CLEAN);
-    ASSERT_TRUE(clean_response);
-    ASSERT_FALSE(clean_log);
-    ASSERT_FALSE(clean_response_file);
-    ASSERT_TRUE(profile_terminal);
-    ASSERT_EQ(profile_outcome, CBM_PROC_CLEAN);
-    ASSERT_TRUE(profile_response);
-    ASSERT_TRUE(profile_log);
-    ASSERT_FALSE(profile_response_file);
-    ASSERT_TRUE(crash_terminal);
-    ASSERT_TRUE(crash_classified_failure);
-    ASSERT_FALSE(crash_response);
-    ASSERT_TRUE(crash_log);
-    ASSERT_FALSE(crash_response_file);
+    bool clean_ok = clean_terminal && clean_outcome == CBM_PROC_CLEAN && clean_response &&
+                    !clean_log && !clean_response_file;
+    bool profile_ok = profile_terminal && profile_outcome == CBM_PROC_CLEAN && profile_response &&
+                      profile_log && !profile_response_file;
+    bool crash_ok = crash_terminal && crash_classified_failure && !crash_response && crash_log &&
+                    !crash_response_file;
+    ASSERT_TRUE(clean_ok);
+    ASSERT_TRUE(profile_ok);
+    ASSERT_TRUE(crash_ok);
 #ifdef _WIN32
-    ASSERT_EQ(g_index_supervisor_memory_log_count, 1); /* crash only, never clean */
-    ASSERT_TRUE(strstr(g_index_supervisor_memory_log, "job_limit_bytes=1610612736") != NULL);
-    ASSERT_TRUE(strstr(g_index_supervisor_memory_log, "peak_job_memory_bytes=") != NULL);
-    ASSERT_TRUE(strstr(g_index_supervisor_memory_log, "unavailable") == NULL);
+    const char *line = g_index_supervisor_memory_log;
+    bool logged = g_index_supervisor_memory_log_count == 1 &&
+                  strstr(line, "job_limit_bytes=1610612736") &&
+                  strstr(line, "peak_job_memory_bytes=") &&
+                  strstr(line, "job_memory_limit_hit=true") && !strstr(line, "unavailable");
+    ASSERT_TRUE(logged);
 #else
     ASSERT_EQ(g_index_supervisor_memory_log_count, 0);
 #endif
@@ -883,8 +1144,8 @@ TEST(index_supervisor_oversized_response_is_contained_and_log_is_retained) {
     (void)cbm_setenv("CBM_CACHE_DIR", cache, 1);
 
     cbm_index_worker_handle_t *handle = NULL;
-    int start_rc = cbm_index_worker_start("{\"__cbm_test_worker\":\"oversize\"}", 0, false, NULL,
-                                          NULL, &handle);
+    int start_rc =
+        index_supervisor_start_with_limit_event("{\"__cbm_test_worker\":\"oversize\"}", &handle);
     char log_path[INDEX_SUPERVISOR_TEST_PATH_CAP] = {0};
     char response_path[INDEX_SUPERVISOR_TEST_PATH_CAP] = {0};
     if (handle) {
@@ -896,6 +1157,7 @@ TEST(index_supervisor_oversized_response_is_contained_and_log_is_retained) {
     bool terminal = handle && index_supervisor_test_poll_terminal(
                                   handle, INDEX_SUPERVISOR_TEST_TERMINAL_MS, &result);
     bool rejected = terminal && result && result->response_rejected && !result->response &&
+                    !result->denied_job_memory_limit_bytes &&
                     result->outcome == CBM_PROC_EXIT_NONZERO && result->tree_quiesced &&
                     !result->supervision_failed;
     bool log_retained = log_path[0] && cbm_file_size(log_path) >= 0;
@@ -913,8 +1175,7 @@ TEST(index_supervisor_oversized_response_is_contained_and_log_is_retained) {
     ASSERT_EQ(start_rc, 0);
     ASSERT_TRUE(terminal);
     ASSERT_TRUE(rejected);
-    ASSERT_TRUE(log_retained);
-    ASSERT_TRUE(response_removed);
+    ASSERT_TRUE(log_retained && response_removed);
     PASS();
 }
 
@@ -1650,6 +1911,11 @@ SUITE(index_supervisor) {
     RUN_TEST(index_supervisor_async_jobs_are_isolated_cancellable_and_terminal_cached);
     RUN_TEST(index_supervisor_sync_wrapper_forwards_cancel_and_drains_tree);
     RUN_TEST(index_supervisor_terminal_log_lifecycle_matches_outcome_and_profiling);
+    RUN_TEST(index_supervisor_windows_memory_exhaustion_exit_is_separate_from_job_denial);
+    RUN_TEST(index_supervisor_response_failures_after_publication);
+#ifdef __linux__
+    RUN_TEST(index_worker_response_rejects_full_device);
+#endif
     RUN_TEST(index_supervisor_worker_keeps_default_info_liveness_heartbeat);
     RUN_TEST(index_supervisor_drains_terminal_backlog_into_request_progress_callback);
     RUN_TEST(index_supervisor_oversized_response_is_contained_and_log_is_retained);

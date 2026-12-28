@@ -144,6 +144,30 @@ TEST(scope_lookup_binding_returns_nearest_complete_record) {
     PASS();
 }
 
+TEST(scope_type_declarations_follow_nearest_binding_and_rebinding) {
+    CBMArena a;
+    cbm_arena_init(&a);
+    CBMScope *root = cbm_scope_push(&a, NULL);
+    CBMScope *child = cbm_scope_push(&a, root);
+    cbm_scope_bind_callable(root, "callback", cbm_type_unknown(), "pkg.actual");
+    ASSERT_TRUE(cbm_scope_bind_type(child, "callback"));
+    const CBMVarBinding *binding = cbm_scope_lookup_binding(child, "callback");
+    ASSERT_NOT_NULL(binding);
+    ASSERT_TRUE(binding->is_type);
+    ASSERT_NULL(binding->callable_qn);
+    ASSERT_FALSE(cbm_scope_lookup_binding(root, "callback")->is_type);
+    cbm_scope_bind(child, "callback", cbm_type_unknown());
+    ASSERT_FALSE(cbm_scope_lookup_binding(child, "callback")->is_type);
+    ASSERT_TRUE(cbm_scope_bind_type(child, "callback"));
+    ASSERT_TRUE(cbm_scope_bind_callable_checked(child, "callback", cbm_type_unknown(),
+                                               "pkg.other"));
+    ASSERT_FALSE(cbm_scope_lookup_binding(child, "callback")->is_type);
+    ASSERT_STR_EQ(cbm_scope_lookup_callable(child, "callback"), "pkg.other");
+    ASSERT_FALSE(cbm_scope_bind_type(NULL, "missing"));
+    cbm_arena_destroy(&a);
+    PASS();
+}
+
 TEST(scope_assignment_updates_or_clears_nearest_callable_only) {
     CBMArena a;
     cbm_arena_init(&a);
@@ -280,6 +304,7 @@ SUITE(scope) {
     RUN_TEST(scope_child_shadows_parent);
     RUN_TEST(scope_callable_identity_follows_nearest_binding);
     RUN_TEST(scope_lookup_binding_returns_nearest_complete_record);
+    RUN_TEST(scope_type_declarations_follow_nearest_binding_and_rebinding);
     RUN_TEST(scope_assignment_updates_or_clears_nearest_callable_only);
     RUN_TEST(scope_checked_bind_reports_child_oom_despite_parent_name);
     RUN_TEST(scope_dynamic_growth_300_bindings);

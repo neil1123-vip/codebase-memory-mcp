@@ -2,6 +2,8 @@
 #define CBM_EXTRACT_UNIFIED_H
 
 #include "cbm.h"
+#include "extract_node_stack.h"
+#include "helpers.h"
 #include "lang_specs.h"
 
 // Scope kinds for the walk state stack.
@@ -14,6 +16,16 @@
 #define SCOPE_LEXICAL 7
 #define SCOPE_NAMESPACE 8
 #define SCOPE_VB6_WITH 9
+
+/* Suppress only the exact parser errors whose bodies the walk entered. */
+typedef struct CBMCIteratorLoops {
+    uint32_t header_end;
+    uint32_t count;
+    TSNode errors[256];
+    TSNode pending_body, pending_error;
+} CBMCIteratorLoops;
+
+TSNode cbm_c_iterator_body(CBMExtractCtx *ctx, TSNode stmt);
 
 #define MAX_SCOPES 64
 #define INLINE_LEXICAL_SCOPES 64
@@ -73,7 +85,10 @@ typedef struct {
 } CBMParamSlot;
 
 typedef struct {
-    const char *qn;
+    union {
+        const char *qn;
+        const char *go_type_switch_guard; /* Go block frame, shared by its clauses */
+    };
     uint32_t depth;
     uint32_t lexical_scope_id;
     uint8_t kind;
@@ -143,7 +158,10 @@ typedef struct {
      * were bound (record_lexical_binding). */
     bool hides_reads;
     bool hides_members;
-    uint32_t js_name_byte; /* one-based source position, zero for non-JS */
+    union {
+        uint32_t js_name_byte;  /* one-based source position */
+        uint32_t go_type_index; /* one-based index in go_local_types */
+    };
     const char *name;
 } CBMLexicalBinding;
 
@@ -260,6 +278,8 @@ typedef struct {
     CBMLexicalBinding inline_lexical_bindings[INLINE_LEXICAL_BINDINGS];
     int lexical_binding_capacity;
     int lexical_binding_count;
+    TSNodeStack go_local_types, go_selectors;
+    struct CBMHashTable *go_fields;
     int usage_start_index;
     int call_start_index;
     bool lexical_binding_tracking_failed;
@@ -318,8 +338,10 @@ typedef struct {
     TSNode amd_dependencies;
 
     CBMLanguage language;
+    CBMJsObjectOwners js_object_owners;
 
     os_type_map_t os_type_map; // ObjectScript variable → type mapping
+    int rw_start_index;
 } WalkState;
 
 const char *cbm_ns_alias_expand(const WalkState *state, CBMArena *arena, const char *name,
@@ -341,6 +363,7 @@ bool cbm_walk_amd_dependency_binds(CBMExtractCtx *ctx, const WalkState *state, T
 CBMInvocationDescriptor handle_calls(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec,
                                      WalkState *state);
 void handle_usages(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec, WalkState *state);
+void cbm_record_go_type_switch_binding(CBMExtractCtx *ctx, TSNode node, WalkState *state);
 void cbm_finalize_lexical_usages(CBMExtractCtx *ctx, WalkState *state);
 void handle_throws(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec, WalkState *state);
 void handle_readwrites(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec, WalkState *state);

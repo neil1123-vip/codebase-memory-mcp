@@ -169,12 +169,15 @@ int cbm_parse_hunks(const char *output, cbm_changed_hunk_t *out, int max_out) {
             continue;
         }
 
-        if (line_len > GD_PLUS_PREFIX && strncmp(line, "+++ b/", SLEN("+++ b/")) == 0) {
+        /* A deletion or quoted destination has no usable +++ b/ path. */
+        if (strncmp(line, "diff --git ", SLEN("diff --git ")) == 0) {
+            current_file[0] = '\0';
+        } else if (line_len > GD_PLUS_PREFIX && strncmp(line, "+++ b/", SLEN("+++ b/")) == 0) {
             size_t flen = line_len - GD_PLUS_PREFIX;
             if (flen >= sizeof(current_file)) {
-                flen = sizeof(current_file) - SKIP_ONE;
+                flen = 0;
             }
-            memcpy(current_file, line + 6, flen);
+            memcpy(current_file, line + GD_PLUS_PREFIX, flen);
             current_file[flen] = '\0';
         } else if (line_len >= PAIR_LEN && line[0] == '@' && line[GD_STATUS_IDX] == '@' &&
                    current_file[0]) {

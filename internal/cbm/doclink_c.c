@@ -574,50 +574,85 @@ static TSNode c_declarator_name(TSNode d) {
     return (TSNode){0};
 }
 
-static bool c_is_static(const char *src, TSNode decl) {
-    uint32_t nc = ts_node_named_child_count(decl);
-    for (uint32_t i = 0; i < nc; i++) {
-        TSNode c = ts_node_named_child(decl, i);
-        if (!c_kind(c, "storage_class_specifier")) {
-            continue;
+/* The operator nearest the identifier decides whether this declares a function.
+ * A pointer to a function must not promote an inline body of the same name. */
+static TSNode c_prototype_name(TSNode node) {
+    bool function = false;
+    for (int i = 0; i < CBM_SZ_32 && !ts_node_is_null(node); i++) {
+        const char *kind = ts_node_type(node);
+        if (strcmp(kind, "identifier") == 0)
+            return function ? node : (TSNode){0};
+        if (strcmp(kind, "function_declarator") == 0) {
+            function = true;
+        } else if (strcmp(kind, "pointer_declarator") == 0 ||
+                   strcmp(kind, "array_declarator") == 0) {
+            function = false;
+        } else if (strcmp(kind, "parenthesized_declarator") != 0 &&
+                   strcmp(kind, "attributed_declarator") != 0) {
+            break;
         }
-        uint32_t b = ts_node_start_byte(c);
-        uint32_t e = ts_node_end_byte(c);
-        if (e - b == CBM_SZ_6 && memcmp(src + b, "static", CBM_SZ_6) == 0) {
-            return true;
-        }
+        TSNode inner = ts_node_child_by_field_name(node, TS_FIELD("declarator"));
+        node = ts_node_is_null(inner) ? ts_node_named_child(node, 0) : inner;
     }
-    return false;
+    return (TSNode){0};
 }
 
-/* The names a static declaration or definition declares. */
-static void c_static_names(CBMExtractCtx *ctx, CBMHashTable *names, TSNode decl) {
-    if (!c_is_static(ctx->source, decl)) {
-        return;
-    }
+static bool c_note_linkage_name(CBMExtractCtx *ctx, CBMHashTable *names, TSNode name) {
+    if (ts_node_is_null(name))
+        return true;
+    uint32_t b = ts_node_start_byte(name);
+    char *key = cbm_arena_strndup(ctx->scratch ? ctx->scratch : ctx->arena, ctx->source + b,
+                                  ts_node_end_byte(name) - b);
+    if (!key)
+        return false;
+    cbm_ht_set(names, key, (void *)(uintptr_t)SKIP_ONE);
+    return cbm_ht_has(names, key);
+}
+
+static bool c_collect_linkage_declarators(CBMExtractCtx *ctx, CBMHashTable *names, TSNode decl,
+                                          bool static_storage) {
     TSTreeCursor cur = ts_tree_cursor_new(decl);
+    bool complete = true;
     for (bool more = ts_tree_cursor_goto_first_child(&cur); more;
          more = ts_tree_cursor_goto_next_sibling(&cur)) {
         const char *field = ts_tree_cursor_current_field_name(&cur);
-        if (!field || strcmp(field, "declarator") != 0) {
+        if (!field || strcmp(field, "declarator") != 0)
             continue;
-        }
-        TSNode name = c_declarator_name(ts_tree_cursor_current_node(&cur));
-        if (ts_node_is_null(name)) {
-            continue;
-        }
-        uint32_t b = ts_node_start_byte(name);
-        char *key = cbm_arena_strndup(ctx->arena, ctx->source + b, ts_node_end_byte(name) - b);
-        if (key) {
-            cbm_ht_set(names, key, (void *)(uintptr_t)SKIP_ONE);
+        TSNode declarator = ts_tree_cursor_current_node(&cur);
+        TSNode name = static_storage ? c_declarator_name(declarator) : c_prototype_name(declarator);
+        if (!c_note_linkage_name(ctx, names, name)) {
+            complete = false;
+            break;
         }
     }
     ts_tree_cursor_delete(&cur);
+    return complete;
 }
 
-/* The static names of the file: top-level declarations, also inside
- * preprocessor conditionals and extern "C" blocks. */
-static void c_collect_static(CBMExtractCtx *ctx, CBMHashTable *names) {
+static bool c_collect_linkage_declaration(CBMExtractCtx *ctx, CBMHashTable *statics,
+                                          CBMHashTable *external_declarations, TSNode decl) {
+    unsigned storage = cbm_c_storage_specifiers(decl);
+    bool static_storage = (storage & CBM_C_STORAGE_STATIC) != 0;
+    /* An inline-only prototype cannot make an ISO C inline body an external definition. */
+    bool external =
+        external_declarations && c_kind(decl, "declaration") &&
+        (storage & (CBM_C_STORAGE_EXTERN | CBM_C_STORAGE_INLINE)) != CBM_C_STORAGE_INLINE;
+    if (!static_storage && !external)
+        return true;
+
+    CBMCBranch branch = cbm_c_branch_activity(decl, ctx->source);
+    if (branch == CBM_C_BRANCH_DEAD)
+        return true;
+    if (static_storage)
+        return c_collect_linkage_declarators(ctx, statics, decl, true);
+    if (branch != CBM_C_BRANCH_ACTIVE || ts_node_has_error(decl))
+        return true;
+    return c_collect_linkage_declarators(ctx, external_declarations, decl, false);
+}
+
+/* File-scope linkage evidence, including declarations under preprocessor conditionals. */
+bool cbm_c_collect_linkage_names(CBMExtractCtx *ctx, CBMHashTable *statics,
+                                 CBMHashTable *external_declarations) {
     TSTreeCursor cur = ts_tree_cursor_new(ctx->root);
     for (bool more = ts_tree_cursor_goto_first_child(&cur); more;) {
         TSNode n = ts_tree_cursor_current_node(&cur);
@@ -626,7 +661,10 @@ static void c_collect_static(CBMExtractCtx *ctx, CBMHashTable *names) {
                          c_kind(n, "preproc_elifdef") || c_kind(n, "linkage_specification") ||
                          c_kind(n, "declaration_list");
         if (c_kind(n, "function_definition") || c_kind(n, "declaration")) {
-            c_static_names(ctx, names, n);
+            if (!c_collect_linkage_declaration(ctx, statics, external_declarations, n)) {
+                ts_tree_cursor_delete(&cur);
+                return false;
+            }
         }
         if (container && ts_tree_cursor_goto_first_child(&cur)) {
             continue;
@@ -639,6 +677,7 @@ static void c_collect_static(CBMExtractCtx *ctx, CBMHashTable *names) {
         }
     }
     ts_tree_cursor_delete(&cur);
+    return true;
 }
 
 static char c_def_kind(const CBMDefinition *d) {
@@ -730,7 +769,11 @@ const char *cbm_doclink_c_scan_scope(CBMExtractCtx *ctx) {
         cbm_ht_free(seen);
         return NULL;
     }
-    c_collect_static(ctx, statics);
+    if (!cbm_c_collect_linkage_names(ctx, statics, NULL)) {
+        cbm_ht_free(statics);
+        cbm_ht_free(seen);
+        return NULL;
+    }
     size_t pl = strlen(ctx->rel_path);
     bool header = ctx->rel_path[pl - SKIP_ONE] == 'h';
     const CBMDefArray *defs = &ctx->result->defs;

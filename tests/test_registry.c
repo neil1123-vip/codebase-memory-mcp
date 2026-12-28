@@ -1289,6 +1289,34 @@ TEST(resolve_suffix_match) {
     PASS();
 }
 
+TEST(registry_js_hoisted_local_is_exact_only) {
+    cbm_registry_t *r = cbm_registry_new();
+    const char *caller = "proj.lib.main";
+    const char *local = "proj.lib.show#local:hoisted:23";
+    cbm_registry_add_lang(r, "show", "proj.lib.show", "Function", CBM_LANG_JAVASCRIPT, false);
+    cbm_registry_add_lang(r, "show", "proj.other.show", "Function", CBM_LANG_JAVASCRIPT, false);
+    cbm_registry_add_lang(r, "show", "proj.callback.show#local:17", "Function",
+                          CBM_LANG_JAVASCRIPT, false);
+    cbm_resolution_t before = cbm_registry_resolve(r, "show", caller, NULL, NULL, 0);
+
+    cbm_registry_add_lang(r, "show", local, "Function", CBM_LANG_JAVASCRIPT, false);
+    ASSERT_TRUE(cbm_registry_exists(r, local));
+    const char **qns = NULL;
+    int count = 0;
+    cbm_registry_find_by_name(r, "show", &qns, &count);
+    ASSERT_EQ(count, 3);
+
+    cbm_resolution_t after = cbm_registry_resolve(r, "show", caller, NULL, NULL, 0);
+    ASSERT_STR_EQ(before.qualified_name, "proj.lib.show");
+    ASSERT_STR_EQ(before.strategy, "suffix_match");
+    ASSERT_STR_EQ(after.qualified_name, before.qualified_name);
+    ASSERT_STR_EQ(after.strategy, before.strategy);
+    ASSERT_EQ(after.candidate_count, before.candidate_count);
+    ASSERT_TRUE(after.confidence == before.confidence);
+    cbm_registry_free(r);
+    PASS();
+}
+
 /* A name with more than REG_MAX_CANDIDATES (256) registered definitions is
  * unresolvable by name alone: the candidate penalty floors its confidence to
  * ~3/count (noise), while walking the candidate array per file dominated
@@ -2229,6 +2257,36 @@ TEST(go_bare_ref_never_binds_field) {
     PASS();
 }
 
+TEST(go_weak_ref_obeys_unicode_export_rule) {
+    cbm_gbuf_node_t target = {
+        .qualified_name = "demo.other.Δelta", .label = "Variable", .file_path = "other/globals.go"};
+    ASSERT_TRUE(cbm_pipeline_suppress_bare_ref(CBM_LANG_GO, false, "变量", "main.go", &target,
+                                                   "unique_name"));
+    ASSERT_TRUE(cbm_pipeline_suppress_bare_ref(CBM_LANG_GO, false, "δelta", "app/a.go", &target,
+                                                   "suffix_match"));
+    ASSERT_FALSE(cbm_pipeline_suppress_bare_ref(CBM_LANG_GO, false, "Δelta", "app/a.go",
+                                                    &target, "unique_name"));
+    ASSERT_FALSE(cbm_pipeline_suppress_bare_ref(CBM_LANG_GO, false, "变量", "other/a.go",
+                                                    &target, "unique_name"));
+    target.label = "Field";
+    ASSERT_TRUE(cbm_pipeline_suppress_bare_ref(CBM_LANG_GO, true, "变量", "main.go", &target,
+                                                   "unique_name"));
+    ASSERT_FALSE(cbm_pipeline_suppress_bare_ref(CBM_LANG_GO, true, "变量", "other/a.go",
+                                                    &target, "unique_name"));
+    ASSERT_FALSE(cbm_pipeline_suppress_bare_ref(CBM_LANG_GO, true, "Δelta", "main.go", &target,
+                                                    "unique_name"));
+    target.label = "Method";
+    ASSERT_FALSE(cbm_pipeline_suppress_bare_ref(CBM_LANG_GO, true, "Δelta", "main.go", &target,
+                                                "suffix_match"));
+    target.file_path = "other/globals_test.go";
+    ASSERT_TRUE(cbm_pipeline_suppress_bare_ref(CBM_LANG_GO, true, "Δelta", "main.go", &target,
+                                               "unique_name"));
+    target.label = "Variable";
+    ASSERT_FALSE(cbm_pipeline_suppress_bare_ref(CBM_LANG_GO, false, "变量", "main.go", &target,
+                                                    "lsp_direct"));
+    PASS();
+}
+
 TEST(go_bare_init_never_binds_init_namesake) {
     /* Go cannot refer to a package init function, and a method or field
      * named init needs a selector, so a bare `init` (a closure, a parameter,
@@ -2649,6 +2707,15 @@ TEST(call_onto_field_follows_language_and_shape) {
     ASSERT_EQ(
         cbm_call_onto_field_policy(CBM_LANG_GO, "s.fn", "Field", "pkg/s.go", NULL, NULL, NULL),
         CBM_FIELD_CALL_KEEP);
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_RUST, "fallback.filter", "Field", "src/lib.rs",
+                                         NULL, NULL, NULL),
+              CBM_FIELD_CALL_DROP);
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_RUST, "fallback.filter", "Method", "src/lib.rs",
+                                         NULL, NULL, NULL),
+              CBM_FIELD_CALL_KEEP);
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_RUST, "(callbacks.run)", "Field", "src/lib.rs",
+                                         NULL, NULL, NULL),
+              CBM_FIELD_CALL_KEEP);
     /* VB.NET writes indexing like a call: `items(0)` on a Field references it
      * (a USAGE, as C#'s `items[0]`), it calls nothing. */
     ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_VISUALBASIC, "items", "Field", "src/Form1.vb",
@@ -4625,6 +4692,129 @@ TEST(registry_python_function_local_is_exact_only_issue1548) {
     PASS();
 }
 
+static void registry_long_qn(char *qn, size_t size) {
+    memset(qn, 'p', size - 1);
+    for (size_t i = 5; i < size - 1; i += 20)
+        qn[i] = '.';
+    qn[size - 1] = '\0';
+}
+
+TEST(registry_long_python_local_is_exact_only) {
+    char module[1101], outer[1120], inner[1130], local[1130], typed[1140];
+    registry_long_qn(module, sizeof(module));
+    snprintf(outer, sizeof(outer), "%s.outer", module);
+    snprintf(inner, sizeof(inner), "%s.inner", outer);
+    snprintf(local, sizeof(local), "%s.helper", outer);
+    snprintf(typed, sizeof(typed), "%s.helper", inner);
+    cbm_registry_t *r = cbm_registry_new();
+    ASSERT_NOT_NULL(r);
+    size_t floor = strlen(module);
+    cbm_registry_add_lang_in_module(r, "outer", outer, "Function", CBM_LANG_PYTHON, floor, false);
+    cbm_registry_add_lang_in_module(r, "inner", inner, "Function", CBM_LANG_PYTHON, floor, false);
+    cbm_registry_add_lang_in_module(r, "helper", local, "Function", CBM_LANG_PYTHON, floor, false);
+    cbm_registry_add_typed_only(r, typed, "Function");
+    bool exact = cbm_registry_exists(r, local);
+    const char **out = NULL;
+    int count = -1;
+    cbm_registry_find_by_name(r, "helper", &out, &count);
+    cbm_resolution_t res = cbm_registry_resolve_call_scoped(r, "helper", module, NULL, NULL, 0,
+                                                            CBM_LANG_PYTHON, inner, false);
+    bool lexical = registry_scope_match(res, local, "lexical_scope");
+    res = cbm_registry_resolve_call_scoped(r, "helper", "proj.other", NULL, NULL, 0,
+                                           CBM_LANG_PYTHON, "proj.other.run", false);
+    bool hidden = !res.qualified_name;
+    cbm_registry_free(r);
+    ASSERT_TRUE(exact && lexical && hidden && count == 0);
+    PASS();
+}
+
+TEST(registry_import_map_keeps_full_candidate_and_alias) {
+    char module[510], target[530], cut[512];
+    registry_long_qn(module, sizeof(module));
+    snprintf(target, sizeof(target), "%s.target", module);
+    snprintf(cut, sizeof(cut), "%s.t", module);
+    cbm_registry_t *r = cbm_registry_new();
+    ASSERT_NOT_NULL(r);
+    cbm_registry_add(r, "target", target, "Function", false);
+    cbm_registry_add(r, "t", cut, "Function", false);
+    const char *keys[] = {"pkg"};
+    const char *vals[] = {module};
+    cbm_resolution_t res = cbm_registry_resolve(r, "pkg.target", "proj.other", keys, vals, 1);
+    bool full_target = registry_scope_match(res, target, "import_map");
+
+    char long_alias[291], short_alias[256], callee[320];
+    memset(long_alias, 'a', sizeof(long_alias) - 1);
+    long_alias[sizeof(long_alias) - 1] = '\0';
+    memcpy(short_alias, long_alias, sizeof(short_alias) - 1);
+    short_alias[sizeof(short_alias) - 1] = '\0';
+    snprintf(callee, sizeof(callee), "%s.target", long_alias);
+    cbm_registry_add(r, "target", "proj.decoy.target", "Function", false);
+    const char *alias_keys[] = {short_alias, long_alias};
+    const char *alias_vals[] = {"proj.decoy", module};
+    cbm_registry_import_map_cache_begin(alias_keys, alias_vals, 2);
+    res = cbm_registry_resolve(r, callee, "proj.other", alias_keys, alias_vals, 2);
+    cbm_registry_import_map_cache_end();
+    bool full_alias = registry_scope_match(res, target, "import_map");
+    cbm_registry_free(r);
+    ASSERT_TRUE(full_target && full_alias);
+    PASS();
+}
+
+TEST(registry_import_map_keeps_full_suffix_boundaries) {
+    char module[601], other[601], long_path[301], target[960], decoy[960], callee[360];
+    registry_long_qn(module, sizeof(module));
+    registry_long_qn(long_path, sizeof(long_path));
+    memcpy(other, module, sizeof(other));
+    other[sizeof(other) - 2] = 'x';
+    cbm_registry_t *r = cbm_registry_new();
+    ASSERT_NOT_NULL(r);
+    const char *keys[] = {"pkg"};
+    const char *vals[] = {module};
+    snprintf(decoy, sizeof(decoy), "%s.wrapper.match", other);
+    snprintf(target, sizeof(target), "%s.wrapper.match", module);
+    cbm_registry_add(r, "match", decoy, "Function", false);
+    cbm_registry_add(r, "match", target, "Function", false);
+    cbm_resolution_t res = cbm_registry_resolve(r, "pkg.match", "proj.other", keys, vals, 1);
+    bool full_prefix = registry_scope_match(res, target, "import_map_suffix");
+    snprintf(decoy, sizeof(decoy), "%s.wrapper.different.member", module);
+    snprintf(target, sizeof(target), "%s.wrapper.%s.member", module, long_path);
+    snprintf(callee, sizeof(callee), "pkg.%s.member", long_path);
+    cbm_registry_add(r, "member", decoy, "Method", false);
+    cbm_registry_add(r, "member", target, "Method", false);
+    res = cbm_registry_resolve(r, callee, "proj.other", keys, vals, 1);
+    bool full_suffix = registry_scope_match(res, target, "import_map_suffix");
+    cbm_registry_free(r);
+    ASSERT_TRUE(full_prefix && full_suffix);
+    PASS();
+}
+
+TEST(registry_long_scala_import_prefers_nameable_companion_member) {
+    char owner[601], object[640], object_make[650], object_use[650], owner_make[640],
+        owner_use[640];
+    registry_long_qn(owner, sizeof(owner));
+    snprintf(object, sizeof(object), "%s" CBM_SCALA_OBJECT_QN_SUFFIX, owner);
+    snprintf(object_make, sizeof(object_make), "%s.make", object);
+    snprintf(object_use, sizeof(object_use), "%s.use", object);
+    snprintf(owner_make, sizeof(owner_make), "%s.make", owner);
+    snprintf(owner_use, sizeof(owner_use), "%s.use", owner);
+    cbm_registry_t *r = cbm_registry_new();
+    ASSERT_NOT_NULL(r);
+    cbm_registry_add_lang(r, "Owner", object, "Class", CBM_LANG_SCALA, false);
+    cbm_registry_add_lang(r, "make", object_make, "Method", CBM_LANG_SCALA, false);
+    cbm_registry_add_lang(r, "make", owner_make, "Method", CBM_LANG_SCALA, false);
+    cbm_registry_add_lang(r, "use", owner_use, "Method", CBM_LANG_SCALA, false);
+    cbm_registry_add_typed_only(r, object_use, "Method");
+    const char *keys[] = {"Owner"};
+    const char *vals[] = {owner};
+    cbm_resolution_t res = cbm_registry_resolve(r, "Owner.make", "proj.other", keys, vals, 1);
+    bool companion = registry_scope_match(res, object_make, "import_map");
+    res = cbm_registry_resolve(r, "Owner.use", "proj.other", keys, vals, 1);
+    bool typed_only_skipped = registry_scope_match(res, owner_use, "import_map");
+    cbm_registry_free(r);
+    ASSERT_TRUE(companion && typed_only_skipped);
+    PASS();
+}
+
 /* Python LEGB for bare names: the caller's own def first, then each enclosing
  * def outward; a class body is not a scope its methods see; the module is left
  * to the other strategies. A dotted callee is not a bare name. */
@@ -5752,6 +5942,7 @@ SUITE(registry) {
     RUN_TEST(confidence_band_speculative);
     /* Suffix match + import map suffix */
     RUN_TEST(resolve_suffix_match);
+    RUN_TEST(registry_js_hoisted_local_is_exact_only);
     RUN_TEST(resolve_caps_unresolvably_ambiguous_names);
     RUN_TEST(resolve_qualified_callee_past_candidate_cap_issue2924);
     RUN_TEST(resolve_past_cap_rust_dependency_root_abstains_issue2924);
@@ -5797,6 +5988,7 @@ SUITE(registry) {
     RUN_TEST(cross_language_ref_keeps_other_languages_out_of_vb6_files);
     RUN_TEST(resolve_vb6_own_class_first);
     RUN_TEST(go_bare_ref_never_binds_field);
+    RUN_TEST(go_weak_ref_obeys_unicode_export_rule);
     RUN_TEST(go_bare_init_never_binds_init_namesake);
     RUN_TEST(go_non_test_never_binds_test_file);
     RUN_TEST(c_bare_ref_never_binds_field);
@@ -5850,6 +6042,10 @@ SUITE(registry) {
     RUN_TEST(go_suppress_drops_weak_selector_matches);
     RUN_TEST(go_suppress_keeps_typed_and_import_aware_matches);
     RUN_TEST(registry_python_function_local_is_exact_only_issue1548);
+    RUN_TEST(registry_long_python_local_is_exact_only);
+    RUN_TEST(registry_import_map_keeps_full_candidate_and_alias);
+    RUN_TEST(registry_import_map_keeps_full_suffix_boundaries);
+    RUN_TEST(registry_long_scala_import_prefers_nameable_companion_member);
     RUN_TEST(registry_resolve_lexical_walks_enclosing_defs_issue1548);
     RUN_TEST(typed_only_nested_def_is_no_lexical_scope_answer);
     RUN_TEST(registry_python_local_bound_at_own_file_issue1548);

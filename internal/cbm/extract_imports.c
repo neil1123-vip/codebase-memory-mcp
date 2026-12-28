@@ -7,9 +7,12 @@
 #include "foundation/compat.h"     /* CBM_TLS */
 #include "foundation/hash_table.h" /* the names a Svelte component declares */
 #include "foundation/mem_core.h"   /* cbm_realloc/cbm_free -- Svelte block scopes */
+#include "foundation/dyn_array.h"
+#include "foundation/str_util.h"
 #include "extract_node_stack.h"
 #include <stdint.h> // uint32_t
 #include <limits.h>
+#include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
 
@@ -163,11 +166,13 @@ static void parse_go_import_spec(CBMExtractCtx *ctx, TSNode spec) {
      * all 27 cgo files pointed their IMPORTS edge at the same unrelated `C`
      * member of a test helper. Drop it — the C side is not a graph package, and
      * the file's remaining imports are unaffected. */
-    if (strcmp(path, "C") == 0) {
+    TSNode name_node = ts_node_child_by_field_name(spec, TS_FIELD("name"));
+    if (strcmp(path, "C") == 0 || strcmp(path, "`C`") == 0) {
+        if (ts_node_is_null(name_node))
+            ctx->go_has_cgo_import = true;
         return;
     }
 
-    TSNode name_node = ts_node_child_by_field_name(spec, TS_FIELD("name"));
     const char *local_name =
         !ts_node_is_null(name_node) ? cbm_node_text(a, name_node, ctx->source) : path_last(a, path);
 
@@ -562,6 +567,8 @@ typedef struct {
     uint32_t *allowed_calls; /* start bytes of the calls py_ns_allowed_call proved */
     int allowed_call_count;
     int allowed_call_cap;
+    int decorator_binding_start;
+    bool has_subclass_hook;
 } PyNamespaceBuilder;
 
 #ifdef CBM_ENABLE_TEST_SEAMS
@@ -674,6 +681,8 @@ static bool py_ns_push(PyNamespaceBuilder *b, CBMPyNamespaceFact fact) {
         b->facts.cap = cap;
     }
     b->facts.items[b->facts.count++] = fact;
+    if (fact.kind == CBM_PY_NS_UNKNOWN || fact.kind == CBM_PY_NS_IMPORT_STAR)
+        b->decorator_binding_start = b->facts.count;
     return true;
 }
 
@@ -776,9 +785,108 @@ static bool py_ns_signature_safe(PyNamespaceBuilder *b, TSNode node) {
            py_ns_safe_expr(b, ts_node_child_by_field_name(node, TS_FIELD("return_type")), 0);
 }
 
-static bool py_ns_class_safe(PyNamespaceBuilder *b, TSNode node) {
-    if (!ts_node_is_null(ts_node_child_by_field_name(node, TS_FIELD("superclasses"))))
+static bool py_ns_base_expression_is_static(TSNode node, int depth) {
+    if (ts_node_is_null(node) || depth > 32)
         return false;
+    const char *kind = ts_node_type(node);
+    if (strcmp(kind, "identifier") == 0)
+        return true;
+    if (strcmp(kind, "attribute") == 0)
+        return py_ns_base_expression_is_static(
+            ts_node_child_by_field_name(node, TS_FIELD("object")), depth + 1);
+    if (strcmp(kind, "subscript") == 0)
+        return py_ns_base_expression_is_static(ts_node_child_by_field_name(node, TS_FIELD("value")),
+                                               depth + 1);
+    return false;
+}
+
+bool cbm_py_class_has_dynamic_header(TSNode definition) {
+    TSNode bases = ts_node_child_by_field_name(definition, TS_FIELD("superclasses"));
+    if (ts_node_is_null(bases))
+        return false;
+    uint32_t count = ts_node_named_child_count(bases);
+    for (uint32_t i = 0; i < count; i++) {
+        TSNode base = ts_node_named_child(bases, i);
+        if (!ts_node_is_extra(base) && !py_ns_base_expression_is_static(base, 0)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Match the ordering of identifier, attribute and subscript entries in
+ * extract_base_classes; keyword arguments and comments do not occupy a slot. */
+static uint32_t py_class_subscripted_bases(TSNode definition) {
+    TSNode bases = ts_node_child_by_field_name(definition, TS_FIELD("superclasses"));
+    if (ts_node_is_null(bases))
+        return 0;
+    uint32_t mask = 0;
+    uint32_t count = ts_node_named_child_count(bases);
+    uint32_t position = CBM_PY_NS_INDEXED_BASE_SHIFT;
+    for (uint32_t i = 0; i < count && position < CBM_PY_NS_INDEXED_BASE_SHIFT + 15; i++) {
+        const char *kind = ts_node_type(ts_node_named_child(bases, i));
+        if (strcmp(kind, "subscript") == 0) {
+            mask |= UINT32_C(1) << position++;
+        } else if (strcmp(kind, "identifier") == 0 || strcmp(kind, "attribute") == 0) {
+            position++;
+        }
+    }
+    return mask;
+}
+
+static uint32_t py_class_hook(PyNamespaceBuilder *b, TSNode target) {
+    const char *text = NULL;
+    size_t len = 0;
+    if (ts_node_is_null(target) || strcmp(ts_node_type(target), "identifier") != 0 ||
+        !py_ns_slice(b, target, &text, &len))
+        return 0;
+    if (len == sizeof("__init_subclass__") - 1 && memcmp(text, "__init_subclass__", len) == 0)
+        return CBM_PY_NS_INIT_SUBCLASS;
+    if (len == sizeof("__class_getitem__") - 1 && memcmp(text, "__class_getitem__", len) == 0)
+        return CBM_PY_NS_CLASS_GETITEM;
+    return 0;
+}
+
+static uint32_t py_class_hooks(PyNamespaceBuilder *b, TSNode definition) {
+    TSNode body = ts_node_child_by_field_name(definition, TS_FIELD("body"));
+    if (ts_node_is_null(body))
+        return 0;
+    uint32_t flags = 0;
+    /* Compound statements still bind in this class. Nested scopes do not. */
+    TSTreeCursor cursor = ts_tree_cursor_new(body);
+    do {
+        TSNode node = ts_tree_cursor_current_node(&cursor);
+        const char *kind = ts_node_type(node);
+        if (strcmp(kind, "function_definition") == 0) {
+            flags |= py_class_hook(b, ts_node_child_by_field_name(node, TS_FIELD("name")));
+        } else if (strcmp(kind, "expression_statement") == 0) {
+            TSNode expr = ts_node_named_child(node, 0);
+            while (!ts_node_is_null(expr) && strcmp(ts_node_type(expr), "assignment") == 0) {
+                flags |= py_class_hook(b, ts_node_child_by_field_name(expr, TS_FIELD("left")));
+                expr = ts_node_child_by_field_name(expr, TS_FIELD("right"));
+            }
+        } else if (strcmp(kind, "class_definition") != 0 &&
+                   ts_tree_cursor_goto_first_child(&cursor)) {
+            continue;
+        }
+        while (!ts_tree_cursor_goto_next_sibling(&cursor)) {
+            if (!ts_tree_cursor_goto_parent(&cursor))
+                goto done;
+        }
+    } while (true);
+done:
+    ts_tree_cursor_delete(&cursor);
+    return flags;
+}
+
+static uint32_t py_ns_class_flags(PyNamespaceBuilder *b, TSNode cls) {
+    uint32_t flags = py_class_subscripted_bases(cls) | py_class_hooks(b, cls);
+    if (cbm_py_class_has_dynamic_header(cls))
+        flags |= CBM_PY_NS_DYNAMIC_CLASS;
+    return flags;
+}
+
+static bool py_ns_class_body_safe(PyNamespaceBuilder *b, TSNode node) {
     TSNode body = ts_node_child_by_field_name(node, TS_FIELD("body"));
     if (ts_node_is_null(body))
         return false;
@@ -911,7 +1019,7 @@ static bool py_ns_all_literal(PyNamespaceBuilder *b, TSNode node, CBMPyNamespace
                 continue;
             const char *text = NULL;
             size_t len = 0;
-            if (!py_ns_plain_string(b, child, &text, &len) ||
+            if ((uint32_t)used >= count || !py_ns_plain_string(b, child, &text, &len) ||
                 !(names[used] = py_ns_copy(b, text, len))) {
                 ok = false;
                 break;
@@ -1075,13 +1183,17 @@ static bool py_ns_type_checking_block(PyNamespaceBuilder *b, TSNode node) {
             if (!py_ns_unknown(b, py_ns_rejected_reason(stmt)))
                 return false;
         }
+        for (int j = start; j < b->facts.count; j++)
+            b->facts.items[j].flags |= CBM_PY_NS_TYPE_ONLY;
     }
     uint32_t children = ts_node_child_count(node);
     for (uint32_t i = 0; i < children && !b->failure; i++) {
         TSNode alt = ts_node_child(node, i);
         const char *kind = ts_node_type(alt);
-        if (strcmp(kind, "elif_clause") == 0 || strcmp(kind, "else_clause") == 0)
+        if (strcmp(kind, "elif_clause") == 0 || strcmp(kind, "else_clause") == 0) {
             py_ns_alternative_imports(b, alt);
+            b->decorator_binding_start = b->facts.count;
+        }
     }
     return !b->failure;
 }
@@ -1507,16 +1619,113 @@ static void py_ns_note_function(PyNamespaceBuilder *b, int fact, TSNode node) {
 enum { PY_NS_UNBOUND = -1, PY_NS_BARRIER = -2 };
 
 /* The index of the latest fact binding `name`: PY_NS_UNBOUND when none did,
- * PY_NS_BARRIER when a star import or an unknown effect may have since. */
-static int py_ns_latest_binding(const PyNamespaceBuilder *b, const char *name, size_t len) {
-    for (int i = b->facts.count - 1; i >= 0; i--) {
+ * PY_NS_BARRIER when a star import or an unknown effect may have since.
+ * Decorator lookups use a separate start after the last module effect. */
+static int py_ns_latest_binding(const PyNamespaceBuilder *b, const char *name, size_t len,
+                                int start) {
+    for (int i = b->facts.count - 1; i >= 0 && i >= start; i--) {
         const CBMPyNamespaceFact *f = &b->facts.items[i];
-        if (f->kind == CBM_PY_NS_UNKNOWN || f->kind == CBM_PY_NS_IMPORT_STAR)
+        if (start < 0 && (f->kind == CBM_PY_NS_UNKNOWN || f->kind == CBM_PY_NS_IMPORT_STAR))
             return PY_NS_BARRIER;
         if (f->local_name && py_ns_slice_cmp(f->local_name, name, len) == 0)
             return i;
     }
     return PY_NS_UNBOUND;
+}
+
+static PyNsFunction *py_ns_function_at(PyNamespaceBuilder *b, int at) {
+    int lo = 0, hi = b->function_count - 1;
+    while (lo <= hi) {
+        int mid = lo + (hi - lo) / 2;
+        PyNsFunction *fn = &b->functions[mid];
+        if (fn->fact == at)
+            return fn;
+        if (fn->fact < at)
+            lo = mid + 1;
+        else
+            hi = mid - 1;
+    }
+    return NULL;
+}
+
+static bool py_ns_returns_its_parameter(PyNamespaceBuilder *b, TSNode fn) {
+    if (strcmp(ts_node_type(ts_node_child(fn, 0)), "def") != 0 ||
+        !ts_node_is_null(ts_node_child_by_field_name(fn, TS_FIELD("return_type"))) ||
+        !ts_node_is_null(ts_node_child_by_field_name(fn, TS_FIELD("type_parameters"))))
+        return false;
+    TSNode arg = cbm_only_named_child(ts_node_child_by_field_name(fn, TS_FIELD("parameters")));
+    TSNode stmt = cbm_only_named_child(ts_node_child_by_field_name(fn, TS_FIELD("body")));
+    if (ts_node_is_null(arg) || ts_node_is_null(stmt) ||
+        strcmp(ts_node_type(arg), "identifier") != 0 ||
+        strcmp(ts_node_type(stmt), "return_statement") != 0)
+        return false;
+    TSNode value = cbm_only_named_child(stmt);
+    const char *parameter, *returned;
+    size_t parameter_len, returned_len;
+    return !ts_node_is_null(value) && strcmp(ts_node_type(value), "identifier") == 0 &&
+           py_ns_slice(b, arg, &parameter, &parameter_len) &&
+           py_ns_slice(b, value, &returned, &returned_len) && parameter_len == returned_len &&
+           memcmp(parameter, returned, parameter_len) == 0;
+}
+
+enum { PY_NS_DECORATOR_BINDING_WINDOW = 128 };
+
+static bool py_ns_identity_decorator(PyNamespaceBuilder *b, TSNode node, TSNode cls) {
+    TSNode decorator = ts_node_prev_named_sibling(cls);
+    while (!ts_node_is_null(decorator) && ts_node_is_extra(decorator))
+        decorator = ts_node_prev_named_sibling(decorator);
+    if (ts_node_is_null(decorator) || strcmp(ts_node_type(decorator), "decorator") != 0)
+        return false;
+    TSNode previous = ts_node_prev_named_sibling(decorator);
+    while (!ts_node_is_null(previous) && ts_node_is_extra(previous))
+        previous = ts_node_prev_named_sibling(previous);
+    if (!ts_node_is_null(previous) || !ts_node_eq(ts_node_parent(node), b->ctx->root))
+        return false;
+    TSNode name = cbm_only_named_child(decorator);
+    const char *text;
+    size_t len;
+    if (ts_node_is_null(name) || strcmp(ts_node_type(name), "identifier") != 0 ||
+        !py_ns_slice(b, name, &text, &len))
+        return false;
+    /* shortcut: distant bindings are left unresolved, use a name index if needed. */
+    int start = b->facts.count - PY_NS_DECORATOR_BINDING_WINDOW;
+    if (start < b->decorator_binding_start)
+        start = b->decorator_binding_start;
+    int at = py_ns_latest_binding(b, text, len, start);
+    if (at < 0 || (b->facts.items[at].flags & CBM_PY_NS_TYPE_ONLY))
+        return false;
+    PyNsFunction *fn = py_ns_function_at(b, at);
+    return fn && py_ns_returns_its_parameter(b, fn->node);
+}
+
+static bool py_ns_plain_base_names(PyNamespaceBuilder *b, TSNode cls, uint32_t *flags) {
+    TSNode bases = ts_node_child_by_field_name(cls, TS_FIELD("superclasses"));
+    if (ts_node_is_null(bases))
+        return true;
+    uint32_t count = ts_node_named_child_count(bases);
+    for (uint32_t i = 0; i < count; i++) {
+        TSNode base = ts_node_named_child(bases, i);
+        if (ts_node_is_extra(base))
+            continue;
+        if (strcmp(ts_node_type(base), "identifier") != 0)
+            return false;
+        if (!b->has_subclass_hook)
+            continue;
+        const char *name;
+        size_t len;
+        if (!py_ns_slice(b, base, &name, &len))
+            return false;
+        int start = b->facts.count - PY_NS_DECORATOR_BINDING_WINDOW;
+        int at = py_ns_latest_binding(b, name, len, start > 0 ? start : 0);
+        if (at < 0)
+            return false;
+        if (b->facts.items[at].flags & CBM_PY_NS_INIT_SUBCLASS) {
+            /* Class creation runs the inherited hook before binding the class name. */
+            *flags |= CBM_PY_NS_INIT_SUBCLASS;
+            return false;
+        }
+    }
+    return true;
 }
 
 /* Safe expressions, or a bare `locals()` / `globals()` of the builtins (the
@@ -1539,7 +1748,7 @@ static bool py_ns_call_arguments_safe(PyNamespaceBuilder *b, TSNode args) {
             !py_ns_slice(b, fn, &text, &len) ||
             !(py_ns_text_is(text, len, "locals") || py_ns_text_is(text, len, "globals")) ||
             ts_node_is_null(inner) || ts_node_named_child_count(inner) != 0 ||
-            py_ns_latest_binding(b, text, len) != PY_NS_UNBOUND)
+            py_ns_latest_binding(b, text, len, PY_NS_UNBOUND) != PY_NS_UNBOUND)
             return false;
     }
     return true;
@@ -1571,21 +1780,12 @@ static bool py_ns_allowed_call(PyNamespaceBuilder *b, TSNode call) {
         !py_ns_slice(b, callee, &name, &len) ||
         !py_ns_call_arguments_safe(b, ts_node_child_by_field_name(call, TS_FIELD("arguments"))))
         return false;
-    int at = py_ns_latest_binding(b, name, len);
-    if (at < 0 || b->facts.items[at].kind != CBM_PY_NS_OWN_DEF ||
+    int at = py_ns_latest_binding(b, name, len, PY_NS_UNBOUND);
+    if (at < 0 || at >= b->facts.count || !b->facts.items ||
+        b->facts.items[at].kind != CBM_PY_NS_OWN_DEF ||
         b->facts.items[at].def_kind != CBM_PY_NS_DEF_FUNCTION)
         return false;
-    int lo = 0, hi = b->function_count - 1;
-    PyNsFunction *fn = NULL;
-    while (lo <= hi && !fn) {
-        int mid = lo + (hi - lo) / 2;
-        if (b->functions[mid].fact == at)
-            fn = &b->functions[mid];
-        else if (b->functions[mid].fact < at)
-            lo = mid + 1;
-        else
-            hi = mid - 1;
-    }
+    PyNsFunction *fn = py_ns_function_at(b, at);
     if (!fn)
         return false;
     if (fn->verdict == PY_NS_CALL_UNCHECKED)
@@ -1599,6 +1799,56 @@ static bool py_ns_allowed_call(PyNamespaceBuilder *b, TSNode call) {
             return false;
     }
     return py_ns_note_allowed_call(b, ts_node_start_byte(call));
+}
+
+static bool py_ns_class_definition(PyNamespaceBuilder *b, TSNode node, TSNode def, bool decorated,
+                                   CBMPyNamespaceFact *fact) {
+    bool safe_body = py_ns_class_body_safe(b, def);
+    bool identity = decorated && py_ns_identity_decorator(b, node, def);
+    fact->flags = py_ns_class_flags(b, def);
+    bool plain = py_ns_plain_base_names(b, def, &fact->flags);
+    b->has_subclass_hook |= (fact->flags & CBM_PY_NS_INIT_SUBCLASS) != 0;
+    if (!decorated && safe_body &&
+        ts_node_is_null(ts_node_child_by_field_name(def, TS_FIELD("superclasses"))))
+        return true;
+    fact->kind = CBM_PY_NS_SHADOW;
+    fact->def_kind = CBM_PY_NS_DEF_NONE;
+    fact->reason = decorated ? CBM_PY_NS_REASON_DECORATED : CBM_PY_NS_REASON_UNPROVEN_CLASS;
+    if (decorated)
+        fact->flags |= identity ? CBM_PY_NS_IDENTITY_DECORATOR : CBM_PY_NS_DYNAMIC_CLASS;
+    int start = b->decorator_binding_start;
+    if (!py_ns_unknown(b, CBM_PY_NS_REASON_EFFECT))
+        return false;
+    if (safe_body && (!decorated || identity) && plain)
+        b->decorator_binding_start = start;
+    return true;
+}
+
+static bool py_ns_definition(PyNamespaceBuilder *b, TSNode node, TSNode def, bool decorated,
+                             bool function) {
+    const char *name = py_ns_name(b, ts_node_child_by_field_name(def, TS_FIELD("name")), false);
+    if (!name)
+        return false;
+    CBMPyNamespaceFact fact = {.kind = CBM_PY_NS_OWN_DEF,
+                               .local_name = name,
+                               .def_kind = function ? CBM_PY_NS_DEF_FUNCTION : CBM_PY_NS_DEF_CLASS};
+    if (!function) {
+        if (!py_ns_class_definition(b, node, def, decorated, &fact))
+            return false;
+    } else if (decorated || !py_ns_signature_safe(b, def)) {
+        if (!py_ns_unknown(b, CBM_PY_NS_REASON_EFFECT))
+            return false;
+        if (decorated) {
+            fact.kind = CBM_PY_NS_SHADOW;
+            fact.def_kind = CBM_PY_NS_DEF_NONE;
+            fact.reason = CBM_PY_NS_REASON_DECORATED;
+        }
+    }
+    if (!py_ns_push(b, fact))
+        return false;
+    if (function && !decorated)
+        py_ns_note_function(b, b->facts.count - 1, def);
+    return !b->failure;
 }
 
 static bool py_ns_statement(PyNamespaceBuilder *b, TSNode node) {
@@ -1616,32 +1866,8 @@ static bool py_ns_statement(PyNamespaceBuilder *b, TSNode node) {
     if (!ts_node_is_null(def)) {
         const char *dk = ts_node_type(def);
         bool function = strcmp(dk, "function_definition") == 0;
-        bool class_def = strcmp(dk, "class_definition") == 0;
-        if (function || class_def) {
-            const char *name =
-                py_ns_name(b, ts_node_child_by_field_name(def, TS_FIELD("name")), false);
-            if (!name)
-                return false;
-            bool proven = !decorated && (function || py_ns_class_safe(b, def));
-            if (!proven || (function && !py_ns_signature_safe(b, def))) {
-                if (!py_ns_unknown(b, CBM_PY_NS_REASON_EFFECT))
-                    return false;
-            }
-            if (!py_ns_push(
-                    b, proven ? (CBMPyNamespaceFact){.kind = CBM_PY_NS_OWN_DEF,
-                                                     .local_name = name,
-                                                     .def_kind = function ? CBM_PY_NS_DEF_FUNCTION
-                                                                          : CBM_PY_NS_DEF_CLASS}
-                              : (CBMPyNamespaceFact){
-                                    .kind = CBM_PY_NS_SHADOW,
-                                    .local_name = name,
-                                    .reason = decorated ? CBM_PY_NS_REASON_DECORATED
-                                                        : CBM_PY_NS_REASON_UNPROVEN_CLASS}))
-                return false;
-            if (proven && function)
-                py_ns_note_function(b, b->facts.count - 1, def);
-            return !b->failure;
-        }
+        if (function || strcmp(dk, "class_definition") == 0)
+            return py_ns_definition(b, node, def, decorated, function);
     }
     if (strcmp(kind, "delete_statement") == 0)
         return py_ns_delete(b, node, 0);
@@ -2928,7 +3154,8 @@ static bool process_es_import_statement(CBMExtractCtx *ctx, TSNode node) {
 /* The identifier a require call is bound to when no declarator holds the call
  * itself: a lazy assignment `winston = require('winston')`, or a declarator
  * over one member `const dns = require('dns').promises`. NULL otherwise. */
-static const char *commonjs_require_bound_name(CBMExtractCtx *ctx, TSNode parent) {
+static const char *commonjs_require_bound_name(CBMExtractCtx *ctx, TSNode parent,
+                                               TSNode declarator) {
     if (ts_node_is_null(parent)) {
         return NULL;
     }
@@ -2937,7 +3164,6 @@ static const char *commonjs_require_bound_name(CBMExtractCtx *ctx, TSNode parent
     if (strcmp(kind, "assignment_expression") == 0) {
         name = ts_node_child_by_field_name(parent, TS_FIELD("left"));
     } else if (strcmp(kind, "member_expression") == 0) {
-        TSNode declarator = ts_node_parent(parent);
         if (!ts_node_is_null(declarator) &&
             strcmp(ts_node_type(declarator), "variable_declarator") == 0) {
             name = ts_node_child_by_field_name(declarator, TS_FIELD("name"));
@@ -2949,68 +3175,311 @@ static const char *commonjs_require_bound_name(CBMExtractCtx *ctx, TSNode parent
     return cbm_node_text(ctx->arena, name, ctx->source);
 }
 
-/* #3406: `const { a, b: c } = require('./m')` binds `a` and `c`; `c` keeps the
- * exported member `b`, as `import { b as c }` does. */
-static void push_commonjs_pattern_imports(CBMExtractCtx *ctx, TSNode pattern, const char *path) {
+typedef enum {
+    ES_LEGACY_UNCHECKED,
+    ES_LEGACY_SCRIPT,
+    ES_LEGACY_DISABLED,
+} ESLegacyMode;
+
+typedef enum {
+    ES_REQUIRE_UNCHECKED,
+    ES_REQUIRE_AVAILABLE,
+    ES_REQUIRE_UNPROVEN,
+} ESRequireLoader;
+
+typedef struct {
+    TSNodeStack hidden;
+    CBMHashTable *namespace_exports;
+    size_t max_namespace_path;
+    uint32_t declaration;
+    int next;
+} ESLoaderScopes;
+
+typedef struct {
+    char *text;
+    size_t len, capacity;
+    char local[CBM_SZ_128];
+} ESNamespacePath;
+
+typedef struct {
+    ESLoaderScopes lexical;
+    ESLoaderScopes other;
+    TSNodeStack deferred;
+} ESCommonJSScopes;
+
+typedef struct {
+    ESCommonJSScopes shadows;
+    TSNodeStack writes;
+    TSNode name;
+    const char *member;
+    int import_index;
+    bool lexical_binding;
+    bool unstable;
+} ESMutableMember;
+
+enum { ES_EXPORT_CALL_LIMIT = 7, ES_EXPORT_LEVELS };
+
+typedef enum {
+    ES_PROMISE_UNRELATED = 0,
+    ES_PROMISE_GLOBAL_OBJECT = 1U << 0,
+    ES_PROMISE_CONSTRUCTOR = 1U << 1,
+    ES_PROMISE_PROTOTYPE = 1U << 2,
+    ES_PROMISE_COMPUTED = ES_PROMISE_GLOBAL_OBJECT | ES_PROMISE_CONSTRUCTOR | ES_PROMISE_PROTOTYPE,
+} ESPromiseSource;
+
+typedef struct ESConstBinding {
+    uint32_t start;
+    bool exported;
+    bool export_expanded;
+    bool base_expanded;
+    bool promise_escaped;
+    uint64_t escape_expanded;
+    bool loader_export_leaf;
+    uint32_t getter_object_use;
+    uint32_t loader_probe;
+    ESPromiseSource promise_source;
+    TSNode value; /* Null for mutable top-level bindings, which may be reassigned. */
+    ESLoaderScopes *loader;
+    struct ESConstBinding *previous;
+    struct ESConstBinding *shadowed;
+    char name[];
+} ESConstBinding;
+
+typedef struct ESExportAlias {
+    const char *name;
+    uint32_t start, end;
+    TSNode value;
+    struct ESExportAlias *outer;
+    struct ESExportAlias *next_value;
+    struct ESExportAlias *class_value;
+    uint32_t loader_probe;
+    uint64_t expanded;
+} ESExportAlias;
+
+typedef struct {
+    TSNode declaration;
+    uint32_t name_start;
+    uint32_t use;
+} ESGetterClass;
+
+typedef struct {
+    uint32_t *mark;
+    int parent;
+    int pending_count;
+    bool skipped_binding;
+} ESLoaderProbeVisit;
+
+typedef struct {
+    TSNodeStack parents;
+    TSNodeStack loader_bindings;
+    TSNode top_level_loader_result;
+    CBMHashTable *constants;
+    ESConstBinding *declarations;
+    ESLegacyMode legacy;
+    ESRequireLoader loader;
+    ESRequireLoader module_loader;
+    ESCommonJSScopes commonjs;
+    ESNamespacePath namespace_path;
+    CBMHashTable *loaders;
+    CBMHashTable *mutable_members;
+    bool mutable_members_failed;
+    bool node_loaders_disabled;
+    CBMHashTable *local_exports;
+    CBMHashTable *runtime_imports;
+    CBMHashTable *getter_classes;
+    ESExportAlias *aliases;
+    TSNodeStack callees[ES_EXPORT_CALL_LIMIT];
+    TSNodeStack awaited_values[ES_EXPORT_LEVELS];
+    uint16_t escape_modes[CBM_SZ_64];
+    unsigned awaits;
+    size_t alias_count, alias_cap;
+    uint32_t loader_probe;
+    CBM_DYN_ARRAY(ESLoaderProbeVisit) loader_probed;
+    int loader_probe_path;
+    bool untracked_module_binding;
+    bool member_write;
+    bool promise_rebound;
+    bool promise_value_escapes;
+    bool runtime_summary;
+    bool allow_import_returns;
+    bool incomplete;
+    bool getter_objects;
+} ESImportWalk;
+
+static TSNode es_next_argument(TSNode node);
+static bool es_node_kind(TSNode node, const char *kind);
+static bool es_loader_visible(ESLoaderScopes *scopes, TSNode site);
+static bool es_import_loader_visible(CBMExtractCtx *ctx, ESImportWalk *walk, ESLoaderScopes *scopes,
+                                     TSNode site);
+static bool es_collect_loader_scopes(CBMExtractCtx *ctx, ESImportWalk *walk, bool commonjs);
+static const char *es_module_path(CBMExtractCtx *ctx, TSNode path, ESImportWalk *walk);
+static bool es_require_available(CBMExtractCtx *ctx, ESImportWalk *walk);
+static char *es_identifier_key(CBMArena *scratch, TSNode node, const char *source, char *buf);
+
+static void es_track_mutable_member(CBMExtractCtx *ctx, ESImportWalk *walk, TSNode name,
+                                    const char *member, int import_index) {
+    if (!walk->mutable_members)
+        walk->mutable_members = cbm_ht_create_in(CBM_MEM_CLASS_EXTRACT, 0);
+    ESMutableMember *binding = cbm_arena_alloc(walk->parents.scratch, sizeof(*binding));
+    char *key = es_identifier_key(walk->parents.scratch, name, ctx->source, NULL);
+    if (!binding || !key || !member) {
+        walk->mutable_members_failed = true;
+        return;
+    }
+    TSNode pattern = ts_node_parent(name);
+    if (es_node_kind(pattern, "pair_pattern"))
+        pattern = ts_node_parent(pattern);
+    TSNode statement = ts_node_parent(ts_node_parent(pattern));
+    *binding = (ESMutableMember){
+        .name = name,
+        .member = member,
+        .import_index = import_index,
+        .lexical_binding = es_node_kind(statement, "lexical_declaration"),
+    };
+    ESMutableMember *previous = cbm_ht_set(walk->mutable_members, key, binding);
+    if (previous)
+        binding->unstable = true;
+    if (cbm_ht_get(walk->mutable_members, key) != binding)
+        walk->mutable_members_failed = true;
+}
+
+/* Keep the module row even when a mutable local cannot name any one member. */
+static void es_push_require_members(CBMExtractCtx *ctx, ESImportWalk *walk, TSNode decl,
+                                    const char *path, bool immutable, bool proven_loader) {
+    TSNode pattern = ts_node_child_by_field_name(decl, TS_FIELD("name"));
     uint32_t n = ts_node_named_child_count(pattern);
     for (uint32_t i = 0; i < n; i++) {
         TSNode member;
         TSNode local;
-        if (!cbm_cjs_flat_pattern_entry(ts_node_named_child(pattern, i), &member, &local)) {
+        if (!cbm_cjs_flat_pattern_entry(ts_node_named_child(pattern, i), &member, &local))
             continue;
-        }
+        const char *exported = cbm_node_text(ctx->arena, member, ctx->source);
         CBMImport imp = {
             .local_name = cbm_node_text(ctx->arena, local, ctx->source),
             .module_path = path,
-            .member = cbm_node_text(ctx->arena, member, ctx->source),
+            .member = immutable ? exported : NULL,
             .kind = CBM_IMPORT_KIND_REQUIRE_MEMBER,
+            .start_byte = (proven_loader || !immutable) ? ts_node_start_byte(decl) : 0,
         };
-        cbm_imports_push(&ctx->result->imports, ctx->arena, imp);
+        CBMImportArray *imports = &ctx->result->imports;
+        int index = imports->count;
+        cbm_imports_push(imports, ctx->arena, imp);
+        if (!immutable && imports->count > index)
+            es_track_mutable_member(ctx, walk, local, exported, index);
     }
+}
+
+static bool es_template_has_substitution(TSNode node) {
+    uint32_t count = ts_node_named_child_count(node);
+    for (uint32_t i = 0; i < count; i++) {
+        if (strcmp(ts_node_type(ts_node_named_child(node, i)), "template_substitution") == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static const char *es_require_path(CBMExtractCtx *ctx, TSNode args, ESImportWalk *walk, bool bound,
+                                   bool escaped) {
+    if (ts_node_is_null(args) || ctx->js_mode == CBM_JS_INVALID) {
+        return NULL;
+    }
+    bool explicit_module = ctx->js_mode == CBM_JS_MODULE ||
+                           (ctx->rel_path && (cbm_str_ends_with(ctx->rel_path, ".mjs") ||
+                                              cbm_str_ends_with(ctx->rel_path, ".mts")));
+    if (explicit_module && !bound) {
+        return NULL;
+    }
+    TSNode arg = es_next_argument(ts_node_named_child(args, 0));
+    if (ts_node_is_null(arg) || ts_node_has_error(arg)) {
+        return NULL;
+    }
+    const char *kind = ts_node_type(arg);
+    bool is_template = strcmp(kind, "template_string") == 0;
+    bool is_string = strcmp(kind, "string") == 0 || strcmp(kind, "string_literal") == 0;
+    bool computed = !is_string && (!is_template || es_template_has_substitution(arg));
+    /* Preserve legacy literal calls in mixed modules and AMD factories. */
+    if (!bound && (computed || escaped) &&
+        (!es_require_available(ctx, walk) ||
+         !es_import_loader_visible(ctx, walk, &walk->commonjs.lexical, args) ||
+         !es_loader_visible(&walk->commonjs.other, args))) {
+        return NULL;
+    }
+    if (computed) {
+        return es_module_path(ctx, arg, walk);
+    }
+    const char *start = ctx->source + ts_node_start_byte(arg);
+    size_t len = ts_node_end_byte(arg) - ts_node_start_byte(arg);
+    if (len < PAIR_LEN || memchr(start, '\0', len)) {
+        return NULL;
+    }
+    if (memchr(start, '\\', len)) {
+        return es_module_path(ctx, arg, walk);
+    }
+    return is_template ? cbm_arena_strndup(ctx->arena, start, len)
+                       : cbm_arena_strndup(ctx->arena, start + SKIP_ONE, len - PAIR_LEN);
+}
+
+static void es_record_loader_binding(CBMExtractCtx *ctx, ESImportWalk *walk, TSNode parent,
+                                     const char *path, bool proven_loader) {
+    if (!es_node_kind(parent, "variable_declarator"))
+        return;
+    int depth = walk->parents.count;
+    bool immutable =
+        depth >= 2 &&
+        es_node_kind(ts_node_child_by_field_name(walk->parents.items[depth - 2], TS_FIELD("kind")),
+                     "const");
+    if (proven_loader && !immutable)
+        return;
+    TSNode name = ts_node_child_by_field_name(parent, TS_FIELD("name"));
+    if (cbm_cjs_flat_loader_pattern(parent, ctx->source))
+        es_push_require_members(ctx, walk, parent, path, immutable, proven_loader);
+    else if (!es_node_kind(name, "identifier"))
+        return;
+    if (!proven_loader)
+        return;
+    bool exported = depth >= 3 && es_node_kind(walk->parents.items[depth - 3], "export_statement");
+    if (depth == (exported ? 4 : 3))
+        walk->top_level_loader_result = name;
+    if (exported)
+        return;
+    if (!walk->loader_bindings.scratch)
+        ts_nstack_init(&walk->loader_bindings, ctx, 4);
+    ts_nstack_push(&walk->loader_bindings, name);
 }
 
 /* Handle CommonJS `require("path")` call_expression nodes.  The local name
  * is derived from the enclosing variable_declarator / assignment when
  * possible (so `const foo = require('./foo')` emits local_name="foo"),
  * otherwise falls back to the last path component. */
-static bool process_commonjs_require(CBMExtractCtx *ctx, TSNode call) {
+static bool process_commonjs_require(CBMExtractCtx *ctx, TSNode call, ESImportWalk *walk) {
     CBMArena *a = ctx->arena;
     if (ts_node_child_count(call) < MIN_WOLFRAM_CHILDREN) {
         return false;
     }
-    /* Callee must be the identifier "require". */
+    /* A createRequire binding can have any local name. */
     TSNode fn = ts_node_child_by_field_name(call, TS_FIELD("function"));
     if (ts_node_is_null(fn)) {
         fn = ts_node_child(call, 0);
     }
-    if (ts_node_is_null(fn)) {
+    if (!es_node_kind(fn, "identifier")) {
         return false;
     }
-    const char *fn_kind = ts_node_type(fn);
-    if (strcmp(fn_kind, "identifier") != 0) {
+    char buf[CBM_SZ_128];
+    char *fn_name = es_identifier_key(walk->parents.scratch, fn, ctx->source, buf);
+    if (!fn_name) {
         return false;
     }
-    char *fn_name = cbm_node_text(a, fn, ctx->source);
-    if (!fn_name || strcmp(fn_name, "require") != 0) {
+    const ESConstBinding *binding = cbm_ht_get(walk->constants, fn_name);
+    bool bound = binding && binding->loader;
+    if (bound ? !es_import_loader_visible(ctx, walk, binding->loader, fn)
+              : strcmp(fn_name, "require") != 0) {
         return false;
     }
 
-    /* First string literal child of the argument list is the module path. */
     TSNode args = ts_node_child_by_field_name(call, TS_FIELD("arguments"));
-    if (ts_node_is_null(args)) {
-        return false;
-    }
-    uint32_t argc = ts_node_named_child_count(args);
-    char *path = NULL;
-    for (uint32_t i = 0; i < argc; i++) {
-        TSNode arg = ts_node_named_child(args, i);
-        const char *ak = ts_node_type(arg);
-        if (strcmp(ak, "string") == 0 || strcmp(ak, "string_literal") == 0 ||
-            strcmp(ak, "template_string") == 0) {
-            path = strip_quotes(a, cbm_node_text(a, arg, ctx->source));
-            break;
-        }
-    }
+    bool escaped = !bound && ts_node_end_byte(fn) - ts_node_start_byte(fn) != sizeof("require") - 1;
+    const char *path = es_require_path(ctx, args, walk, bound, escaped);
     if (!path || !path[0]) {
         return false;
     }
@@ -3019,7 +3488,8 @@ static bool process_commonjs_require(CBMExtractCtx *ctx, TSNode call) {
      * grammar wraps `const foo = require(..)` as
      *   lexical_declaration → variable_declarator { name: identifier, value: call } */
     const char *local_name = NULL;
-    TSNode parent = ts_node_parent(call);
+    int depth = walk->parents.count;
+    TSNode parent = depth ? walk->parents.items[depth - 1] : (TSNode){0};
     if (!ts_node_is_null(parent) && strcmp(ts_node_type(parent), "variable_declarator") == 0) {
         TSNode name_node = ts_node_child_by_field_name(parent, TS_FIELD("name"));
         if (!ts_node_is_null(name_node) && strcmp(ts_node_type(name_node), "identifier") == 0) {
@@ -3033,25 +3503,3329 @@ static bool process_commonjs_require(CBMExtractCtx *ctx, TSNode call) {
     bool synthesized = local_name == NULL;
     if (synthesized) {
         local_name = path_last(a, path);
-        const char *bound = commonjs_require_bound_name(ctx, parent);
-        synthesized = !(bound && local_name && strcmp(bound, local_name) == 0);
+        TSNode grandparent = depth > 1 ? walk->parents.items[depth - 2] : (TSNode){0};
+        const char *bound_name = commonjs_require_bound_name(ctx, parent, grandparent);
+        synthesized = !(bound_name && local_name && strcmp(bound_name, local_name) == 0);
     }
 
     CBMImport imp = {
         .local_name = local_name, .module_path = path, .local_name_synthesized = synthesized};
     cbm_imports_push(&ctx->result->imports, a, imp);
-    if (!ts_node_is_null(parent) && cbm_cjs_flat_require_pattern(parent, ctx->source)) {
-        push_commonjs_pattern_imports(ctx, ts_node_child_by_field_name(parent, TS_FIELD("name")),
-                                      path);
+    es_record_loader_binding(ctx, walk, parent, path, bound || escaped);
+    return true;
+}
+
+enum {
+    ES_MODULE_DEPTH_LIMIT = 64,
+    ES_MODULE_LOOKUP_LIMIT = 128,
+    ES_OCTAL_RADIX = 8,
+    ES_OCTAL_SHORT_FIRST_DIGIT = 4,
+    ES_HEX_RADIX = 16,
+    ES_HEX_BYTE_DIGITS = 2,
+    ES_HEX_UNIT_DIGITS = 4,
+    ES_UNICODE_MAX = 0x10ffff,
+    ES_SURROGATE_HIGH = 0xd800,
+    ES_SURROGATE_LOW = 0xdc00,
+    ES_SURROGATE_END = 0xe000,
+    ES_SURROGATE_SHIFT = 10,
+    ES_SUPPLEMENTARY = 0x10000,
+    ES_UTF8_PAYLOAD_BITS = 6,
+    ES_UTF8_PAYLOAD_MASK = 0x3f,
+    ES_UTF8_CONTINUATION = 0x80,
+};
+
+typedef struct {
+    char *text;
+    size_t len;
+    const ESImportWalk *walk;
+    uint32_t high_surrogate;
+    unsigned lookups_left;
+    bool legacy_escape;
+    bool used_alias;
+} ESModuleString;
+
+static void es_module_append_byte(ESModuleString *out, unsigned char byte) {
+    if (out->text) {
+        out->text[out->len] = (char)byte;
+    }
+    out->len++;
+}
+
+static void es_module_append_utf8(ESModuleString *out, uint32_t cp) {
+    if (cp < 0x80) {
+        es_module_append_byte(out, (unsigned char)cp);
+        return;
+    }
+    int shift = ES_UTF8_PAYLOAD_BITS;
+    unsigned int prefix = 0xc0;
+    if (cp >= ES_SUPPLEMENTARY) {
+        shift *= CBM_SZ_3;
+        prefix = 0xf0;
+    } else if (cp >= 0x800) {
+        shift *= PAIR_LEN;
+        prefix = 0xe0;
+    }
+    es_module_append_byte(out, (unsigned char)(prefix | (cp >> shift)));
+    while (shift >= ES_UTF8_PAYLOAD_BITS) {
+        shift -= ES_UTF8_PAYLOAD_BITS;
+        unsigned int payload = (cp >> shift) & ES_UTF8_PAYLOAD_MASK;
+        es_module_append_byte(out, (unsigned char)(ES_UTF8_CONTINUATION | payload));
+    }
+}
+
+/* JS strings are UTF-16 sequences, so adjacent escapes can form a pair even
+ * across a concatenation. Graph paths require valid UTF-8 and no interior NUL. */
+static bool es_module_append_codepoint(ESModuleString *out, uint32_t cp) {
+    if (out->high_surrogate) {
+        if (cp < ES_SURROGATE_LOW || cp >= ES_SURROGATE_END) {
+            return false;
+        }
+        cp = ES_SUPPLEMENTARY + ((out->high_surrogate - ES_SURROGATE_HIGH) << ES_SURROGATE_SHIFT) +
+             (cp - ES_SURROGATE_LOW);
+        out->high_surrogate = 0;
+    } else if (cp >= ES_SURROGATE_HIGH && cp < ES_SURROGATE_LOW) {
+        out->high_surrogate = cp;
+        return true;
+    }
+    if (!cp || (cp >= ES_SURROGATE_LOW && cp < ES_SURROGATE_END)) {
+        return false;
+    }
+    es_module_append_utf8(out, cp);
+    return true;
+}
+
+static int es_hex_digit(unsigned char ch) {
+    if (ch >= '0' && ch <= '9') {
+        return ch - '0';
+    }
+    ch |= 0x20;
+    return ch >= 'a' && ch <= 'f' ? ch - 'a' + ((int)'9' - '0' + 1) : -1;
+}
+
+static bool es_module_read_hex(const char **pos, const char *end, int digits, uint32_t *cp) {
+    const char *p = *pos;
+    *cp = 0;
+    while (p < end && (digits ? p - *pos < digits : *p != '}')) {
+        int digit = es_hex_digit((unsigned char)*p++);
+        if (digit < 0 || *cp > (ES_UNICODE_MAX - (unsigned int)digit) / ES_HEX_RADIX) {
+            return false;
+        }
+        *cp = *cp * ES_HEX_RADIX + (unsigned int)digit;
+    }
+    if (digits ? p - *pos != digits : p == *pos || p == end) {
+        return false;
+    }
+    *pos = digits ? p : p + SKIP_ONE;
+    return true;
+}
+
+static bool es_module_legacy_escape(ESModuleString *out, const char **pos, const char *end,
+                                    unsigned char escape) {
+    out->legacy_escape = true;
+    if (escape >= '8') {
+        return es_module_append_codepoint(out, escape);
+    }
+    uint32_t cp = escape - '0';
+    int remaining = cp < ES_OCTAL_SHORT_FIRST_DIGIT ? PAIR_LEN : SKIP_ONE;
+    while (remaining-- > 0 && *pos < end && **pos >= '0' && **pos <= '7') {
+        cp = cp * ES_OCTAL_RADIX + (uint32_t)(*(*pos)++ - '0');
+    }
+    return es_module_append_codepoint(out, cp);
+}
+
+static bool es_module_escape(ESModuleString *out, const char **pos, const char *end,
+                             bool is_template) {
+    if (*pos == end) {
+        return false;
+    }
+    unsigned char escape = (unsigned char)*(*pos)++;
+    if (escape == 'x' || escape == 'u') {
+        int digits = escape == 'x' ? ES_HEX_BYTE_DIGITS : ES_HEX_UNIT_DIGITS;
+        if (escape == 'u' && *pos < end && **pos == '{') {
+            (*pos)++;
+            digits = 0;
+        }
+        uint32_t cp;
+        return es_module_read_hex(pos, end, digits, &cp) && es_module_append_codepoint(out, cp);
+    }
+    if (escape == '\r' && *pos < end && **pos == '\n') {
+        (*pos)++;
+    }
+    if (escape == '\n' || escape == '\r') {
+        return true;
+    }
+    if (escape == 0xe2 && end - *pos >= PAIR_LEN && (unsigned char)(*pos)[0] == 0x80 &&
+        ((unsigned char)(*pos)[1] == 0xa8 || (unsigned char)(*pos)[1] == 0xa9)) {
+        *pos += PAIR_LEN; /* U+2028 and U+2029 are also line continuations. */
+        return true;
+    }
+    if (escape >= '0' && escape <= '9') {
+        return !is_template && es_module_legacy_escape(out, pos, end, escape);
+    }
+    static const char escapes[] = "bfnrtv";
+    static const char values[] = "\b\f\n\r\t\v";
+    const char *entry = strchr(escapes, escape);
+    if (out->high_surrogate || !escape) {
+        return false;
+    }
+    es_module_append_byte(out, entry ? (unsigned char)values[entry - escapes] : escape);
+    return true;
+}
+
+static bool es_module_literal_span(ESModuleString *out, const char *p, const char *end,
+                                   bool is_template) {
+    if (out->used_alias && (out->len > CBM_SZ_4K || (size_t)(end - p) > CBM_SZ_4K - out->len)) {
+        return false;
+    }
+    while (p < end) {
+        unsigned char byte = (unsigned char)*p++;
+        if (byte == '\\') {
+            if (!es_module_escape(out, &p, end, is_template)) {
+                return false;
+            }
+            continue;
+        }
+        if (!byte || out->high_surrogate) {
+            return false;
+        }
+        if (is_template && byte == '\r') {
+            byte = '\n';
+            if (p < end && *p == '\n') {
+                p++;
+            }
+        }
+        es_module_append_byte(out, byte);
     }
     return true;
+}
+
+static TSNode es_next_argument(TSNode node) {
+    while (!ts_node_is_null(node) && ts_node_is_extra(node)) {
+        node = ts_node_next_named_sibling(node);
+    }
+    return node;
+}
+
+static bool es_same_block_expression(const char *kind) {
+    static const char *const direct[] = {
+        "arguments",           "as_expression",
+        "await_expression",    "binary_expression",
+        "call_expression",     "expression_statement",
+        "export_statement",    "lexical_declaration",
+        "non_null_expression", "parenthesized_expression",
+        "return_statement",    "satisfies_expression",
+        "template_string",     "template_substitution",
+        "ternary_expression",  "type_assertion",
+        "unary_expression",    "variable_declaration",
+        "variable_declarator",
+    };
+    for (size_t i = 0; i < sizeof(direct) / sizeof(*direct); i++) {
+        if (strcmp(kind, direct[i]) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool es_statement_block(const char *kind) {
+    return strcmp(kind, "program") == 0 || strcmp(kind, "statement_block") == 0;
+}
+
+static TSNode es_call_block(const TSNodeStack *parents) {
+    for (int depth = 1; depth <= parents->count && depth <= ES_MODULE_DEPTH_LIMIT; depth++) {
+        TSNode parent = parents->items[parents->count - depth];
+        const char *kind = ts_node_type(parent);
+        if (es_statement_block(kind)) {
+            return ts_node_has_error(parent) ? (TSNode){0} : parent;
+        }
+        if (!es_same_block_expression(kind)) {
+            break;
+        }
+    }
+    return (TSNode){0};
+}
+
+static bool es_node_kind(TSNode node, const char *kind) {
+    return !ts_node_is_null(node) && strcmp(ts_node_type(node), kind) == 0;
+}
+
+/* Unicode escapes in identifiers always shrink when converted to UTF-8. */
+static char *es_copy_identifier(char *key, const char *start, size_t len) {
+    if (!key)
+        return NULL;
+    if (memchr(start, '\\', len)) {
+        ESModuleString decoded = {.text = key};
+        if (!es_module_literal_span(&decoded, start, start + len, true) || decoded.high_surrogate)
+            return NULL;
+        len = decoded.len;
+    } else {
+        memcpy(key, start, len);
+    }
+    key[len] = '\0';
+    return key;
+}
+
+static char *es_identifier_key(CBMArena *scratch, TSNode node, const char *source, char *buf) {
+    if (ts_node_is_null(node))
+        return NULL;
+    uint32_t start = ts_node_start_byte(node);
+    size_t len = ts_node_end_byte(node) - start;
+    if (len == SIZE_MAX)
+        return NULL;
+    char *key = buf && len < CBM_SZ_128 ? buf : cbm_arena_alloc(scratch, len + 1);
+    return es_copy_identifier(key, source + start, len);
+}
+
+static bool es_node_module(TSNode stmt, const char *source) {
+    if (!es_node_kind(stmt, "import_statement") ||
+        !ts_node_is_null(cbm_find_child_by_kind(stmt, "type")) ||
+        !ts_node_is_null(cbm_find_child_by_kind(stmt, "import_attribute"))) {
+        return false;
+    }
+    TSNode path = ts_node_child_by_field_name(stmt, TS_FIELD("source"));
+    if (ts_node_is_null(path)) {
+        return false;
+    }
+    size_t start = ts_node_start_byte(path);
+    size_t width = ts_node_end_byte(path) - start;
+    return (width == sizeof("'node:module'") - 1 &&
+            memcmp(source + start + 1, "node:module", sizeof("node:module") - 1) == 0) ||
+           (width == sizeof("'module'") - 1 &&
+            memcmp(source + start + 1, "module", sizeof("module") - 1) == 0);
+}
+
+static void es_collect_create_require(TSNode stmt, const char *source, CBMArena *scratch,
+                                      CBMHashTable *factories) {
+    TSNode clause = cbm_find_child_by_kind(stmt, "import_clause");
+    if (ts_node_is_null(clause)) {
+        return;
+    }
+    TSNode named = cbm_find_child_by_kind(clause, "named_imports");
+    if (ts_node_is_null(named)) {
+        return;
+    }
+    for (TSNode spec = ts_node_named_child(named, 0); !ts_node_is_null(spec);
+         spec = ts_node_next_named_sibling(spec)) {
+        if (!es_node_kind(spec, "import_specifier") ||
+            !ts_node_is_null(cbm_find_child_by_kind(spec, "type"))) {
+            continue;
+        }
+        TSNode name = ts_node_child_by_field_name(spec, TS_FIELD("name"));
+        TSNode alias = ts_node_child_by_field_name(spec, TS_FIELD("alias"));
+        char *imported = es_identifier_key(scratch, name, source, NULL);
+        if (imported && !strcmp(imported, "createRequire")) {
+            char *key =
+                ts_node_is_null(alias) ? imported : es_identifier_key(scratch, alias, source, NULL);
+            cbm_ht_set(factories, key, key);
+        }
+    }
+}
+
+static bool es_create_require_base(CBMExtractCtx *ctx, TSNode args) {
+    TSNode base = cbm_only_named_child(args);
+    if (!es_node_kind(base, "member_expression") ||
+        !ts_node_is_null(cbm_find_child_by_kind(base, "optional_chain"))) {
+        return false;
+    }
+    TSNode object = ts_node_child_by_field_name(base, TS_FIELD("object"));
+    TSNode property = ts_node_child_by_field_name(base, TS_FIELD("property"));
+    if (!es_node_kind(object, "meta_property") || !es_node_kind(ts_node_child(object, 0), "import"))
+        return false;
+    char buf[CBM_SZ_128];
+    const char *key =
+        es_identifier_key(ctx->scratch ? ctx->scratch : ctx->arena, property, ctx->source, buf);
+    return key && !strcmp(key, "url");
+}
+
+static TSNode es_node_require_callee(CBMExtractCtx *ctx, TSNode value) {
+    if (!es_node_kind(value, "call_expression") || ctx->js_mode == CBM_JS_COMMONJS ||
+        (ctx->rel_path &&
+         (cbm_str_ends_with(ctx->rel_path, ".cjs") || cbm_str_ends_with(ctx->rel_path, ".cts"))) ||
+        ts_node_has_error(ctx->root) ||
+        !ts_node_is_null(cbm_find_child_by_kind(value, "optional_chain"))) {
+        return (TSNode){0};
+    }
+    TSNode callee = ts_node_child_by_field_name(value, TS_FIELD("function"));
+    TSNode args = ts_node_child_by_field_name(value, TS_FIELD("arguments"));
+    return es_node_kind(callee, "identifier") && es_create_require_base(ctx, args) ? callee
+                                                                                   : (TSNode){0};
+}
+
+static void es_register_loaders(CBMExtractCtx *ctx, ESImportWalk *walk, TSNode stmt,
+                                const CBMHashTable *factories) {
+    if (!es_node_kind(ts_node_child_by_field_name(stmt, TS_FIELD("kind")), "const"))
+        return;
+    for (TSNode decl = ts_node_named_child(stmt, 0); !ts_node_is_null(decl);
+         decl = ts_node_next_named_sibling(decl)) {
+        TSNode name = ts_node_child_by_field_name(decl, TS_FIELD("name"));
+        TSNode value = ts_node_child_by_field_name(decl, TS_FIELD("value"));
+        if (!es_node_kind(name, "identifier"))
+            continue;
+        TSNode callee = es_node_require_callee(ctx, value);
+        CBMArena *scratch = walk->parents.scratch;
+        char buf[CBM_SZ_128];
+        if (!cbm_ht_has(factories, es_identifier_key(scratch, callee, ctx->source, buf)))
+            continue;
+        char *key = es_identifier_key(scratch, name, ctx->source, NULL);
+        ESLoaderScopes *scopes = cbm_arena_alloc(scratch, sizeof(*scopes));
+        if (key && scopes) {
+            *scopes = (ESLoaderScopes){.declaration = ts_node_start_byte(name)};
+            cbm_ht_set(walk->loaders, key, scopes);
+        }
+    }
+}
+
+static void es_free_loader_scope(const char *key, void *value, void *userdata) {
+    (void)key;
+    (void)userdata;
+    ESLoaderScopes *scopes = value;
+    cbm_ht_free(scopes->namespace_exports);
+}
+
+/* Collect imports before declarations (imports are hoisted), then scan for
+ * shadows once for all loaders, even if a module creates many of them. */
+static void es_prepare_loaders(CBMExtractCtx *ctx, ESImportWalk *walk) {
+    walk->loaders = cbm_ht_create_in(CBM_MEM_CLASS_EXTRACT, 0);
+    if (!walk->loaders)
+        return;
+    CBMHashTable *factories = cbm_ht_create_in(CBM_MEM_CLASS_EXTRACT, 0);
+    TSNodeStack declarations;
+    ts_nstack_init(&declarations, ctx, 4);
+    TSTreeCursor cursor = ts_tree_cursor_new(ctx->root);
+    if (ts_tree_cursor_goto_first_child(&cursor)) {
+        do {
+            TSNode stmt = ts_tree_cursor_current_node(&cursor);
+            if (es_node_module(stmt, ctx->source))
+                es_collect_create_require(stmt, ctx->source, walk->parents.scratch, factories);
+            if (es_node_kind(stmt, "export_statement"))
+                stmt = ts_node_child_by_field_name(stmt, TS_FIELD("declaration"));
+            if (es_node_kind(stmt, "lexical_declaration"))
+                ts_nstack_push(&declarations, stmt);
+        } while (ts_tree_cursor_goto_next_sibling(&cursor));
+    }
+    ts_tree_cursor_delete(&cursor);
+    for (int i = 0; i < declarations.count; i++)
+        es_register_loaders(ctx, walk, declarations.items[i], factories);
+    cbm_ht_free(factories);
+    if (cbm_ht_count(walk->loaders) && !es_collect_loader_scopes(ctx, walk, false)) {
+        cbm_ht_foreach(walk->loaders, es_free_loader_scope, NULL);
+        cbm_ht_free(walk->loaders);
+        walk->loaders = NULL;
+        walk->node_loaders_disabled = true;
+    }
+}
+
+static ESLoaderScopes *es_const_loader(CBMExtractCtx *ctx, ESImportWalk *walk,
+                                       const ESConstBinding *binding) {
+    if (walk->node_loaders_disabled || ts_node_is_null(binding->value))
+        return NULL;
+    if (!walk->loaders && !ts_node_is_null(es_node_require_callee(ctx, binding->value)))
+        es_prepare_loaders(ctx, walk);
+    ESLoaderScopes *loader = cbm_ht_get(walk->loaders, binding->name);
+    return loader && loader->declaration == binding->start ? loader : NULL;
+}
+
+static void es_record_const(CBMExtractCtx *ctx, ESImportWalk *walk, TSNode decl) {
+    int depth = walk->parents.count;
+    if (depth < PAIR_LEN) {
+        return;
+    }
+    TSNode stmt = walk->parents.items[depth - SKIP_ONE];
+    TSNode block = walk->parents.items[depth - PAIR_LEN];
+    bool exported = depth == 3 && es_node_kind(block, "export_statement");
+    if (exported) {
+        block = walk->parents.items[0];
+    }
+    if (!es_statement_block(ts_node_type(block))) {
+        return;
+    }
+    bool immutable = es_node_kind(ts_node_child_by_field_name(stmt, TS_FIELD("kind")), "const");
+    bool track_module_binding = !walk->runtime_summary && ts_node_eq(block, ctx->root);
+    if (!immutable && !track_module_binding) {
+        return;
+    }
+    TSNode name = ts_node_child_by_field_name(decl, TS_FIELD("name"));
+    TSNode value = ts_node_child_by_field_name(decl, TS_FIELD("value"));
+    if (!es_node_kind(name, "identifier") || (immutable && ts_node_is_null(value))) {
+        if (track_module_binding && !ts_node_eq(name, walk->top_level_loader_result)) {
+            walk->untracked_module_binding = true;
+            walk->incomplete |= exported;
+        }
+        return;
+    }
+    if (!walk->constants) {
+        walk->constants = cbm_ht_create_in(CBM_MEM_CLASS_EXTRACT, 0);
+    }
+    if (!walk->constants) {
+        walk->incomplete = true;
+        return;
+    }
+    uint32_t start = ts_node_start_byte(name);
+    size_t len = ts_node_end_byte(name) - start;
+    if (len >= SIZE_MAX - sizeof(ESConstBinding)) {
+        walk->incomplete = true;
+        return;
+    }
+    ESConstBinding *binding = cbm_arena_alloc(walk->parents.scratch, sizeof(*binding) + len + 1);
+    if (!binding || !es_copy_identifier(binding->name, ctx->source + start, len)) {
+        walk->incomplete = true;
+        return;
+    }
+    binding->start = start;
+    binding->exported = exported;
+    binding->value = immutable ? value : (TSNode){0};
+    binding->loader = track_module_binding ? es_const_loader(ctx, walk, binding) : NULL;
+    binding->export_expanded = false;
+    binding->base_expanded = false;
+    binding->promise_source = ES_PROMISE_UNRELATED;
+    binding->promise_escaped = false;
+    binding->escape_expanded = 0;
+    binding->getter_object_use = UINT32_MAX;
+    binding->loader_probe = 0;
+    binding->loader_export_leaf =
+        binding->loader || ts_node_eq(name, walk->top_level_loader_result);
+    binding->previous = walk->declarations;
+    size_t before = cbm_ht_count(walk->constants);
+    binding->shadowed = cbm_ht_set(walk->constants, binding->name, binding);
+    if (!binding->shadowed && cbm_ht_count(walk->constants) == before) {
+        walk->incomplete = true;
+        return;
+    }
+    walk->declarations = binding;
+}
+
+static const ESConstBinding *es_lookup_identifier(const CBMHashTable *table, const char *start,
+                                                  size_t len) {
+    char buf[CBM_SZ_128];
+    if (len == SIZE_MAX)
+        return NULL;
+    char *key = len < sizeof(buf) ? buf : cbm_alloc(CBM_MEM_CLASS_EXTRACT, len + 1);
+    const ESConstBinding *binding = cbm_ht_get(table, es_copy_identifier(key, start, len));
+    if (key != buf)
+        cbm_free(CBM_MEM_CLASS_EXTRACT, key);
+    return binding;
+}
+
+static TSNode es_const_value(ESModuleString *out, const char *source, TSNode ref) {
+    if (out->len > CBM_SZ_4K || !out->lookups_left || !out->walk->constants) {
+        return (TSNode){0};
+    }
+    out->used_alias = true;
+    TSNode block = es_call_block(&out->walk->parents);
+    if (ts_node_is_null(block)) {
+        return (TSNode){0};
+    }
+    /* shortcut: resolve aliases within the same block until scope facts are available. */
+    out->lookups_left--;
+    uint32_t start = ts_node_start_byte(ref);
+    size_t len = ts_node_end_byte(ref) - start;
+    const ESConstBinding *binding = es_lookup_identifier(out->walk->constants, source + start, len);
+    return binding && !ts_node_is_null(binding->value) &&
+                   binding->start >= ts_node_start_byte(block) &&
+                   ts_node_end_byte(binding->value) <= start
+               ? binding->value
+               : (TSNode){0};
+}
+
+static int es_constant_condition(ESModuleString *out, const char *source, TSNode node, int depth) {
+    if (ts_node_is_null(node) || depth >= ES_MODULE_DEPTH_LIMIT) {
+        return -1;
+    }
+    const char *kind = ts_node_type(node);
+    if (strcmp(kind, "true") == 0 || strcmp(kind, "false") == 0) {
+        return strcmp(kind, "true") == 0;
+    }
+    if (strcmp(kind, "identifier") == 0) {
+        return es_constant_condition(out, source, es_const_value(out, source, node),
+                                     depth + SKIP_ONE);
+    }
+    if (strcmp(kind, "parenthesized_expression") == 0) {
+        return es_constant_condition(out, source, es_next_argument(ts_node_named_child(node, 0)),
+                                     depth + SKIP_ONE);
+    }
+    TSNode op = ts_node_child_by_field_name(node, TS_FIELD("operator"));
+    if (strcmp(kind, "unary_expression") == 0 && !ts_node_is_null(op) &&
+        strcmp(ts_node_type(op), "!") == 0) {
+        TSNode arg = ts_node_child_by_field_name(node, TS_FIELD("argument"));
+        int value = es_constant_condition(out, source, arg, depth + SKIP_ONE);
+        return value < 0 ? value : !value;
+    }
+    return -1;
+}
+
+static bool es_module_expr(ESModuleString *out, const char *source, TSNode node, int depth);
+
+static bool es_module_template(ESModuleString *out, const char *source, TSNode node, int depth) {
+    const char *start = source + ts_node_start_byte(node) + SKIP_ONE;
+    uint32_t count = ts_node_named_child_count(node);
+    for (uint32_t i = 0; i < count; i++) {
+        TSNode part = ts_node_named_child(node, i);
+        if (strcmp(ts_node_type(part), "template_substitution") != 0) {
+            continue;
+        }
+        TSNode expr = es_next_argument(ts_node_named_child(part, 0));
+        if (!es_module_literal_span(out, start, source + ts_node_start_byte(part), true) ||
+            !es_module_expr(out, source, expr, depth + SKIP_ONE)) {
+            return false;
+        }
+        start = source + ts_node_end_byte(part);
+    }
+    return es_module_literal_span(out, start, source + ts_node_end_byte(node) - SKIP_ONE, true);
+}
+
+static bool es_module_concat(ESModuleString *out, const char *source, TSNode node, int depth) {
+    TSNode op = ts_node_child_by_field_name(node, TS_FIELD("operator"));
+    return !ts_node_is_null(op) && strcmp(ts_node_type(op), "+") == 0 &&
+           es_module_expr(out, source, ts_node_child_by_field_name(node, TS_FIELD("left")),
+                          depth) &&
+           es_module_expr(out, source, ts_node_child_by_field_name(node, TS_FIELD("right")), depth);
+}
+
+static bool es_module_conditional(ESModuleString *out, const char *source, TSNode node, int depth) {
+    TSNode condition = ts_node_child_by_field_name(node, TS_FIELD("condition"));
+    int value = es_constant_condition(out, source, condition, depth);
+    if (value < 0) {
+        return false;
+    }
+    TSNode branch = value ? ts_node_child_by_field_name(node, TS_FIELD("consequence"))
+                          : ts_node_child_by_field_name(node, TS_FIELD("alternative"));
+    return es_module_expr(out, source, branch, depth);
+}
+
+static bool es_module_expr(ESModuleString *out, const char *source, TSNode node, int depth) {
+    if (ts_node_is_null(node) || depth >= ES_MODULE_DEPTH_LIMIT) {
+        return false;
+    }
+    const char *kind = ts_node_type(node);
+    if (strcmp(kind, "string") == 0 || strcmp(kind, "string_literal") == 0) {
+        return es_module_literal_span(out, source + ts_node_start_byte(node) + SKIP_ONE,
+                                      source + ts_node_end_byte(node) - SKIP_ONE, false);
+    }
+    if (strcmp(kind, "template_string") == 0) {
+        return es_module_template(out, source, node, depth);
+    }
+    if (strcmp(kind, "binary_expression") == 0) {
+        return es_module_concat(out, source, node, depth + SKIP_ONE);
+    }
+    if (strcmp(kind, "ternary_expression") == 0) {
+        return es_module_conditional(out, source, node, depth + SKIP_ONE);
+    }
+    if (strcmp(kind, "identifier") == 0) {
+        return es_module_expr(out, source, es_const_value(out, source, node), depth + SKIP_ONE);
+    }
+    if (strcmp(kind, "type_assertion") == 0) {
+        TSNode type = es_next_argument(ts_node_named_child(node, 0));
+        TSNode expr = es_next_argument(ts_node_next_named_sibling(type));
+        return es_module_expr(out, source, expr, depth + SKIP_ONE);
+    }
+    if (strcmp(kind, "parenthesized_expression") == 0 || strcmp(kind, "as_expression") == 0 ||
+        strcmp(kind, "satisfies_expression") == 0 || strcmp(kind, "non_null_expression") == 0) {
+        TSNode expr = es_next_argument(ts_node_named_child(node, 0));
+        return es_module_expr(out, source, expr, depth + SKIP_ONE);
+    }
+    return false;
+}
+
+static bool es_legacy_strict_directive(const char *source, TSNode body) {
+    static const char directive[] = "use strict";
+    const size_t len = sizeof(directive) - SKIP_ONE;
+    for (TSNode stmt = ts_node_named_child(body, 0); !ts_node_is_null(stmt);
+         stmt = ts_node_next_named_sibling(stmt)) {
+        const char *kind = ts_node_type(stmt);
+        if (ts_node_is_extra(stmt) || strcmp(kind, "hash_bang_line") == 0) {
+            continue;
+        }
+        if (strcmp(kind, "expression_statement") != 0) {
+            break;
+        }
+        TSNode literal = cbm_only_named_child(stmt);
+        if (ts_node_is_null(literal) || strcmp(ts_node_type(literal), "string") != 0) {
+            break;
+        }
+        uint32_t start = ts_node_start_byte(literal);
+        if (ts_node_end_byte(literal) - start == len + PAIR_LEN &&
+            memcmp(source + start + SKIP_ONE, directive, len) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool es_after_subtree(TSTreeCursor *cursor) {
+    while (!ts_tree_cursor_goto_next_sibling(cursor)) {
+        if (!ts_tree_cursor_goto_parent(cursor))
+            return false;
+    }
+    return true;
+}
+
+static bool es_next_node(TSTreeCursor *cursor) {
+    return ts_tree_cursor_goto_first_child(cursor) || es_after_subtree(cursor);
+}
+
+static bool es_tree_contains(CBMExtractCtx *ctx, TSNode root,
+                             bool (*matches)(const char *, const TSTreeCursor *)) {
+    TSTreeCursor cursor = ts_tree_cursor_new(root);
+    bool found = false;
+    do {
+        if (matches(ctx->source, &cursor)) {
+            found = true;
+            break;
+        }
+    } while (es_next_node(&cursor));
+    ts_tree_cursor_delete(&cursor);
+    return found;
+}
+
+/* Computed method names are evaluated in the enclosing scope. */
+static bool es_callable_node(TSNode node) {
+    const char *kind = ts_node_type(node);
+    return strstr(kind, "function") || !strcmp(kind, "method_definition");
+}
+
+static bool es_function_scope(TSNode node, TSNode child) {
+    return es_callable_node(node) &&
+           !ts_node_eq(ts_node_child_by_field_name(node, TS_FIELD("name")), child);
+}
+
+static bool es_outside_function(const TSTreeCursor *cursor) {
+    TSTreeCursor ancestors = ts_tree_cursor_copy(cursor);
+    TSNode child = ts_tree_cursor_current_node(cursor);
+    bool outside = true;
+    while (ts_tree_cursor_goto_parent(&ancestors)) {
+        TSNode node = ts_tree_cursor_current_node(&ancestors);
+        if (es_function_scope(node, child)) {
+            outside = false;
+            break;
+        }
+        child = node;
+    }
+    ts_tree_cursor_delete(&ancestors);
+    return outside;
+}
+
+static bool es_module_syntax(const char *source, const TSTreeCursor *cursor) {
+    (void)source;
+    TSNode node = ts_tree_cursor_current_node(cursor);
+    const char *kind = ts_node_type(node);
+    return strcmp(kind, "import_statement") == 0 || strcmp(kind, "export_statement") == 0 ||
+           (strcmp(kind, "await") == 0 && es_outside_function(cursor)) ||
+           (strcmp(kind, "meta_property") == 0 &&
+            strcmp(ts_node_type(ts_node_child(node, 0)), "import") == 0);
+}
+
+static bool es_legacy_script(CBMExtractCtx *ctx) {
+    return ctx->language == CBM_LANG_JAVASCRIPT && ctx->rel_path &&
+           (cbm_str_ends_with(ctx->rel_path, ".cjs") || ctx->js_mode == CBM_JS_COMMONJS) &&
+           !ts_node_has_error(ctx->root) && !es_legacy_strict_directive(ctx->source, ctx->root) &&
+           !es_tree_contains(ctx, ctx->root, es_module_syntax);
+}
+
+static bool es_lexical_declaration(const char *kind) {
+    return !strcmp(kind, "lexical_declaration") || !strcmp(kind, "using_declaration");
+}
+
+/* var declarations reach the function even when written in a sibling block.
+ * A lexical declaration hides the outer loader throughout its block, including
+ * calls before the declaration. */
+static TSNode es_declaration_scope(TSTreeCursor *parents, TSNode root, bool lexical) {
+    TSNode child = ts_tree_cursor_current_node(parents);
+    while (ts_tree_cursor_goto_parent(parents)) {
+        TSNode node = ts_tree_cursor_current_node(parents);
+        const char *kind = ts_node_type(node);
+        if (es_function_scope(node, child) || !strcmp(kind, "class_static_block") ||
+            !strcmp(kind, "internal_module") || !strcmp(kind, "module"))
+            return node;
+        if (es_lexical_declaration(kind))
+            lexical = true;
+        if (lexical && (!strcmp(kind, "statement_block") || !strcmp(kind, "for_statement") ||
+                        !strcmp(kind, "switch_body")))
+            return node;
+        child = node;
+    }
+    return root;
+}
+
+static TSNode es_var_body(TSTreeCursor *parents, TSNode root) {
+    TSNode scope = es_declaration_scope(parents, root, false);
+    TSNode body = ts_node_child_by_field_name(scope, TS_FIELD("body"));
+    return es_node_kind(body, "statement_block") ? body : scope;
+}
+
+static TSNode es_variable_scope(TSTreeCursor *parents, TSNode root) {
+    if (!ts_tree_cursor_goto_parent(parents))
+        return root;
+    const char *statement = ts_node_type(ts_tree_cursor_current_node(parents));
+    return !strcmp(statement, "variable_declaration")
+               ? es_var_body(parents, root)
+               : es_declaration_scope(parents, root, es_lexical_declaration(statement));
+}
+
+static bool es_namespace_node(TSNode node) {
+    return es_node_kind(node, "internal_module") || es_node_kind(node, "module");
+}
+
+static bool es_namespace_type_only(TSNode node, const char *field) {
+    if (!ts_node_is_named(node) || ts_node_is_extra(node) || (field && !strcmp(field, "name")))
+        return true;
+    if (es_node_kind(node, "interface_declaration") || es_node_kind(node, "type_alias_declaration"))
+        return true;
+    return (es_node_kind(node, "import_statement") || es_node_kind(node, "import_alias")) &&
+           (!field || strcmp(field, "declaration"));
+}
+
+static bool es_namespace_value_container(TSNode node, const char *field) {
+    if (es_namespace_node(node) || es_node_kind(node, "export_statement"))
+        return true;
+    if (es_node_kind(node, "statement_block"))
+        return field && !strcmp(field, "body");
+    return es_node_kind(node, "expression_statement") &&
+           es_namespace_node(es_next_argument(ts_node_named_child(node, 0)));
+}
+
+/* A const enum still shadows the outer binding even when its initializer is erased. */
+static bool es_namespace_has_value(TSNode node) {
+    TSTreeCursor cursor = ts_tree_cursor_new(node);
+    bool value = false;
+    bool more = true;
+    while (more) {
+        TSNode child = ts_tree_cursor_current_node(&cursor);
+        const char *field = ts_tree_cursor_current_field_name(&cursor);
+        if (es_namespace_type_only(child, field)) {
+            more = es_after_subtree(&cursor);
+        } else if (es_namespace_value_container(child, field)) {
+            more = es_next_node(&cursor);
+        } else {
+            value = true;
+            break;
+        }
+    }
+    ts_tree_cursor_delete(&cursor);
+    return value;
+}
+
+static TSNode es_named_binding_scope(TSTreeCursor *parents, TSNode root, TSNode node) {
+    const char *kind = ts_node_type(node);
+    if (!strcmp(kind, "variable_declarator"))
+        return es_variable_scope(parents, root);
+    if (!strcmp(kind, "enum_declaration") || !strcmp(kind, "function_signature") ||
+        (es_namespace_node(node) && es_namespace_has_value(node)))
+        return es_declaration_scope(parents, root, true);
+    if (strstr(kind, "function") || strstr(kind, "class"))
+        return strstr(kind, "declaration") ? es_declaration_scope(parents, root, true) : node;
+    return (TSNode){0};
+}
+
+static TSNode es_binding_scope(TSTreeCursor *parents, TSNode root, const char *field,
+                               TSNode write_scope) {
+    TSNode node = ts_tree_cursor_current_node(parents);
+    const char *kind = ts_node_type(node);
+    if (!strcmp(kind, "assignment_expression") ||
+        !strcmp(kind, "augmented_assignment_expression") || !strcmp(kind, "update_expression"))
+        return write_scope;
+    if (!strcmp(kind, "for_in_statement")) {
+        TSNode keyword = ts_node_child_by_field_name(node, TS_FIELD("kind"));
+        if (ts_node_is_null(keyword))
+            return write_scope;
+        return es_node_kind(keyword, "var") ? es_var_body(parents, root) : node;
+    }
+    if (!strcmp(kind, "formal_parameters") || !strcmp(kind, "required_parameter") ||
+        !strcmp(kind, "optional_parameter"))
+        return es_declaration_scope(parents, root, false);
+    if (field && !strcmp(field, "parameter"))
+        return node;
+    if (field && !strcmp(field, "name") && !strstr(kind, "import"))
+        return es_named_binding_scope(parents, root, node);
+    return strstr(kind, "import") ? root : (TSNode){0};
+}
+
+static bool es_strict_scope(const char *source, TSNode node, TSNode child) {
+    if (es_node_kind(node, "class") || es_node_kind(node, "class_declaration"))
+        return true;
+    if (!es_function_scope(node, child))
+        return false;
+    TSNode body = ts_node_child_by_field_name(node, TS_FIELD("body"));
+    return es_node_kind(body, "statement_block") && es_legacy_strict_directive(source, body);
+}
+
+/* Annex B can also bind a sloppy block function in the enclosing var scope. */
+static bool es_sloppy_function(const char *source, const TSTreeCursor *declaration,
+                               bool include_program) {
+    if (es_node_kind(ts_node_child(ts_tree_cursor_current_node(declaration), 0), "async"))
+        return false;
+    TSTreeCursor cursor = ts_tree_cursor_copy(declaration);
+    TSNode child = ts_tree_cursor_current_node(&cursor);
+    bool strict = false;
+    bool nested = false;
+    while (ts_tree_cursor_goto_parent(&cursor)) {
+        TSNode node = ts_tree_cursor_current_node(&cursor);
+        nested |= es_function_scope(node, child);
+        strict = es_node_kind(node, "program") ? es_legacy_strict_directive(source, node)
+                                               : es_strict_scope(source, node, child);
+        if (strict)
+            break;
+        child = node;
+    }
+    ts_tree_cursor_delete(&cursor);
+    /* At top level Node's wrapper already has a require parameter. */
+    return (nested || include_program) && !strict;
+}
+
+/* Follow a binding pattern to its declaration or assignment, stopping at reads. */
+static bool es_is_binding_write(TSNode node) {
+    if (ts_node_is_null(node))
+        return false;
+    const char *kind = ts_node_type(node);
+    return !strcmp(kind, "assignment_expression") ||
+           !strcmp(kind, "augmented_assignment_expression") || !strcmp(kind, "update_expression") ||
+           (!strcmp(kind, "for_in_statement") &&
+            ts_node_is_null(ts_node_child_by_field_name(node, TS_FIELD("kind"))));
+}
+
+static bool es_nonbinding_field(const char *field, const char *kind) {
+    return field && (!strcmp(field, "key") || !strcmp(field, "right") ||
+                     (!strcmp(field, "value") && (!strcmp(kind, "required_parameter") ||
+                                                  !strcmp(kind, "optional_parameter"))) ||
+                     (!strcmp(kind, "variable_declarator") && strcmp(field, "name")));
+}
+
+static TSNode es_annex_b_scope(TSTreeCursor *parents, CBMExtractCtx *ctx, const char *field,
+                               bool enabled, bool include_program) {
+    TSNode function = ts_tree_cursor_current_node(parents);
+    if (!enabled || ctx->language != CBM_LANG_JAVASCRIPT || !field || strcmp(field, "name") ||
+        !es_node_kind(function, "function_declaration") ||
+        !es_sloppy_function(ctx->source, parents, include_program))
+        return (TSNode){0};
+    TSTreeCursor enclosing = ts_tree_cursor_copy(parents);
+    TSNode scope = es_var_body(&enclosing, ctx->root);
+    ts_tree_cursor_delete(&enclosing);
+    return scope;
+}
+
+static bool es_loader_binding_wrapper(TSNode node, const char *kind, const char *field) {
+    return strstr(kind, "_pattern") || !strcmp(kind, "parenthesized_expression") ||
+           !strcmp(kind, "non_null_expression") ||
+           (field && !strcmp(field, "object") &&
+            !strcmp(ts_node_grammar_type(node), "nested_identifier"));
+}
+
+static TSNode es_loader_scope(TSTreeCursor *parents, CBMExtractCtx *ctx, bool mutable_loader,
+                              TSNode *hoisted, TSNode *binding) {
+    for (;;) {
+        TSNode child = ts_tree_cursor_current_node(parents);
+        const char *field = ts_tree_cursor_current_field_name(parents);
+        if (!ts_tree_cursor_goto_parent(parents))
+            return (TSNode){0};
+        TSNode node = ts_tree_cursor_current_node(parents);
+        const char *kind = ts_node_type(node);
+        if (es_nonbinding_field(field, kind))
+            return (TSNode){0};
+        if (es_loader_binding_wrapper(node, kind, field))
+            continue;
+        if (!strcmp(kind, "as_expression") || !strcmp(kind, "satisfies_expression") ||
+            !strcmp(kind, "type_assertion")) {
+            TSNode value = es_next_argument(ts_node_named_child(node, 0));
+            if (!strcmp(kind, "type_assertion"))
+                value = es_next_argument(ts_node_next_named_sibling(value));
+            if (!ts_node_eq(child, value))
+                return (TSNode){0};
+            continue;
+        }
+        *hoisted = es_annex_b_scope(parents, ctx, field, mutable_loader, binding != NULL);
+        if (binding)
+            *binding = node;
+        return es_binding_scope(parents, ctx->root, field,
+                                mutable_loader ? ctx->root : (TSNode){0});
+    }
+}
+
+/* Shadow scopes are nested or disjoint. Keep only outermost ranges in source
+ * order so the import walk visits each range once, even for wide functions. */
+static bool es_hide_loader(CBMExtractCtx *ctx, ESLoaderScopes *loader, TSNode scope) {
+    TSNodeStack *hidden = &loader->hidden;
+    if (!hidden->scratch)
+        ts_nstack_init(hidden, ctx, 4);
+    while (hidden->count &&
+           ts_node_start_byte(hidden->items[hidden->count - 1]) >= ts_node_start_byte(scope))
+        hidden->count--;
+    if (hidden->count &&
+        ts_node_end_byte(hidden->items[hidden->count - 1]) >= ts_node_end_byte(scope))
+        return true;
+    int before = hidden->count;
+    ts_nstack_push(hidden, scope);
+    return hidden->count > before;
+}
+
+/* A later lexical declaration can still block Annex B hoisting. A with
+ * statement or a simple catch parameter hides the outer binding without blocking hoisting. */
+static bool es_defer_shadow(CBMExtractCtx *ctx, ESCommonJSScopes *commonjs, TSNode site,
+                            TSNode scope) {
+    TSNodeStack *pending = &commonjs->deferred;
+    if (!pending->scratch)
+        ts_nstack_init(pending, ctx, 4);
+    int before = pending->count;
+    ts_nstack_push(pending, site);
+    ts_nstack_push(pending, scope);
+    return pending->count - before == 2;
+}
+
+static bool es_simple_catch_scope(TSNode scope) {
+    return es_node_kind(scope, "catch_clause") &&
+           es_node_kind(ts_node_child_by_field_name(scope, TS_FIELD("parameter")), "identifier");
+}
+
+static TSNode es_namespace_name(TSNode node) {
+    if (!es_namespace_node(node))
+        return (TSNode){0};
+    return ts_node_child_by_field_name(node, TS_FIELD("name"));
+}
+
+static char *es_namespace_path_tail(CBMExtractCtx *ctx, ESNamespacePath *path, size_t extra) {
+    if (extra >= SIZE_MAX - path->len)
+        return NULL;
+    if (!path->text) {
+        path->text = path->local;
+        path->capacity = sizeof(path->local);
+    }
+    size_t needed = path->len + extra + 1;
+    if (path->capacity < needed) {
+        size_t capacity = path->capacity <= SIZE_MAX / 2 ? path->capacity * 2 : needed;
+        if (capacity < needed)
+            capacity = needed;
+        CBMArena *scratch = ctx->scratch ? ctx->scratch : ctx->arena;
+        char *text = cbm_arena_alloc(scratch, capacity);
+        if (!text)
+            return NULL;
+        memcpy(text, path->text, path->len);
+        path->text = text;
+        path->capacity = capacity;
+    }
+    return path->text + path->len;
+}
+
+static bool es_namespace_path_append(CBMExtractCtx *ctx, ESNamespacePath *path, const char *text,
+                                     size_t len) {
+    char *tail = es_namespace_path_tail(ctx, path, len);
+    if (!tail)
+        return false;
+    memcpy(tail, text, len);
+    tail[len] = '\0';
+    path->len += len;
+    return true;
+}
+
+static bool es_namespace_path_identifier(CBMExtractCtx *ctx, ESNamespacePath *path, TSNode name) {
+    uint32_t start = ts_node_start_byte(name);
+    size_t width = ts_node_end_byte(name) - start;
+    char *tail = es_namespace_path_tail(ctx, path, width);
+    if (!width || !es_copy_identifier(tail, ctx->source + start, width) || !tail[0] ||
+        strpbrk(tail, ".@"))
+        return false;
+    path->len += strlen(tail);
+    return true;
+}
+
+static bool es_namespace_path_name(CBMExtractCtx *ctx, ESNamespacePath *path, TSNode name) {
+    for (;;) {
+        TSNode object = ts_node_child_by_field_name(name, TS_FIELD("object"));
+        if (ts_node_is_null(object))
+            return es_namespace_path_identifier(ctx, path, name);
+        TSNode property = ts_node_child_by_field_name(name, TS_FIELD("property"));
+        if (!es_namespace_path_identifier(ctx, path, property) ||
+            !es_namespace_path_append(ctx, path, ".", 1))
+            return false;
+        name = object;
+    }
+}
+
+static bool es_namespace_path_local(CBMExtractCtx *ctx, ESNamespacePath *path, TSNode owner) {
+    char marker[CBM_SZ_32];
+    int len = snprintf(marker, sizeof(marker), "@%u", (unsigned)ts_node_start_byte(owner));
+    return len > 0 && (size_t)len < sizeof(marker) &&
+           es_namespace_path_append(ctx, path, marker, (size_t)len);
+}
+
+/* Encode from inner to outer so a suffix denotes an enclosing namespace.
+ * A private namespace merges only within the same enclosing declaration. */
+static bool es_namespace_path_add(CBMExtractCtx *ctx, ESNamespacePath *path, TSNode node,
+                                  TSNode parent, TSNode grandparent) {
+    TSNode name = es_namespace_name(node);
+    if (ts_node_is_null(name))
+        return true;
+    if (path->len && !es_namespace_path_append(ctx, path, ".", 1))
+        return false;
+    if (es_node_kind(name, "string"))
+        return es_namespace_path_local(ctx, path, node);
+    if (!es_namespace_path_name(ctx, path, name))
+        return false;
+    TSNode owner = es_node_kind(parent, "expression_statement") ? grandparent : parent;
+    return es_node_kind(parent, "export_statement") || es_node_kind(owner, "program") ||
+           es_namespace_path_local(ctx, path, owner);
+}
+
+static bool es_export_namespace_cursor(TSTreeCursor *cursor, TSNode scope) {
+    TSNode child = {0};
+    while (!ts_node_eq(ts_tree_cursor_current_node(cursor), scope)) {
+        child = ts_tree_cursor_current_node(cursor);
+        if (!ts_tree_cursor_goto_parent(cursor))
+            return false;
+    }
+    /* The binding's enclosing scope already excludes type-only declarations. */
+    return es_node_kind(child, "export_statement") && ts_tree_cursor_goto_parent(cursor) &&
+           !ts_node_is_null(es_namespace_name(ts_tree_cursor_current_node(cursor)));
+}
+
+static TSNode es_namespace_cursor_parent(TSTreeCursor *cursor) {
+    return ts_tree_cursor_goto_parent(cursor) ? ts_tree_cursor_current_node(cursor) : (TSNode){0};
+}
+
+static bool es_namespace_cursor_path(CBMExtractCtx *ctx, ESNamespacePath *path,
+                                     TSTreeCursor *cursor) {
+    TSNode node = ts_tree_cursor_current_node(cursor);
+    TSNode parent = es_namespace_cursor_parent(cursor);
+    while (!ts_node_is_null(node)) {
+        TSNode grandparent = es_namespace_cursor_parent(cursor);
+        if (!es_namespace_path_add(ctx, path, node, parent, grandparent))
+            return false;
+        node = parent;
+        parent = grandparent;
+    }
+    return true;
+}
+
+static bool es_hide_namespace_export(CBMExtractCtx *ctx, ESNamespacePath *path,
+                                     ESLoaderScopes *loader, TSNode scope,
+                                     const TSTreeCursor *site) {
+    if (ctx->language == CBM_LANG_JAVASCRIPT || !es_node_kind(scope, "statement_block"))
+        return true;
+    TSTreeCursor cursor = ts_tree_cursor_copy(site);
+    path->len = 0;
+    bool exported = es_export_namespace_cursor(&cursor, scope);
+    bool complete = !exported || es_namespace_cursor_path(ctx, path, &cursor);
+    ts_tree_cursor_delete(&cursor);
+    if (!complete || !exported)
+        return complete;
+    if (!loader->namespace_exports)
+        loader->namespace_exports = cbm_ht_create_in(CBM_MEM_CLASS_EXTRACT, 0);
+    CBMHashTable *exports = loader->namespace_exports;
+    if (!exports)
+        return false;
+    if (cbm_ht_has(exports, path->text))
+        return true;
+    CBMArena *scratch = ctx->scratch ? ctx->scratch : ctx->arena;
+    char *key = cbm_arena_strndup(scratch, path->text, path->len);
+    if (!key)
+        return false;
+    uint32_t count = cbm_ht_count(exports);
+    cbm_ht_set(exports, key, key);
+    if (cbm_ht_count(exports) == count)
+        return false;
+    if (path->len > loader->max_namespace_path)
+        loader->max_namespace_path = path->len;
+    return true;
+}
+
+static bool es_loader_shadow(CBMExtractCtx *ctx, const TSTreeCursor *cursor, ESImportWalk *walk,
+                             bool is_commonjs) {
+    ESCommonJSScopes *commonjs = is_commonjs ? &walk->commonjs : NULL;
+    TSNode node = ts_tree_cursor_current_node(cursor);
+    const char *kind = ts_node_type(node);
+    if (!strcmp(kind, "with_statement"))
+        return commonjs && es_defer_shadow(ctx, commonjs, node, node);
+    if (!strstr(kind, "identifier") || !strcmp(kind, "property_identifier"))
+        return true;
+    char buf[CBM_SZ_128];
+    const char *name =
+        es_identifier_key(ctx->scratch ? ctx->scratch : ctx->arena, node, ctx->source, buf);
+    /* Strict module eval cannot rebind a proven module-level const. */
+    if (!name || (commonjs && !strcmp(name, "eval")))
+        return false;
+    const char *field = ts_tree_cursor_current_field_name(cursor);
+    if (field && !strcmp(field, "function"))
+        return true;
+    ESLoaderScopes *loader = commonjs ? &commonjs->lexical : NULL;
+    if (commonjs) {
+        if (strcmp(name, "require"))
+            return true;
+    } else {
+        loader = cbm_ht_get(walk->loaders, name);
+        if (!loader || ts_node_start_byte(node) == loader->declaration)
+            return true;
+    }
+    TSTreeCursor parents = ts_tree_cursor_copy(cursor);
+    TSNode hoisted = {0};
+    TSNode scope = es_loader_scope(&parents, ctx, commonjs != NULL, &hoisted, NULL);
+    ts_tree_cursor_delete(&parents);
+    if (commonjs && !ts_node_is_null(hoisted)) {
+        return es_defer_shadow(ctx, commonjs, node, hoisted);
+    }
+    if (commonjs && es_simple_catch_scope(scope)) {
+        return es_defer_shadow(ctx, commonjs, node, scope);
+    }
+    return ts_node_is_null(scope) ||
+           (es_hide_namespace_export(ctx, &walk->namespace_path, loader, scope, cursor) &&
+            es_hide_loader(ctx, loader, scope));
+}
+
+static bool es_defer_member_write(CBMExtractCtx *ctx, ESMutableMember *member, TSNode node) {
+    if (!member->writes.scratch)
+        ts_nstack_init(&member->writes, ctx, 4);
+    int before = member->writes.count;
+    ts_nstack_push(&member->writes, node);
+    return member->writes.count > before;
+}
+
+static bool es_collect_member_redeclaration(CBMExtractCtx *ctx, ESMutableMember *member,
+                                            TSNode name, TSNode binding) {
+    /* A var initializer resolves its target at the write site. A simple catch
+     * parameter can intercept it even when the declaration shares the outer var scope. */
+    if (!member->lexical_binding) {
+        if (es_node_kind(binding, "variable_declarator") &&
+            es_node_kind(ts_node_parent(binding), "variable_declaration"))
+            return ts_node_is_null(ts_node_child_by_field_name(binding, TS_FIELD("value"))) ||
+                   es_defer_member_write(ctx, member, name);
+        if (es_node_kind(binding, "for_in_statement") &&
+            es_node_kind(ts_node_child_by_field_name(binding, TS_FIELD("kind")), "var"))
+            return es_defer_member_write(ctx, member, name);
+    }
+    member->unstable = true;
+    return true;
+}
+
+static bool es_collect_member_write(CBMExtractCtx *ctx, const TSTreeCursor *cursor,
+                                    CBMHashTable *members, bool annex_b) {
+    TSNode node = ts_tree_cursor_current_node(cursor);
+    const char *kind = ts_node_type(node);
+    if (!strstr(kind, "identifier") || !strcmp(kind, "property_identifier"))
+        return !es_node_kind(node, "with_statement");
+    char buf[CBM_SZ_128];
+    const char *key =
+        es_identifier_key(ctx->scratch ? ctx->scratch : ctx->arena, node, ctx->source, buf);
+    if (!key || !strcmp(key, "eval"))
+        return false;
+    ESMutableMember *member = cbm_ht_get(members, key);
+    if (!member || member->unstable || ts_node_eq(member->name, node))
+        return true;
+    TSTreeCursor ancestors = ts_tree_cursor_copy(cursor);
+    TSNode hoisted = {0};
+    TSNode binding = {0};
+    TSNode scope = es_loader_scope(&ancestors, ctx, annex_b, &hoisted, &binding);
+    ts_tree_cursor_delete(&ancestors);
+    if (es_is_binding_write(binding))
+        return es_defer_member_write(ctx, member, node);
+    if (!ts_node_is_null(hoisted) && (!member->lexical_binding || !ts_node_eq(hoisted, ctx->root)))
+        return es_defer_shadow(ctx, &member->shadows, node, hoisted);
+    if (es_simple_catch_scope(scope))
+        return es_defer_shadow(ctx, &member->shadows, node, scope);
+    if (ts_node_eq(scope, ctx->root))
+        return es_collect_member_redeclaration(ctx, member, node, binding);
+    return ts_node_is_null(scope) || es_hide_loader(ctx, &member->shadows.lexical, scope);
+}
+
+static bool es_expand_deferred_shadows(CBMExtractCtx *ctx, ESCommonJSScopes *r) {
+    TSNodeStack *pending = &r->deferred;
+    ESLoaderScopes lexical = r->lexical;
+    for (int i = 0; i < pending->count; i += 2) {
+        if (es_loader_visible(&lexical, pending->items[i]) &&
+            !es_hide_loader(ctx, &r->other, pending->items[i + 1]))
+            return false;
+    }
+    return true;
+}
+
+typedef struct {
+    CBMExtractCtx *ctx;
+    CBMImportArray *imports;
+} ESMutableMembers;
+
+static void es_promote_stable_member(const char *key, void *value, void *userdata) {
+    (void)key;
+    ESMutableMember *member = value;
+    ESMutableMembers *members = userdata;
+    ESCommonJSScopes *shadows = &member->shadows;
+    if (member->unstable || !es_expand_deferred_shadows(members->ctx, shadows))
+        return;
+    if (shadows->other.hidden.count &&
+        ts_node_eq(shadows->other.hidden.items[0], members->ctx->root))
+        return;
+    for (int i = 0; i < member->writes.count; i++) {
+        TSNode write = member->writes.items[i];
+        if (es_loader_visible(&shadows->lexical, write) &&
+            es_loader_visible(&shadows->other, write))
+            return;
+    }
+    members->imports->items[member->import_index].member = member->member;
+}
+
+static void es_finish_mutable_members(CBMExtractCtx *ctx, ESImportWalk *walk) {
+    if (!walk->mutable_members || walk->mutable_members_failed || ts_node_has_error(ctx->root))
+        return;
+    TSTreeCursor cursor = ts_tree_cursor_new(ctx->root);
+    bool annex_b =
+        ctx->language == CBM_LANG_JAVASCRIPT && !es_tree_contains(ctx, ctx->root, es_module_syntax);
+    bool complete;
+    do {
+        complete = es_collect_member_write(ctx, &cursor, walk->mutable_members, annex_b);
+    } while (complete && es_next_node(&cursor));
+    ts_tree_cursor_delete(&cursor);
+    if (complete) {
+        ESMutableMembers members = {.ctx = ctx, .imports = &ctx->result->imports};
+        cbm_ht_foreach(walk->mutable_members, es_promote_stable_member, &members);
+    }
+}
+
+static bool es_collect_loader_scopes(CBMExtractCtx *ctx, ESImportWalk *walk, bool commonjs) {
+    TSTreeCursor cursor = ts_tree_cursor_new(ctx->root);
+    bool complete;
+    do {
+        complete = es_loader_shadow(ctx, &cursor, walk, commonjs);
+    } while (complete && es_next_node(&cursor));
+    ts_tree_cursor_delete(&cursor);
+    return complete && (!commonjs || es_expand_deferred_shadows(ctx, &walk->commonjs));
+}
+
+static bool es_loader_visible(ESLoaderScopes *scopes, TSNode site) {
+    TSNodeStack *hidden = &scopes->hidden;
+    uint32_t pos = ts_node_start_byte(site);
+    while (scopes->next < hidden->count) {
+        TSNode scope = hidden->items[scopes->next];
+        if (pos < ts_node_end_byte(scope))
+            return pos < ts_node_start_byte(scope);
+        scopes->next++;
+    }
+    return true;
+}
+
+static bool es_import_loader_visible(CBMExtractCtx *ctx, ESImportWalk *walk, ESLoaderScopes *scopes,
+                                     TSNode site) {
+    if (!es_loader_visible(scopes, site))
+        return false;
+    const CBMHashTable *exports = scopes->namespace_exports;
+    if (!exports)
+        return true;
+    ESNamespacePath *path = &walk->namespace_path;
+    path->len = 0;
+    TSNode *nodes = walk->parents.items;
+    for (int i = walk->parents.count - 1; i >= 0; i--) {
+        TSNode parent = i > 0 ? nodes[i - 1] : (TSNode){0};
+        TSNode grandparent = i > 1 ? nodes[i - 2] : (TSNode){0};
+        if (!es_namespace_path_add(ctx, path, nodes[i], parent, grandparent))
+            return false;
+    }
+    if (!path->len)
+        return true;
+    const char *part = path->text;
+    if (path->len > scopes->max_namespace_path) {
+        /* Any matching suffix starts after at least this many bytes. */
+        const char *dot = strchr(part + path->len - scopes->max_namespace_path - 1, '.');
+        part = dot ? dot + 1 : NULL;
+    }
+    while (part) {
+        if (cbm_ht_has(exports, part))
+            return false;
+        const char *dot = strchr(part, '.');
+        part = dot ? dot + 1 : NULL;
+    }
+    return true;
+}
+
+static bool es_require_available(CBMExtractCtx *ctx, ESImportWalk *walk) {
+    ESRequireLoader *loader = &walk->loader;
+    if (*loader == ES_REQUIRE_UNCHECKED) {
+        bool unavailable =
+            ts_node_has_error(ctx->root) || (ctx->language == CBM_LANG_JAVASCRIPT &&
+                                             es_tree_contains(ctx, ctx->root, es_module_syntax));
+        *loader = !unavailable && es_collect_loader_scopes(ctx, walk, true) ? ES_REQUIRE_AVAILABLE
+                                                                            : ES_REQUIRE_UNPROVEN;
+    }
+    return *loader == ES_REQUIRE_AVAILABLE;
+}
+
+static bool es_legacy_at(CBMExtractCtx *ctx, TSNode path, ESImportWalk *walk) {
+    if (walk->legacy == ES_LEGACY_UNCHECKED) {
+        walk->legacy = es_legacy_script(ctx) ? ES_LEGACY_SCRIPT : ES_LEGACY_DISABLED;
+    }
+    if (walk->legacy != ES_LEGACY_SCRIPT) {
+        return false;
+    }
+    for (int i = walk->parents.count - 1; i >= 0; i--) {
+        TSNode node = walk->parents.items[i];
+        if (es_strict_scope(ctx->source, node, path)) {
+            return false;
+        }
+        path = node;
+    }
+    return true;
+}
+
+static const char *es_module_path(CBMExtractCtx *ctx, TSNode path, ESImportWalk *walk) {
+    /* First validate and count. Failed folds need no long-lived arena space. */
+    ESModuleString measure = {.walk = walk, .lookups_left = ES_MODULE_LOOKUP_LIMIT};
+    if (!es_module_expr(&measure, ctx->source, path, 0) || !measure.len || measure.high_surrogate ||
+        (measure.legacy_escape && !es_legacy_at(ctx, path, walk))) {
+        return NULL;
+    }
+    ESModuleString out = {.text = cbm_arena_alloc(ctx->arena, measure.len + SKIP_ONE),
+                          .walk = walk,
+                          .lookups_left = ES_MODULE_LOOKUP_LIMIT};
+    if (!out.text || !es_module_expr(&out, ctx->source, path, 0)) {
+        return NULL;
+    }
+    out.text[out.len] = '\0';
+    return out.text;
+}
+
+static void process_es_dynamic_import(CBMExtractCtx *ctx, TSNode call, ESImportWalk *walk) {
+    TSNode fn = ts_node_child_by_field_name(call, TS_FIELD("function"));
+    if (ts_node_is_null(fn) || strcmp(ts_node_type(fn), "import") != 0) {
+        return;
+    }
+    /* The TS grammars alias type queries to call_expression. */
+    if (ts_node_grammar_symbol(call) != ts_node_symbol(call) || ts_node_has_error(call)) {
+        return;
+    }
+    TSNode args = ts_node_child_by_field_name(call, TS_FIELD("arguments"));
+    if (ts_node_is_null(args) || strcmp(ts_node_type(args), "arguments") != 0) {
+        return;
+    }
+    TSNode path = es_next_argument(ts_node_named_child(args, 0));
+    const char *module = es_module_path(ctx, path, walk);
+    if (module) {
+        CBMImport imp = {.module_path = module, .local_name_synthesized = true};
+        cbm_imports_push(&ctx->result->imports, ctx->arena, imp);
+    }
+}
+
+/* Record each binding after its initializer, before visiting the next declarator.
+ * The parent stack avoids rescanning wide statement lists. */
+static void es_leave_node(CBMExtractCtx *ctx, ESImportWalk *walk, TSNode node) {
+    const char *kind = ts_node_type(node);
+    /* Keep program bindings until the export scan. */
+    if (!strcmp(kind, "statement_block")) {
+        while (walk->declarations && walk->declarations->start >= ts_node_start_byte(node)) {
+            const ESConstBinding *binding = walk->declarations;
+            if (binding->shadowed) {
+                cbm_ht_set(walk->constants, binding->shadowed->name, binding->shadowed);
+            } else {
+                cbm_ht_delete(walk->constants, binding->name);
+            }
+            walk->declarations = binding->previous;
+        }
+    } else if (strcmp(kind, "variable_declarator") == 0) {
+        es_record_const(ctx, walk, node);
+    }
+}
+
+static const char *es_record_export_name(CBMExtractCtx *ctx, ESImportWalk *walk, TSNode name) {
+    char *key = es_identifier_key(walk->parents.scratch, name, ctx->source, NULL);
+    if (!key)
+        return NULL;
+    if (!walk->local_exports)
+        walk->local_exports = cbm_ht_create_in(CBM_MEM_CLASS_EXTRACT, 0);
+    cbm_ht_set(walk->local_exports, key, key);
+    return cbm_ht_has(walk->local_exports, key) ? key : NULL;
+}
+
+static bool es_export_wrapper_operand(TSNode node, TSNode *operand) {
+    const char *kind = ts_node_type(node);
+    if (!strcmp(kind, "type_assertion")) {
+        TSNode type = es_next_argument(ts_node_named_child(node, 0));
+        *operand = es_next_argument(ts_node_next_named_sibling(type));
+    } else if (!strcmp(kind, "parenthesized_expression") || !strcmp(kind, "as_expression") ||
+               !strcmp(kind, "satisfies_expression") || !strcmp(kind, "non_null_expression")) {
+        *operand = es_next_argument(ts_node_named_child(node, 0));
+    } else {
+        return false;
+    }
+    return true;
+}
+
+static TSNode es_unwrap_export_value(TSNode node) {
+    TSNode operand;
+    while (!ts_node_is_null(node) && es_export_wrapper_operand(node, &operand)) {
+        node = operand;
+    }
+    return node;
+}
+
+static bool es_is_member_write(CBMExtractCtx *ctx, TSTreeCursor *cursor, TSNode parent) {
+    const char *kind = ts_node_type(parent);
+    if (!es_is_binding_write(parent) && !strstr(kind, "_pattern") &&
+        strcmp(kind, "parenthesized_expression") && strcmp(kind, "as_expression") &&
+        strcmp(kind, "type_assertion") && strcmp(kind, "satisfies_expression") &&
+        strcmp(kind, "non_null_expression"))
+        return false;
+    TSTreeCursor ancestors = ts_tree_cursor_copy(cursor);
+    TSNode hoisted = {0};
+    TSNode binding = {0};
+    TSNode scope = es_loader_scope(&ancestors, ctx, true, &hoisted, &binding);
+    ts_tree_cursor_delete(&ancestors);
+    return !ts_node_is_null(scope) && es_is_binding_write(binding);
+}
+
+/* Unlike block lexical bindings, a var below a program statement can be exported. */
+static bool es_is_nested_module_var(const ESImportWalk *walk, TSNode node) {
+    int depth = walk->parents.count;
+    if (es_node_kind(node, "variable_declaration")) {
+        if (depth < 2 || (depth == 2 && es_node_kind(walk->parents.items[1], "export_statement")))
+            return false;
+    } else if (!es_node_kind(node, "for_in_statement") ||
+               !es_node_kind(ts_node_child_by_field_name(node, TS_FIELD("kind")), "var")) {
+        return false;
+    }
+    for (int i = depth - 1; i > 0; i--) {
+        TSNode parent = walk->parents.items[i];
+        if (es_function_scope(parent, node) || es_node_kind(parent, "class_static_block") ||
+            es_node_kind(parent, "internal_module") || es_node_kind(parent, "module"))
+            return false;
+        node = parent;
+    }
+    return true;
+}
+
+typedef enum { ES_EXPORT_VALUE, ES_EXPORT_LIVE, ES_EXPORT_BASE } ESExportKind;
+
+static bool es_follow_export_const(CBMExtractCtx *ctx, ESImportWalk *walk, TSNode name,
+                                   TSNodeStack *pending, ESExportKind source, TSNode root) {
+    const char *key = es_record_export_name(ctx, walk, name);
+    if (!key)
+        return false;
+    ESConstBinding *binding = cbm_ht_get(walk->constants, key);
+    /* An unmatched export may name a destructured alias or a block var. */
+    if (!binding)
+        return !walk->untracked_module_binding && !walk->member_write;
+    if (ts_node_is_null(binding->value))
+        return false;
+    /* Only the export specifier may refer forward. Initializers must precede each use. */
+    if (ts_node_end_byte(binding->value) > ts_node_start_byte(name) &&
+        !(source == ES_EXPORT_LIVE && ts_node_eq(root, name)))
+        return false;
+    if (binding->loader_export_leaf)
+        return !walk->member_write;
+    if (binding->export_expanded || (source == ES_EXPORT_BASE && binding->base_expanded))
+        return true;
+    int before = pending->count;
+    ts_nstack_push(pending, binding->value);
+    if (pending->count == before)
+        return false;
+    if (source == ES_EXPORT_BASE)
+        binding->base_expanded = true;
+    else
+        binding->export_expanded = true;
+    return true;
+}
+
+static bool es_record_base_expression(TSNodeStack *pending, TSNode node, const char *kind,
+                                      ESExportKind source);
+
+/* Unknown expressions can expose bindings indirectly, for example through a call or getter. */
+static bool es_record_export_value(CBMExtractCtx *ctx, ESImportWalk *walk, TSNode value,
+                                   ESExportKind source, TSNodeStack *pending) {
+    if (!pending->scratch)
+        ts_nstack_init(pending, ctx, CBM_SZ_16);
+    ts_nstack_push(pending, value);
+    if (!pending->count)
+        return false;
+    while (pending->count) {
+        TSNode node = es_unwrap_export_value(ts_nstack_pop(pending));
+        if (ts_node_is_null(node))
+            return false;
+        if (!ts_node_is_named(node) || ts_node_is_extra(node))
+            continue;
+        const char *kind = ts_node_type(node);
+        if (!strcmp(kind, "identifier") || !strcmp(kind, "shorthand_property_identifier")) {
+            if (!es_follow_export_const(ctx, walk, node, pending, source, value))
+                return false;
+        } else if (walk->member_write &&
+                   (!strcmp(kind, "object") || !strcmp(kind, "array") || !strcmp(kind, "regex"))) {
+            /* A const initializer fixes the reference. An alias may still mutate the value. */
+            return false;
+        } else if (!strcmp(kind, "object") || !strcmp(kind, "array") || !strcmp(kind, "pair") ||
+                   !strcmp(kind, "computed_property_name")) {
+            int before = pending->count;
+            ts_nstack_push_children(pending, node);
+            if ((uint32_t)(pending->count - before) != ts_node_child_count(node))
+                return false;
+        } else if (strcmp(kind, "property_identifier") && strcmp(kind, "string") &&
+                   strcmp(kind, "number") && strcmp(kind, "true") && strcmp(kind, "false") &&
+                   strcmp(kind, "null") && strcmp(kind, "regex") &&
+                   !es_record_base_expression(pending, node, kind, source)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* An alias exposes the local name on the left, even if the export comes first. */
+static bool es_record_export_specifier(CBMExtractCtx *ctx, ESImportWalk *walk, TSNode spec,
+                                       TSNodeStack *pending) {
+    if (!ts_node_is_named(spec) || es_node_kind(spec, "comment"))
+        return true;
+    TSNode name = ts_node_child_by_field_name(spec, TS_FIELD("name"));
+    TSNode alias = ts_node_child_by_field_name(spec, TS_FIELD("alias"));
+    TSNode modifier = cbm_find_child_by_kind(spec, "type");
+    if (!ts_node_is_null(modifier) && !ts_node_eq(modifier, name) && !ts_node_eq(modifier, alias))
+        return true;
+    if (!es_node_kind(spec, "export_specifier") || !es_node_kind(name, "identifier"))
+        return false;
+    return es_record_export_value(ctx, walk, name, ES_EXPORT_LIVE, pending);
+}
+
+static bool es_record_local_exports(CBMExtractCtx *ctx, ESImportWalk *walk, TSNode stmt,
+                                    TSNodeStack *pending) {
+    TSNode clause = cbm_find_child_by_kind(stmt, "export_clause");
+    if (ts_node_is_null(clause))
+        return es_record_export_value(ctx, walk,
+                                      ts_node_child_by_field_name(stmt, TS_FIELD("value")),
+                                      ES_EXPORT_VALUE, pending);
+    if (!ts_node_is_null(cbm_find_child_by_kind(stmt, "type")))
+        return true;
+    /* Initializers traverse their children with the reusable cursor. */
+    TSTreeCursor cursor = ts_tree_cursor_new(clause);
+    bool complete = true;
+    for (bool more = ts_tree_cursor_goto_first_child(&cursor); more && complete;
+         more = ts_tree_cursor_goto_next_sibling(&cursor))
+        complete =
+            es_record_export_specifier(ctx, walk, ts_tree_cursor_current_node(&cursor), pending);
+    ts_tree_cursor_delete(&cursor);
+    return complete;
+}
+
+static bool es_primitive_export_value(TSNode node) {
+    if (ts_node_is_null(node))
+        return false;
+    const char *kind = ts_node_type(node);
+    return !strcmp(kind, "string") || !strcmp(kind, "template_string") || !strcmp(kind, "number") ||
+           !strcmp(kind, "true") || !strcmp(kind, "false") || !strcmp(kind, "null");
+}
+
+static bool es_push_escape_value(TSNodeStack *pending, TSNode node) {
+    if (ts_node_is_null(node))
+        return true;
+    int before = pending->count;
+    ts_nstack_push(pending, node);
+    return pending->count > before;
+}
+
+static ESExportAlias *es_export_alias(const ESImportWalk *walk, const char *name, TSNode ref) {
+    uint32_t pos = ts_node_start_byte(ref);
+    size_t first = 0, end = walk->alias_count;
+    while (first < end) {
+        size_t i = first + (end - first) / 2;
+        const ESExportAlias *a = &walk->aliases[i];
+        int cmp = strcmp(name, a->name);
+        if (cmp < 0 || (!cmp && pos < a->start))
+            end = i;
+        else
+            first = i + 1;
+    }
+    if (!first || strcmp(name, walk->aliases[first - 1].name))
+        return NULL;
+    ESExportAlias *a = &walk->aliases[first - 1];
+    return a->start < a->end ? a : a->outer;
+}
+
+static bool es_push_alias_values(const ESExportAlias *alias, TSNodeStack *pending) {
+    for (; alias; alias = alias->next_value) {
+        if (!es_push_escape_value(pending, alias->value))
+            return false;
+    }
+    return true;
+}
+
+static bool es_follow_alias_values(ESExportAlias *alias, TSNodeStack *pending, uint64_t mode) {
+    if (alias->expanded & mode)
+        return true;
+    alias->expanded |= mode;
+    return es_push_alias_values(alias, pending);
+}
+
+/* Each pending invocation can await its callee independently of its result.
+ * The leading bit distinguishes call depths even when no await is active. */
+static uint64_t es_escape_mode(ESImportWalk *walk, int calls) {
+    unsigned path = (UINT32_C(2) << calls) | walk->awaits;
+    unsigned key = (path << UINT32_C(1)) | walk->allow_import_returns;
+    for (int i = 0; i < CBM_SZ_64; i++) {
+        if (!walk->escape_modes[i]) {
+            walk->escape_modes[i] = (uint16_t)key;
+        }
+        if (walk->escape_modes[i] == key) {
+            return UINT64_C(1) << i;
+        }
+    }
+    /* shortcut: keep the binding beyond 64 modes until wider modules need sparse sets. */
+    return 0;
+}
+
+static bool es_export_name_escapes(CBMExtractCtx *ctx, ESImportWalk *walk, TSNode ref,
+                                   TSNodeStack *pending, int calls) {
+    uint64_t mode = es_escape_mode(walk, calls);
+    if (!mode) {
+        return true;
+    }
+    char buf[CBM_SZ_128];
+    const char *key = es_identifier_key(walk->parents.scratch, ref, ctx->source, buf);
+    if (!key)
+        return true;
+    ESExportAlias *alias = es_export_alias(walk, key, ref);
+    if (alias) {
+        if (!calls && alias->start == ts_node_start_byte(ctx->root) &&
+            alias->end == ts_node_end_byte(ctx->root) && cbm_ht_has(walk->local_exports, key))
+            return true;
+        return !es_follow_alias_values(alias, pending, mode);
+    }
+    ESConstBinding *binding = cbm_ht_get(walk->constants, key);
+    TSNode value = binding ? es_unwrap_export_value(binding->value) : (TSNode){0};
+    if (es_primitive_export_value(value))
+        return false;
+    if (!calls && !es_node_kind(value, "identifier") &&
+        ((binding && binding->exported) || cbm_ht_has(walk->local_exports, key)))
+        return true;
+    /* shortcut: an imported callable may return exported state until module summaries exist. */
+    if (!binding)
+        return walk->allow_import_returns && calls && cbm_ht_has(walk->runtime_imports, key);
+    if ((walk->allow_import_returns && binding->loader_export_leaf) ||
+        (binding->escape_expanded & mode))
+        return false;
+    binding->escape_expanded |= mode;
+    return !es_push_escape_value(pending, value);
+}
+
+static bool es_expand_exposed_children(TSNodeStack *pending, TSNode node) {
+    int before = pending->count;
+    ts_nstack_push_children(pending, node);
+    return (uint32_t)(pending->count - before) == ts_node_child_count(node);
+}
+
+static bool es_simple_base_operand(TSNode node) {
+    node = es_unwrap_export_value(node);
+    return es_node_kind(node, "identifier") ||
+           (es_primitive_export_value(node) && !es_node_kind(node, "template_string"));
+}
+
+static bool es_expose_sequence_tail(TSNodeStack *pending, TSNode node, bool base) {
+    TSTreeCursor cursor = ts_tree_cursor_new(node);
+    TSNode tail = {0};
+    for (bool more = ts_tree_cursor_goto_first_child(&cursor); more;
+         more = ts_tree_cursor_goto_next_sibling(&cursor)) {
+        TSNode child = ts_tree_cursor_current_node(&cursor);
+        if (!ts_node_is_named(child) || ts_node_is_extra(child))
+            continue;
+        if (base && !ts_node_is_null(tail) && !es_simple_base_operand(tail)) {
+            ts_tree_cursor_delete(&cursor);
+            return false;
+        }
+        tail = child;
+    }
+    ts_tree_cursor_delete(&cursor);
+    return es_push_escape_value(pending, tail);
+}
+
+static bool es_expose_logical_operands(TSNodeStack *pending, TSNode node, bool base) {
+    TSNode op = ts_node_child_by_field_name(node, TS_FIELD("operator"));
+    bool both = es_node_kind(op, "||") || es_node_kind(op, "??");
+    if (!both && !es_node_kind(op, "&&"))
+        return !base;
+    /* A falsy left operand of && cannot be a base class or a mutable object. */
+    TSNode left = ts_node_child_by_field_name(node, TS_FIELD("left"));
+    if (both ? !es_push_escape_value(pending, left) : base && !es_simple_base_operand(left))
+        return false;
+    return es_push_escape_value(pending, ts_node_child_by_field_name(node, TS_FIELD("right")));
+}
+
+static bool es_expose_conditional_branches(TSNodeStack *pending, TSNode node) {
+    return es_push_escape_value(pending,
+                                ts_node_child_by_field_name(node, TS_FIELD("consequence"))) &&
+           es_push_escape_value(pending,
+                                ts_node_child_by_field_name(node, TS_FIELD("alternative")));
+}
+
+static bool es_record_base_expression(TSNodeStack *pending, TSNode node, const char *kind,
+                                      ESExportKind source) {
+    if (source != ES_EXPORT_BASE)
+        return false;
+    if (!strcmp(kind, "ternary_expression"))
+        return es_simple_base_operand(ts_node_child_by_field_name(node, TS_FIELD("condition"))) &&
+               es_expose_conditional_branches(pending, node);
+    if (!strcmp(kind, "sequence_expression"))
+        return es_expose_sequence_tail(pending, node, true);
+    return !strcmp(kind, "binary_expression") && es_expose_logical_operands(pending, node, true);
+}
+
+/* A nested declaration's returns belong to that callable, even inside a branch. */
+static bool es_expose_returns(TSNodeStack *pending, TSNode node, bool awaited) {
+    if ((!awaited && !ts_node_is_null(cbm_find_child_by_kind(node, "async"))) ||
+        !ts_node_is_null(cbm_find_child_by_kind(node, "*")))
+        return true;
+    TSNode body = ts_node_child_by_field_name(node, TS_FIELD("body"));
+    if (!es_node_kind(body, "statement_block"))
+        return es_push_escape_value(pending, body);
+    TSTreeCursor cursor = ts_tree_cursor_new(body);
+    bool ok = true;
+    bool more = true;
+    while (more && ok) {
+        TSNode stmt = ts_tree_cursor_current_node(&cursor);
+        bool returns = es_node_kind(stmt, "return_statement");
+        if (returns)
+            ok = es_push_escape_value(pending, es_next_argument(ts_node_named_child(stmt, 0)));
+        more =
+            (returns || es_callable_node(stmt)) ? es_after_subtree(&cursor) : es_next_node(&cursor);
+    }
+    ts_tree_cursor_delete(&cursor);
+    return ok;
+}
+
+static bool es_member_access(TSNode node) {
+    return es_node_kind(node, "member_expression") || es_node_kind(node, "subscript_expression");
+}
+
+static TSNode es_member_object(TSNode node) {
+    return ts_node_child_by_field_name(node, TS_FIELD("object"));
+}
+
+static bool es_literal_property_key(const char *start, size_t len, char *key, bool is_template) {
+    ESModuleString decoded = {.text = key};
+    if (len < PAIR_LEN || len >= CBM_SZ_128 ||
+        !es_module_literal_span(&decoded, start + SKIP_ONE, start + len - SKIP_ONE, is_template) ||
+        decoded.high_surrogate) {
+        return false;
+    }
+    key[decoded.len] = '\0';
+    return true;
+}
+
+static bool es_property_key(const char *source, TSNode node, char *key) {
+    if (ts_node_is_null(node))
+        return false;
+    const char *start = source + ts_node_start_byte(node);
+    size_t len = ts_node_end_byte(node) - ts_node_start_byte(node);
+    if (es_node_kind(node, "string")) {
+        return es_literal_property_key(start, len, key, false);
+    }
+    return len < CBM_SZ_128 &&
+           (es_node_kind(node, "property_identifier") ||
+            es_node_kind(node, "shorthand_property_identifier")) &&
+           es_copy_identifier(key, start, len);
+}
+
+static bool es_small_getter_object(TSNode node) {
+    /* shortcut: scan small literals here, cache members if wide literals need precision. */
+    return es_node_kind(node, "object") &&
+           ts_node_end_byte(node) - ts_node_start_byte(node) <= CBM_SZ_4K;
+}
+
+static bool es_empty_object_literal(TSNode node) {
+    return es_small_getter_object(node) &&
+           ts_node_is_null(es_next_argument(ts_node_named_child(node, 0)));
+}
+
+static bool es_getter_class(TSNode node) {
+    return es_node_kind(node, "class") || es_node_kind(node, "class_declaration") ||
+           es_node_kind(node, "abstract_class_declaration");
+}
+
+static bool es_class_receiver(TSNode node) {
+    return es_getter_class(node) || es_node_kind(node, "new_expression");
+}
+
+static TSNode es_exposed_property(TSNode member) {
+    return es_node_kind(member, "member_expression")
+               ? ts_node_child_by_field_name(member, TS_FIELD("property"))
+               : ts_node_child_by_field_name(member, TS_FIELD("index"));
+}
+
+static TSNode es_prototype_object(const char *source, TSNode node) {
+    char name[CBM_SZ_128];
+    if (es_member_access(node) && es_property_key(source, es_exposed_property(node), name) &&
+        !strcmp(name, "prototype"))
+        return es_member_object(node);
+    return (TSNode){0};
+}
+
+static TSNode es_single_alias_value(const ESExportAlias *alias) {
+    const ESExportAlias *write = alias->next_value;
+    return ts_node_is_null(alias->value) && write && !write->next_value ? write->value
+                                                                        : (TSNode){0};
+}
+
+static TSNode es_getter_receiver(CBMExtractCtx *ctx, ESImportWalk *walk, TSNode ref,
+                                 bool allow_export, bool *stable) {
+    TSNode object = es_unwrap_export_value(ref);
+    *stable = true;
+    if (!es_node_kind(object, "identifier"))
+        return object;
+    char name[CBM_SZ_128];
+    uint32_t pos = ts_node_start_byte(object);
+    const uint32_t len = ts_node_end_byte(object) - pos;
+    if (len >= sizeof(name) || !es_copy_identifier(name, ctx->source + pos, len))
+        return (TSNode){0};
+    ESExportAlias *alias = es_export_alias(walk, name, object);
+    if (alias) {
+        *stable = false;
+        return es_unwrap_export_value(alias->class_value ? alias->class_value->value
+                                                         : es_single_alias_value(alias));
+    }
+    const ESGetterClass *class_ref = cbm_ht_get(walk->getter_classes, name);
+    bool eligible = allow_export || !cbm_ht_has(walk->local_exports, name);
+    if (class_ref) {
+        *stable =
+            eligible && class_ref->use == pos && ts_node_end_byte(class_ref->declaration) <= pos;
+        return class_ref->declaration;
+    }
+    const ESConstBinding *b = cbm_ht_get(walk->constants, name);
+    if (!b)
+        return (TSNode){0};
+    *stable = eligible && (allow_export || !b->exported) && b->getter_object_use == pos &&
+              ts_node_end_byte(b->value) <= pos;
+    return es_unwrap_export_value(b->value);
+}
+
+static TSNode es_local_factory_binding(CBMExtractCtx *ctx, ESImportWalk *walk, TSNode callee) {
+    char buffer[CBM_SZ_128];
+    const char *name = es_identifier_key(walk->parents.scratch, callee, ctx->source, buffer);
+    if (!name)
+        return (TSNode){0};
+    ESExportAlias *alias = es_export_alias(walk, name, callee);
+    const ESConstBinding *binding = alias ? NULL : cbm_ht_get(walk->constants, name);
+    TSNode value = es_unwrap_export_value(alias ? es_single_alias_value(alias)
+                                                : (binding ? binding->value : (TSNode){0}));
+    if (!ts_node_is_null(value) && !es_node_kind(value, "function_declaration") &&
+        ts_node_end_byte(value) > ts_node_start_byte(callee))
+        return (TSNode){0};
+    return value;
+}
+
+typedef enum { ES_CLASS_STATIC, ES_CLASS_INSTANCE, ES_CLASS_PROTOTYPE } ESClassReceiver;
+
+static TSNode es_literal_getter(const char *source, TSNode object, const char *wanted) {
+    TSTreeCursor cursor = ts_tree_cursor_new(object);
+    TSNode found = {0};
+    for (bool more = ts_tree_cursor_goto_first_child(&cursor); more;
+         more = ts_tree_cursor_goto_next_sibling(&cursor)) {
+        TSNode member = ts_tree_cursor_current_node(&cursor);
+        if (!ts_node_is_named(member) || ts_node_is_extra(member))
+            continue;
+        TSNode key = member;
+        if (es_node_kind(member, "pair"))
+            key = ts_node_child_by_field_name(member, TS_FIELD("key"));
+        else if (es_node_kind(member, "method_definition"))
+            key = ts_node_child_by_field_name(member, TS_FIELD("name"));
+        char name[CBM_SZ_128];
+        if (!es_property_key(source, key, name)) {
+            found = (TSNode){0};
+            break;
+        }
+        if (strcmp(name, wanted))
+            continue;
+        if (!ts_node_is_null(found) || !es_node_kind(member, "method_definition") ||
+            ts_node_is_null(cbm_find_child_by_kind(member, "get"))) {
+            found = (TSNode){0};
+            break;
+        }
+        found = member;
+    }
+    ts_tree_cursor_delete(&cursor);
+    return found;
+}
+
+static bool es_class_member_key(TSNode member, bool instance, bool is_static, TSNode *key) {
+    if (!ts_node_is_null(cbm_find_child_by_kind(member, "decorator")))
+        return false;
+    if (es_node_kind(member, "method_definition")) {
+        *key = ts_node_child_by_field_name(member, TS_FIELD("name"));
+        return true;
+    }
+    bool js_field = es_node_kind(member, "field_definition");
+    if (!js_field && !es_node_kind(member, "public_field_definition"))
+        return false;
+    *key = js_field ? ts_node_child_by_field_name(member, TS_FIELD("property"))
+                    : ts_node_child_by_field_name(member, TS_FIELD("name"));
+    /* A field initializer can replace another member during class or instance initialization. */
+    TSNode value = es_unwrap_export_value(ts_node_child_by_field_name(member, TS_FIELD("value")));
+    return (!instance && !is_static) || ts_node_is_null(value) ||
+           (es_primitive_export_value(value) && !es_node_kind(value, "template_string"));
+}
+
+static TSNode es_plain_class_body(TSNode class_node) {
+    TSNode body = ts_node_child_by_field_name(class_node, TS_FIELD("body"));
+    if (ts_node_is_null(body) || ts_node_end_byte(body) - ts_node_start_byte(body) > CBM_SZ_4K ||
+        !ts_node_is_null(cbm_find_child_by_kind(class_node, "class_heritage")) ||
+        !ts_node_is_null(cbm_find_child_by_kind(class_node, "decorator")))
+        return (TSNode){0};
+    return body;
+}
+
+static bool es_own_class_member(const char *source, TSNode class_node, ESClassReceiver receiver,
+                                const char *wanted, TSNode *selected) {
+    TSNode body = es_plain_class_body(class_node);
+    if (ts_node_is_null(body))
+        return false;
+    TSTreeCursor cursor = ts_tree_cursor_new(body);
+    bool known = true;
+    for (bool more = ts_tree_cursor_goto_first_child(&cursor); more && known;
+         more = ts_tree_cursor_goto_next_sibling(&cursor)) {
+        TSNode member = ts_tree_cursor_current_node(&cursor);
+        if (!ts_node_is_named(member) || ts_node_is_extra(member))
+            continue;
+        bool is_static = !ts_node_is_null(cbm_find_child_by_kind(member, "static"));
+        TSNode key;
+        if (!es_class_member_key(member, receiver == ES_CLASS_INSTANCE, is_static, &key)) {
+            known = false;
+            break;
+        }
+        if (es_node_kind(key, "private_property_identifier"))
+            continue;
+        char name[CBM_SZ_128];
+        if (!es_property_key(source, key, name) ||
+            (receiver == ES_CLASS_INSTANCE && !is_static && !strcmp(name, "constructor"))) {
+            known = false;
+            break;
+        }
+        if (is_static != (receiver == ES_CLASS_STATIC) || strcmp(name, wanted) ||
+            (receiver == ES_CLASS_PROTOTYPE && !es_node_kind(member, "method_definition")))
+            continue;
+        known = ts_node_is_null(*selected);
+        if (known)
+            *selected = member;
+    }
+    ts_tree_cursor_delete(&cursor);
+    return known;
+}
+
+static TSNode es_direct_async_result(TSNode fn) {
+    if (ts_node_is_null(fn) || ts_node_is_null(cbm_find_child_by_kind(fn, "async")) ||
+        !ts_node_is_null(cbm_find_child_by_kind(fn, "*"))) {
+        return (TSNode){0};
+    }
+    TSNode params = ts_node_child_by_field_name(fn, TS_FIELD("parameters"));
+    if (!ts_node_is_null(ts_node_child_by_field_name(fn, TS_FIELD("parameter"))) ||
+        (!ts_node_is_null(params) &&
+         !ts_node_is_null(es_next_argument(ts_node_named_child(params, 0))))) {
+        return (TSNode){0};
+    }
+    TSNode body = ts_node_child_by_field_name(fn, TS_FIELD("body"));
+    if (!es_node_kind(body, "statement_block")) {
+        return es_unwrap_export_value(body);
+    }
+    TSNode ret = cbm_only_named_child(body);
+    return es_node_kind(ret, "return_statement")
+               ? es_unwrap_export_value(es_next_argument(ts_node_named_child(ret, 0)))
+               : (TSNode){0};
+}
+
+/* The extra-argument form needs a fulfillment value that cannot run a custom then. */
+static bool es_resolve_known_async_value(CBMExtractCtx *ctx, ESImportWalk *walk, TSNode value) {
+    TSNode call = es_unwrap_export_value(value);
+    if (!es_node_kind(call, "call_expression")) {
+        return false;
+    }
+    TSNode args = ts_node_child_by_field_name(call, TS_FIELD("arguments"));
+    if (!es_node_kind(args, "arguments") ||
+        !ts_node_is_null(es_next_argument(ts_node_named_child(args, 0)))) {
+        return false;
+    }
+    TSNode fn = es_unwrap_export_value(ts_node_child_by_field_name(call, TS_FIELD("function")));
+    if (es_node_kind(fn, "identifier")) {
+        fn = es_local_factory_binding(ctx, walk, fn);
+    }
+    bool stable;
+    TSNode result = es_getter_receiver(ctx, walk, es_direct_async_result(fn), true, &stable);
+    if (!stable || es_empty_object_literal(result)) {
+        return stable;
+    }
+    TSNode then = {0};
+    return es_getter_class(result) &&
+           es_own_class_member(ctx->source, result, ES_CLASS_STATIC, "then", &then) &&
+           ts_node_is_null(then);
+}
+
+static TSNode es_promise_resolve_arguments(CBMExtractCtx *ctx, ESImportWalk *walk, TSNode args) {
+    if (ts_node_named_child_count(args) < PAIR_LEN) {
+        return cbm_only_named_child(args);
+    }
+    TSTreeCursor cursor = ts_tree_cursor_new(args);
+    TSNode value = {0};
+    bool has_tail = false;
+    for (bool more = ts_tree_cursor_goto_first_child(&cursor); more;
+         more = ts_tree_cursor_goto_next_sibling(&cursor)) {
+        TSNode arg = ts_tree_cursor_current_node(&cursor);
+        if (!ts_node_is_named(arg) || ts_node_is_extra(arg)) {
+            continue;
+        }
+        if (ts_node_is_null(value)) {
+            value = arg;
+            continue;
+        }
+        has_tail = true;
+        /* Resolve ignores later arguments after their evaluation. */
+        TSNode expr = es_unwrap_export_value(arg);
+        if (!es_primitive_export_value(expr) || es_node_kind(expr, "template_string")) {
+            value = (TSNode){0};
+            break;
+        }
+    }
+    ts_tree_cursor_delete(&cursor);
+    if (has_tail && !es_resolve_known_async_value(ctx, walk, value)) {
+        return (TSNode){0};
+    }
+    return value;
+}
+
+static ESPromiseSource es_promise_root(CBMExtractCtx *ctx, ESImportWalk *walk, TSNode node) {
+    uint32_t start = ts_node_start_byte(node);
+    uint32_t len = ts_node_end_byte(node) - start;
+    bool obvious =
+        len >= sizeof("Promise") - SKIP_ONE &&
+        (ctx->source[start] == 'P' || ctx->source[start] == 'g' || ctx->source[start] == '\\');
+    bool global_alias = walk->runtime_summary && len >= sizeof("self") - SKIP_ONE &&
+                        (ctx->source[start] == 'g' || ctx->source[start] == 's' ||
+                         ctx->source[start] == 'w' || ctx->source[start] == '\\');
+    if (!obvious && !global_alias) {
+        return ES_PROMISE_UNRELATED;
+    }
+    char buf[CBM_SZ_128];
+    const char *name = es_identifier_key(walk->parents.scratch, node, ctx->source, buf);
+    if (name && !strcmp(name, "Promise")) {
+        return ES_PROMISE_CONSTRUCTOR;
+    }
+    if (name && (!strcmp(name, "globalThis") ||
+                 (global_alias &&
+                  (!strcmp(name, "global") || !strcmp(name, "self") || !strcmp(name, "window"))))) {
+        return ES_PROMISE_GLOBAL_OBJECT;
+    }
+    return ES_PROMISE_UNRELATED;
+}
+
+static bool es_promise_root_shadowed(const ESImportWalk *walk, TSNode node, const char *name) {
+    return es_export_alias(walk, name, node) || cbm_ht_has(walk->constants, name) ||
+           cbm_ht_has(walk->getter_classes, name) || cbm_ht_has(walk->runtime_imports, name);
+}
+
+static TSNode es_promise_resolved_value(CBMExtractCtx *ctx, ESImportWalk *walk, TSNode call) {
+    if (ctx->js_promise_unsafe || walk->promise_rebound || walk->promise_value_escapes ||
+        walk->member_write || walk->untracked_module_binding) {
+        return (TSNode){0};
+    }
+    TSNode callee = es_unwrap_export_value(ts_node_child_by_field_name(call, TS_FIELD("function")));
+    if (!es_member_access(callee)) {
+        return (TSNode){0};
+    }
+    TSNode object = es_unwrap_export_value(es_member_object(callee));
+    char key[CBM_SZ_128];
+    if (!es_node_kind(object, "identifier") ||
+        !es_property_key(ctx->source, es_exposed_property(callee), key) ||
+        strcmp(key, "resolve") != 0) {
+        return (TSNode){0};
+    }
+    if (es_promise_root(ctx, walk, object) != ES_PROMISE_CONSTRUCTOR ||
+        es_promise_root_shadowed(walk, object, "Promise")) {
+        return (TSNode){0};
+    }
+
+    /* Optional access and calls cannot short-circuit on the native Promise.resolve. */
+    TSNode args = ts_node_child_by_field_name(call, TS_FIELD("arguments"));
+    TSNode value = es_node_kind(args, "arguments") ? es_promise_resolve_arguments(ctx, walk, args)
+                                                   : (TSNode){0};
+    return es_node_kind(value, "spread_element") ? (TSNode){0} : value;
+}
+
+static bool es_method_uses_receiver(const char *source, TSNode method) {
+    uint32_t start = ts_node_start_byte(method);
+    size_t len = ts_node_end_byte(method) - start;
+    return cbm_memmem(source + start, len, "this", sizeof("this") - 1) ||
+           cbm_memmem(source + start, len, "super", sizeof("super") - 1);
+}
+
+static bool es_getter_needs_receiver(const char *source, TSNode getter, int calls) {
+    if (es_method_uses_receiver(source, getter))
+        return true;
+    if (!calls)
+        return false;
+    /* A returned ordinary function or unknown value may use the call's receiver. */
+    TSNode body = ts_node_child_by_field_name(getter, TS_FIELD("body"));
+    if (ts_node_is_null(body))
+        return true;
+    TSNode ret = es_next_argument(ts_node_named_child(body, 0));
+    if (!es_node_kind(ret, "return_statement") ||
+        !ts_node_is_null(es_next_argument(ts_node_next_named_sibling(ret))))
+        return true;
+    TSNode value = es_next_argument(ts_node_named_child(ret, 0));
+    return !es_node_kind(es_unwrap_export_value(value), "arrow_function");
+}
+
+static bool es_is_getter(TSNode member) {
+    return es_node_kind(member, "method_definition") &&
+           !ts_node_is_null(cbm_find_child_by_kind(member, "get"));
+}
+
+static bool es_class_member_needs_receiver(const char *source, TSNode member, int calls) {
+    if (es_is_getter(member))
+        return es_getter_needs_receiver(source, member, calls);
+    return calls && es_node_kind(member, "method_definition") &&
+           es_method_uses_receiver(source, member);
+}
+
+typedef struct {
+    TSNode node;
+    ESClassReceiver receiver;
+    int calls;
+    unsigned awaits;
+    bool stable;
+    bool from_factory;
+} ESClassValue;
+
+typedef struct {
+    CBMExtractCtx *ctx;
+    ESImportWalk *walk;
+    TSNodeStack *pending;
+    const char *name;
+    int calls;
+    int count;
+    ESClassValue *values;
+    bool has_class;
+    bool unknown;
+} ESClassSelection;
+
+static bool es_queue_class_value(ESClassSelection *selection, TSNode node, ESClassValue value) {
+    /* shortcut: cap local factory values until a shared value-flow analysis handles cycles. */
+    if (selection->count == CBM_SZ_64) {
+        return false;
+    }
+    value.node = node;
+    selection->values[selection->count++] = value;
+    return true;
+}
+
+static bool es_visit_factory_returns(ESClassSelection *selection, TSNode factory,
+                                     ESClassValue value) {
+    value.calls--;
+    value.awaits &= (UINT32_C(2) << value.calls) - UINT32_C(1);
+    bool awaited = (value.awaits & (UINT32_C(1) << value.calls)) != 0;
+    if ((!awaited && !ts_node_is_null(cbm_find_child_by_kind(factory, "async"))) ||
+        !ts_node_is_null(cbm_find_child_by_kind(factory, "*"))) {
+        selection->unknown = true;
+        return true;
+    }
+    TSNode body = ts_node_child_by_field_name(factory, TS_FIELD("body"));
+    if (ts_node_is_null(body) || ts_node_end_byte(body) - ts_node_start_byte(body) > CBM_SZ_4K) {
+        return false;
+    }
+    value.from_factory = true;
+    if (!es_node_kind(body, "statement_block")) {
+        return es_queue_class_value(selection, body, value);
+    }
+
+    TSTreeCursor cursor = ts_tree_cursor_new(body);
+    bool complete = true;
+    bool more = true;
+    while (more && complete) {
+        TSNode stmt = ts_tree_cursor_current_node(&cursor);
+        bool returns = es_node_kind(stmt, "return_statement");
+        if (returns) {
+            TSNode result = es_next_argument(ts_node_named_child(stmt, 0));
+            if (!ts_node_is_null(result)) {
+                complete = es_queue_class_value(selection, result, value);
+            }
+        }
+        more = (returns || es_callable_node(stmt) || es_getter_class(stmt))
+                   ? es_after_subtree(&cursor)
+                   : es_next_node(&cursor);
+    }
+    ts_tree_cursor_delete(&cursor);
+    return complete;
+}
+
+static bool es_push_class_member(ESClassSelection *selection, TSNode node, ESClassValue value) {
+    TSNode member = {0};
+    selection->has_class = true;
+    const char *source = selection->ctx->source;
+    if (!value.stable || !selection->name ||
+        !es_own_class_member(source, node, value.receiver, selection->name, &member)) {
+        return false;
+    }
+    if (!es_node_kind(member, "method_definition") ||
+        !ts_node_is_null(cbm_find_child_by_kind(member, "set"))) {
+        return true;
+    }
+    return !es_class_member_needs_receiver(source, member, selection->calls) &&
+           es_push_escape_value(selection->pending, member);
+}
+
+static bool es_visit_class_join(ESClassSelection *selection, TSNode node, ESClassValue value) {
+    if (es_node_kind(node, "await_expression")) {
+        value.awaits |= UINT32_C(1) << value.calls;
+        return es_queue_class_value(selection, es_next_argument(ts_node_named_child(node, 0)),
+                                    value);
+    }
+    if (es_node_kind(node, "ternary_expression")) {
+        return es_queue_class_value(
+                   selection, ts_node_child_by_field_name(node, TS_FIELD("consequence")), value) &&
+               es_queue_class_value(
+                   selection, ts_node_child_by_field_name(node, TS_FIELD("alternative")), value);
+    }
+    if (es_node_kind(node, "sequence_expression")) {
+        uint32_t count = ts_node_named_child_count(node);
+        TSNode tail = count ? ts_node_named_child(node, --count) : (TSNode){0};
+        while (!ts_node_is_null(tail) && ts_node_is_extra(tail)) {
+            tail = ts_node_prev_named_sibling(tail);
+        }
+        return es_queue_class_value(selection, tail, value);
+    }
+    if (es_node_kind(node, "binary_expression")) {
+        TSNode op = ts_node_child_by_field_name(node, TS_FIELD("operator"));
+        bool both = es_node_kind(op, "||") || es_node_kind(op, "??");
+        if (both || es_node_kind(op, "&&")) {
+            return (!both ||
+                    es_queue_class_value(
+                        selection, ts_node_child_by_field_name(node, TS_FIELD("left")), value)) &&
+                   es_queue_class_value(
+                       selection, ts_node_child_by_field_name(node, TS_FIELD("right")), value);
+        }
+    }
+    selection->unknown = true;
+    return true;
+}
+
+static bool es_visit_class_call(ESClassSelection *selection, TSNode node, ESClassValue value) {
+    if (value.awaits & (UINT32_C(1) << value.calls)) {
+        TSNode resolved = es_promise_resolved_value(selection->ctx, selection->walk, node);
+        if (!ts_node_is_null(resolved)) {
+            return es_queue_class_value(selection, resolved, value);
+        }
+    }
+    if (value.calls == ES_EXPORT_CALL_LIMIT) {
+        return false;
+    }
+    value.calls++;
+    return es_queue_class_value(selection, ts_node_child_by_field_name(node, TS_FIELD("function")),
+                                value);
+}
+
+static bool es_visit_class_value(ESClassSelection *selection, ESClassValue value) {
+    TSNode node = es_unwrap_export_value(value.node);
+    if (ts_node_is_null(node)) {
+        selection->unknown = true;
+        return true;
+    }
+    if (es_node_kind(node, "identifier")) {
+        if (value.calls) {
+            node = es_local_factory_binding(selection->ctx, selection->walk, node);
+        } else {
+            bool direct;
+            node = es_getter_receiver(selection->ctx, selection->walk, node, false, &direct);
+            value.stable = value.stable && direct && !value.from_factory;
+        }
+        return es_queue_class_value(selection, node, value);
+    }
+    if (es_node_kind(node, "call_expression")) {
+        return es_visit_class_call(selection, node, value);
+    }
+    if (value.calls && es_callable_node(node)) {
+        return es_visit_factory_returns(selection, node, value);
+    }
+    if (!value.calls && es_getter_class(node)) {
+        return es_push_class_member(selection, node, value);
+    }
+    if (!value.calls && value.receiver == ES_CLASS_STATIC) {
+        bool construct = es_node_kind(node, "new_expression");
+        TSNode target = construct ? ts_node_child_by_field_name(node, TS_FIELD("constructor"))
+                                  : es_prototype_object(selection->ctx->source, node);
+        if (!ts_node_is_null(target)) {
+            value.awaits = 0;
+            value.receiver = construct ? ES_CLASS_INSTANCE : ES_CLASS_PROTOTYPE;
+            return es_queue_class_value(selection, target, value);
+        }
+    }
+    return es_primitive_export_value(node) || es_visit_class_join(selection, node, value);
+}
+
+static bool es_expose_selected_member(CBMExtractCtx *ctx, ESImportWalk *walk, TSNode node,
+                                      int calls, TSNodeStack *from, TSNodeStack *fallback) {
+    TSNode ref = es_member_object(node);
+    if (walk->member_write) {
+        return es_push_escape_value(fallback, ref);
+    }
+    bool stable;
+    TSNode object = es_getter_receiver(ctx, walk, ref, false, &stable);
+    char name[CBM_SZ_128];
+    bool known_name = es_property_key(ctx->source, es_exposed_property(node), name);
+    ESClassValue candidates[CBM_SZ_64];
+    ESClassSelection selection = {.ctx = ctx,
+                                  .walk = walk,
+                                  .pending = from,
+                                  .name = known_name ? name : NULL,
+                                  .calls = calls,
+                                  .values = candidates};
+    es_queue_class_value(&selection, object, (ESClassValue){.stable = stable});
+    for (int i = 0; i < selection.count; i++) {
+        if (!es_visit_class_value(&selection, candidates[i])) {
+            return false;
+        }
+    }
+    if (selection.has_class) {
+        return !selection.unknown;
+    }
+    if (stable && known_name && es_small_getter_object(object)) {
+        TSNode getter = es_literal_getter(ctx->source, object, name);
+        if (!ts_node_is_null(getter) && !es_getter_needs_receiver(ctx->source, getter, calls)) {
+            return es_push_escape_value(from, getter);
+        }
+    }
+    return es_push_escape_value(fallback, ref);
+}
+
+static TSNode es_await_operand(TSNode node) {
+    return es_next_argument(ts_node_named_child(node, 0));
+}
+
+static bool es_expand_exposed_value(TSNodeStack *pending, TSNodeStack *contents, TSNode node,
+                                    const char *kind) {
+    if (!strcmp(kind, "await_expression"))
+        return es_push_escape_value(pending, es_await_operand(node));
+    if (!strcmp(kind, "pair"))
+        return es_push_escape_value(pending, ts_node_child_by_field_name(node, TS_FIELD("value")));
+    if (!strcmp(kind, "assignment_expression"))
+        return es_push_escape_value(pending, ts_node_child_by_field_name(node, TS_FIELD("right")));
+    if (!strcmp(kind, "sequence_expression"))
+        return es_expose_sequence_tail(pending, node, false);
+    if (!strcmp(kind, "binary_expression"))
+        return es_expose_logical_operands(pending, node, false);
+    if (!strcmp(kind, "ternary_expression"))
+        return es_expose_conditional_branches(pending, node);
+    if (!strcmp(kind, "arguments") || !strcmp(kind, "object") || !strcmp(kind, "array") ||
+        !strcmp(kind, "spread_element") || !strcmp(kind, "template_substitution"))
+        /* Await adopts the expression's value without awaiting container members. */
+        return es_expand_exposed_children(contents, node);
+    return true;
+}
+
+static TSNodeStack *es_escape_stack(ESImportWalk *walk, TSNodeStack *values, int calls) {
+    return calls ? &walk->callees[calls - 1] : values;
+}
+
+static TSNodeStack *es_awaited_values(CBMExtractCtx *ctx, ESImportWalk *walk, int calls) {
+    TSNodeStack *stack = &walk->awaited_values[calls];
+    if (!stack->scratch) {
+        ts_nstack_init(stack, ctx, CBM_SZ_16);
+    }
+    return stack;
+}
+
+static bool es_push_callee(CBMExtractCtx *ctx, ESImportWalk *walk, TSNode call, int *calls) {
+    /* shortcut: cap call nesting at seven until deeper chains need analysis. */
+    if (*calls == ES_EXPORT_CALL_LIMIT)
+        return false;
+    TSNodeStack *targets = &walk->callees[(*calls)++];
+    if (!targets->scratch)
+        ts_nstack_init(targets, ctx, CBM_SZ_16);
+    TSNode function = ts_node_child_by_field_name(call, TS_FIELD("function"));
+    return es_push_escape_value(targets, function);
+}
+
+static bool es_expose_callable(CBMExtractCtx *ctx, ESImportWalk *walk, TSNode node,
+                               TSNodeStack *from, TSNodeStack *values, int calls) {
+    /* Reading a getter invokes it before any explicit calls on its value. */
+    if (es_is_getter(node))
+        return es_expose_returns(from, node, false);
+    if (!calls)
+        return true;
+    calls--;
+    bool awaited = (walk->awaits & (UINT32_C(1) << calls)) != 0;
+    TSNodeStack *returns =
+        awaited ? es_awaited_values(ctx, walk, calls) : es_escape_stack(walk, values, calls);
+    return es_expose_returns(returns, node, awaited);
+}
+
+static bool es_expose_node(CBMExtractCtx *ctx, ESImportWalk *walk, TSNodeStack *from,
+                           TSNodeStack *values, int *calls) {
+    TSNode node = es_unwrap_export_value(ts_nstack_pop(from));
+    if (ts_node_is_null(node))
+        return false;
+    const char *kind = ts_node_type(node);
+    TSNodeStack *plain = es_escape_stack(walk, values, *calls);
+    if (!strcmp(kind, "call_expression")) {
+        if (walk->awaits & (UINT32_C(1) << *calls)) {
+            TSNode resolved = es_promise_resolved_value(ctx, walk, node);
+            if (!ts_node_is_null(resolved)) {
+                return es_push_escape_value(from, resolved);
+            }
+        }
+        return es_push_callee(ctx, walk, node, calls);
+    }
+    if (!strcmp(kind, "identifier") || !strcmp(kind, "shorthand_property_identifier"))
+        return !es_export_name_escapes(ctx, walk, node, from, *calls);
+    if (!strcmp(kind, "await_expression")) {
+        return es_push_escape_value(es_awaited_values(ctx, walk, *calls), es_await_operand(node));
+    }
+    if (es_member_access(node)) {
+        return es_expose_selected_member(ctx, walk, node, *calls, from, plain);
+    }
+    if (es_callable_node(node))
+        return es_expose_callable(ctx, walk, node, from, values, *calls);
+    return es_expand_exposed_value(from, plain, node, kind);
+}
+
+static bool es_exposed_value_escapes(CBMExtractCtx *ctx, ESImportWalk *walk, TSNode value,
+                                     TSNodeStack *pending) {
+    if (!es_push_escape_value(pending, value))
+        return true;
+    for (int calls = 0; calls >= 0;) {
+        TSNodeStack *from = es_escape_stack(walk, pending, calls);
+        walk->awaits &= (UINT32_C(1) << calls) - UINT32_C(1);
+        if (walk->awaited_values[calls].count) {
+            walk->awaits |= UINT32_C(1) << calls;
+            from = &walk->awaited_values[calls];
+        }
+        if (!from->count) {
+            calls--;
+            continue;
+        }
+        if (!es_expose_node(ctx, walk, from, pending, &calls))
+            return true;
+    }
+    return false;
+}
+
+enum { ES_LOADER_PROBE_ABSENT = 1, ES_LOADER_PROBE_PRESENT };
+
+typedef enum {
+    ES_LOADER_PROBE_MORE,
+    ES_LOADER_PROBE_EXPAND,
+    ES_LOADER_PROBE_FOUND,
+    ES_LOADER_PROBE_INCOMPLETE,
+} ESLoaderProbeResult;
+
+static void es_skip_loader_probe_binding(ESImportWalk *walk) {
+    if (walk->loader_probe_path)
+        walk->loader_probed.items[walk->loader_probe_path - 1].skipped_binding = true;
+}
+
+static ESLoaderProbeResult es_enter_loader_probe(ESImportWalk *walk, uint32_t *mark, int depth) {
+    if (*mark == ES_LOADER_PROBE_PRESENT)
+        return ES_LOADER_PROBE_FOUND;
+    if (*mark == ES_LOADER_PROBE_ABSENT)
+        return ES_LOADER_PROBE_MORE;
+    if (*mark == walk->loader_probe) {
+        es_skip_loader_probe_binding(walk);
+        return ES_LOADER_PROBE_MORE;
+    }
+    int before = walk->loader_probed.count;
+    ESLoaderProbeVisit visit = {
+        .mark = mark, .parent = walk->loader_probe_path, .pending_count = depth};
+    cbm_da_push(&walk->loader_probed, visit);
+    if (walk->loader_probed.count == before)
+        return ES_LOADER_PROBE_INCOMPLETE;
+    *mark = walk->loader_probe;
+    walk->loader_probe_path = walk->loader_probed.count;
+    return ES_LOADER_PROBE_EXPAND;
+}
+
+/* A visit ends after all of its value expressions leave the node stack. */
+static void es_leave_loader_probes(ESImportWalk *walk, int depth) {
+    while (walk->loader_probe_path) {
+        ESLoaderProbeVisit *visit = &walk->loader_probed.items[walk->loader_probe_path - 1];
+        if (visit->pending_count < depth)
+            break;
+        walk->loader_probe_path = visit->parent;
+        if (visit->skipped_binding)
+            es_skip_loader_probe_binding(walk);
+        else
+            *visit->mark = ES_LOADER_PROBE_ABSENT;
+    }
+}
+
+static void es_finish_loader_probe(ESImportWalk *walk, ESLoaderProbeResult result) {
+    if (result == ES_LOADER_PROBE_FOUND) {
+        for (int path = walk->loader_probe_path; path;) {
+            ESLoaderProbeVisit *visit = &walk->loader_probed.items[path - 1];
+            *visit->mark = ES_LOADER_PROBE_PRESENT;
+            path = visit->parent;
+        }
+    } else if (result == ES_LOADER_PROBE_MORE) {
+        /* The entire reachable graph was traversed, including any cycles. */
+        for (int i = 0; i < walk->loader_probed.count; i++)
+            *walk->loader_probed.items[i].mark = ES_LOADER_PROBE_ABSENT;
+    }
+    walk->loader_probe_path = 0;
+    cbm_da_clear(&walk->loader_probed);
+}
+
+#if defined(CBM_CALL_REFERENCE_LOOKUP_TEST_API) && CBM_CALL_REFERENCE_LOOKUP_TEST_API
+static CBM_TLS uint64_t es_loader_probe_steps;
+
+uint64_t cbm_es_loader_probe_test_take(void) {
+    uint64_t steps = es_loader_probe_steps;
+    es_loader_probe_steps = 0;
+    return steps;
+}
+#endif
+
+/* A failed expansion conservatively permits checking imported return values. */
+static ESLoaderProbeResult es_expand_loader_reference(CBMExtractCtx *ctx, ESImportWalk *walk,
+                                                      TSNode node, TSNodeStack *pending) {
+#if defined(CBM_CALL_REFERENCE_LOOKUP_TEST_API) && CBM_CALL_REFERENCE_LOOKUP_TEST_API
+    es_loader_probe_steps++;
+#endif
+    char buf[CBM_SZ_128];
+    const char *name = es_identifier_key(walk->parents.scratch, node, ctx->source, buf);
+    if (!name)
+        return ES_LOADER_PROBE_INCOMPLETE;
+    ESExportAlias *alias = es_export_alias(walk, name, node);
+    if (alias) {
+        ESLoaderProbeResult result =
+            es_enter_loader_probe(walk, &alias->loader_probe, pending->count);
+        if (result != ES_LOADER_PROBE_EXPAND)
+            return result;
+        return es_push_alias_values(alias, pending) ? ES_LOADER_PROBE_MORE
+                                                    : ES_LOADER_PROBE_INCOMPLETE;
+    }
+    ESConstBinding *binding = cbm_ht_get(walk->constants, name);
+    if (!binding)
+        return ES_LOADER_PROBE_MORE;
+    if (binding->loader_export_leaf)
+        return binding->loader ? ES_LOADER_PROBE_MORE : ES_LOADER_PROBE_FOUND;
+    ESLoaderProbeResult result =
+        es_enter_loader_probe(walk, &binding->loader_probe, pending->count);
+    if (result != ES_LOADER_PROBE_EXPAND)
+        return result;
+    return es_push_escape_value(pending, binding->value) ? ES_LOADER_PROBE_MORE
+                                                         : ES_LOADER_PROBE_INCOMPLETE;
+}
+
+static ESLoaderProbeResult es_probe_loader_node(CBMExtractCtx *ctx, ESImportWalk *walk,
+                                                TSNodeStack *pending) {
+    es_leave_loader_probes(walk, pending->count);
+    TSNode node = es_unwrap_export_value(ts_nstack_pop(pending));
+    if (ts_node_is_null(node))
+        return ES_LOADER_PROBE_INCOMPLETE;
+    if (es_node_kind(node, "identifier") || es_node_kind(node, "shorthand_property_identifier"))
+        return es_expand_loader_reference(ctx, walk, node, pending);
+    return es_expand_exposed_value(pending, pending, node, ts_node_type(node))
+               ? ES_LOADER_PROBE_MORE
+               : ES_LOADER_PROBE_INCOMPLETE;
+}
+
+static bool es_call_argument_mentions_loader(CBMExtractCtx *ctx, ESImportWalk *walk, TSNode args,
+                                             TSNodeStack *pending) {
+    /* A later call can expose an alias that was first passed to an unrelated callee. */
+    walk->loader_probe++;
+    bool complete = es_node_kind(args, "template_string")
+                        ? es_expand_exposed_children(pending, args)
+                        : es_push_escape_value(pending, args);
+    ESLoaderProbeResult result = complete ? ES_LOADER_PROBE_MORE : ES_LOADER_PROBE_INCOMPLETE;
+    while (result == ES_LOADER_PROBE_MORE && pending->count)
+        result = es_probe_loader_node(ctx, walk, pending);
+    es_finish_loader_probe(walk, result);
+    pending->count = 0;
+    return result != ES_LOADER_PROBE_MORE;
+}
+
+static bool es_call_exposes_export(CBMExtractCtx *ctx, ESImportWalk *walk, TSNode call,
+                                   TSNodeStack *pending) {
+    TSNode args = ts_node_child_by_field_name(call, TS_FIELD("arguments"));
+    walk->allow_import_returns =
+        walk->runtime_imports && es_call_argument_mentions_loader(ctx, walk, args, pending);
+    if (es_node_kind(args, "template_string") && !es_expand_exposed_children(pending, args))
+        return true;
+    if (es_exposed_value_escapes(ctx, walk, args, pending))
+        return true;
+    TSNode callee = es_node_kind(call, "new_expression")
+                        ? ts_node_child_by_field_name(call, TS_FIELD("constructor"))
+                        : ts_node_child_by_field_name(call, TS_FIELD("function"));
+    callee = es_unwrap_export_value(callee);
+    if (es_node_kind(callee, "identifier")) {
+        char buf[CBM_SZ_128];
+        const char *name = es_identifier_key(walk->parents.scratch, callee, ctx->source, buf);
+        if (!name || !strcmp(name, "eval"))
+            return true;
+    }
+    return es_member_access(callee) &&
+           es_exposed_value_escapes(ctx, walk, es_member_object(callee), pending);
+}
+
+static bool es_add_alias_event(ESImportWalk *walk, const char *name, uint32_t start, uint32_t end,
+                               TSNode value) {
+    if (walk->alias_count == walk->alias_cap) {
+        size_t cap = walk->alias_cap ? walk->alias_cap * 2 : CBM_SZ_16;
+        if (cap > SIZE_MAX / sizeof(*walk->aliases))
+            return false;
+        ESExportAlias *aliases = cbm_arena_alloc(walk->parents.scratch, cap * sizeof(*aliases));
+        if (!aliases)
+            return false;
+        if (walk->alias_count)
+            memcpy(aliases, walk->aliases, walk->alias_count * sizeof(*aliases));
+        walk->aliases = aliases;
+        walk->alias_cap = cap;
+    }
+    walk->aliases[walk->alias_count++] =
+        (ESExportAlias){.name = name, .start = start, .end = end, .value = value};
+    return true;
+}
+
+static bool es_alias_write(ESImportWalk *walk, const char *name, TSNode node, TSNode value) {
+    uint32_t pos = ts_node_start_byte(node);
+    return ts_node_is_null(value) || es_add_alias_event(walk, name, pos, pos, value);
+}
+
+static bool es_add_export_alias(ESImportWalk *walk, const char *name, TSNode scope) {
+    uint32_t scope_entry = ts_node_start_byte(scope);
+    uint32_t scope_exit = ts_node_end_byte(scope);
+    return es_add_alias_event(walk, name, scope_entry, scope_exit, (TSNode){0}) &&
+           es_add_alias_event(walk, name, scope_exit, scope_entry, (TSNode){0});
+}
+
+static int es_compare_aliases(const void *left, const void *right) {
+    const ESExportAlias *a = left, *b = right;
+    int by_name = strcmp(a->name, b->name);
+    if (by_name)
+        return by_name;
+    if (a->start != b->start)
+        return a->start < b->start ? -1 : 1;
+    if ((a->start > a->end) != (b->start > b->end))
+        return a->start > a->end ? -1 : 1;
+    return (a->end < b->end) - (a->end > b->end);
+}
+
+static void es_link_alias_write(ESExportAlias *owner, ESExportAlias *write) {
+    write->next_value = owner->next_value;
+    owner->next_value = write;
+    write->end = write->start;
+    /* The declaration precedes the writes, which are linked latest first. */
+    if (write->class_value && owner->class_value != owner)
+        owner->class_value = write;
+}
+
+/* Scope entry (start < end), exit (reversed) and write (equal) record the
+ * visible binding so a later lookup needs just one binary search. */
+static void es_link_export_aliases(ESImportWalk *walk) {
+    if (walk->alias_count > 1)
+        qsort(walk->aliases, walk->alias_count, sizeof(*walk->aliases), es_compare_aliases);
+    ESExportAlias *owner = NULL;
+    for (size_t i = 0; i < walk->alias_count; i++) {
+        ESExportAlias *a = &walk->aliases[i];
+        if (owner && strcmp(owner->name, a->name))
+            owner = NULL;
+        if (a->start > a->end) {
+            if (owner && owner->start == a->end && owner->end == a->start)
+                owner = owner->outer;
+            a->outer = owner;
+            continue;
+        }
+        a->outer = owner;
+        if (es_class_receiver(es_unwrap_export_value(a->value)))
+            a->class_value = a;
+        if (a->start == a->end || (owner && a->start == owner->start && a->end == owner->end)) {
+            if (!owner) {
+                walk->promise_rebound |= !strcmp(a->name, "Promise");
+            } else {
+                es_link_alias_write(owner, a);
+            }
+        } else {
+            owner = a;
+        }
+    }
+}
+
+static bool es_export_shadow_candidate(const TSTreeCursor *cursor, TSNode parent) {
+    if (ts_node_is_null(parent))
+        return false;
+    const char *kind = ts_node_type(parent);
+    const char *field = ts_tree_cursor_current_field_name(cursor);
+    if (es_nonbinding_field(field, kind))
+        return false;
+    return es_is_binding_write(parent) || strstr(kind, "_pattern") ||
+           !strcmp(kind, "parenthesized_expression") || !strcmp(kind, "as_expression") ||
+           !strcmp(kind, "non_null_expression") || !strcmp(kind, "type_assertion") ||
+           !strcmp(kind, "satisfies_expression") || !strcmp(kind, "formal_parameters") ||
+           !strcmp(kind, "required_parameter") || !strcmp(kind, "optional_parameter") ||
+           !strcmp(kind, "for_in_statement") || (field && !strcmp(field, "parameter")) ||
+           (field && !strcmp(field, "name") &&
+            (!strcmp(kind, "variable_declarator") || strstr(kind, "function") ||
+             strstr(kind, "class")));
+}
+
+/* A destructuring default is a possible value even when the initializer is empty. */
+static bool es_record_alias_defaults(ESImportWalk *walk, const char *name, TSNode node,
+                                     TSNode binding) {
+    for (int i = walk->parents.count - 1; i >= 0; i--) {
+        TSNode parent = walk->parents.items[i];
+        if (ts_node_eq(parent, binding))
+            return true;
+        if (es_node_kind(parent, "assignment_pattern") ||
+            es_node_kind(parent, "object_assignment_pattern")) {
+            TSNode value = ts_node_child_by_field_name(parent, TS_FIELD("right"));
+            if (!es_alias_write(walk, name, node, value))
+                return false;
+        }
+    }
+    return true;
+}
+
+typedef struct {
+    ESPromiseSource receiver;
+    ESPromiseSource value;
+} ESPromiseMember;
+
+static bool es_promise_property_key(const char *text, TSNode property, char *key) {
+    if (!es_node_kind(property, "template_string")) {
+        return es_property_key(text, property, key);
+    }
+    uint32_t start = ts_node_start_byte(property);
+    return !es_template_has_substitution(property) &&
+           es_literal_property_key(text + start, ts_node_end_byte(property) - start, key, true);
+}
+
+static ESPromiseMember es_promise_member(const char *text, TSNode member) {
+    char key[CBM_SZ_128];
+    TSNode property = es_unwrap_export_value(es_exposed_property(member));
+    if (!es_promise_property_key(text, property, key)) {
+        if (!es_node_kind(member, "subscript_expression") ||
+            (es_primitive_export_value(property) && !es_node_kind(property, "string") &&
+             !es_node_kind(property, "template_string"))) {
+            return (ESPromiseMember){0};
+        }
+        /* An unknown key can expose a root object to other code. */
+        return (ESPromiseMember){ES_PROMISE_COMPUTED, ES_PROMISE_COMPUTED};
+    }
+    if (!strcmp(key, "globalThis")) {
+        return (ESPromiseMember){ES_PROMISE_GLOBAL_OBJECT, ES_PROMISE_GLOBAL_OBJECT};
+    }
+    if (!strcmp(key, "Promise")) {
+        return (ESPromiseMember){ES_PROMISE_GLOBAL_OBJECT, ES_PROMISE_CONSTRUCTOR};
+    }
+    if (!strcmp(key, "prototype")) {
+        return (ESPromiseMember){ES_PROMISE_CONSTRUCTOR, ES_PROMISE_PROTOTYPE};
+    }
+    if (!strcmp(key, "constructor")) {
+        return (ESPromiseMember){ES_PROMISE_PROTOTYPE, ES_PROMISE_CONSTRUCTOR};
+    }
+    return (ESPromiseMember){0};
+}
+
+/* Match declarators from the outside in, using the same paths as the use walk. */
+static ESPromiseSource es_promise_source(CBMExtractCtx *ctx, ESImportWalk *walk, TSNode value,
+                                         TSNode *root) {
+    *root = value;
+    ESPromiseSource result = ES_PROMISE_UNRELATED;
+    ESPromiseSource expected = ES_PROMISE_UNRELATED;
+    while (es_member_access(*root)) {
+        ESPromiseMember member = es_promise_member(ctx->source, *root);
+        if (!member.value || (expected && !(expected & member.value))) {
+            return ES_PROMISE_UNRELATED;
+        }
+        if (!expected) {
+            result = member.value;
+        }
+        expected = member.receiver;
+        *root = es_unwrap_export_value(es_member_object(*root));
+    }
+    if (!es_node_kind(*root, "identifier")) {
+        return ES_PROMISE_UNRELATED;
+    }
+    ESPromiseSource source = es_promise_root(ctx, walk, *root);
+    if (!expected) {
+        return source;
+    }
+    return (source & expected) ? result : ES_PROMISE_UNRELATED;
+}
+
+static TSNode es_promise_value_use(CBMExtractCtx *ctx, const TSNodeStack *parents, TSNode *value,
+                                   ESPromiseSource source) {
+    for (int i = parents->count; i > 0; i--) {
+        TSNode parent = parents->items[i - SKIP_ONE];
+        TSNode operand;
+        if (es_export_wrapper_operand(parent, &operand) && ts_node_eq(operand, *value)) {
+            *value = parent;
+            continue;
+        }
+        if (es_member_access(parent)) {
+            if (!ts_node_eq(es_member_object(parent), *value)) {
+                return parent;
+            }
+            ESPromiseMember member = es_promise_member(ctx->source, parent);
+            if (!(member.receiver & source)) {
+                return (TSNode){0};
+            }
+            source = member.value;
+            *value = parent;
+            continue;
+        }
+        if (es_node_kind(parent, "new_expression")) {
+            return ts_node_eq(ts_node_child_by_field_name(parent, TS_FIELD("constructor")), *value)
+                       ? (TSNode){0}
+                       : parent;
+        }
+        TSNode op = ts_node_child_by_field_name(parent, TS_FIELD("operator"));
+        if (es_node_kind(parent, "type_query") || es_node_kind(parent, "expression_statement") ||
+            es_node_kind(parent, "import_clause") ||
+            es_node_kind(parent, "import_require_clause") ||
+            es_node_kind(parent, "import_specifier") || es_node_kind(parent, "namespace_import") ||
+            !strcmp(ts_node_grammar_type(parent), "nested_identifier") ||
+            ts_node_eq(ts_node_child_by_field_name(parent, TS_FIELD("name")), *value) ||
+            es_node_kind(op, "typeof") || es_node_kind(op, "void") || es_node_kind(op, "!") ||
+            es_node_kind(op, "===") || es_node_kind(op, "!==")) {
+            return (TSNode){0};
+        }
+        return parent;
+    }
+    return (TSNode){0};
+}
+
+/* A second use may pass the object to code that replaces its members. */
+static bool es_note_getter_object_use(CBMExtractCtx *ctx, ESImportWalk *walk, TSNode node) {
+    char buf[CBM_SZ_128];
+    uint32_t pos = ts_node_start_byte(node);
+    const char *name = es_identifier_key(walk->parents.scratch, node, ctx->source, buf);
+    if (!name) {
+        return false;
+    }
+    ESConstBinding *b = cbm_ht_get(walk->constants, name);
+    if (b && pos != b->start) {
+        b->getter_object_use = b->getter_object_use ? UINT32_MAX : pos;
+        /* A shadowing class still needs the exact position of a read-only getter. */
+        if (b->promise_source && !b->promise_escaped) {
+            TSNode value = node;
+            b->promise_escaped = !ts_node_is_null(
+                es_promise_value_use(ctx, &walk->parents, &value, b->promise_source));
+        }
+    }
+    ESGetterClass *class_ref = cbm_ht_get(walk->getter_classes, name);
+    if (class_ref && class_ref->use != UINT32_MAX && pos != class_ref->name_start) {
+        class_ref->use = class_ref->use ? UINT32_MAX : pos;
+    }
+    return true;
+}
+
+static const char *es_promise_declaration(CBMExtractCtx *ctx, ESImportWalk *walk, TSNode node,
+                                          TSNode parent) {
+    const char *key;
+    char buf[CBM_SZ_128];
+    TSNode name = es_namespace_name(node);
+    if (!ts_node_is_null(name) && !es_node_kind(name, "string")) {
+        ESNamespacePath *path = &walk->namespace_path;
+        path->len = 0;
+        if (!es_namespace_path_name(ctx, path, name)) {
+            return "Promise";
+        }
+        const char *separator = strrchr(path->text, '.');
+        key = separator ? separator + SKIP_ONE : path->text;
+        if ((strcmp(key, "Promise") != 0 && strcmp(key, "globalThis") != 0) ||
+            !es_namespace_has_value(node)) {
+            return NULL;
+        }
+    } else {
+        if (es_node_kind(node, "enum_declaration") || es_node_kind(node, "function_signature")) {
+            name = ts_node_child_by_field_name(node, TS_FIELD("name"));
+        } else if ((es_node_kind(node, "import_alias") &&
+                    ts_node_is_null(cbm_find_child_by_kind(node, "type"))) ||
+                   (es_node_kind(node, "import_require_clause") &&
+                    ts_node_is_null(cbm_find_child_by_kind(parent, "type")))) {
+            name = es_next_argument(ts_node_named_child(node, 0));
+        }
+        key = es_node_kind(name, "identifier")
+                  ? es_identifier_key(walk->parents.scratch, name, ctx->source, buf)
+                  : NULL;
+    }
+    if (key && !strcmp(key, "Promise")) {
+        return "Promise";
+    }
+    return key && !strcmp(key, "globalThis") ? "globalThis" : NULL;
+}
+
+static bool es_collect_promise_shadow(CBMExtractCtx *ctx, ESImportWalk *walk,
+                                      const TSTreeCursor *cursor, TSNode parent) {
+    if (walk->promise_rebound) {
+        return true;
+    }
+    const char *name =
+        es_promise_declaration(ctx, walk, ts_tree_cursor_current_node(cursor), parent);
+    if (!name) {
+        return true;
+    }
+    TSTreeCursor parents = ts_tree_cursor_copy(cursor);
+    TSNode scope = es_declaration_scope(&parents, ctx->root, true);
+    ts_tree_cursor_delete(&parents);
+    return es_add_export_alias(walk, name, scope);
+}
+
+static bool es_collect_export_shadow(CBMExtractCtx *ctx, ESImportWalk *walk,
+                                     const TSTreeCursor *cursor, TSNode parent) {
+    TSNode node = ts_tree_cursor_current_node(cursor);
+    bool identifier = es_node_kind(node, "identifier");
+    if (walk->getter_objects &&
+        (identifier || es_node_kind(node, "shorthand_property_identifier")) &&
+        !es_note_getter_object_use(ctx, walk, node)) {
+        return false;
+    }
+    bool class_name = es_node_kind(node, "type_identifier") && !ts_node_is_null(parent) &&
+                      strstr(ts_node_type(parent), "class");
+    if ((!class_name && !identifier &&
+         !es_node_kind(node, "shorthand_property_identifier_pattern")) ||
+        !es_export_shadow_candidate(cursor, parent))
+        return true;
+    TSTreeCursor parents = ts_tree_cursor_copy(cursor);
+    TSNode hoisted = {0}, binding = {0};
+    TSNode scope = es_loader_scope(&parents, ctx, false, &hoisted, &binding);
+    ts_tree_cursor_delete(&parents);
+    bool write = es_is_binding_write(binding);
+    if (!write && ts_node_is_null(scope))
+        return true;
+    const char *name = es_identifier_key(walk->parents.scratch, node, ctx->source, NULL);
+    if (!name || !es_record_alias_defaults(walk, name, node, binding))
+        return false;
+    bool function = es_node_kind(binding, "function_declaration");
+    bool class_decl = es_getter_class(binding);
+    if (ts_node_eq(scope, ctx->root)) {
+        const ESConstBinding *b = cbm_ht_get(walk->constants, name);
+        if ((!function && !es_node_kind(binding, "variable_declarator") &&
+             !es_node_kind(binding, "for_in_statement")) ||
+            (b && !ts_node_is_null(b->value)))
+            return true;
+    }
+    TSNode value =
+        function || class_decl ? binding : ts_node_child_by_field_name(binding, TS_FIELD("value"));
+    if (write || es_node_kind(binding, "for_in_statement"))
+        value = ts_node_child_by_field_name(binding, TS_FIELD("right"));
+    if (write && !strcmp(name, "Promise")) {
+        uint32_t pos = ts_node_start_byte(node);
+        return es_add_alias_event(walk, name, pos, pos, value);
+    }
+    /* A var initializer inside catch can write the parameter instead of the hoisted var. */
+    if (!es_alias_write(walk, name, node, value))
+        return false;
+    if (write) {
+        return true;
+    }
+    return es_add_export_alias(walk, name, scope);
+}
+
+static TSNode es_direct_base_class(TSNode decl) {
+    TSNode heritage = cbm_find_child_by_kind(decl, "class_heritage");
+    if (ts_node_is_null(heritage))
+        return heritage;
+    TSNode clause = es_next_argument(ts_node_named_child(heritage, 0));
+    if (es_node_kind(clause, "implements_clause"))
+        return (TSNode){0};
+    return es_node_kind(clause, "extends_clause")
+               ? ts_node_child_by_field_name(clause, TS_FIELD("value"))
+               : clause;
+}
+
+static bool es_record_static_exports(CBMExtractCtx *ctx, ESImportWalk *walk, TSNode decl,
+                                     TSNodeStack *pending) {
+    TSNode name = ts_node_child_by_field_name(decl, TS_FIELD("name"));
+    TSNode body = ts_node_child_by_field_name(decl, TS_FIELD("body"));
+    if (ts_node_is_null(name) || ts_node_is_null(body))
+        return true;
+    char buf[CBM_SZ_128];
+    const char *key = es_identifier_key(walk->parents.scratch, name, ctx->source, buf);
+    if (!key || !cbm_ht_has(walk->local_exports, key))
+        return key != NULL;
+    TSNode base = es_direct_base_class(decl);
+    if (!ts_node_is_null(base) && !es_record_export_value(ctx, walk, base, ES_EXPORT_BASE, pending))
+        return false;
+    TSTreeCursor cursor = ts_tree_cursor_new(body);
+    bool complete = true;
+    for (bool more = ts_tree_cursor_goto_first_child(&cursor); more && complete;
+         more = ts_tree_cursor_goto_next_sibling(&cursor)) {
+        TSNode field = ts_tree_cursor_current_node(&cursor);
+        if ((!es_node_kind(field, "field_definition") &&
+             !es_node_kind(field, "public_field_definition")) ||
+            ts_node_is_null(cbm_find_child_by_kind(field, "static")))
+            continue;
+        TSNode value = ts_node_child_by_field_name(field, TS_FIELD("value"));
+        if (!ts_node_is_null(value))
+            complete = es_record_export_value(ctx, walk, value, ES_EXPORT_VALUE, pending);
+    }
+    ts_tree_cursor_delete(&cursor);
+    return complete;
+}
+
+static bool es_collect_promise_reference(CBMExtractCtx *ctx, ESImportWalk *walk, TSNodeStack *refs,
+                                         TSNode ref) {
+    if (walk->promise_rebound || walk->member_write || walk->untracked_module_binding ||
+        (!es_node_kind(ref, "identifier") && !es_node_kind(ref, "shorthand_property_identifier"))) {
+        return true;
+    }
+    ESPromiseSource source = es_promise_root(ctx, walk, ref);
+    if (source == ES_PROMISE_UNRELATED) {
+        return true;
+    }
+    TSNode value = ref;
+    TSNode use = es_promise_value_use(ctx, &walk->parents, &value, source);
+    if (ts_node_is_null(use)) {
+        return true;
+    }
+    /* Retain the declarator so checking an alias never needs to recover its parents. */
+    if (es_node_kind(use, "variable_declarator") &&
+        ts_node_eq(ts_node_child_by_field_name(use, TS_FIELD("value")), value)) {
+        ref = use;
+    }
+    if (!refs->scratch) {
+        ts_nstack_init(refs, ctx, CBM_SZ_16);
+    }
+    return es_push_escape_value(refs, ref);
+}
+
+static bool es_collect_export_shadows(CBMExtractCtx *ctx, ESImportWalk *walk, TSTreeCursor *cursor,
+                                      TSNodeStack *promise_refs) {
+    TSNodeStack *parents = &walk->parents;
+    for (;;) {
+        TSNode node = ts_tree_cursor_current_node(cursor);
+        TSNode parent = parents->count ? parents->items[parents->count - SKIP_ONE] : (TSNode){0};
+        if (!es_collect_promise_reference(ctx, walk, promise_refs, node)) {
+            return false;
+        }
+        if (ctx->language != CBM_LANG_JAVASCRIPT &&
+            !es_collect_promise_shadow(ctx, walk, cursor, parent)) {
+            return false;
+        }
+        if (!es_collect_export_shadow(ctx, walk, cursor, parent))
+            return false;
+        if (ts_tree_cursor_goto_first_child(cursor)) {
+            if (!es_push_escape_value(parents, node))
+                return false;
+            continue;
+        }
+        while (!ts_tree_cursor_goto_next_sibling(cursor)) {
+            if (!ts_tree_cursor_goto_parent(cursor))
+                return true;
+            ts_nstack_pop(parents);
+        }
+    }
+}
+
+static bool es_promise_alias_stays_local(CBMExtractCtx *ctx, ESImportWalk *walk, TSNode decl,
+                                         TSNode ref) {
+    TSNode id = ts_node_child_by_field_name(decl, TS_FIELD("name"));
+    if (!es_node_kind(id, "identifier")) {
+        return false;
+    }
+    char buf[CBM_SZ_128];
+    const char *name = es_identifier_key(walk->parents.scratch, id, ctx->source, buf);
+    const ESConstBinding *b = name ? cbm_ht_get(walk->constants, name) : NULL;
+    return b && b->promise_source && !b->promise_escaped && !b->exported &&
+           !cbm_ht_has(walk->local_exports, name) &&
+           ts_node_eq(es_unwrap_export_value(b->value), ref);
+}
+
+/* shortcut: consider all writes until control flow can prove a value was overwritten. */
+static bool es_local_export_escapes(CBMExtractCtx *ctx, ESImportWalk *walk, TSNodeStack *pending) {
+    if (!pending->scratch) {
+        ts_nstack_init(pending, ctx, CBM_SZ_16);
+    }
+    TSTreeCursor cursor = ts_tree_cursor_new(ctx->root);
+    TSNodeStack promise_refs = {0};
+    if (!es_collect_export_shadows(ctx, walk, &cursor, &promise_refs)) {
+        ts_tree_cursor_delete(&cursor);
+        return true;
+    }
+    es_link_export_aliases(walk);
+    /* A value reference can let a call replace resolve indirectly through an alias. */
+    while (promise_refs.count && !walk->promise_value_escapes && !walk->promise_rebound) {
+        TSNode ref = ts_nstack_pop(&promise_refs);
+        if (es_node_kind(ref, "variable_declarator")) {
+            TSNode decl = ref;
+            ref = es_unwrap_export_value(ts_node_child_by_field_name(decl, TS_FIELD("value")));
+            if (es_promise_alias_stays_local(ctx, walk, decl, ref)) {
+                continue;
+            }
+            TSNode root;
+            es_promise_source(ctx, walk, ref, &root);
+            ref = root;
+        }
+        const char *name =
+            es_promise_root(ctx, walk, ref) == ES_PROMISE_GLOBAL_OBJECT ? "globalThis" : "Promise";
+        walk->promise_value_escapes = !es_promise_root_shadowed(walk, ref, name);
+    }
+    ts_tree_cursor_reset(&cursor, ctx->root);
+    bool escaped = false;
+    do {
+        TSNode node = ts_tree_cursor_current_node(&cursor);
+        if ((es_node_kind(node, "call_expression") || es_node_kind(node, "new_expression")) &&
+            ts_node_grammar_symbol(node) == ts_node_symbol(node) &&
+            es_call_exposes_export(ctx, walk, node, pending)) {
+            escaped = true;
+            break;
+        }
+    } while (es_next_node(&cursor));
+    ts_tree_cursor_delete(&cursor);
+    return escaped;
+}
+
+static bool es_record_exported_object_declaration(CBMExtractCtx *ctx, ESImportWalk *walk,
+                                                  TSNode decl) {
+    const char *kind = ts_node_type(decl);
+    if (strcmp(kind, "function_declaration") && strcmp(kind, "generator_function_declaration") &&
+        strcmp(kind, "class_declaration") && strcmp(kind, "abstract_class_declaration"))
+        return true;
+    TSNode name = ts_node_child_by_field_name(decl, TS_FIELD("name"));
+    return ts_node_is_null(name) || (!walk->member_write && es_record_export_name(ctx, walk, name));
+}
+
+static bool es_record_getter_class(CBMExtractCtx *ctx, ESImportWalk *walk, TSNode decl) {
+    TSNode name = ts_node_child_by_field_name(decl, TS_FIELD("name"));
+    if (ts_node_is_null(name) || walk->member_write)
+        return true;
+    const char *key = es_identifier_key(walk->parents.scratch, name, ctx->source, NULL);
+    ESGetterClass *class_ref = cbm_arena_alloc(walk->parents.scratch, sizeof(*class_ref));
+    if (!walk->getter_classes)
+        walk->getter_classes = cbm_ht_create_in(CBM_MEM_CLASS_EXTRACT, 0);
+    if (!key || !class_ref || !walk->getter_classes)
+        return false;
+    *class_ref = (ESGetterClass){.declaration = decl, .name_start = ts_node_start_byte(name)};
+    cbm_ht_set(walk->getter_classes, key, class_ref);
+    walk->getter_objects = true;
+    return cbm_ht_get(walk->getter_classes, key) == class_ref;
+}
+
+static bool es_collect_export_statement(CBMExtractCtx *ctx, ESImportWalk *walk, TSNode stmt,
+                                        TSNodeStack *pending, TSNodeStack *classes) {
+    TSNode decl = stmt;
+    if (es_node_kind(stmt, "export_statement")) {
+        if (!ts_node_is_null(ts_node_child_by_field_name(stmt, TS_FIELD("source"))))
+            return true;
+        decl = ts_node_child_by_field_name(stmt, TS_FIELD("declaration"));
+        if (ts_node_is_null(decl))
+            return es_record_local_exports(ctx, walk, stmt, pending);
+        if (!es_record_exported_object_declaration(ctx, walk, decl))
+            return false;
+    }
+    if (!es_node_kind(decl, "class_declaration") &&
+        !es_node_kind(decl, "abstract_class_declaration"))
+        return true;
+    if (!classes->scratch)
+        ts_nstack_init(classes, ctx, CBM_SZ_16);
+    return es_push_escape_value(classes, decl);
+}
+
+static bool es_record_runtime_import(CBMExtractCtx *ctx, ESImportWalk *walk, TSNode name,
+                                     bool can_return_export) {
+    char *key = es_identifier_key(walk->parents.scratch, name, ctx->source, NULL);
+    if (!key)
+        return false;
+    if (!can_return_export) {
+        walk->promise_rebound |= !strcmp(key, "Promise");
+        return strcmp(key, "globalThis") != 0 || es_add_export_alias(walk, key, ctx->root);
+    }
+    if (!walk->runtime_imports)
+        walk->runtime_imports = cbm_ht_create_in(CBM_MEM_CLASS_EXTRACT, 0);
+    cbm_ht_set(walk->runtime_imports, key, key);
+    return cbm_ht_get(walk->runtime_imports, key) == key;
+}
+
+static bool es_runtime_named_imports(CBMExtractCtx *ctx, ESImportWalk *walk, TSNode named,
+                                     bool can_return_export) {
+    for (TSNode spec = ts_node_named_child(named, 0); !ts_node_is_null(spec);
+         spec = ts_node_next_named_sibling(spec)) {
+        if (!es_node_kind(spec, "import_specifier"))
+            continue;
+        TSNode name = ts_node_child_by_field_name(spec, TS_FIELD("name"));
+        TSNode alias = ts_node_child_by_field_name(spec, TS_FIELD("alias"));
+        TSNode modifier = cbm_find_child_by_kind(spec, "type");
+        if (!ts_node_is_null(modifier) && !ts_node_eq(modifier, name) &&
+            !ts_node_eq(modifier, alias))
+            continue;
+        if (!es_record_runtime_import(ctx, walk, ts_node_is_null(alias) ? name : alias,
+                                      can_return_export)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool es_collect_runtime_imports(CBMExtractCtx *ctx, ESImportWalk *walk, TSNode stmt) {
+    if (!walk->loader_bindings.count || !es_node_kind(stmt, "import_statement") ||
+        !ts_node_is_null(cbm_find_child_by_kind(stmt, "type"))) {
+        return true;
+    }
+    bool can_return_export = ts_node_is_null(cbm_find_child_by_kind(stmt, "import_attribute"));
+    TSNode clause = cbm_find_child_by_kind(stmt, "import_clause");
+    if (ts_node_is_null(clause))
+        return true;
+    for (TSNode part = ts_node_named_child(clause, 0); !ts_node_is_null(part);
+         part = ts_node_next_named_sibling(part)) {
+        if (es_node_kind(part, "named_imports")) {
+            if (!es_runtime_named_imports(ctx, walk, part, can_return_export)) {
+                return false;
+            }
+        } else {
+            TSNode name = es_node_kind(part, "namespace_import")
+                              ? es_next_argument(ts_node_named_child(part, 0))
+                              : part;
+            if (es_node_kind(name, "identifier") &&
+                !es_record_runtime_import(ctx, walk, name, can_return_export)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static bool es_track_getter_receiver(CBMExtractCtx *ctx, ESImportWalk *walk,
+                                     ESConstBinding *binding) {
+    TSNode value = es_unwrap_export_value(binding->value);
+    TSNode root;
+    binding->promise_source = es_promise_source(ctx, walk, value, &root);
+    if (binding->promise_source) {
+        return true;
+    }
+    if (binding->exported) {
+        return es_empty_object_literal(value);
+    }
+    return es_small_getter_object(value) || es_class_receiver(value) ||
+           es_node_kind(value, "await_expression") ||
+           (!binding->loader_export_leaf && es_node_kind(value, "call_expression")) ||
+           !ts_node_is_null(es_prototype_object(ctx->source, value));
+}
+
+/* Only files with removable loader variables need a table of top-level exports. */
+static bool es_collect_local_exports(CBMExtractCtx *ctx, ESImportWalk *walk) {
+    if (walk->incomplete || ts_node_has_error(ctx->root)) {
+        return false;
+    }
+    TSNodeStack pending = {0};
+    TSNodeStack classes = {0};
+    bool exported_declaration = false;
+    for (ESConstBinding *b = walk->declarations; b; b = b->previous) {
+        if (!walk->member_write && es_track_getter_receiver(ctx, walk, b)) {
+            b->getter_object_use = 0;
+            walk->getter_objects = true;
+        }
+        if (b->exported && !b->export_expanded) {
+            if (b->loader_export_leaf
+                    ? walk->member_write
+                    : !es_record_export_value(ctx, walk, b->value, ES_EXPORT_VALUE, &pending))
+                return false;
+            b->export_expanded = true;
+            exported_declaration = true;
+        }
+    }
+    TSTreeCursor cursor = ts_tree_cursor_new(ctx->root);
+    bool complete = true;
+    for (bool more = ts_tree_cursor_goto_first_child(&cursor); more && complete;
+         more = ts_tree_cursor_goto_next_sibling(&cursor)) {
+        TSNode stmt = ts_tree_cursor_current_node(&cursor);
+        complete = es_collect_runtime_imports(ctx, walk, stmt) &&
+                   es_collect_export_statement(ctx, walk, stmt, &pending, &classes);
+    }
+    ts_tree_cursor_delete(&cursor);
+    /* Static initializers and direct bases can expose earlier classes. */
+    if (!complete || !(exported_declaration || walk->local_exports))
+        return complete;
+    while (complete && classes.count) {
+        TSNode decl = ts_nstack_pop(&classes);
+        complete = es_record_getter_class(ctx, walk, decl) &&
+                   es_record_static_exports(ctx, walk, decl, &pending);
+    }
+    return complete && !es_local_export_escapes(ctx, walk, &pending);
 }
 
 /* Re-export: `export { x } from './mod'` / `export * from './mod'`. It carries
  * a `source` string just like an import and creates the same module
  * dependency, one row per exported name. A re-export binds no local name in
  * this file (local_name_synthesized), so no reader treats it as a binding. */
-static void process_es_export_statement(CBMExtractCtx *ctx, TSNode node) {
+static void process_es_reexport(CBMExtractCtx *ctx, TSNode node) {
     CBMArena *a = ctx->arena;
     TSNode src = ts_node_child_by_field_name(node, TS_FIELD("source"));
     if (ts_node_is_null(src)) {
@@ -3120,38 +6894,534 @@ static void process_es_export_statement(CBMExtractCtx *ctx, TSNode node) {
     }
 }
 
-static void walk_es_imports(CBMExtractCtx *ctx, TSNode root) {
-    TSNodeStack stack;
-    ts_nstack_init(&stack, ctx, CBM_SZ_512);
-    ts_nstack_push(&stack, root);
+/* The import cursor visits these disjoint declarator names in source order. */
+static int es_compare_binding(const void *key, const void *item) {
+    const CBMDefinition *def = key;
+    TSNode name = *(const TSNode *)item;
+    if (def->name_start_byte < ts_node_start_byte(name))
+        return -1;
+    return def->name_end_byte > ts_node_end_byte(name);
+}
 
-    while (stack.count > 0) {
-        TSNode node = ts_nstack_pop(&stack);
+static bool es_stable_member_definition(const CBMDefinition *def, const ESImportWalk *walk,
+                                        const CBMImportArray *imports) {
+    ESMutableMember *member = cbm_ht_get(walk->mutable_members, def->name);
+    return member && imports->items[member->import_index].member &&
+           def->name_start_byte == ts_node_start_byte(member->name) &&
+           def->name_end_byte == ts_node_end_byte(member->name);
+}
+
+static bool es_local_export(const ESImportWalk *walk, const char *name) {
+    if (!walk->local_exports)
+        return false;
+    if (name && strchr(name, '\\')) {
+        size_t len = strlen(name);
+        name = es_copy_identifier(cbm_arena_alloc(walk->parents.scratch, len + 1), name, len);
+    }
+    return !name || cbm_ht_has(walk->local_exports, name);
+}
+
+static void es_remove_import_variables(CBMExtractCtx *ctx, ESImportWalk *walk) {
+    CBMFileResult *result = ctx->result;
+    const TSNodeStack *bindings = &walk->loader_bindings;
+    CBMDefArray *defs = &result->defs;
+    if ((!bindings->count && !walk->mutable_members) || !es_collect_local_exports(ctx, walk))
+        return;
+    int kept = 0;
+    for (int i = 0; i < defs->count; i++) {
+        CBMDefinition *def = &defs->items[i];
+        if (def->name_source_origin == CBM_SOURCE_ORIGIN_RAW && def->name_end_byte &&
+            !strcmp(def->label, "Variable") &&
+            ((bindings->count && bsearch(def, bindings->items, (size_t)bindings->count,
+                                         sizeof(TSNode), es_compare_binding)) ||
+             es_stable_member_definition(def, walk, &result->imports)) &&
+            !es_local_export(walk, def->name))
+            continue;
+        if (kept != i)
+            defs->items[kept] = *def;
+        kept++;
+    }
+    defs->count = kept;
+}
+
+static void es_discard_unproven_members(CBMImportArray *imports) {
+    int kept = 0;
+    for (int i = 0; i < imports->count; i++) {
+        const CBMImport *row = &imports->items[i];
+        if (row->kind == CBM_IMPORT_KIND_REQUIRE_MEMBER && !row->member)
+            continue;
+        if (kept != i)
+            imports->items[kept] = *row;
+        kept++;
+    }
+    imports->count = kept;
+}
+
+static void es_check_export_mutation(CBMExtractCtx *ctx, ESImportWalk *walk, TSTreeCursor *cursor,
+                                     TSNode node, const char *kind) {
+    if (!walk->member_write && walk->parents.count &&
+        (!strcmp(kind, "member_expression") || !strcmp(kind, "subscript_expression"))) {
+        walk->member_write =
+            es_is_member_write(ctx, cursor, walk->parents.items[walk->parents.count - 1]);
+    } else if (!walk->untracked_module_binding &&
+               (!strcmp(kind, "variable_declaration") || !strcmp(kind, "for_in_statement"))) {
+        walk->untracked_module_binding = es_is_nested_module_var(walk, node);
+    }
+}
+
+static void walk_es_imports(CBMExtractCtx *ctx, ESRequireLoader loader) {
+    ESImportWalk walk = {.loader = loader,
+                         .node_loaders_disabled = loader == ES_REQUIRE_UNPROVEN,
+                         .loader_probe = ES_LOADER_PROBE_PRESENT};
+    ts_nstack_init(&walk.parents, ctx, ES_MODULE_DEPTH_LIMIT);
+    TSTreeCursor cursor = ts_tree_cursor_new(ctx->root);
+    do {
+        TSNode node = ts_tree_cursor_current_node(&cursor);
         const char *kind = ts_node_type(node);
         bool push_children = true;
 
         if (strcmp(kind, "import_statement") == 0) {
-            if (process_es_import_statement(ctx, node)) {
-                push_children = false;
-            }
+            push_children = !process_es_import_statement(ctx, node);
         } else if (strcmp(kind, "export_statement") == 0) {
-            process_es_export_statement(ctx, node);
+            process_es_reexport(ctx, node);
         } else if (strcmp(kind, "call_expression") == 0) {
-            /* CommonJS require() — only consume the node if we recognized
-             * it as a require call; otherwise keep traversing the children. */
-            if (process_commonjs_require(ctx, node)) {
-                push_children = false;
+            /* A require() argument can itself load another module. */
+            if (!process_commonjs_require(ctx, node, &walk)) {
+                process_es_dynamic_import(ctx, node, &walk);
             }
+        } else {
+            es_check_export_mutation(ctx, &walk, &cursor, node, kind);
         }
 
-        if (push_children) {
-            ts_nstack_push_children(&stack, node);
+        if (push_children && ts_tree_cursor_goto_first_child(&cursor)) {
+            int depth = walk.parents.count;
+            ts_nstack_push(&walk.parents, node);
+            if (walk.parents.count == depth) {
+                walk.incomplete = true;
+                walk.mutable_members_failed = true;
+                break;
+            }
+            continue;
         }
-    }
+        while (!ts_tree_cursor_goto_next_sibling(&cursor)) {
+            if (!ts_tree_cursor_goto_parent(&cursor)) {
+                goto done;
+            }
+            es_leave_node(ctx, &walk, ts_nstack_pop(&walk.parents));
+        }
+    } while (true);
+done:
+    ts_tree_cursor_delete(&cursor);
+    es_finish_mutable_members(ctx, &walk);
+    es_remove_import_variables(ctx, &walk);
+    es_discard_unproven_members(&ctx->result->imports);
+    cbm_da_free(&walk.loader_probed);
+    cbm_ht_free(walk.local_exports);
+    cbm_ht_free(walk.runtime_imports);
+    cbm_ht_free(walk.getter_classes);
+    cbm_ht_free(walk.mutable_members);
+    cbm_ht_free(walk.constants);
+    cbm_ht_free(walk.commonjs.lexical.namespace_exports);
+    cbm_ht_foreach(walk.loaders, es_free_loader_scope, NULL);
+    cbm_ht_free(walk.loaders);
 }
 
 static void parse_es_imports(CBMExtractCtx *ctx) {
-    walk_es_imports(ctx, ctx->root);
+    walk_es_imports(ctx, ES_REQUIRE_UNCHECKED);
+}
+
+static TSNode es_runtime_source(TSNode node) {
+    if (!ts_node_is_null(cbm_find_child_by_kind(node, "type"))) {
+        return (TSNode){0};
+    }
+    if (es_node_kind(node, "export_statement")) {
+        return ts_node_child_by_field_name(node, TS_FIELD("source"));
+    }
+    TSNode clause = cbm_find_child_by_kind(node, "import_require_clause");
+    return find_es_source_node(ts_node_is_null(clause) ? node : clause);
+}
+
+static bool es_runtime_import_path(CBMExtractCtx *ctx, ESImportWalk *walk, TSNode path,
+                                   CBMJSRuntimeImport on_import, void *userdata, bool *unsafe) {
+    const char *name = es_module_path(ctx, path, walk);
+    if (name) {
+        return on_import(userdata, name);
+    }
+    *unsafe = true;
+    return true;
+}
+
+static const char *es_runtime_identifier_key(const char *source, TSNode node, char *key) {
+    uint32_t start = ts_node_start_byte(node);
+    uint32_t length = ts_node_end_byte(node) - start;
+    if (length >= CBM_SZ_128) {
+        /* A long Unicode escape can still decode to a short wrapper parameter. */
+        ESModuleString measure = {0};
+        if (!es_module_literal_span(&measure, source + start, source + start + length, true) ||
+            measure.high_surrogate || measure.len >= CBM_SZ_128) {
+            return NULL;
+        }
+    }
+    return es_copy_identifier(key, source + start, length);
+}
+
+static bool es_runtime_direct_callee(TSNode fn, TSNode call) {
+    return es_node_kind(call, "call_expression") &&
+           ts_node_eq(fn, ts_node_child_by_field_name(call, TS_FIELD("function")));
+}
+
+static bool es_runtime_filename_read(TSTreeCursor *parents, TSNode member, TSNode parent) {
+    TSNode operand;
+    while (!ts_node_is_null(parent) && es_export_wrapper_operand(parent, &operand) &&
+           ts_node_eq(operand, member)) {
+        member = parent;
+        parent = es_namespace_cursor_parent(parents);
+#if defined(CBM_CALL_REFERENCE_LOOKUP_TEST_API) && CBM_CALL_REFERENCE_LOOKUP_TEST_API
+        es_loader_probe_steps++;
+#endif
+    }
+    if (ts_node_is_null(parent)) {
+        return false;
+    }
+    const char *kind = ts_node_type(parent);
+    if (!strcmp(kind, "variable_declarator")) {
+        return ts_node_eq(member, ts_node_child_by_field_name(parent, TS_FIELD("value")));
+    }
+    if (!strcmp(kind, "assignment_expression") ||
+        !strcmp(kind, "augmented_assignment_expression")) {
+        return ts_node_eq(member, ts_node_child_by_field_name(parent, TS_FIELD("right")));
+    }
+    if (!strcmp(kind, "unary_expression")) {
+        TSNode op = ts_node_child_by_field_name(parent, TS_FIELD("operator"));
+        return !ts_node_is_null(op) && !es_node_kind(op, "delete");
+    }
+    /* shortcut: recognize these value positions until other read contexts are modeled. */
+    return !strcmp(kind, "arguments") || !strcmp(kind, "binary_expression") ||
+           !strcmp(kind, "expression_statement") || !strcmp(kind, "return_statement") ||
+           !strcmp(kind, "template_substitution") || !strcmp(kind, "ternary_expression");
+}
+
+typedef struct {
+    bool filename_read;
+    bool host_object_access;
+} ESRuntimeModuleUses;
+
+static bool es_runtime_loader_value_unproven(CBMExtractCtx *ctx, ESImportWalk *walk,
+                                             TSTreeCursor *parents, TSNode call, int callee_depth) {
+    TSNode parent = es_namespace_cursor_parent(parents);
+#if defined(CBM_CALL_REFERENCE_LOOKUP_TEST_API) && CBM_CALL_REFERENCE_LOOKUP_TEST_API
+    es_loader_probe_steps++;
+#endif
+    if (es_node_kind(parent, "expression_statement")) {
+        return false;
+    }
+    /* A consumed loader result can expose the Node Module object. */
+    TSNode args = ts_node_child_by_field_name(call, TS_FIELD("arguments"));
+    TSNode argument = es_next_argument(ts_node_named_child(args, 0));
+    char literal[CBM_SZ_128];
+    const char *path = literal;
+    /* Keep recognizing legacy literals so the import summary can flag unresolved loads. */
+    if (!es_promise_property_key(ctx->source, argument, literal)) {
+        /* Resolve from the lexical context above the call. */
+        walk->parents.count -= callee_depth;
+        path = es_module_path(ctx, argument, walk);
+        walk->parents.count += callee_depth;
+    }
+    return !path || (!cbm_str_starts_with(path, "./") && !cbm_str_starts_with(path, "../"));
+}
+
+static bool es_runtime_module_unproven(CBMExtractCtx *ctx, ESImportWalk *walk,
+                                       const TSTreeCursor *cursor, ESRuntimeModuleUses *uses) {
+    const char *source = ctx->source;
+    TSNode node = ts_tree_cursor_current_node(cursor);
+    const char *kind = ts_node_type(node);
+    if (!strcmp(kind, "with_statement")) {
+        return true;
+    }
+    if (!strstr(kind, "identifier") || !strcmp(kind, "property_identifier")) {
+        return false;
+    }
+    char key[CBM_SZ_128];
+    const char *name = es_runtime_identifier_key(source, node, key);
+    if (!name) {
+        return false;
+    }
+    if (!strcmp(name, "process") || !strcmp(name, "global") || !strcmp(name, "globalThis")) {
+        uses->host_object_access = true;
+        return false;
+    }
+    /* A sloppy CommonJS wrapper can rebind module through arguments[2]. */
+    if (!strcmp(name, "eval") || !strcmp(name, "arguments")) {
+        return true;
+    }
+    bool require = !strcmp(name, "require");
+    if (!require && strcmp(name, "module") != 0) {
+        return false;
+    }
+
+    TSTreeCursor parents = ts_tree_cursor_copy(cursor);
+    TSNode member = es_namespace_cursor_parent(&parents);
+    if (require) {
+        /* Access to the loader value can expose this module through its cache. */
+        uses->host_object_access |=
+            !es_runtime_direct_callee(node, member) ||
+            es_runtime_loader_value_unproven(ctx, walk, &parents, member, SKIP_ONE);
+        ts_tree_cursor_delete(&parents);
+#if defined(CBM_CALL_REFERENCE_LOOKUP_TEST_API) && CBM_CALL_REFERENCE_LOOKUP_TEST_API
+        es_loader_probe_steps++;
+#endif
+        return false;
+    }
+    TSNode parent = es_namespace_cursor_parent(&parents);
+#if defined(CBM_CALL_REFERENCE_LOOKUP_TEST_API) && CBM_CALL_REFERENCE_LOOKUP_TEST_API
+    es_loader_probe_steps += 2;
+#endif
+    bool known_member = es_member_access(member) && ts_node_eq(es_member_object(member), node) &&
+                        es_property_key(source, es_exposed_property(member), key);
+    bool direct_load =
+        known_member && !strcmp(key, "require") && es_runtime_direct_callee(member, parent);
+    if (direct_load) {
+        uses->host_object_access |=
+            es_runtime_loader_value_unproven(ctx, walk, &parents, parent, PAIR_LEN);
+    }
+    bool filename = known_member && !strcmp(key, "filename") &&
+                    es_runtime_filename_read(&parents, member, parent);
+    uses->filename_read |= filename;
+    ts_tree_cursor_delete(&parents);
+    return !known_member || (!filename && !direct_load && strcmp(key, "exports") != 0);
+}
+
+static bool es_runtime_module_proven(CBMExtractCtx *ctx, bool *incomplete) {
+    /* Keep declarations in traversal order even when the first load is near the start. */
+    ESImportWalk walk = {.runtime_summary = true};
+    ts_nstack_init(&walk.parents, ctx, ES_MODULE_DEPTH_LIMIT);
+    if (!walk.parents.items) {
+        *incomplete = true;
+        return false;
+    }
+    CBMExtractCtx scratch = *ctx;
+    scratch.arena = walk.parents.scratch;
+    TSTreeCursor cursor = ts_tree_cursor_new(ctx->root);
+    ESRuntimeModuleUses uses = {0};
+    uint32_t budget = ctx->walk_budget_nodes;
+    bool proven = false;
+    while (!walk.incomplete && (!ctx->walk_budget_nodes || budget--)) {
+        TSNode node = ts_tree_cursor_current_node(&cursor);
+#if defined(CBM_CALL_REFERENCE_LOOKUP_TEST_API) && CBM_CALL_REFERENCE_LOOKUP_TEST_API
+        es_loader_probe_steps++;
+#endif
+        if (es_runtime_module_unproven(&scratch, &walk, &cursor, &uses) ||
+            (uses.filename_read && uses.host_object_access)) {
+            goto done;
+        }
+        if (ts_tree_cursor_goto_first_child(&cursor)) {
+            if (!es_push_escape_value(&walk.parents, node)) {
+                break;
+            }
+            continue;
+        }
+        while (!ts_tree_cursor_goto_next_sibling(&cursor)) {
+            if (!ts_tree_cursor_goto_parent(&cursor)) {
+                proven = !walk.incomplete;
+                goto done;
+            }
+            es_leave_node(&scratch, &walk, ts_nstack_pop(&walk.parents));
+        }
+    }
+    walk.incomplete = true;
+done:
+    *incomplete |= walk.incomplete;
+    ts_tree_cursor_delete(&cursor);
+    cbm_ht_free(walk.constants);
+    return proven;
+}
+
+static bool es_runtime_node_module_load(CBMExtractCtx *ctx, ESImportWalk *walk, TSNode fn,
+                                        TSNode call) {
+    if (ctx->js_mode != CBM_JS_COMMONJS || !es_member_access(fn) ||
+        !es_runtime_direct_callee(fn, call)) {
+        return false;
+    }
+    TSNode receiver = es_member_object(fn);
+    char key[CBM_SZ_128];
+    const char *name = es_node_kind(receiver, "identifier")
+                           ? es_runtime_identifier_key(ctx->source, receiver, key)
+                           : NULL;
+    if (!name || strcmp(name, "module") != 0 ||
+        !es_property_key(ctx->source, es_exposed_property(fn), key) ||
+        strcmp(key, "require") != 0) {
+        return false;
+    }
+    /* shortcut: accept direct loads, exports, and proven filename reads until aliases are tracked.
+     */
+    if (walk->module_loader == ES_REQUIRE_UNCHECKED) {
+        bool unproven = (ctx->language == CBM_LANG_JAVASCRIPT &&
+                         es_tree_contains(ctx, ctx->root, es_module_syntax)) ||
+                        !es_runtime_module_proven(ctx, &walk->incomplete);
+        walk->module_loader = unproven ? ES_REQUIRE_UNPROVEN : ES_REQUIRE_AVAILABLE;
+    }
+    return walk->module_loader == ES_REQUIRE_AVAILABLE;
+}
+
+static bool es_runtime_call(CBMExtractCtx *ctx, ESImportWalk *walk, const TSTreeCursor *cursor,
+                            CBMJSRuntimeImport on_import, void *userdata, bool *unsafe) {
+    TSNode call = ts_tree_cursor_current_node(cursor);
+    if (ts_node_grammar_symbol(call) != ts_node_symbol(call)) {
+        return true;
+    }
+    TSNode fn = es_unwrap_export_value(ts_node_child_by_field_name(call, TS_FIELD("function")));
+    if (es_node_kind(call, "new_expression")) {
+        fn = es_unwrap_export_value(ts_node_child_by_field_name(call, TS_FIELD("constructor")));
+    }
+    char buf[CBM_SZ_128];
+    const char *name =
+        es_node_kind(fn, "identifier") ? es_identifier_key(ctx->arena, fn, ctx->source, buf) : NULL;
+    if (name && (!strcmp(name, "eval") || !strcmp(name, "Function"))) {
+        *unsafe = true;
+        return true;
+    }
+    ESLoaderScopes *bound = name ? cbm_ht_get(walk->loaders, name) : NULL;
+    bool commonjs = name && !strcmp(name, "require") && ctx->js_mode != CBM_JS_MODULE;
+    if (!bound && !commonjs && !es_node_kind(fn, "import") &&
+        !es_runtime_node_module_load(ctx, walk, fn, call)) {
+        return true;
+    }
+    if (bound && !es_import_loader_visible(ctx, walk, bound, fn)) {
+        return true;
+    }
+    if (!bound && commonjs &&
+        (!es_require_available(ctx, walk) ||
+         !es_import_loader_visible(ctx, walk, &walk->commonjs.lexical, fn) ||
+         !es_loader_visible(&walk->commonjs.other, fn))) {
+        return true;
+    }
+
+    /* shortcut: no call graph for startup. A nested load may run during initialization. */
+    if (!es_outside_function(cursor)) {
+        *unsafe = true;
+    }
+    TSNode args = ts_node_child_by_field_name(call, TS_FIELD("arguments"));
+    return es_runtime_import_path(ctx, walk, es_next_argument(ts_node_named_child(args, 0)),
+                                  on_import, userdata, unsafe);
+}
+
+static bool es_runtime_deletes_member(const TSNodeStack *parents, TSNode node) {
+    for (int i = parents->count; i > 0; i--) {
+        TSNode parent = parents->items[i - SKIP_ONE];
+        TSNode operand;
+        if (es_export_wrapper_operand(parent, &operand) && ts_node_eq(operand, node)) {
+            node = parent;
+            continue;
+        }
+        TSNode op = ts_node_child_by_field_name(parent, TS_FIELD("operator"));
+        return es_node_kind(op, "delete");
+    }
+    return false;
+}
+
+static bool es_runtime_member_write(CBMExtractCtx *ctx, ESImportWalk *walk, TSTreeCursor *cursor,
+                                    TSNode node, TSNode parent) {
+    if (!es_is_member_write(ctx, cursor, parent) &&
+        !es_runtime_deletes_member(&walk->parents, node)) {
+        return false;
+    }
+    TSNode base = es_unwrap_export_value(es_member_object(node));
+    TSNode root;
+    ESPromiseSource receiver = es_promise_source(ctx, walk, base, &root);
+    return receiver && (receiver != ES_PROMISE_GLOBAL_OBJECT ||
+                        (es_promise_member(ctx->source, node).receiver & receiver));
+}
+
+static bool es_runtime_promise_effect(CBMExtractCtx *ctx, ESImportWalk *walk, TSTreeCursor *cursor,
+                                      TSNode node) {
+    TSNodeStack *parents = &walk->parents;
+    if (es_member_access(node) && parents->count) {
+        TSNode parent = parents->items[parents->count - SKIP_ONE];
+        return es_runtime_member_write(ctx, walk, cursor, node, parent);
+    }
+    if (!es_node_kind(node, "identifier") && !es_node_kind(node, "shorthand_property_identifier")) {
+        return false;
+    }
+    ESPromiseSource source = es_promise_root(ctx, walk, node);
+    /* A reference escaping to an alias or input may let executed code mutate it. */
+    return source && !ts_node_is_null(es_promise_value_use(ctx, parents, &node, source));
+}
+
+static bool es_runtime_visit(CBMExtractCtx *ctx, ESImportWalk *walk, TSTreeCursor *cursor,
+                             CBMJSRuntimeImport on_import, void *userdata, bool *unsafe) {
+    TSNode node = ts_tree_cursor_current_node(cursor);
+    if (!*unsafe) {
+        *unsafe = es_runtime_promise_effect(ctx, walk, cursor, node);
+    }
+    if (es_node_kind(node, "import_statement") || es_node_kind(node, "export_statement")) {
+        TSNode source = es_runtime_source(node);
+        return ts_node_is_null(source) ||
+               es_runtime_import_path(ctx, walk, source, on_import, userdata, unsafe);
+    }
+    return (!es_node_kind(node, "call_expression") && !es_node_kind(node, "new_expression")) ||
+           es_runtime_call(ctx, walk, cursor, on_import, userdata, unsafe);
+}
+
+static bool es_runtime_walk_children(TSNode node) {
+    return !es_node_kind(node, "import_statement") &&
+           (!es_node_kind(node, "export_statement") ||
+            (ts_node_is_null(cbm_find_child_by_kind(node, "type")) &&
+             ts_node_is_null(ts_node_child_by_field_name(node, TS_FIELD("source")))));
+}
+
+static bool es_walk_runtime(CBMExtractCtx *ctx, ESImportWalk *walk, TSTreeCursor *cursor,
+                            CBMJSRuntimeImport on_import, void *userdata, bool *unsafe) {
+    uint32_t budget = ctx->walk_budget_nodes;
+    do {
+        if ((ctx->walk_budget_nodes && !budget--) ||
+            !es_runtime_visit(ctx, walk, cursor, on_import, userdata, unsafe)) {
+            return false;
+        }
+        TSNode node = ts_tree_cursor_current_node(cursor);
+        if (es_runtime_walk_children(node) && ts_tree_cursor_goto_first_child(cursor)) {
+            if (!es_push_escape_value(&walk->parents, node)) {
+                return false;
+            }
+            continue;
+        }
+        while (!ts_tree_cursor_goto_next_sibling(cursor)) {
+            if (!ts_tree_cursor_goto_parent(cursor)) {
+                return true;
+            }
+            es_leave_node(ctx, walk, ts_nstack_pop(&walk->parents));
+        }
+    } while (true);
+}
+
+bool cbm_summarize_js_runtime_tree(CBMExtractCtx *ctx, CBMJSRuntimeImport on_import, void *userdata,
+                                   bool *promise_unsafe) {
+    if (ts_node_has_error(ctx->root) || ctx->js_mode == CBM_JS_INVALID) {
+        return false;
+    }
+    ESImportWalk walk = {.loader = ES_REQUIRE_UNCHECKED, .runtime_summary = true};
+    ts_nstack_init(&walk.parents, ctx, ES_MODULE_DEPTH_LIMIT);
+    TSTreeCursor cursor = ts_tree_cursor_new(ctx->root);
+    for (bool more = ts_tree_cursor_goto_first_child(&cursor); more;
+         more = ts_tree_cursor_goto_next_sibling(&cursor)) {
+        if (es_node_module(ts_tree_cursor_current_node(&cursor), ctx->source)) {
+            es_prepare_loaders(ctx, &walk);
+            if (!walk.loaders) {
+                walk.node_loaders_disabled = true;
+            }
+            break;
+        }
+    }
+    bool unsafe = walk.node_loaders_disabled;
+    ts_tree_cursor_reset(&cursor, ctx->root);
+    bool complete =
+        es_walk_runtime(ctx, &walk, &cursor, on_import, userdata, &unsafe) && !walk.incomplete;
+    ts_tree_cursor_delete(&cursor);
+    cbm_ht_free(walk.constants);
+    cbm_ht_free(walk.commonjs.lexical.namespace_exports);
+    cbm_ht_foreach(walk.loaders, es_free_loader_scope, NULL);
+    cbm_ht_free(walk.loaders);
+    *promise_unsafe = !complete || unsafe;
+    return complete;
 }
 
 // --- Java imports ---
@@ -4629,7 +8899,8 @@ static void parse_one_embedded_block(CBMExtractCtx *ctx, TSNode content,
         .return_type_table = ctx->return_type_table,
     };
     cbm_extract_definitions_without_module(&sub_ctx);
-    walk_es_imports(&sub_ctx, sub_ctx.root);
+    /* An embedded script has no proven CommonJS loader. */
+    walk_es_imports(&sub_ctx, ES_REQUIRE_UNPROVEN);
     cbm_extract_unified(&sub_ctx);
 
     ts_tree_delete(tree);
@@ -5315,7 +9586,7 @@ static void capture_namespace_decl(CBMExtractCtx *ctx) {
                                      "file_scoped_namespace_declaration", // C# 10
                                      "package_declaration",               // Java / Kotlin
                                      "package_header",                    // Kotlin
-                                     "package_clause",                    // Scala
+                                     "package_clause",                    // Scala / Go
                                      "namespace_definition",              // PHP
                                      "groovy_package",                    // Groovy
                                      NULL};
@@ -5352,7 +9623,7 @@ static void capture_namespace_decl(CBMExtractCtx *ctx) {
             }
         }
         if (ctx->result->namespace_name) {
-            if (strcmp(kind, "package_clause") == 0) {
+            if (ctx->language == CBM_LANG_SCALA && strcmp(kind, "package_clause") == 0) {
                 join_chained_scala_packages(ctx, &cursor);
             }
             break;
@@ -6700,6 +10971,7 @@ static void parse_hyprlang_imports(CBMExtractCtx *ctx) {
 
 void cbm_extract_imports(CBMExtractCtx *ctx) {
     switch (ctx->language) {
+    case CBM_LANG_GO:
     case CBM_LANG_JAVA:
     case CBM_LANG_KOTLIN:
     case CBM_LANG_SCALA:

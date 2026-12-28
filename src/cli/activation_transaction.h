@@ -120,6 +120,14 @@ char *cbm_activation_transaction_map_alias_for_testing(const char *link,
 #endif
 
 void cbm_activation_transaction_write_failures_set_for_testing(unsigned int count, int os_error);
+
+#ifdef _WIN32
+/* Simulate filesystem changes and a Win32 error in place of ReplaceFileW. */
+typedef unsigned long (*cbm_activation_transaction_before_windows_replace_for_test_fn)(
+    const char *target_path, void *context);
+void cbm_activation_transaction_set_before_windows_replace_for_test(
+    cbm_activation_transaction_before_windows_replace_for_test_fn hook, void *context);
+#endif
 #endif
 
 #endif /* CBM_ACTIVATION_TRANSACTION_H */

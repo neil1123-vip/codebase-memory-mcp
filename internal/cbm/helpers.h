@@ -12,13 +12,14 @@ void *cbm_memmem(const void *haystack, size_t haystack_len, const void *needle, 
 // Extract text of a node from source. Returns arena-allocated string.
 char *cbm_node_text(CBMArena *a, TSNode node, const char *source);
 
-// #3406: true for the declarator of a module-level `const|let|var { a, b: c } =
+// #3406: true for the syntactic shape of a module-level `const|let|var { a, b: c } =
 // require('./rel')`: a flat object pattern of shorthand names and
 // identifier-to-identifier aliases bound to one string-literal relative path.
 // Anything else (nested, default, computed, rest, dynamic or package path)
-// is false, so import extraction, definition extraction and the TS resolver
-// agree on exactly one shape.
+// is false. Mutable declarations also require import extraction's write check.
 bool cbm_cjs_flat_require_pattern(TSNode declarator, const char *source);
+// Same shape when the import walk already proved the callee is a loader.
+bool cbm_cjs_flat_loader_pattern(TSNode declarator, const char *source);
 
 // One entry of such a pattern: the exported member and the local binding
 // (equal for shorthand). False for a comment child.
@@ -26,6 +27,15 @@ bool cbm_cjs_flat_pattern_entry(TSNode entry, TSNode *member, TSNode *local);
 
 // Check if a string is a language keyword (should be skipped as callee/usage).
 bool cbm_is_keyword(const char *name, CBMLanguage lang);
+
+// Check a Go builtin function spelling; callers handle name shadowing.
+bool cbm_go_is_builtin_func(const char *name);
+
+/* C declarations embedded in Go source have a physical identity only. */
+#define CBM_CGO_PREAMBLE_PROPERTY "cgo_preamble"
+#define CBM_CGO_PREAMBLE_QN_PREFIX "@cgo:"
+bool cbm_go_cgo_enabled(void);
+bool cbm_cgo_preamble_qn(const char *qn);
 
 // Check if a name is a builtin we mint a real graph node for, so a CALL to it
 // must NOT be keyword-filtered out of call extraction (the LSP resolves it to
@@ -189,6 +199,16 @@ TSNode cbm_c_macro_wrapped_name_node(TSNode decl);
 // language for that reason; every caller must pass ctx->language.
 char *cbm_func_name_node_text(CBMArena *a, TSNode name_node, const char *source, CBMLanguage lang);
 
+bool cbm_js_object_callable(TSNode node);
+
+typedef struct {
+    const CBMDefinition **items;
+    int count;
+} CBMJsObjectOwners;
+
+CBMJsObjectOwners cbm_js_object_owners(CBMArena *arena, const CBMDefArray *defs);
+const char *cbm_js_object_owner(const CBMJsObjectOwners *owners, TSNode name);
+
 // ── Nix attrpath helpers ──
 // A Nix binding's name is a PATH (`a.b.c = …`) whose segments may be quoted or
 // interpolated. Shared by the defs and unified (call-scope) extractors so both
@@ -303,6 +323,7 @@ bool cbm_csharp_is_extension_block(TSNode node, TSNode class_node, const char *s
 
 // Find a child node by kind string.
 TSNode cbm_find_child_by_kind(TSNode parent, const char *kind);
+TSNode cbm_only_named_child(TSNode node);
 
 // Dart: the name of a `mixin_declaration` (`mixin M`, `base mixin M`), which
 // the grammar gives no `name` field: its first identifier child. A null node
@@ -433,6 +454,9 @@ bool cbm_is_module_level_p(TSNode parent, CBMLanguage lang);
  * QN. A NULL base_qn or rel_path returns base_qn unchanged. */
 const char *cbm_go_init_qn(CBMArena *a, const char *base_qn, const char *rel_path, TSNode fn_node,
                            const char *source);
+TSNode cbm_go_local_literal_anchor(TSNode node);
+const char *cbm_go_local_literal_qn(CBMArena *a, const char *module_qn, const char *rel_path,
+                                    TSNode anchor);
 
 // --- FQN computation ---
 
@@ -473,6 +497,26 @@ char *cbm_fqn_module_source_lang(CBMArena *a, const char *project, const char *r
 // language this is exactly cbm_fqn_compute (no behavior change).
 char *cbm_fqn_compute_source_lang(CBMArena *a, const char *project, const char *rel_path,
                                   const char *name, CBMLanguage lang);
+
+struct CBMHashTable;
+typedef enum {
+    CBM_C_STORAGE_STATIC = 1 << 0,
+    CBM_C_STORAGE_EXTERN = 1 << 1,
+    CBM_C_STORAGE_INLINE = 1 << 2,
+} CBMCStorage;
+
+typedef enum {
+    CBM_C_BRANCH_ACTIVE,
+    CBM_C_BRANCH_UNKNOWN,
+    CBM_C_BRANCH_DEAD,
+} CBMCBranch;
+
+unsigned cbm_c_storage_specifiers(TSNode declaration);
+bool cbm_c_has_static_storage(TSNode declaration);
+bool cbm_c_conditional_literal(TSNode condition, const char *source, char digit);
+CBMCBranch cbm_c_branch_activity(TSNode node, const char *source);
+bool cbm_c_collect_linkage_names(CBMExtractCtx *ctx, struct CBMHashTable *statics,
+                                 struct CBMHashTable *external_declarations);
 
 // C-family platform variants: the same external-linkage function defined in
 // files that differ only by a platform token (foo_win.c / foo_posix.c,

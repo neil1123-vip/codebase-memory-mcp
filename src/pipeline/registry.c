@@ -27,6 +27,7 @@ enum { REG_MAX_CANDIDATES = 256 };
 #include "pipeline/pipeline.h"
 #include "pipeline/pipeline_internal.h"
 #include "pipeline/lsp_resolve.h"
+#include "doclink.h"
 #include "cbm.h"               /* cbm_label_is_relation — the resolve-time relation veto */
 #include "discover/discover.h" /* cbm_language_is_build_config */
 #include "foundation/compat.h" /* CBM_TLS */
@@ -1377,6 +1378,33 @@ bool cbm_go_suppress_bare_init_bind(bool is_go, bool is_member, const char *name
     return false;
 }
 
+static bool go_is_test_file_path(const char *path);
+
+bool cbm_pipeline_suppress_bare_ref(CBMLanguage lang, bool member, const char *name,
+                                    const char *rel, const cbm_gbuf_node_t *target,
+                                    const char *strategy) {
+    if (cbm_suppress_bare_field_ref(lang, member, target->label) ||
+        cbm_go_suppress_bare_init_bind(lang == CBM_LANG_GO, member, name, strategy, target->label))
+        return true;
+
+    if (lang != CBM_LANG_GO || !name || !name[0] || !rel || !target->file_path || !strategy)
+        return false;
+    if (!weak_short_name_strategy(strategy) && strcmp(strategy, "same_module") != 0)
+        return false;
+    if (cbm_go_suppress_non_test_to_test(lang, rel, target->file_path, strategy))
+        return true;
+    if (member)
+        name = simple_name(name);
+    bool exported = cbm_go_identifier_exported(name, strlen(name));
+    if (cbm_go_same_pkg_dir(rel, target->file_path)) {
+        /* A private selector can only denote a field or method, never a package variable. */
+        return member && !exported && target->label && strcmp(target->label, "Field") != 0 &&
+               strcmp(target->label, "Method") != 0;
+    }
+    /* A public field can be reached through a value returned by another import. */
+    return !exported || go_is_test_file_path(target->file_path);
+}
+
 static bool go_is_test_file_path(const char *path) {
     if (!path) {
         return false;
@@ -1965,7 +1993,7 @@ cbm_field_call_policy_t cbm_call_onto_field_policy_from(
     const char *target_label, const char *target_file_path, const char *caller_qn,
     const char *target_qn, const char *strategy) {
     /* The short-name registry holds Field nodes, so a call spelled like some
-     * struct member can resolve onto that Field. Three shapes are decided here:
+     * struct member can resolve onto that Field. The cases include:
      *   - a caller in another language: nothing but the spelling connects a
      *     Bash `command` or a Python `sorted()` to a C struct member. The
      *     unique_name exemption of the CALLS guard (#1572) is about functions;
@@ -2000,6 +2028,13 @@ cbm_field_call_policy_t cbm_call_onto_field_policy_from(
     }
     if (cbm_suppress_cross_language_ref(caller_lang, target_file_path)) {
         return CBM_FIELD_CALL_DROP;
+    }
+    /* Rust's x.f(...) is always method syntax. Calling a function-valued
+     * field requires (x.f)(...), with the parentheses in the callee. */
+    if (caller_lang == CBM_LANG_RUST && callee_text) {
+        size_t len = strlen(callee_text);
+        if (len && callee_text[len - 1] != ')')
+            return CBM_FIELD_CALL_DROP;
     }
     /* VB.NET writes indexing like a call (`items(0)`, `Me.Cache(key)`), so a
      * parenthesised name that lands on a Field indexes it or reads a property:
@@ -2607,21 +2642,28 @@ static size_t python_def_prefix_len(const char *module_qn, const char *qualified
  * first. */
 bool cbm_registry_qn_is_function_local(const cbm_registry_t *r, const char *qualified_name,
                                        size_t module_prefix_len) {
-    char scope[CBM_SZ_512];
-    size_t len = qualified_name ? strlen(qualified_name) : 0;
-    size_t floor = module_prefix_len;
-    if (!r || floor == 0 || len <= floor || len >= sizeof(scope) || qualified_name[floor] != '.') {
+    const char *last = qualified_name ? strrchr(qualified_name, '.') : NULL;
+    if (!r || !last || !module_prefix_len || (size_t)(last - qualified_name) <= module_prefix_len ||
+        qualified_name[module_prefix_len] != '.') {
         return false;
     }
-    memcpy(scope, qualified_name, len + SKIP_ONE);
-    for (char *dot = strrchr(scope, '.'); dot && (size_t)(dot - scope) > floor;
-         dot = strrchr(scope, '.')) {
+    size_t len = (size_t)(last - qualified_name);
+    char buffer[CBM_SZ_512];
+    char *scope = len < sizeof(buffer) ? buffer : cbm_alloc(CBM_MEM_CLASS_RESOLVE, len + 1);
+    /* If we cannot check an enclosing scope, keep the definition exact-only. */
+    if (!scope)
+        return true;
+    memcpy(scope, qualified_name, len);
+    scope[len] = '\0';
+    bool local = registry_label_is_callable(cbm_ht_get(r->exact, scope));
+    for (char *dot = strrchr(scope, '.');
+         !local && dot && (size_t)(dot - scope) > module_prefix_len; dot = strrchr(scope, '.')) {
         *dot = '\0';
-        if (registry_label_is_callable(cbm_ht_get(r->exact, scope))) {
-            return true;
-        }
+        local = registry_label_is_callable(cbm_ht_get(r->exact, scope));
     }
-    return false;
+    if (scope != buffer)
+        cbm_free(CBM_MEM_CLASS_RESOLVE, scope);
+    return local;
 }
 
 /* The registry's own copy of `label` (bounded set; linear scan is fine at this
@@ -2801,6 +2843,11 @@ void cbm_registry_add_lang_in_module(cbm_registry_t *r, const char *name,
     if (!r || !qualified_name || !label) {
         return;
     }
+    /* SQL columns bind through a verified table and column declaration. */
+    if (lang == CBM_LANG_SQL && strcmp(label, "Field") == 0) {
+        (void)registry_add_exact(r, qualified_name, label);
+        return;
+    }
     if (lang == CBM_LANG_PYTHON &&
         cbm_registry_qn_is_function_local(r, qualified_name, module_prefix_len)) {
         (void)registry_add_exact(r, qualified_name, label);
@@ -2852,6 +2899,14 @@ void cbm_registry_add_lang_in_module(cbm_registry_t *r, const char *name,
         }
     }
 
+    const char *derived = simple_name(qualified_name);
+    const char *fence = strchr(derived, '#');
+    /* A split JS hoisted local binds through its lexical scope. */
+    if (lang == CBM_LANG_JAVASCRIPT && fence &&
+        strncmp(fence, "#local:hoisted:", sizeof("#local:hoisted:") - 1) == 0) {
+        return;
+    }
+
     /* Index the symbol under the QN's last dot segment, and additionally under
      * the name its caller passed when that segment carries a '#' fence.
      *
@@ -2879,7 +2934,6 @@ void cbm_registry_add_lang_in_module(cbm_registry_t *r, const char *name,
      * A signature-qualified callable (#2061) is indexed by its bare `name` in
      * place of the derived key, so every overload shares one bucket; any other
      * QN keeps its historical last-segment key. */
-    const char *derived = simple_name(qualified_name);
     const char *primary =
         name && cbm_qn_callable_base_len_named(owned_qn, name) < strlen(owned_qn) ? name : derived;
     index_under_name(r, primary, owned_qn, is_test, lang);
@@ -2896,7 +2950,7 @@ void cbm_registry_add_lang_in_module(cbm_registry_t *r, const char *name,
      * The passed name is compared with the key already written: a
      * signature-qualified callable is filed under `name` already, and its
      * capped suffix may carry a '#' of its own. */
-    if (name && name[0] && strchr(derived, '#') && strcmp(name, primary) != 0) {
+    if (name && name[0] && fence && strcmp(name, primary) != 0) {
         index_under_name(r, name, owned_qn, is_test, lang);
     }
     if (lang == CBM_LANG_SCALA && !r->scala_object_fences) {
@@ -3313,10 +3367,75 @@ static const char *import_map_lookup(const char *name, const char **keys, const 
     return NULL;
 }
 
+static const char *import_map_lookup_prefix(const char *prefix, size_t len, const char **keys,
+                                            const char **vals, int count) {
+    if (prefix[len] == '\0')
+        return import_map_lookup(prefix, keys, vals, count);
+    char buffer[CBM_SZ_256];
+    char *key = len < sizeof(buffer) ? buffer : cbm_alloc(CBM_MEM_CLASS_RESOLVE, len + 1);
+    if (!key)
+        return NULL;
+    memcpy(key, prefix, len);
+    key[len] = '\0';
+    const char *value = import_map_lookup(key, keys, vals, count);
+    if (key != buffer)
+        cbm_free(CBM_MEM_CLASS_RESOLVE, key);
+    return value;
+}
+
+/* Both import and lexical resolution can address symbols absent from by_name. */
+static const char *registry_find_named_member(const cbm_registry_t *r, const char *base,
+                                              size_t base_len, const char *member,
+                                              size_t member_len, bool companion) {
+    const char *join = companion ? CBM_SCALA_OBJECT_QN_SUFFIX "." : ".";
+    size_t join_len = companion ? OBJECT_FENCE_LEN + 1 : 1;
+    size_t extra = join_len + 1;
+    if (base_len > SIZE_MAX - extra || member_len > SIZE_MAX - extra - base_len)
+        return NULL;
+    size_t size = base_len + member_len + extra;
+    char buffer[CBM_SZ_512];
+    char *qn = size <= sizeof(buffer) ? buffer : cbm_alloc(CBM_MEM_CLASS_RESOLVE, size);
+    if (!qn)
+        return NULL;
+    memcpy(qn, base, base_len);
+    memcpy(qn + base_len, join, join_len);
+    memcpy(qn + base_len + join_len, member, member_len);
+    qn[size - 1] = '\0';
+    const char *hit = cbm_ht_get_key(r->exact, qn);
+    if (qn != buffer)
+        cbm_free(CBM_MEM_CLASS_RESOLVE, qn);
+    return hit && !registry_is_typed_only(r, hit) ? hit : NULL;
+}
+
+/* Limit the suffix walk to the short-name bucket, even for long qualifiers. */
+static const char *import_map_suffix_candidate(const cbm_registry_t *r, const char *base,
+                                               size_t base_len, const char *suffix) {
+    const qn_array_t *arr = cbm_ht_get(r->by_name, simple_name(suffix));
+    if (!arr)
+        return NULL;
+    size_t suffix_len = strlen(suffix);
+    for (int i = 0; i < arr->count; i++) {
+        const char *qn = arr->items[i];
+        size_t len = strlen(qn);
+        if (len <= suffix_len)
+            continue;
+        size_t tail = len - suffix_len - 1;
+        if (tail <= base_len || memcmp(qn, base, base_len) != 0 || qn[tail] != '.')
+            continue;
+        bool under_base = qn[base_len] == '.';
+        bool under_object =
+            r->scala_object_fences && tail - base_len > OBJECT_FENCE_LEN &&
+            memcmp(qn + base_len, CBM_SCALA_OBJECT_QN_SUFFIX ".", OBJECT_FENCE_LEN + 1) == 0;
+        if ((under_base || under_object) && memcmp(qn + tail + 1, suffix, suffix_len) == 0)
+            return qn;
+    }
+    return NULL;
+}
+
 /* Strategy 1: Import map lookup (exact → suffix fallback) */
 static cbm_resolution_t resolve_import_map(const cbm_registry_t *r, const char *prefix,
-                                           const char *suffix, const char **keys, const char **vals,
-                                           int map_count) {
+                                           size_t prefix_len, const char *suffix, const char **keys,
+                                           const char **vals, int map_count) {
     if (!keys || !vals || map_count <= 0) {
         return empty_result();
     }
@@ -3325,11 +3444,11 @@ static cbm_resolution_t resolve_import_map(const cbm_registry_t *r, const char *
      * import-reachable for the strategies below. Scala operators are method
      * calls, so `a * b` has the callee "*" and must not bind to the
      * wildcard's target (#2360). */
-    if (strcmp(prefix, "*") == 0) {
+    if (prefix_len == 1 && prefix[0] == '*') {
         return empty_result();
     }
 
-    const char *resolved = import_map_lookup(prefix, keys, vals, map_count);
+    const char *resolved = import_map_lookup_prefix(prefix, prefix_len, keys, vals, map_count);
     if (!resolved) {
         return empty_result();
     }
@@ -3356,68 +3475,26 @@ static cbm_resolution_t resolve_import_map(const cbm_registry_t *r, const char *
             return (cbm_resolution_t){direct, "import_map", CONF_IMPORT_MAP, REG_RESOLVED};
         }
     }
-    char candidate[CBM_SZ_512];
+    size_t base_len = strlen(resolved);
+    size_t suffix_len = suffix ? strlen(suffix) : 0;
     const char *stored_key = NULL;
     /* Scala: an import binds the class, but `Owner.m()` on the class's name is
      * a call into its companion object, Owner#object -- tried first, because
      * the term `Owner` is the object even where the class has a same-named
      * member (cats `Chain.concat(a, b)` is the object's, not Chain#concat). */
-    if (r->scala_object_fences && suffix && suffix[0]) {
-        int n = snprintf(candidate, sizeof(candidate), "%s" CBM_SCALA_OBJECT_QN_SUFFIX ".%s",
-                         resolved, suffix);
-        stored_key =
-            n > 0 && n < (int)sizeof(candidate) ? cbm_ht_get_key(r->exact, candidate) : NULL;
-        /* A typed-only companion member is a miss, as below. */
-        if (stored_key && !registry_is_typed_only(r, stored_key)) {
-            return (cbm_resolution_t){stored_key, "import_map", CONF_IMPORT_MAP, REG_RESOLVED};
-        }
-    }
-    if (suffix && suffix[0]) {
-        snprintf(candidate, sizeof(candidate), "%s.%s", resolved, suffix);
-    } else {
-        snprintf(candidate, sizeof(candidate), "%s.%s", resolved, prefix);
-    }
-    /* Use cbm_ht_get_key to get the persistent heap-owned key string. A
-     * typed-only definition (cbm_registry_add_typed_only) is a miss here, as
-     * if it were not defined: the suffix fallback below still runs. */
-    stored_key = cbm_ht_get_key(r->exact, candidate);
-    if (stored_key && !registry_is_typed_only(r, stored_key)) {
+    if (r->scala_object_fences && suffix_len)
+        stored_key = registry_find_named_member(r, resolved, base_len, suffix, suffix_len, true);
+    if (!stored_key)
+        stored_key = registry_find_named_member(r, resolved, base_len, suffix_len ? suffix : prefix,
+                                                suffix_len ? suffix_len : prefix_len, false);
+    if (stored_key) {
         return (cbm_resolution_t){stored_key, "import_map", CONF_IMPORT_MAP, REG_RESOLVED};
     }
-
-    /* import_map_suffix fallback: find a QN starting with resolved+"." and
-     * ending with "."+suffix. Any such QN's last segment equals the last
-     * segment of suffix, so probe the by_name index and tail-check the (few)
-     * candidates instead of cbm_ht_foreach over the WHOLE exact table — that
-     * scan ran per unresolved call and dominated elasticsearch's resolve
-     * phase (94% of samples: 700k-entry foreach + strlen per entry). */
-    if (suffix && suffix[0]) {
-        char resolved_dot[CBM_SZ_512];
-        char dot_suffix[CBM_SZ_256];
-        snprintf(resolved_dot, sizeof(resolved_dot), "%s.", resolved);
-        snprintf(dot_suffix, sizeof(dot_suffix), ".%s", suffix);
-        qn_array_t *arr = cbm_ht_get(r->by_name, simple_name(suffix));
-        if (arr) {
-            size_t rd_len = strlen(resolved_dot);
-            size_t ds_len = strlen(dot_suffix);
-            size_t r_len = strlen(resolved);
-            for (int i = 0; i < arr->count; i++) {
-                const char *qn = arr->items[i];
-                size_t klen = strlen(qn);
-                /* ... or under its companion object, resolved#object. */
-                bool under_object =
-                    r->scala_object_fences && klen >= r_len + OBJECT_FENCE_LEN + 1 + ds_len &&
-                    strncmp(qn, resolved, r_len) == 0 &&
-                    memcmp(qn + r_len, CBM_SCALA_OBJECT_QN_SUFFIX ".", OBJECT_FENCE_LEN + 1) == 0;
-                if ((under_object ||
-                     (klen >= rd_len + ds_len && strncmp(qn, resolved_dot, rd_len) == 0)) &&
-                    strcmp(qn + klen - ds_len, dot_suffix) == 0) {
-                    return (cbm_resolution_t){qn, "import_map_suffix", CONF_IMPORT_MAP_SUFFIX,
-                                              REG_RESOLVED};
-                }
-            }
-        }
-    }
+    if (suffix_len)
+        stored_key = import_map_suffix_candidate(r, resolved, base_len, suffix);
+    if (stored_key)
+        return (cbm_resolution_t){stored_key, "import_map_suffix", CONF_IMPORT_MAP_SUFFIX,
+                                  REG_RESOLVED};
     return empty_result();
 }
 
@@ -3500,14 +3577,17 @@ bool cbm_js_binding_contradicts(const cbm_registry_t *r, CBMLanguage lang, const
                                 const cbm_resolution_t *res, const char **keys, const char **vals,
                                 int count) {
     int index = call->js_producer_call;
-    if ((!index && !call->callee_is_locally_bound) || !js_ts_family(lang) || !res->qualified_name ||
-        !res->strategy) {
+    if ((!index && !call->callee_is_locally_bound && !call->js_loader) || !js_ts_family(lang) ||
+        !res->qualified_name || !res->strategy) {
         return false;
     }
     bool same_file = strcmp(res->strategy, "same_module") == 0;
     bool file_match = same_file || strcmp(res->strategy, "import_map") == 0 ||
                       strcmp(res->strategy, "import_map_suffix") == 0;
     const CBMCallArray *calls = &file->calls;
+    /* A direct require binding needs an import from its own file, never a global guess. */
+    if (call->js_loader && !index && !call->callee_is_locally_bound && (!file_match || same_file))
+        return true;
     if (call->js_loader && (file_match || weak_short_name_strategy(res->strategy))) {
         const cbm_gbuf_node_t *node = cbm_gbuf_find_by_qn(graph, res->qualified_name);
         if (!node || !node->file_path)
@@ -3533,8 +3613,7 @@ bool cbm_js_binding_contradicts(const cbm_registry_t *r, CBMLanguage lang, const
     if (!file_match && !weak_short_name_strategy(res->strategy))
         return false;
 
-    if (!calls || !calls->items || index < 1 || index > calls->count ||
-        !calls->items[index - 1].callee_name)
+    if (!calls->items || index < 1 || index > calls->count || !calls->items[index - 1].callee_name)
         return true;
     const char *producer = calls->items[index - 1].callee_name;
     const char *module = import_map_lookup(producer, keys, vals, count);
@@ -4740,15 +4819,24 @@ static cbm_resolution_t resolve_name_candidates(const cbm_registry_t *r, const q
     if (import_vals && import_count > 0) {
         cbm_resolution_t res = resolve_multi_with_imports(r, arr, module_qn, import_vals,
                                                           import_count, file_lang, caller_test);
-        /* An answer the file's imports do not reach came from the fallback
-         * that ranks every candidate: a name-only guess like the exits here,
-         * so on the CALLS path it passes the same receiver gates. */
-        if (gate != GATE_OFF && res.qualified_name && res.qualified_name[0] &&
-            !is_import_reachable(res.qualified_name, import_vals, import_count, file_lang) &&
-            (type_receiver_blind(r, arr, callee_name, res.qualified_name, lang) ||
-             value_receiver_blind(r, arr, callee_name, res.qualified_name, module_qn, import_vals,
-                                  import_count, lang))) {
-            return empty_result();
+        if (gate != GATE_OFF && res.qualified_name && res.qualified_name[0]) {
+            bool reachable =
+                is_import_reachable(res.qualified_name, import_vals, import_count, file_lang);
+            /* An include can make a C++ method visible without saying what
+             * type the receiver has. Require receiver evidence for a choice
+             * between namesakes even when the winning header is included. */
+            const char *label = reachable && lang == CBM_LANG_CPP
+                                    ? cbm_registry_label_of(r, res.qualified_name)
+                                    : NULL;
+            bool cpp_method = label && strcmp(label, "Method") == 0;
+            if ((!reachable &&
+                 (type_receiver_blind(r, arr, callee_name, res.qualified_name, lang) ||
+                  value_receiver_blind(r, arr, callee_name, res.qualified_name, module_qn,
+                                       import_vals, import_count, lang))) ||
+                (cpp_method && value_receiver_blind(r, arr, callee_name, res.qualified_name,
+                                                    module_qn, NULL, 0, lang))) {
+                return empty_result();
+            }
         }
         return res;
     }
@@ -4917,8 +5005,6 @@ static cbm_resolution_t registry_resolve_chain(const cbm_registry_t *r, const ch
      * separator appears first ("lib::square" → prefix="lib", suffix="square").
      * Both separators are unambiguous, so handling "::" never affects "."-only
      * callees. */
-    char prefix[CBM_SZ_256] = {0};
-    const char *suffix = NULL;
     const char *dot = strchr(callee_name, '.');
     const char *colons = strstr(callee_name, "::");
     const char *sep = dot;
@@ -4927,24 +5013,15 @@ static cbm_resolution_t registry_resolve_chain(const cbm_registry_t *r, const ch
         sep = colons;
         sep_len = 2; /* length of "::" */
     }
-    if (sep) {
-        size_t plen = sep - callee_name;
-        if (plen >= sizeof(prefix)) {
-            plen = sizeof(prefix) - SKIP_ONE;
-        }
-        memcpy(prefix, callee_name, plen);
-        prefix[plen] = '\0';
-        suffix = sep + sep_len;
-    } else {
-        snprintf(prefix, sizeof(prefix), "%s", callee_name);
-    }
+    size_t prefix_len = sep ? (size_t)(sep - callee_name) : strlen(callee_name);
+    const char *suffix = sep ? sep + sep_len : NULL;
 
     /* Strategy 1: import map. Strategies 1 and 2 read the exact map, which
      * holds typed-only definitions for the typed resolvers: inside both, a
      * lookup that lands on one is a miss, so each goes on to its own fallback
      * exactly as it does without the definition (cbm_registry_add_typed_only). */
-    cbm_resolution_t res =
-        resolve_import_map(r, prefix, suffix, import_map_keys, import_map_vals, import_map_count);
+    cbm_resolution_t res = resolve_import_map(r, callee_name, prefix_len, suffix, import_map_keys,
+                                              import_map_vals, import_map_count);
     /* An index file's definitions leave its stem out (lang_scope_len), so
      * their scope is the directory. A Python package (`__init__`) keeps its
      * one scope unfiltered, as before. */
@@ -5069,9 +5146,13 @@ static cbm_resolution_t registry_resolve_scoped(const cbm_registry_t *r, const c
      * Every consumer (CALLS/USAGE/READS/WRITES/THROWS/handlers/decorators,
      * present and future) is thereby relation-safe by construction. The SQL
      * lineage path opts in via cbm_registry_resolve_lineage. */
-    if (res.qualified_name && res.qualified_name[0] &&
-        cbm_label_is_relation(cbm_registry_label_of(r, res.qualified_name))) {
-        res = empty_result();
+    if (res.qualified_name && res.qualified_name[0]) {
+        const char *fence = strchr(simple_name(res.qualified_name), '#');
+        /* Keep a callback local from causing a different short-name guess. */
+        if ((fence && strncmp(fence, "#local:", sizeof("#local:") - 1) == 0) ||
+            cbm_label_is_relation(cbm_registry_label_of(r, res.qualified_name))) {
+            res = empty_result();
+        }
     }
 
     /* Cache the result (including empty — caching the negative answer
@@ -5740,25 +5821,32 @@ static void swift_owner_group_members(swift_owners_t *index) {
     }
 }
 
-void cbm_registry_build_swift_owners(cbm_registry_t *r, const cbm_gbuf_t *graph,
-                                     const char *repo_path, char **excluded_dirs,
-                                     int excluded_count) {
+int cbm_registry_build_swift_owners(cbm_registry_t *r, const cbm_gbuf_t *graph,
+                                    const char *repo_path, char **excluded_dirs,
+                                    int excluded_count) {
     if (!r || !graph) {
-        return;
+        return 0;
     }
     swift_owners_free(r->swift_owners);
     r->swift_owners = NULL;
     if (!r->swift_signatures) {
-        return;
+        return 0;
     }
     swift_owners_t *index = cbm_calloc(CBM_MEM_CLASS_OTHER, sizeof(*index));
     if (!index) {
-        return;
+        return CBM_PIPELINE_ABORT_PRESERVE_DB;
     }
     cbm_arena_init(&index->arena);
     index->registry = r;
     cbm_pkg_entries_init(&index->targets);
-    (void)cbm_pkgmap_scan_swift_targets(repo_path, &index->targets, excluded_dirs, excluded_count);
+    cbm_log_debug("swift.owners.scan", "phase", "start");
+    int scan_rc =
+        cbm_pkgmap_scan_swift_targets(repo_path, &index->targets, excluded_dirs, excluded_count);
+    if (scan_rc < 0) {
+        swift_owners_free(index);
+        cbm_log_error("pipeline.err", "phase", "swift_owner_scan");
+        return scan_rc;
+    }
     index->by_source_root = cbm_ht_create(CBM_SZ_512);
     index->by_manifest_root = cbm_ht_create(CBM_SZ_512);
     index->by_target_name = cbm_ht_create(CBM_SZ_512);
@@ -5769,7 +5857,7 @@ void cbm_registry_build_swift_owners(cbm_registry_t *r, const cbm_gbuf_t *graph,
     if (!index->by_source_root || !index->by_manifest_root || !index->by_target_name ||
         !index->by_qn || !index->by_path || !index->by_module_path || !index->return_types) {
         swift_owners_free(index);
-        return;
+        return CBM_PIPELINE_ABORT_PRESERVE_DB;
     }
     for (int i = 0; i < index->targets.count; i++) {
         cbm_pkg_entry_t *target = &index->targets.items[i];
@@ -5797,6 +5885,7 @@ void cbm_registry_build_swift_owners(cbm_registry_t *r, const cbm_gbuf_t *graph,
     }
     swift_owner_group_members(index);
     r->swift_owners = index;
+    return 0;
 }
 
 static bool swift_module_visible(const swift_owners_t *index, const cbm_pkg_entry_t *target,
@@ -6631,25 +6720,29 @@ static int swift_initializer_member_candidates(const swift_inference_t *context,
 
 static int swift_initializer_candidates(const swift_inference_t *context,
                                         swift_binding_work_t *work, const CBMTypeAssign *assignment,
-                                        const CBMCall *call, const char **out, char *owner) {
-    owner[0] = '\0';
+                                        const CBMCall *call, const char **out,
+                                        const char **receiver) {
+    *receiver = NULL;
     if (strchr(call->callee_name, '.')) {
         return swift_initializer_member_candidates(context, work, call, out);
     }
-    swift_enclosing_class(call, owner);
     const swift_owners_t *index = context->registry->swift_owners;
-    if (index && cbm_ht_has(index->by_qn, assignment->enclosing_func_qn)) {
-        (void)snprintf(owner, CBM_SZ_4K, "%s", assignment->enclosing_func_qn);
+    const swift_owner_t *type =
+        index ? cbm_ht_get(index->by_qn, assignment->enclosing_func_qn) : NULL;
+    if (index && !type) {
+        char owner[CBM_SZ_4K];
+        swift_enclosing_class(call, owner);
+        type = cbm_ht_get(index->by_qn, owner);
     }
-    if (index && cbm_ht_has(index->by_qn, owner)) {
+    if (type) {
         int count = swift_typed_candidates(context->registry, context->graph, context->file,
-                                           context->module_qn, call, owner, call->callee_name, out,
-                                           REG_MAX_CANDIDATES);
+                                           context->module_qn, call, type->qn, call->callee_name,
+                                           out, REG_MAX_CANDIDATES);
         if (count > 0) {
+            *receiver = type->qn;
             return count;
         }
     }
-    owner[0] = '\0';
     int count =
         cbm_registry_swift_candidates(context->registry, call, context->module_qn, context->imports,
                                       context->import_count, out, REG_MAX_CANDIDATES);
@@ -6671,9 +6764,9 @@ static const char *swift_initializer_type(const swift_inference_t *context,
         return NULL;
     }
     const char *out[REG_MAX_CANDIDATES];
-    char owner[CBM_SZ_4K];
-    int count = swift_initializer_candidates(context, work, assignment, call, out, owner);
-    return swift_candidates_return_type(context, count, out, owner[0] ? owner : NULL,
+    const char *receiver = NULL;
+    int count = swift_initializer_candidates(context, work, assignment, call, out, &receiver);
+    return swift_candidates_return_type(context, count, out, receiver,
                                         simple_name(call->callee_name));
 }
 
@@ -6924,6 +7017,14 @@ cbm_resolution_t cbm_registry_resolve_ref(const cbm_registry_t *r, const char *r
                                           const char **import_map_vals, int import_map_count,
                                           CBMLanguage lang, bool caller_test) {
     size_t scope_len = lang_scope_len(module_qn, lang);
+    /* A declared Go receiver gives a package-local Type.member lookup.
+     * A miss (e.g. a promoted field) retains the ordinary bare-name fallback. */
+    if (lang == CBM_LANG_GO && r && ref_name && strchr(ref_name, '.')) {
+        const char *owned = same_module_candidate(r, module_qn, scope_len, ref_name);
+        if (owned)
+            return (cbm_resolution_t){owned, "same_module", CONF_SAME_MODULE, REG_RESOLVED};
+        ref_name = simple_name(ref_name);
+    }
     cbm_resolution_t res = registry_resolve_scoped(r, ref_name, module_qn, import_map_keys,
                                                    import_map_vals, import_map_count, scope_len,
                                                    false, CBM_LANG_COUNT, lang, caller_test);
@@ -8866,7 +8967,7 @@ static bool rust_prepare_route_handler_ref(const char *handler_ref, const char *
     return true;
 }
 
-static bool go_same_pkg_dir(const char *path_a, const char *path_b) {
+bool cbm_go_same_pkg_dir(const char *path_a, const char *path_b) {
     if (!path_a || !path_b) {
         return false;
     }
@@ -8888,7 +8989,7 @@ static const cbm_gbuf_node_t *go_unique_pkg_callable(const cbm_registry_t *r,
     for (int i = 0; arr && i < arr->count; i++) {
         const cbm_gbuf_node_t *node = cbm_gbuf_find_by_qn(gbuf, arr->items[i]);
         if (!node || !node->label || strcmp(node->label, want_label) != 0 ||
-            !go_same_pkg_dir(node->file_path, rel_path)) {
+            !cbm_go_same_pkg_dir(node->file_path, rel_path)) {
             continue;
         }
         if (found && found->id != node->id) {
@@ -9075,15 +9176,12 @@ static const cbm_gbuf_node_t *go_resolve_call_outer(
         if (strchr(dot + SKIP_ONE, '.') != NULL) {
             return NULL;
         }
-        char pkg[CBM_SZ_256];
         size_t plen = (size_t)(dot - callee_ref);
-        if (plen == 0 || plen >= sizeof(pkg)) {
+        if (plen == 0) {
             return NULL;
         }
-        memcpy(pkg, callee_ref, plen);
-        pkg[plen] = '\0';
-        cbm_resolution_t res =
-            resolve_import_map(r, pkg, dot + SKIP_ONE, import_keys, import_vals, import_count);
+        cbm_resolution_t res = resolve_import_map(r, callee_ref, plen, dot + SKIP_ONE, import_keys,
+                                                  import_vals, import_count);
         if (res.qualified_name && res.qualified_name[0]) {
             const cbm_gbuf_node_t *n = cbm_gbuf_find_by_qn(gbuf, res.qualified_name);
             if (n && n->label && strcmp(n->label, "Function") == 0) {
@@ -9119,17 +9217,12 @@ static const cbm_gbuf_node_t *go_resolve_wrapped_ref(
     const char *member = last_dot + SKIP_ONE;
     if (first_dot == last_dot &&
         route_key_in_import_map(inner, root_len, import_keys, import_count)) {
-        char pkg[CBM_SZ_256];
-        if (root_len < sizeof(pkg)) {
-            memcpy(pkg, inner, root_len);
-            pkg[root_len] = '\0';
-            cbm_resolution_t res =
-                resolve_import_map(r, pkg, member, import_keys, import_vals, import_count);
-            const cbm_gbuf_node_t *n =
-                res.qualified_name ? cbm_gbuf_find_by_qn(gbuf, res.qualified_name) : NULL;
-            if (n && n->label && strcmp(n->label, "Function") == 0) {
-                return n;
-            }
+        cbm_resolution_t res =
+            resolve_import_map(r, inner, root_len, member, import_keys, import_vals, import_count);
+        const cbm_gbuf_node_t *n =
+            res.qualified_name ? cbm_gbuf_find_by_qn(gbuf, res.qualified_name) : NULL;
+        if (n && n->label && strcmp(n->label, "Function") == 0) {
+            return n;
         }
         return NULL;
     }
@@ -9432,37 +9525,37 @@ cbm_resolution_t cbm_registry_resolve_lineage(const cbm_registry_t *r, const cha
  * caller, not only on the name. */
 cbm_resolution_t cbm_registry_resolve_lexical(const cbm_registry_t *r, const char *callee_name,
                                               const char *scope_qn, const char *module_qn) {
-    char scope[CBM_SZ_512];
-    char candidate[CBM_SZ_512];
-    size_t len = scope_qn ? strlen(scope_qn) : 0;
     size_t floor = python_def_prefix_len(module_qn, scope_qn);
     if (!r || !callee_name || !callee_name[0] || strchr(callee_name, '.') ||
-        strstr(callee_name, "::") || len == 0 || len >= sizeof(scope) || floor == 0) {
+        strstr(callee_name, "::") || floor == 0) {
         return empty_result();
     }
+    size_t name_len = strlen(callee_name);
+    size_t len = strlen(scope_qn);
+    char buffer[CBM_SZ_512];
+    char *scope = len < sizeof(buffer) ? buffer : cbm_alloc(CBM_MEM_CLASS_RESOLVE, len + 1);
+    if (!scope)
+        return empty_result();
     memcpy(scope, scope_qn, len + SKIP_ONE);
-    while (strlen(scope) > floor) {
+    const char *stored_key = NULL;
+    while (len > floor) {
         const char *label = cbm_ht_get(r->exact, scope);
         if (!label) {
             break;
         }
         if (registry_label_is_callable(label)) {
-            int n = snprintf(candidate, sizeof(candidate), "%s.%s", scope, callee_name);
-            const char *stored_key =
-                n > 0 && (size_t)n < sizeof(candidate) ? cbm_ht_get_key(r->exact, candidate) : NULL;
-            /* A typed-only definition is a miss, as if it were not defined: the
-             * walk goes on outward (cbm_registry_add_typed_only). */
-            if (stored_key && !registry_is_typed_only(r, stored_key)) {
-                return (cbm_resolution_t){stored_key, "lexical_scope", CONF_LEXICAL_SCOPE,
-                                          REG_RESOLVED};
-            }
+            stored_key = registry_find_named_member(r, scope, len, callee_name, name_len, false);
+            if (stored_key)
+                break;
         }
-        char *dot = strrchr(scope, '.');
-        if (!dot) {
-            break;
-        }
+        char *dot = strrchr(scope, '.'); /* floor points at a dot in every scope we visit. */
+        len = (size_t)(dot - scope);
         *dot = '\0';
     }
+    if (scope != buffer)
+        cbm_free(CBM_MEM_CLASS_RESOLVE, scope);
+    if (stored_key)
+        return (cbm_resolution_t){stored_key, "lexical_scope", CONF_LEXICAL_SCOPE, REG_RESOLVED};
     return empty_result();
 }
 

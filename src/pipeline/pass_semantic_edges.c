@@ -32,6 +32,7 @@
 
 #include <ctype.h>
 #include <float.h>
+#include <limits.h>
 #include <math.h>
 #include <stdatomic.h>
 #include <stddef.h>
@@ -43,7 +44,6 @@
 
 enum {
     PROPS_BUF = 512,
-    MAX_FUNCS_INIT = 4096,
     GROW = 2,
     MAX_CALLEES = 64,
     MAX_DEFERRED_EDGES = 8192,
@@ -88,21 +88,21 @@ typedef struct {
     deferred_edge_t *edges;
     int count;
     int cap;
+    bool failed;
 } deferred_edge_buf_t;
-
-static void deferred_buf_init(deferred_edge_buf_t *buf) {
-    buf->edges = NULL;
-    buf->count = 0;
-    buf->cap = 0;
-}
 
 static void deferred_buf_push(deferred_edge_buf_t *buf, int64_t src, int64_t tgt, float score,
                               bool same_file, bool below, int i, int j, int c) {
     if (buf->count >= buf->cap) {
+        if (buf->cap > INT_MAX / GROW) {
+            buf->failed = true;
+            return;
+        }
         int nc = buf->cap < CBM_SZ_256 ? CBM_SZ_256 : buf->cap * GROW;
         deferred_edge_t *grown =
             cbm_realloc(CBM_MEM_CLASS_SEMANTIC, buf->edges, (size_t)nc * sizeof(deferred_edge_t));
         if (!grown) {
+            buf->failed = true;
             return;
         }
         buf->edges = grown;
@@ -131,14 +131,26 @@ static const char *json_str_value(const char *json, const char *key, char *buf, 
 /* Inject semantic tokens based on detected code patterns.
  * This bridges the vocabulary gap for abstract concepts like "error handling". */
 
-/* Append a single token to `tokens` if there's capacity.  Consolidates the
- * `if (count < max_tokens) { tokens[count++] = strdup(...); }` pattern. */
+/* A negative count owns no strings. Subsequent appends preserve the error. */
+static int discard_tokens(char **tokens, int count) {
+    for (int i = 0; i < count; i++)
+        cbm_free(CBM_MEM_CLASS_SEMANTIC, tokens[i]);
+    return -1;
+}
+
+static int append_tokens(char **tokens, int count, int max_tokens, const char *text) {
+    if (count < 0 || count >= max_tokens || !text)
+        return count;
+    int n = cbm_sem_tokenize(text, tokens + count, max_tokens - count);
+    return n < 0 ? discard_tokens(tokens, count) : count + n;
+}
+
 static int push_pattern_token(char **tokens, int count, int max_tokens, const char *text) {
-    if (count >= max_tokens) {
+    if (count < 0 || count >= max_tokens) {
         return count;
     }
     tokens[count] = cbm_mem_strdup(CBM_MEM_CLASS_SEMANTIC, text);
-    return tokens[count] ? count + SKIP_ONE : count;
+    return tokens[count] ? count + SKIP_ONE : discard_tokens(tokens, count);
 }
 
 /* True if `s` contains any of the space-separated substrings in `needles`. */
@@ -205,7 +217,7 @@ static const char **collect_sorted_call_neighbors(const cbm_gbuf_t *gbuf, int64_
 
 static int inject_calls_pattern_tokens(const cbm_gbuf_node_t *n, const cbm_gbuf_t *gbuf,
                                        char **tokens, int count, int max_tokens) {
-    if (!gbuf) {
+    if (!gbuf || count < 0 || count >= max_tokens) {
         return count;
     }
     /* SORTED, like every other consumer of CALLS neighbours in this file. The
@@ -221,7 +233,7 @@ static int inject_calls_pattern_tokens(const cbm_gbuf_node_t *n, const cbm_gbuf_
     int nn = 0;
     const char **names = collect_sorted_call_neighbors(gbuf, n->id, /*outbound=*/true, &nn);
     if (!names) {
-        return count;
+        return nn < 0 ? discard_tokens(tokens, count) : count;
     }
     for (int e = 0; e < nn && count < max_tokens; e++) {
         count = inject_callee_tokens(names[e], tokens, count, max_tokens);
@@ -280,7 +292,7 @@ static int inject_name_pattern_tokens(const char *name, char **tokens, int count
 
 static int inject_pattern_tokens(const cbm_gbuf_node_t *n, const cbm_gbuf_t *gbuf, char **tokens,
                                  int count, int max_tokens) {
-    if (!n || count >= max_tokens) {
+    if (!n || count < 0 || count >= max_tokens) {
         return count;
     }
 
@@ -355,9 +367,11 @@ static int json_str_array(const char *json, const char *key, char **out, int max
             if (!end) {
                 break;
             }
-            int len = (int)(end - start);
-            out[count] = cbm_alloc(CBM_MEM_CLASS_SEMANTIC, (size_t)len + SKIP_ONE);
-            memcpy(out[count], start, (size_t)len);
+            size_t len = (size_t)(end - start);
+            out[count] = cbm_alloc(CBM_MEM_CLASS_SEMANTIC, len + SKIP_ONE);
+            if (!out[count])
+                return discard_tokens(out, count);
+            memcpy(out[count], start, len);
             out[count][len] = '\0';
             count++;
             start = end + SKIP_ONE;
@@ -381,22 +395,21 @@ static int tokenize_json_string_field(const char *json, const char *key, char **
     if (!json_str_value(json, key, buf, sizeof(buf))) {
         return count;
     }
-    count += cbm_sem_tokenize(buf, tokens + count, max_tokens - count);
-    return count;
+    return append_tokens(tokens, count, max_tokens, buf);
 }
 
 /* Tokenize a JSON array field (e.g. "param_names", "decorators"). */
 static int tokenize_json_array_field(const char *json, const char *key, char **tokens, int count,
                                      int max_tokens) {
-    if (count >= max_tokens) {
+    if (count < 0 || count >= max_tokens) {
         return count;
     }
     char *arr[CBM_SZ_16];
     int n = json_str_array(json, key, arr, CBM_SZ_16);
+    if (n < 0)
+        return discard_tokens(tokens, count);
     for (int p = 0; p < n; p++) {
-        if (count < max_tokens) {
-            count += cbm_sem_tokenize(arr[p], tokens + count, max_tokens - count);
-        }
+        count = append_tokens(tokens, count, max_tokens, arr[p]);
         cbm_free(CBM_MEM_CLASS_SEMANTIC, arr[p]);
     }
     return count;
@@ -425,10 +438,12 @@ static const char **collect_sorted_call_neighbors(const cbm_gbuf_t *gbuf, int64_
     int rc = outbound ? cbm_gbuf_find_edges_by_source_type(gbuf, node_id, "CALLS", &edges, &ec)
                       : cbm_gbuf_find_edges_by_target_type(gbuf, node_id, "CALLS", &edges, &ec);
     if (rc != 0 || ec <= 0) {
+        *out_n = rc != 0 ? -1 : 0;
         return NULL;
     }
     const char **names = cbm_alloc(CBM_MEM_CLASS_SEMANTIC, (size_t)ec * sizeof(char *));
     if (!names) {
+        *out_n = -1;
         return NULL;
     }
     int n = 0;
@@ -446,16 +461,16 @@ static const char **collect_sorted_call_neighbors(const cbm_gbuf_t *gbuf, int64_
 
 static int tokenize_call_neighbors(const cbm_gbuf_node_t *n, const cbm_gbuf_t *gbuf, bool outbound,
                                    char **tokens, int count, int max_tokens) {
-    if (!gbuf || count >= max_tokens) {
+    if (!gbuf || count < 0 || count >= max_tokens) {
         return count;
     }
     int nn = 0;
     const char **names = collect_sorted_call_neighbors(gbuf, n->id, outbound, &nn);
     if (!names) {
-        return count;
+        return nn < 0 ? discard_tokens(tokens, count) : count;
     }
     for (int e = 0; e < nn && e < MAX_CALLEES && count < max_tokens; e++) {
-        count += cbm_sem_tokenize(names[e], tokens + count, max_tokens - count);
+        count = append_tokens(tokens, count, max_tokens, names[e]);
     }
     cbm_free(CBM_MEM_CLASS_SEMANTIC, (void *)names);
     return count;
@@ -463,14 +478,9 @@ static int tokenize_call_neighbors(const cbm_gbuf_node_t *n, const cbm_gbuf_t *g
 
 static int tokenize_node(const cbm_gbuf_node_t *n, const cbm_gbuf_t *gbuf, char **tokens,
                          int max_tokens) {
-    int count = 0;
-    count += cbm_sem_tokenize(n->name, tokens + count, max_tokens - count);
-    if (n->qualified_name && count < max_tokens) {
-        count += cbm_sem_tokenize(n->qualified_name, tokens + count, max_tokens - count);
-    }
-    if (n->file_path && count < max_tokens) {
-        count += cbm_sem_tokenize(n->file_path, tokens + count, max_tokens - count);
-    }
+    int count = append_tokens(tokens, 0, max_tokens, n->name);
+    count = append_tokens(tokens, count, max_tokens, n->qualified_name);
+    count = append_tokens(tokens, count, max_tokens, n->file_path);
     if (n->properties_json) {
         count =
             tokenize_json_string_field(n->properties_json, "signature", tokens, count, max_tokens);
@@ -496,14 +506,14 @@ static int tokenize_node(const cbm_gbuf_node_t *n, const cbm_gbuf_t *gbuf, char 
 
 /* ── Build per-function semantic data ────────────────────────────── */
 
-static void build_api_vec(const cbm_gbuf_t *gbuf, int64_t node_id, cbm_sem_vec_t *out) {
+static bool build_api_vec(const cbm_gbuf_t *gbuf, int64_t node_id, cbm_sem_vec_t *out) {
     memset(out, 0, sizeof(*out));
     /* Sorted neighbors: stable MAX_CALLEES subset + stable float-accumulation
      * order (see collect_sorted_call_neighbors). */
     int n = 0;
     const char **names = collect_sorted_call_neighbors(gbuf, node_id, /*outbound=*/true, &n);
     if (!names) {
-        return;
+        return n == 0;
     }
     for (int i = 0; i < n && i < MAX_CALLEES; i++) {
         cbm_sem_vec_t callee_ri;
@@ -512,12 +522,13 @@ static void build_api_vec(const cbm_gbuf_t *gbuf, int64_t node_id, cbm_sem_vec_t
     }
     cbm_free(CBM_MEM_CLASS_SEMANTIC, (void *)names);
     cbm_sem_normalize(out);
+    return true;
 }
 
-static void build_type_vec(const char *props_json, cbm_sem_vec_t *out) {
+static bool build_type_vec(const char *props_json, cbm_sem_vec_t *out) {
     memset(out, 0, sizeof(*out));
     if (!props_json) {
-        return;
+        return true;
     }
     /* Extract param_types and return_type */
     char rt_buf[CBM_SZ_128];
@@ -535,12 +546,13 @@ static void build_type_vec(const char *props_json, cbm_sem_vec_t *out) {
         cbm_free(CBM_MEM_CLASS_SEMANTIC, ptypes[i]);
     }
     cbm_sem_normalize(out);
+    return pt_count >= 0;
 }
 
-static void build_deco_vec(const char *props_json, cbm_sem_vec_t *out) {
+static bool build_deco_vec(const char *props_json, cbm_sem_vec_t *out) {
     memset(out, 0, sizeof(*out));
     if (!props_json) {
-        return;
+        return true;
     }
     char *decos[CBM_SZ_16];
     int dc = json_str_array(props_json, "decorators", decos, CBM_SZ_16);
@@ -551,6 +563,7 @@ static void build_deco_vec(const char *props_json, cbm_sem_vec_t *out) {
         cbm_free(CBM_MEM_CLASS_SEMANTIC, decos[i]);
     }
     cbm_sem_normalize(out);
+    return dc >= 0;
 }
 
 static void decode_struct_profile(const char *props_json, float *out) {
@@ -605,6 +618,8 @@ typedef struct {
 } tok_buf_t;
 
 static bool tok_buf_append(tok_buf_t *b, char **tokens, int count) {
+    if (count == 0)
+        return true;
     if (b->count + (size_t)count > b->cap) {
         size_t new_cap = b->cap ? b->cap * 2 : (size_t)CBM_SZ_4K;
         while (new_cap < b->count + (size_t)count) {
@@ -636,11 +651,30 @@ typedef struct {
      * thousands of functions; per-func strdups made all_tokens hold every
      * instance. Interned, it holds at most workers x unique tokens. */
     CBMHashTable **pools;
+    atomic_bool failed;
 } tokenize_ctx_t;
+
+static bool intern_tokens(CBMHashTable *pool, char **tokens, int count) {
+    for (int t = 0; t < count; t++) {
+        char *canon = cbm_ht_get(pool, tokens[t]);
+        if (canon) {
+            cbm_free(CBM_MEM_CLASS_SEMANTIC, tokens[t]);
+            tokens[t] = canon;
+            continue;
+        }
+        uint32_t before = cbm_ht_count(pool);
+        cbm_ht_set(pool, tokens[t], tokens[t]);
+        if (cbm_ht_count(pool) == before) {
+            discard_tokens(tokens + t, count - t);
+            return false;
+        }
+    }
+    return true;
+}
 
 static void tokenize_worker(int worker_id, void *ctx_ptr) {
     tokenize_ctx_t *tc = ctx_ptr;
-    while (true) {
+    while (!atomic_load_explicit(&tc->failed, memory_order_relaxed)) {
         int f = atomic_fetch_add_explicit(&tc->next_idx, SKIP_ONE, memory_order_relaxed);
         if (f >= tc->func_count) {
             break;
@@ -653,23 +687,13 @@ static void tokenize_worker(int worker_id, void *ctx_ptr) {
         char *dst[CBM_SEM_MAX_TOKENS];
         int count = tokenize_node(n, tc->gbuf, dst, CBM_SEM_MAX_TOKENS);
         count = inject_pattern_tokens(n, tc->gbuf, dst, count, CBM_SEM_MAX_TOKENS);
-        if (tc->pools && tc->pools[worker_id]) {
-            CBMHashTable *pool = tc->pools[worker_id];
-            for (int t = 0; t < count; t++) {
-                char *canon = cbm_ht_get(pool, dst[t]);
-                if (canon) {
-                    cbm_free(CBM_MEM_CLASS_SEMANTIC, dst[t]);
-                    dst[t] = canon;
-                } else {
-                    cbm_ht_set(pool, dst[t], dst[t]); /* key borrows the value */
-                }
-            }
-        }
         tok_buf_t *b = &tc->bufs[worker_id];
         tc->tok_worker[f] = worker_id;
         tc->tok_off[f] = b->count;
-        if (!tok_buf_append(b, dst, count)) {
-            count = 0; /* OOM: the function contributes no tokens, never garbage */
+        if (count < 0 || !intern_tokens(tc->pools[worker_id], dst, count) ||
+            !tok_buf_append(b, dst, count)) {
+            atomic_store(&tc->failed, true);
+            return;
         }
         tc->token_counts[f] = count;
     }
@@ -683,7 +707,8 @@ typedef struct {
     const size_t *offsets; /* function f = all_tokens[offsets[f] ..] */
     int *token_counts;
     cbm_sem_corpus_t *corpus;
-    uint8_t *qvecs; /* output: pre-quantized int8 vectors [func_count * CBM_SEM_DIM] */
+    uint8_t *qvecs; /* optional int8 output [func_count * CBM_SEM_DIM] */
+    atomic_bool failed;
     int func_count;
     _Atomic int next_idx;
 } vec_build_ctx_t;
@@ -710,6 +735,19 @@ static bool pse_corpus_token(const void *ud, int t, const cbm_sem_vec_t **vec, f
     return true;
 }
 
+static void quantize_vector(const cbm_sem_vec_t *vec, uint8_t *qv) {
+    for (int d = 0; d < CBM_SEM_DIM; d++) {
+        float v = vec->v[d];
+        if (v > PSE_UNIT_POS) {
+            v = PSE_UNIT_POS;
+        }
+        if (v < -PSE_UNIT_POS) {
+            v = -PSE_UNIT_POS;
+        }
+        qv[d] = (uint8_t)(int8_t)(v * PSE_INT8_MAX);
+    }
+}
+
 static void vec_build_worker(int worker_id, void *ctx_ptr) {
     (void)worker_id;
     vec_build_ctx_t *vc = ctx_ptr;
@@ -734,6 +772,13 @@ static void vec_build_worker(int worker_id, void *ctx_ptr) {
         /* TF-IDF terms, keyed by corpus token (cbm_sem_tfidf_terms). */
         int *indices = cbm_alloc(CBM_MEM_CLASS_SEMANTIC, (size_t)tc * sizeof(int));
         float *weights = cbm_alloc(CBM_MEM_CLASS_SEMANTIC, (size_t)tc * sizeof(float));
+        if (tc > 0 && (!indices || !weights)) {
+            cbm_free(CBM_MEM_CLASS_SEMANTIC, token_index);
+            cbm_free(CBM_MEM_CLASS_SEMANTIC, indices);
+            cbm_free(CBM_MEM_CLASS_SEMANTIC, weights);
+            atomic_store(&vc->failed, true);
+            return;
+        }
         int tfidf_len = cbm_sem_tfidf_terms(vc->corpus, tokens, token_index, tc, indices, weights);
         vc->funcs[f].tfidf_indices = indices;
         vc->funcs[f].tfidf_weights = weights;
@@ -750,18 +795,10 @@ static void vec_build_worker(int worker_id, void *ctx_ptr) {
         cbm_sem_normalize(&ri_dense);
         cbm_rsq_encode(ri_dense.v, &vc->funcs[f].ri_code);
 
-        /* Int8 quantize into pre-allocated output array (parallel-safe) */
-        uint8_t *qv = &vc->qvecs[(ptrdiff_t)f * CBM_SEM_DIM];
-        for (int d = 0; d < CBM_SEM_DIM; d++) {
-            float v = ri_dense.v[d];
-            if (v > PSE_UNIT_POS) {
-                v = PSE_UNIT_POS;
-            }
-            if (v < -PSE_UNIT_POS) {
-                v = -PSE_UNIT_POS;
-            }
-            qv[d] = (uint8_t)(int8_t)(v * PSE_INT8_MAX);
+        if (!vc->qvecs) {
+            continue;
         }
+        quantize_vector(&ri_dense, &vc->qvecs[(ptrdiff_t)f * CBM_SEM_DIM]);
     }
 }
 
@@ -932,10 +969,11 @@ static void score_worker(int worker_id, void *ctx_ptr) {
     deferred_edge_buf_t *my_buf = &sc->worker_bufs[worker_id];
     score_seen_t *seen = cbm_calloc(CBM_MEM_CLASS_SEMANTIC, sizeof(score_seen_t));
     if (!seen) {
-        return; /* the other workers claim the functions this one leaves */
+        my_buf->failed = true;
+        return;
     }
 
-    while (true) {
+    while (!my_buf->failed) {
         int i = atomic_fetch_add_explicit(&sc->next_idx, SKIP_ONE, memory_order_relaxed);
         if (i >= sc->func_count) {
             break;
@@ -943,7 +981,7 @@ static void score_worker(int worker_id, void *ctx_ptr) {
         seen->current = i + SKIP_ONE;
         int candidates[SEM_MAX_CANDIDATES];
         int cand_count = score_collect_candidates(sc, i, seen, candidates, SEM_MAX_CANDIDATES);
-        for (int c = 0; c < cand_count; c++) {
+        for (int c = 0; !my_buf->failed && c < cand_count; c++) {
             score_try_emit(sc, i, candidates[c], c, my_buf);
         }
     }
@@ -958,6 +996,7 @@ typedef struct {
     const cbm_gbuf_t *gbuf;
     int func_count;
     _Atomic int next_idx;
+    atomic_bool failed;
 } collect_ctx_t;
 
 static void collect_worker(int worker_id, void *ctx_ptr) {
@@ -977,11 +1016,20 @@ static void collect_worker(int worker_id, void *ctx_ptr) {
             decode_minhash(n->properties_json, &cc->funcs[i]);
             decode_struct_profile(n->properties_json, cc->funcs[i].struct_profile);
             cbm_sem_vec_t tmp_vec;
-            build_api_vec(cc->gbuf, n->id, &tmp_vec);
+            if (!build_api_vec(cc->gbuf, n->id, &tmp_vec)) {
+                atomic_store(&cc->failed, true);
+                return;
+            }
             cbm_rsq_encode(tmp_vec.v, &cc->funcs[i].api_code);
-            build_type_vec(n->properties_json, &tmp_vec);
+            if (!build_type_vec(n->properties_json, &tmp_vec)) {
+                atomic_store(&cc->failed, true);
+                return;
+            }
             cbm_rsq_encode(tmp_vec.v, &cc->funcs[i].type_code);
-            build_deco_vec(n->properties_json, &tmp_vec);
+            if (!build_deco_vec(n->properties_json, &tmp_vec)) {
+                atomic_store(&cc->failed, true);
+                return;
+            }
             cbm_rsq_encode(tmp_vec.v, &cc->funcs[i].deco_code);
         }
     }
@@ -1013,53 +1061,38 @@ static int cmp_node_ptr_by_qn(const void *pa, const void *pb) {
     return 0;
 }
 
-/* Phase 1a: seed the funcs[] / node_ptrs[] arrays from all Function and
- * Method nodes in the graph buffer.  Returns the number of functions collected
- * (0 on OOM), and fills *out_funcs / *out_nodes with newly malloc'd arrays. */
+/* Return -1 on failure, 0 if no pair is possible, otherwise the size of both arrays. */
 static int phase1_scan_functions(cbm_gbuf_t *gbuf, cbm_sem_func_t **out_funcs,
                                  const cbm_gbuf_node_t ***out_nodes) {
     *out_funcs = NULL;
     *out_nodes = NULL;
-    cbm_sem_func_t *funcs = NULL;
-    const cbm_gbuf_node_t **node_ptrs = NULL;
+    const cbm_gbuf_node_t **functions = NULL, **methods = NULL;
+    int nf = 0, nm = 0;
+    if (cbm_gbuf_find_by_label(gbuf, "Function", &functions, &nf) != 0 ||
+        cbm_gbuf_find_by_label(gbuf, "Method", &methods, &nm) != 0 || nm > INT_MAX - nf)
+        return -1;
+    if (nf + nm == 0)
+        return 0;
+
+    const cbm_gbuf_node_t **node_ptrs =
+        cbm_alloc(CBM_MEM_CLASS_SEMANTIC, (size_t)(nf + nm) * sizeof(*node_ptrs));
+    if (!node_ptrs)
+        return -1;
     int func_count = 0;
-    int func_cap = 0;
-    const char *labels[] = {"Function", "Method", NULL};
-    for (int li = 0; labels[li]; li++) {
-        const cbm_gbuf_node_t **nodes = NULL;
-        int node_count = 0;
-        if (cbm_gbuf_find_by_label(gbuf, labels[li], &nodes, &node_count) != 0) {
-            continue;
-        }
-        for (int i = 0; i < node_count; i++) {
-            /* Related pairs and per-node limits: a node only typed rules reach
-             * takes no part (cbm.h CBM_PROP_TYPED_ONLY). */
-            if (!cbm_gbuf_node_name_lookup(nodes[i])) {
-                continue;
-            }
-            if (func_count >= func_cap) {
-                int new_cap = func_cap < MAX_FUNCS_INIT ? MAX_FUNCS_INIT : func_cap * GROW;
-                cbm_sem_func_t *grown = cbm_realloc(CBM_MEM_CLASS_SEMANTIC, funcs,
-                                                    (size_t)new_cap * sizeof(cbm_sem_func_t));
-                if (!grown) {
-                    break;
-                }
-                funcs = grown;
-                const cbm_gbuf_node_t **np_grown = cbm_realloc(
-                    CBM_MEM_CLASS_SEMANTIC, node_ptrs, (size_t)new_cap * sizeof(cbm_gbuf_node_t *));
-                if (!np_grown) {
-                    break;
-                }
-                node_ptrs = np_grown;
-                func_cap = new_cap;
-            }
-            memset(&funcs[func_count], 0, sizeof(cbm_sem_func_t));
-            funcs[func_count].node_id = nodes[i]->id;
-            funcs[func_count].file_path = nodes[i]->file_path;
-            funcs[func_count].file_ext = file_ext(nodes[i]->file_path);
-            node_ptrs[func_count] = nodes[i];
-            func_count++;
-        }
+    for (int i = 0; i < nf + nm; i++) {
+        const cbm_gbuf_node_t *node = i < nf ? functions[i] : methods[i - nf];
+        if (cbm_gbuf_node_name_lookup(node))
+            node_ptrs[func_count++] = node;
+    }
+    if (func_count < PSE_MIN_FUNCS_FOR_PAIR) {
+        cbm_free(CBM_MEM_CLASS_SEMANTIC, node_ptrs);
+        return 0;
+    }
+    cbm_sem_func_t *funcs =
+        cbm_calloc_array(CBM_MEM_CLASS_SEMANTIC, (size_t)func_count, sizeof(*funcs));
+    if (!funcs) {
+        cbm_free(CBM_MEM_CLASS_SEMANTIC, node_ptrs);
+        return -1;
     }
     /* Canonicalize the func order (determinism): the label-index order above
      * is gbuf insertion order = parallel-extraction merge order, which varies
@@ -1067,13 +1100,9 @@ static int phase1_scan_functions(cbm_gbuf_t *gbuf, cbm_sem_func_t **out_funcs,
      * order, the SEM_MAX_CANDIDATES truncation, seen[] and the admission
      * sequence — so an unstable order changes WHICH semantic edges are
      * emitted. Sort the cheap pointer array by qualified name (unique) and
-     * re-derive the three fields set so far; the heavy per-func payloads are
-     * filled in later phases, so no 12.7 KB structs are moved.
-     * A graph with no Function/Method nodes never allocates node_ptrs, and
-     * qsort's base is declared nonnull (glibc), so skip the sort outright. */
-    if (func_count > 0) {
-        qsort(node_ptrs, (size_t)func_count, sizeof(node_ptrs[0]), cmp_node_ptr_by_qn);
-    }
+     * derive the first three fields; the heavy per-func payloads are
+     * filled in later phases, so no 12.7 KB structs are moved. */
+    qsort(node_ptrs, (size_t)func_count, sizeof(node_ptrs[0]), cmp_node_ptr_by_qn);
     for (int k = 0; k < func_count; k++) {
         funcs[k].node_id = node_ptrs[k]->id;
         funcs[k].file_path = node_ptrs[k]->file_path;
@@ -1086,7 +1115,7 @@ static int phase1_scan_functions(cbm_gbuf_t *gbuf, cbm_sem_func_t **out_funcs,
 
 /* Phase 5c: partition functions into LSH buckets by their signature bands.
  * Sequential because each bucket grows its `items` array via realloc. */
-static void phase5c_build_lsh_buckets(const uint64_t *signatures, int func_count,
+static bool phase5c_build_lsh_buckets(const uint64_t *signatures, int func_count,
                                       sem_bucket_t **band_buckets) {
     for (int f = 0; f < func_count; f++) {
         for (int b = 0; b < SEM_LSH_BANDS; b++) {
@@ -1102,7 +1131,7 @@ static void phase5c_build_lsh_buckets(const uint64_t *signatures, int func_count
                 int *ni =
                     cbm_realloc(CBM_MEM_CLASS_SEMANTIC, bucket->items, (size_t)nc * sizeof(int));
                 if (!ni) {
-                    continue;
+                    return false;
                 }
                 bucket->items = ni;
                 bucket->cap = nc;
@@ -1110,6 +1139,7 @@ static void phase5c_build_lsh_buckets(const uint64_t *signatures, int func_count
             bucket->items[bucket->count++] = f;
         }
     }
+    return true;
 }
 
 /* Phase 6b: serialize deferred edges from all worker buffers into the graph
@@ -1157,10 +1187,14 @@ static void pair_signals_line(FILE *f, const cbm_gbuf_t *gbuf, const cbm_sem_fun
         b && b->file_path ? b->file_path : "?", b ? b->start_line : 0, b ? b->end_line : 0);
 }
 
-static int phase6b_merge_edges(cbm_gbuf_t *gbuf, deferred_edge_buf_t *worker_bufs, int worker_count,
-                               int *edge_counts, int max_edges, const cbm_sem_func_t *funcs) {
+static int collect_deferred_pairs(deferred_edge_buf_t *worker_bufs, int worker_count,
+                                  deferred_edge_t **out) {
     int total_pairs = 0;
     for (int w = 0; w < worker_count; w++) {
+        if (worker_bufs[w].failed || worker_bufs[w].count > INT_MAX - total_pairs) {
+            total_pairs = -1;
+            break;
+        }
         total_pairs += worker_bufs[w].count;
     }
     deferred_edge_t *pairs = NULL;
@@ -1171,7 +1205,7 @@ static int phase6b_merge_edges(cbm_gbuf_t *gbuf, deferred_edge_buf_t *worker_buf
         for (int w = 0; w < worker_count; w++) {
             deferred_buf_free(&worker_bufs[w]);
         }
-        return 0;
+        return total_pairs == 0 ? 0 : -1;
     }
     int n = 0;
     for (int w = 0; w < worker_count; w++) {
@@ -1184,6 +1218,45 @@ static int phase6b_merge_edges(cbm_gbuf_t *gbuf, deferred_edge_buf_t *worker_buf
         }
         deferred_buf_free(&worker_bufs[w]);
     }
+    *out = pairs;
+    return n;
+}
+
+static bool rank_deferred_pairs(const deferred_edge_t *pairs, int n, int max_edges,
+                                int *edge_counts, bool *admitted) {
+    /* Admission: best-first by score under the per-function budget
+     * (cbm_sem_admit_best_first); the dumps and the edge inserts below keep
+     * the canonical order. */
+    float *scores = cbm_alloc(CBM_MEM_CLASS_SEMANTIC, (size_t)n * sizeof(float));
+    int *fa = cbm_alloc(CBM_MEM_CLASS_SEMANTIC, (size_t)n * sizeof(int));
+    int *fb = cbm_alloc(CBM_MEM_CLASS_SEMANTIC, (size_t)n * sizeof(int));
+    bool *eligible = cbm_alloc(CBM_MEM_CLASS_SEMANTIC, (size_t)n * sizeof(bool));
+    bool ranked = scores && fa && fb && eligible;
+    for (int e = 0; ranked && e < n; e++) {
+        scores[e] = pairs[e].score;
+        fa[e] = pairs[e].i;
+        fb[e] = pairs[e].j;
+        eligible[e] = !pairs[e].below;
+    }
+    ranked = ranked && cbm_sem_admit_best_first(scores, fa, fb, eligible, n, max_edges, edge_counts,
+                                                admitted);
+    if (!ranked) {
+        cbm_log_warn("semantic_edges.admission", "reason", "out_of_memory", "pairs", itoa_log(n));
+    }
+
+    cbm_free(CBM_MEM_CLASS_SEMANTIC, scores);
+    cbm_free(CBM_MEM_CLASS_SEMANTIC, fa);
+    cbm_free(CBM_MEM_CLASS_SEMANTIC, fb);
+    cbm_free(CBM_MEM_CLASS_SEMANTIC, eligible);
+    return ranked;
+}
+
+static int phase6b_merge_edges(cbm_gbuf_t *gbuf, deferred_edge_buf_t *worker_bufs, int worker_count,
+                               int *edge_counts, int max_edges, const cbm_sem_func_t *funcs) {
+    deferred_edge_t *pairs = NULL;
+    int n = collect_deferred_pairs(worker_bufs, worker_count, &pairs);
+    if (n <= 0)
+        return n;
     qsort(pairs, (size_t)n, sizeof(deferred_edge_t), cmp_deferred_edge_canonical);
 
     /* CBM_SEM_PAIR_DUMP=<path>: every candidate that passed the threshold, with
@@ -1205,27 +1278,8 @@ static int phase6b_merge_edges(cbm_gbuf_t *gbuf, deferred_edge_buf_t *worker_buf
         }
     }
 
-    /* Admission: best-first by score under the per-function budget
-     * (cbm_sem_admit_best_first); the dumps and the edge inserts below keep
-     * the canonical order. */
-    float *scores = cbm_alloc(CBM_MEM_CLASS_SEMANTIC, (size_t)n * sizeof(float));
-    int *fa = cbm_alloc(CBM_MEM_CLASS_SEMANTIC, (size_t)n * sizeof(int));
-    int *fb = cbm_alloc(CBM_MEM_CLASS_SEMANTIC, (size_t)n * sizeof(int));
-    bool *eligible = cbm_alloc(CBM_MEM_CLASS_SEMANTIC, (size_t)n * sizeof(bool));
     bool *admitted = cbm_alloc(CBM_MEM_CLASS_SEMANTIC, (size_t)n * sizeof(bool));
-    bool ranked = scores && fa && fb && eligible && admitted;
-    for (int e = 0; ranked && e < n; e++) {
-        scores[e] = pairs[e].score;
-        fa[e] = pairs[e].i;
-        fb[e] = pairs[e].j;
-        eligible[e] = !pairs[e].below;
-    }
-    ranked = ranked && cbm_sem_admit_best_first(scores, fa, fb, eligible, n, max_edges, edge_counts,
-                                                admitted);
-    if (!ranked) {
-        cbm_log_warn("semantic_edges.admission", "reason", "out_of_memory", "pairs", itoa_log(n));
-    }
-
+    bool ranked = admitted && rank_deferred_pairs(pairs, n, max_edges, edge_counts, admitted);
     int total_edges = 0;
     for (int e = 0; ranked && e < n; e++) {
         deferred_edge_t *de = &pairs[e];
@@ -1251,13 +1305,10 @@ static int phase6b_merge_edges(cbm_gbuf_t *gbuf, deferred_edge_buf_t *worker_buf
         snprintf(props, sizeof(props), "{\"score\":%s,\"same_file\":%s,\"p\":%.2f}", score_text,
                  de->same_file ? "true" : "false",
                  (double)cbm_sem_calibrated_p(strtof(score_text, NULL)));
-        cbm_gbuf_insert_edge(gbuf, de->source_id, de->target_id, "SEMANTICALLY_RELATED", props);
-        total_edges++;
+        ranked = cbm_gbuf_insert_edge(gbuf, de->source_id, de->target_id, "SEMANTICALLY_RELATED",
+                                      props) > 0;
+        total_edges += ranked;
     }
-    cbm_free(CBM_MEM_CLASS_SEMANTIC, scores);
-    cbm_free(CBM_MEM_CLASS_SEMANTIC, fa);
-    cbm_free(CBM_MEM_CLASS_SEMANTIC, fb);
-    cbm_free(CBM_MEM_CLASS_SEMANTIC, eligible);
     cbm_free(CBM_MEM_CLASS_SEMANTIC, admitted);
     if (pair_dump) {
         (void)fclose(pair_dump);
@@ -1266,12 +1317,16 @@ static int phase6b_merge_edges(cbm_gbuf_t *gbuf, deferred_edge_buf_t *worker_buf
         (void)fclose(signals);
     }
     cbm_free(CBM_MEM_CLASS_SEMANTIC, pairs);
-    return total_edges;
+    return ranked ? total_edges : -1;
 }
 
-/* Phase 3c: export co-occurrence-enriched token vectors into the graph buffer
- * so query-time lookups can use them without re-running the finalize step. */
-static void phase3c_export_token_vectors(cbm_gbuf_t *gbuf, cbm_sem_corpus_t *corpus) {
+/* Phase 3c: optionally export co-occurrence-enriched token vectors for
+ * query-time lookups. */
+static bool phase3c_export_token_vectors(cbm_gbuf_t *vector_output, cbm_sem_corpus_t *corpus) {
+    if (!vector_output) {
+        return true;
+    }
+    CBM_PROF_START(t_phase3c);
     int tv_count = cbm_sem_corpus_token_count(corpus);
     for (int t = 0; t < tv_count; t++) {
         const cbm_sem_vec_t *vec = NULL;
@@ -1281,19 +1336,13 @@ static void phase3c_export_token_vectors(cbm_gbuf_t *gbuf, cbm_sem_corpus_t *cor
             continue;
         }
         uint8_t qvec[CBM_SEM_DIM];
-        for (int d = 0; d < CBM_SEM_DIM; d++) {
-            float clamped = vec->v[d];
-            if (clamped > PSE_UNIT_POS) {
-                clamped = PSE_UNIT_POS;
-            }
-            if (clamped < -PSE_UNIT_POS) {
-                clamped = -PSE_UNIT_POS;
-            }
-            qvec[d] = (uint8_t)(int8_t)(clamped * PSE_INT8_MAX);
-        }
-        cbm_gbuf_store_token_vector(gbuf, tok, qvec, CBM_SEM_DIM, idf);
+        quantize_vector(vec, qvec);
+        if (cbm_gbuf_store_token_vector(vector_output, tok, qvec, CBM_SEM_DIM, idf) != 0)
+            return false;
     }
     cbm_log_info("pass.semantic.token_vectors", "count", itoa_log(tv_count));
+    CBM_PROF_END_N("semantic_edges", "3c_token_vec_export_seq", t_phase3c, tv_count);
+    return true;
 }
 
 /* Phase 5a: generate NUM_HYPERPLANES × CBM_SEM_DIM deterministic random
@@ -1316,11 +1365,8 @@ static hyperplane_row_t *phase5a_build_hyperplanes(void) {
 /* Phase 1b: decode per-function minhash/profile/API/type/deco vectors in
  * parallel.  Must be called after cbm_sem_ensure_ready() so the pretrained
  * token map is initialized. */
-static void phase1b_decode_and_build(cbm_sem_func_t *funcs, const cbm_gbuf_node_t **node_ptrs,
+static bool phase1b_decode_and_build(cbm_sem_func_t *funcs, const cbm_gbuf_node_t **node_ptrs,
                                      const cbm_gbuf_t *gbuf, int func_count, int worker_count) {
-    if (func_count <= 0) {
-        return;
-    }
     collect_ctx_t cc = {
         .funcs = funcs,
         .node_ptrs = node_ptrs,
@@ -1330,6 +1376,7 @@ static void phase1b_decode_and_build(cbm_sem_func_t *funcs, const cbm_gbuf_node_
     atomic_init(&cc.next_idx, 0);
     cbm_parallel_for_opts_t opts = {.max_workers = worker_count, .force_pthreads = false};
     cbm_parallel_for(worker_count, collect_worker, &cc, opts);
+    return !atomic_load(&cc.failed);
 }
 
 /* Phase 2: tokenize each function's metadata in parallel, filling
@@ -1348,9 +1395,6 @@ static void phase2_tokenize(const cbm_gbuf_node_t **node_ptrs, cbm_gbuf_t *gbuf,
         cbm_free(CBM_MEM_CLASS_SEMANTIC, tok_worker);
         cbm_free(CBM_MEM_CLASS_SEMANTIC, tok_off);
         cbm_free(CBM_MEM_CLASS_SEMANTIC, offsets);
-        for (int f = 0; f < func_count; f++) {
-            token_counts[f] = 0;
-        }
         return;
     }
     tokenize_ctx_t tc = {
@@ -1373,7 +1417,9 @@ static void phase2_tokenize(const cbm_gbuf_node_t **node_ptrs, cbm_gbuf_t *gbuf,
     for (int w = 0; w < worker_count; w++) {
         total += bufs[w].count;
     }
-    char **packed = cbm_alloc(CBM_MEM_CLASS_SEMANTIC, (total ? total : 1) * sizeof(char *));
+    char **packed = atomic_load(&tc.failed)
+                        ? NULL
+                        : cbm_alloc(CBM_MEM_CLASS_SEMANTIC, (total ? total : 1) * sizeof(char *));
     if (packed) {
         size_t base = 0;
         for (int w = 0; w < worker_count; w++) {
@@ -1390,10 +1436,6 @@ static void phase2_tokenize(const cbm_gbuf_node_t **node_ptrs, cbm_gbuf_t *gbuf,
         for (int f = 0; f < func_count; f++) {
             offsets[f] = bufs[tok_worker[f]].cap + tok_off[f];
         }
-    } else {
-        for (int f = 0; f < func_count; f++) {
-            token_counts[f] = 0;
-        }
     }
     for (int w = 0; w < worker_count; w++) {
         cbm_free(CBM_MEM_CLASS_SEMANTIC, bufs[w].items);
@@ -1405,68 +1447,98 @@ static void phase2_tokenize(const cbm_gbuf_node_t **node_ptrs, cbm_gbuf_t *gbuf,
     *out_offsets = offsets;
 }
 
-/* Phase 4a: build per-function TF-IDF + RI vectors in parallel, producing
- * int8-quantized qvecs for subsequent storage.  Phase 4b runs sequentially
- * to store them in gbuf because gbuf is not thread-safe. */
-static void phase4_build_and_store_vectors(cbm_gbuf_t *gbuf, cbm_sem_func_t *funcs,
+/* Build per-function vectors in parallel and write optional int8 lookup
+ * vectors in function order. Reuse one bounded staging buffer for the copies. */
+static bool phase4_build_and_store_vectors(cbm_gbuf_t *vector_output, cbm_sem_func_t *funcs,
                                            char **all_tokens, const size_t *offsets,
                                            int *token_counts, cbm_sem_corpus_t *corpus,
                                            int func_count, int worker_count) {
-    uint8_t *qvecs = cbm_alloc(CBM_MEM_CLASS_SEMANTIC, (size_t)func_count * CBM_SEM_DIM);
-    if (!qvecs) {
-        return;
+    if (!all_tokens || !offsets) {
+        return false;
     }
-    vec_build_ctx_t vc = {
-        .funcs = funcs,
-        .all_tokens = all_tokens,
-        .offsets = offsets,
-        .token_counts = token_counts,
-        .corpus = corpus,
-        .qvecs = qvecs,
-        .func_count = func_count,
-    };
-    atomic_init(&vc.next_idx, 0);
+    enum { VECTOR_BATCH_FUNCS = 4096, INLINE_FUNCS = 8 };
+    uint8_t local[INLINE_FUNCS * CBM_SEM_DIM];
+    int batch = func_count;
+    uint8_t *qvecs = NULL;
+    if (vector_output) {
+        batch = batch < VECTOR_BATCH_FUNCS ? batch : VECTOR_BATCH_FUNCS;
+        if (batch > INLINE_FUNCS)
+            qvecs = cbm_alloc(CBM_MEM_CLASS_SEMANTIC, (size_t)batch * CBM_SEM_DIM);
+        /* A lost staging allocation must not silently drop this batch's vectors. */
+        if (!qvecs) {
+            qvecs = local;
+            batch = INLINE_FUNCS;
+        }
+    }
     cbm_parallel_for_opts_t opts = {.max_workers = worker_count, .force_pthreads = false};
-    cbm_parallel_for(worker_count, vec_build_worker, &vc, opts);
-    for (int f = 0; f < func_count; f++) {
-        cbm_gbuf_store_vector(gbuf, funcs[f].node_id, &qvecs[(ptrdiff_t)f * CBM_SEM_DIM],
-                              CBM_SEM_DIM);
+    bool ok = true;
+    for (int first = 0; ok && first < func_count;) {
+        int remaining = func_count - first;
+        int count = remaining < batch ? remaining : batch;
+        vec_build_ctx_t vc = {
+            .funcs = funcs + first,
+            .all_tokens = all_tokens,
+            .offsets = offsets + first,
+            .token_counts = token_counts + first,
+            .corpus = corpus,
+            .qvecs = qvecs,
+            .func_count = count,
+        };
+        atomic_init(&vc.next_idx, 0);
+        if (qvecs == local)
+            vec_build_worker(0, &vc);
+        else
+            cbm_parallel_for(worker_count, vec_build_worker, &vc, opts);
+        ok = !atomic_load(&vc.failed);
+        if (qvecs) {
+            for (int f = 0; ok && f < count; f++) {
+                ok = cbm_gbuf_store_vector(vector_output, funcs[first + f].node_id,
+                                           &qvecs[(size_t)f * CBM_SEM_DIM], CBM_SEM_DIM) == 0;
+            }
+        }
+        first += count;
     }
-    cbm_free(CBM_MEM_CLASS_SEMANTIC, qvecs);
+    if (qvecs != local)
+        cbm_free(CBM_MEM_CLASS_SEMANTIC, qvecs);
+    return ok;
 }
 
 /* Phase 5: hyperplane generation → signatures → LSH bucket population.
  * Returns the malloc'd signatures array and band_buckets[] via out-params;
  * caller frees both. */
-static void phase5_lsh_build(cbm_sem_func_t *funcs, int func_count, int worker_count,
+static bool phase5_lsh_build(cbm_sem_func_t *funcs, int func_count, int worker_count,
                              uint64_t **out_signatures, sem_bucket_t ***out_buckets) {
     hyperplane_row_t *hyperplanes = phase5a_build_hyperplanes();
     uint64_t *signatures =
         cbm_calloc(CBM_MEM_CLASS_SEMANTIC, (size_t)((size_t)func_count) * (sizeof(uint64_t)));
-    if (hyperplanes && signatures) {
-        sig_build_ctx_t sc = {
-            .funcs = funcs,
-            .signatures = signatures,
-            .hyperplanes = hyperplanes,
-            .func_count = func_count,
-        };
-        atomic_init(&sc.next_idx, 0);
-        cbm_parallel_for_opts_t opts = {.max_workers = worker_count, .force_pthreads = false};
-        cbm_parallel_for(worker_count, sig_build_worker, &sc, opts);
+    *out_signatures = signatures;
+    if (!hyperplanes || !signatures) {
+        cbm_free(CBM_MEM_CLASS_SEMANTIC, hyperplanes);
+        return false;
     }
+    sig_build_ctx_t sc = {
+        .funcs = funcs,
+        .signatures = signatures,
+        .hyperplanes = hyperplanes,
+        .func_count = func_count,
+    };
+    atomic_init(&sc.next_idx, 0);
+    cbm_parallel_for_opts_t opts = {.max_workers = worker_count, .force_pthreads = false};
+    cbm_parallel_for(worker_count, sig_build_worker, &sc, opts);
     cbm_free(CBM_MEM_CLASS_SEMANTIC, hyperplanes);
 
     sem_bucket_t **band_buckets =
         cbm_calloc(CBM_MEM_CLASS_SEMANTIC, (size_t)(SEM_LSH_BANDS) * (sizeof(sem_bucket_t *)));
-    if (band_buckets) {
-        for (int b = 0; b < SEM_LSH_BANDS; b++) {
-            band_buckets[b] = cbm_calloc(CBM_MEM_CLASS_SEMANTIC,
-                                         (size_t)(SEM_BUCKET_COUNT) * (sizeof(sem_bucket_t)));
-        }
-        phase5c_build_lsh_buckets(signatures, func_count, band_buckets);
-    }
-    *out_signatures = signatures;
     *out_buckets = band_buckets;
+    if (!band_buckets)
+        return false;
+    for (int b = 0; b < SEM_LSH_BANDS; b++) {
+        band_buckets[b] =
+            cbm_calloc_array(CBM_MEM_CLASS_SEMANTIC, SEM_BUCKET_COUNT, sizeof(sem_bucket_t));
+        if (!band_buckets[b])
+            return false;
+    }
+    return phase5c_build_lsh_buckets(signatures, func_count, band_buckets);
 }
 
 /* Checksum every input the scorer reads, so two runs can be compared at the
@@ -1623,7 +1695,7 @@ static void phase6a_score_candidates(cbm_sem_func_t *funcs, uint64_t *signatures
     cbm_parallel_for(worker_count, score_worker, &sc, opts);
 }
 
-/* Phase 7: free LSH bucket storage (items arrays and the per-band arrays). */
+/* Free LSH bucket storage (items arrays and the per-band arrays). */
 static void free_lsh_buckets(sem_bucket_t **band_buckets) {
     if (!band_buckets) {
         return;
@@ -1640,29 +1712,15 @@ static void free_lsh_buckets(sem_bucket_t **band_buckets) {
     cbm_free(CBM_MEM_CLASS_SEMANTIC, band_buckets);
 }
 
-/* Phases 3a/3b/3c bundled: create corpus, batch-add docs, finalize, export
- * enriched token vectors to the graph buffer.  Returns the new corpus, which
- * the caller must cbm_sem_corpus_free() later. */
-static cbm_sem_corpus_t *run_corpus_phase(cbm_gbuf_t *gbuf, char **all_tokens,
-                                          const size_t *offsets, int *token_counts,
-                                          int func_count) {
-    CBM_PROF_START(t_phase3a);
-    cbm_sem_corpus_t *corpus = cbm_sem_corpus_new();
-    sem_tokens_hash(all_tokens, offsets, token_counts, func_count);
-    cbm_sem_corpus_add_docs_batch(corpus, all_tokens, offsets, token_counts, func_count);
-    CBM_PROF_END_N("semantic_edges", "3a_corpus_batch", t_phase3a, func_count);
-
+static bool finish_corpus(cbm_gbuf_t *vector_output, cbm_sem_corpus_t *corpus) {
     CBM_PROF_START(t_phase3b);
-    cbm_sem_corpus_finalize(corpus);
+    if (!cbm_sem_corpus_finalize(corpus))
+        return false;
     sem_corpus_dump(corpus, "corpus");
     CBM_PROF_END_N("semantic_edges", "3b_corpus_finalize_seq", t_phase3b,
                    cbm_sem_corpus_token_count(corpus));
 
-    CBM_PROF_START(t_phase3c);
-    phase3c_export_token_vectors(gbuf, corpus);
-    CBM_PROF_END_N("semantic_edges", "3c_token_vec_export_seq", t_phase3c,
-                   cbm_sem_corpus_token_count(corpus));
-    return corpus;
+    return phase3c_export_token_vectors(vector_output, corpus);
 }
 
 /* Phases 6a/6b bundled: parallel scoring + sequential merge of deferred
@@ -1677,10 +1735,7 @@ static int run_scoring_phase(cbm_gbuf_t *gbuf, cbm_sem_func_t *funcs, uint64_t *
     if (!edge_counts || !worker_bufs) {
         cbm_free(CBM_MEM_CLASS_SEMANTIC, edge_counts);
         cbm_free(CBM_MEM_CLASS_SEMANTIC, worker_bufs);
-        return 0;
-    }
-    for (int w = 0; w < worker_count; w++) {
-        deferred_buf_init(&worker_bufs[w]);
+        return -1;
     }
 
     /* The measuring harness may record pairs below the threshold (never
@@ -1714,26 +1769,14 @@ static int run_scoring_phase(cbm_gbuf_t *gbuf, cbm_sem_func_t *funcs, uint64_t *
     return total;
 }
 
-/* Free the per-function arrays malloc'd during phases 1b and 4a. */
 static void free_token_pool_entry(const char *key, void *value, void *ud) {
     (void)key; /* key == value: one owned string per unique token */
     (void)ud;
     cbm_free(CBM_MEM_CLASS_SEMANTIC, value);
 }
 
-/* all_tokens slots BORROW their strings from the per-worker intern pools;
- * the pools own exactly one copy per unique token per worker. */
-static void free_funcs_and_tokens(cbm_sem_func_t *funcs, int func_count, char **all_tokens,
-                                  size_t *offsets, const int *token_counts, CBMHashTable **pools,
-                                  int worker_count) {
-    (void)token_counts;
-    cbm_free(CBM_MEM_CLASS_SEMANTIC, offsets);
-    for (int f = 0; f < func_count; f++) {
-        cbm_free(CBM_MEM_CLASS_SEMANTIC, funcs[f].tfidf_indices);
-        cbm_free(CBM_MEM_CLASS_SEMANTIC, funcs[f].tfidf_weights);
-    }
-    cbm_free(CBM_MEM_CLASS_SEMANTIC, all_tokens);
-    cbm_free(CBM_MEM_CLASS_SEMANTIC, funcs);
+/* Packed token arrays borrow their strings from these per-worker pools. */
+static void free_token_pools(CBMHashTable **pools, int worker_count) {
     if (pools) {
         for (int w = 0; w < worker_count; w++) {
             if (pools[w]) {
@@ -1821,15 +1864,7 @@ static int sem_batch_size(int func_count) {
     return (int)batch;
 }
 
-/* One batch of the token phases: tokenize functions [first, first+count) into
- * a fresh packed array the caller frees with sem_batch_free_tokens(). */
-static void sem_batch_tokenize(const cbm_gbuf_node_t **node_ptrs, cbm_gbuf_t *gbuf, int first,
-                               int count, int worker_count, CBMHashTable **pools, int *token_counts,
-                               char ***out_tokens, size_t **out_offsets) {
-    phase2_tokenize(node_ptrs + first, gbuf, out_tokens, out_offsets, token_counts + first, count,
-                    worker_count, pools);
-}
-
+/* Strings belong to the worker pools, only the pointer array is batch-local. */
 static void sem_batch_free_tokens(char **tokens, size_t *offsets) {
     cbm_free(CBM_MEM_CLASS_SEMANTIC, tokens);
     cbm_free(CBM_MEM_CLASS_SEMANTIC, offsets);
@@ -1838,56 +1873,51 @@ static void sem_batch_free_tokens(char **tokens, size_t *offsets) {
 /* Phases 2-4 in headroom-sized batches. The corpus is fed batch by batch
  * (its per-doc token ids are ints, kept for co-occurrence), finalized once,
  * then vectors are built batch by batch from a second tokenization. */
-static cbm_sem_corpus_t *run_token_phases_batched(cbm_gbuf_t *gbuf, cbm_sem_func_t *funcs,
-                                                  const cbm_gbuf_node_t **node_ptrs,
-                                                  int *token_counts, int func_count, int batch,
-                                                  int worker_count, CBMHashTable **token_pools) {
+static bool run_token_phases_batched(cbm_gbuf_t *gbuf, cbm_gbuf_t *vector_output,
+                                     cbm_sem_func_t *funcs, const cbm_gbuf_node_t **node_ptrs,
+                                     int *token_counts, int func_count, int batch, int worker_count,
+                                     CBMHashTable **token_pools, cbm_sem_corpus_t *corpus) {
     CBM_PROF_START(t_phase2);
-    cbm_sem_corpus_t *corpus = cbm_sem_corpus_new();
-    for (int first = 0; first < func_count; first += batch) {
+    for (int first = 0; first < func_count;) {
         int count = func_count - first < batch ? func_count - first : batch;
         char **tokens = NULL;
         size_t *offsets = NULL;
-        sem_batch_tokenize(node_ptrs, gbuf, first, count, worker_count, token_pools, token_counts,
-                           &tokens, &offsets);
-        if (tokens && offsets) {
+        phase2_tokenize(node_ptrs + first, gbuf, &tokens, &offsets, token_counts + first, count,
+                        worker_count, token_pools);
+        if (tokens)
             sem_tokens_hash(tokens, offsets, token_counts + first, count);
-            cbm_sem_corpus_add_docs_batch(corpus, tokens, offsets, token_counts + first, count);
-        }
+        bool ok = tokens && cbm_sem_corpus_add_docs_batch(corpus, tokens, offsets,
+                                                          token_counts + first, count);
         sem_batch_free_tokens(tokens, offsets);
+        if (!ok)
+            return false;
+        first += count;
         cbm_mem_release_to_os(); /* the batch's pages leave the charge now, not at the mark */
     }
     CBM_PROF_END_N("semantic_edges", "2+3a_tokenize_count_batched", t_phase2, func_count);
     sem_mem_mark("3a_corpus_batched");
 
-    CBM_PROF_START(t_phase3b);
-    cbm_sem_corpus_finalize(corpus);
-    sem_corpus_dump(corpus, "corpus");
-    CBM_PROF_END_N("semantic_edges", "3b_corpus_finalize_seq", t_phase3b,
-                   cbm_sem_corpus_token_count(corpus));
-    CBM_PROF_START(t_phase3c);
-    phase3c_export_token_vectors(gbuf, corpus);
-    CBM_PROF_END_N("semantic_edges", "3c_token_vec_export_seq", t_phase3c,
-                   cbm_sem_corpus_token_count(corpus));
+    if (!finish_corpus(vector_output, corpus))
+        return false;
     sem_mem_mark("3c_export");
 
     CBM_PROF_START(t_phase4);
-    for (int first = 0; first < func_count; first += batch) {
+    for (int first = 0; first < func_count;) {
         int count = func_count - first < batch ? func_count - first : batch;
         char **tokens = NULL;
         size_t *offsets = NULL;
-        sem_batch_tokenize(node_ptrs, gbuf, first, count, worker_count, token_pools, token_counts,
-                           &tokens, &offsets);
-        if (tokens && offsets) {
-            phase4_build_and_store_vectors(gbuf, funcs + first, tokens, offsets,
-                                           token_counts + first, corpus, count, worker_count);
-        }
+        phase2_tokenize(node_ptrs + first, gbuf, &tokens, &offsets, token_counts + first, count,
+                        worker_count, token_pools);
+        bool ok = phase4_build_and_store_vectors(vector_output, funcs + first, tokens, offsets,
+                                                 token_counts + first, corpus, count, worker_count);
         sem_batch_free_tokens(tokens, offsets);
+        if (!ok)
+            return false;
+        first += count;
         cbm_mem_release_to_os();
     }
     CBM_PROF_END_N("semantic_edges", "2+4_tokenize_vectorize_batched", t_phase4, func_count);
-    sem_mem_mark("4_vectors");
-    return corpus;
+    return true;
 }
 
 /* ── Pass entry point ────────────────────────────────────────────── */
@@ -2054,7 +2084,7 @@ static bool doc_heading_is_release(const char *lc) {
 
 /* Can this section be about code? (heading kind, body length, link share) */
 static bool doc_section_gated(const cbm_gbuf_node_t *sec, char *body) {
-    char lc[CBM_SZ_256];
+    char lc[CBM_SZ_256] = {0};
     size_t n = 0;
     for (const char *p = sec->name ? sec->name : ""; *p && n + SKIP_ONE < sizeof(lc); p++) {
         lc[n++] = (char)tolower((unsigned char)*p);
@@ -2126,10 +2156,7 @@ static bool doc_is_test_function(const cbm_gbuf_node_t *fn) {
 /* The section's tokens (heading + body); the caller frees each token. */
 static int doc_section_tokens(const cbm_gbuf_node_t *n, const char *body, char **tokens) {
     int count = cbm_sem_tokenize(n->name, tokens, SEM_DOC_MAX_TOKENS);
-    if (body && count < SEM_DOC_MAX_TOKENS) {
-        count += cbm_sem_tokenize(body, tokens + count, SEM_DOC_MAX_TOKENS - count);
-    }
-    return count;
+    return append_tokens(tokens, count, SEM_DOC_MAX_TOKENS, body);
 }
 
 /* Dot product and shared-term count of a section and an ascending term list
@@ -2362,6 +2389,8 @@ static bool doc_scratch_name(doc_scratch_t *sc, const cbm_sem_corpus_t *corpus, 
     int idx[SEM_DOC_NAME_TOKENS];
     float w[SEM_DOC_NAME_TOKENS];
     int nt = cbm_sem_tokenize(name, tok, SEM_DOC_NAME_TOKENS);
+    if (nt < 0)
+        return false;
     int nw = nt > 0 ? cbm_sem_tfidf_terms(corpus, tok, NULL, nt, idx, w) : 0;
     for (int t = 0; t < nt; t++) {
         cbm_free(CBM_MEM_CLASS_SEMANTIC, tok[t]);
@@ -2459,6 +2488,8 @@ static bool doc_files_build(const cbm_gbuf_t *gbuf, const cbm_sem_func_t *funcs,
             df->node[df->count] = files[i];
             cbm_ht_set(df->by_path, path, (void *)(intptr_t)(df->count + SKIP_ONE));
             df->count++;
+            if (cbm_ht_count(df->by_path) != (uint32_t)df->count)
+                return false;
         }
     }
     for (int f = 0; f < func_count; f++) {
@@ -2556,6 +2587,11 @@ static CBMHashTable *doc_code_dirs(const doc_files_t *df) {
                 cbm_free(CBM_MEM_CLASS_SEMANTIC, key);
             } else {
                 cbm_ht_set(dirs, key, (void *)(intptr_t)SKIP_ONE);
+                if (!cbm_ht_has(dirs, key)) {
+                    cbm_free(CBM_MEM_CLASS_SEMANTIC, key);
+                    doc_code_dirs_free(dirs);
+                    return NULL;
+                }
             }
         }
     }
@@ -2617,6 +2653,7 @@ static bool doc_place_build(const cbm_gbuf_t *gbuf, const cbm_gbuf_node_t **secs
             int prev = (int)(intptr_t)cbm_ht_get(firsts, path) - SKIP_ONE;
             if (prev < 0 || secs[s]->start_line < secs[prev]->start_line) {
                 cbm_ht_set(firsts, path, (void *)(intptr_t)(s + SKIP_ONE));
+                ok = cbm_ht_has(firsts, path);
             }
         }
     }
@@ -2627,9 +2664,10 @@ static bool doc_place_build(const cbm_gbuf_t *gbuf, const cbm_gbuf_node_t **secs
     const cbm_gbuf_node_t **folders = NULL;
     int nfold = 0;
     if (ok && cbm_gbuf_find_by_label(gbuf, "Folder", &folders, &nfold) == 0) {
-        for (int i = 0; i < nfold; i++) {
+        for (int i = 0; ok && i < nfold; i++) {
             if (folders[i]->file_path && folders[i]->file_path[0]) {
                 cbm_ht_set(pl->folders, folders[i]->file_path, (void *)folders[i]);
+                ok = cbm_ht_has(pl->folders, folders[i]->file_path);
             }
         }
     }
@@ -2660,6 +2698,7 @@ typedef struct {
     int nterms; /* the corpus's terms: the dense section vector's length */
     doc_result_t *res;
     _Atomic int next;
+    atomic_bool failed;
 } doc_ctx_t;
 
 /* Name-field evidence of one hit: the function's name tokens that the
@@ -2762,6 +2801,10 @@ static void doc_section_one(doc_ctx_t *dc, int s, int *stamp, doc_cand_t *cands,
     }
     char *tokens[SEM_DOC_MAX_TOKENS];
     int count = doc_section_tokens(dc->secs[s], body, tokens);
+    if (count < 0) {
+        atomic_store(&dc->failed, true);
+        return;
+    }
     int ns = cbm_sem_tfidf_terms(dc->corpus, tokens, NULL, count, sidx, sw);
     for (int t = 0; t < count; t++) {
         cbm_free(CBM_MEM_CLASS_SEMANTIC, tokens[t]);
@@ -2841,6 +2884,8 @@ static void doc_section_worker(int worker_id, void *ctx_ptr) {
             }
             doc_section_one(dc, s, stamp, cands, sidx, sw, body, fstamp, fc, secw, secmark);
         }
+    } else {
+        atomic_store(&dc->failed, true);
     }
     cbm_free(CBM_MEM_CLASS_SEMANTIC, stamp);
     cbm_free(CBM_MEM_CLASS_SEMANTIC, cands);
@@ -3046,23 +3091,94 @@ static cbm_doc_candidate_t *doc_candidate_rows(const cbm_gbuf_t *gbuf, const doc
     return rw.rows;
 }
 
-static void phase6c_doc_sections(cbm_pipeline_ctx_t *ctx, const cbm_sem_func_t *funcs,
+static int doc_name_indices(const cbm_gbuf_node_t *fn, const cbm_sem_corpus_t *corpus,
+                            int *name_idx) {
+    char *tok[SEM_DOC_NAME_TOKENS];
+    int nt = fn && fn->name ? cbm_sem_tokenize(fn->name, tok, SEM_DOC_NAME_TOKENS) : 0;
+    if (nt < 0)
+        return -1;
+    int m = 0;
+    for (int t = 0; t < nt; t++) {
+        int idx = cbm_sem_corpus_token_index(corpus, tok[t]);
+        bool dup = false;
+        for (int u = 0; u < m; u++) {
+            dup = dup || name_idx[u] == idx;
+        }
+        if (idx >= 0 && !dup) {
+            name_idx[m++] = idx;
+        }
+        cbm_free(CBM_MEM_CLASS_SEMANTIC, tok[t]);
+    }
+
+    return m;
+}
+
+static void dump_doc_signals(const cbm_gbuf_t *gbuf, const doc_ctx_t *dc,
+                             const doc_place_t *place) {
+    char path[CBM_SZ_1K];
+    FILE *out = cbm_safe_getenv("CBM_SEM_DOC_SIGNALS", path, sizeof(path), NULL)
+                    ? cbm_fopen(path, "w")
+                    : NULL;
+    for (int s = 0; out && s < dc->nsec; s++) {
+        doc_section_lines(out, gbuf, dc, place, s);
+    }
+    /* CBM_SEM_DOC_FUNCS=<path>: every function with its location and the
+     * test flag, for measuring candidates the TF-IDF generator does not
+     * produce (judged samples only). */
+    char fpath[CBM_SZ_1K];
+    FILE *fout = cbm_safe_getenv("CBM_SEM_DOC_FUNCS", fpath, sizeof(fpath), NULL)
+                     ? cbm_fopen(fpath, "w")
+                     : NULL;
+    for (int f = 0; fout && f < dc->func_count; f++) {
+        const cbm_gbuf_node_t *fn = cbm_gbuf_find_by_id(gbuf, dc->funcs[f].node_id);
+        (void)fprintf(fout, "%s\t%s:%d-%d\t%d\n",
+                      fn && fn->qualified_name ? fn->qualified_name : "?",
+                      fn && fn->file_path ? fn->file_path : "?", fn ? fn->start_line : 0,
+                      fn ? fn->end_line : 0, dc->is_test[f] ? 1 : 0);
+    }
+    if (fout) {
+        (void)fclose(fout);
+    }
+    if (out)
+        (void)fclose(out);
+}
+
+static bool score_doc_sections(cbm_pipeline_ctx_t *ctx, doc_ctx_t *dc, const doc_place_t *place,
+                               int worker_count) {
+    atomic_init(&dc->next, 0);
+    cbm_parallel_for_opts_t opts = {.max_workers = worker_count, .force_pthreads = false};
+    cbm_parallel_for(worker_count, doc_section_worker, dc, opts);
+    if (atomic_load(&dc->failed))
+        return false;
+    int row_count = 0;
+    cbm_doc_candidate_t *rows = doc_candidate_rows(ctx->gbuf, dc, place, &row_count);
+    if (!rows)
+        return false;
+    cbm_pipeline_set_doc_candidates(ctx->pipeline, rows, row_count);
+    cbm_log_info("pass.semantic.doc_candidates", "sections", itoa_log(dc->nsec), "files",
+                 itoa_log(dc->files->count), "rows", itoa_log(row_count));
+
+    dump_doc_signals(ctx->gbuf, dc, place);
+    return true;
+}
+
+static int doc_key_df(int count) {
+    int limit = count / SEM_DOC_KEY_DF_DIV;
+    return limit < SEM_DOC_KEY_DF_MIN ? SEM_DOC_KEY_DF_MIN : limit;
+}
+
+static bool phase6c_doc_sections(cbm_pipeline_ctx_t *ctx, const cbm_sem_func_t *funcs,
                                  int func_count, const cbm_sem_corpus_t *corpus, int worker_count) {
     const cbm_gbuf_t *gbuf = ctx->gbuf;
     if (!corpus || func_count <= 0) {
-        return;
-    }
-    /* doc_candidates off: no scoring and no rows (the scoring grows with
-     * sections x functions; on the Linux kernel it is ~174 s of the index). */
-    if (!cbm_pipeline_doc_candidates_enabled(ctx->pipeline)) {
-        cbm_log_info("pass.semantic.doc_candidates", "skipped", "doc_candidates_off");
-        return;
+        return false;
     }
     const cbm_gbuf_node_t **found = NULL;
     int nsec = 0;
     if (cbm_gbuf_find_by_label(gbuf, "Section", &found, &nsec) != 0 || nsec == 0) {
-        return;
+        return true;
     }
+    bool ok = false;
     int nterms = cbm_sem_corpus_token_count(corpus);
     const cbm_gbuf_node_t **secs = cbm_alloc(CBM_MEM_CLASS_SEMANTIC, (size_t)nsec * sizeof(*secs));
     int *post_off = cbm_calloc(CBM_MEM_CLASS_SEMANTIC, ((size_t)nterms + SKIP_ONE) * sizeof(int));
@@ -3080,63 +3196,42 @@ static void phase6c_doc_sections(cbm_pipeline_ctx_t *ctx, const cbm_sem_func_t *
     doc_place_t place = {0};
     int *post_f = NULL;
     int *cursor = NULL;
-    FILE *out = NULL;
-    if (secs && post_off && fnorm && is_test && name_off && name_idx && res && fn_paths && ffile) {
-        for (int f = 0; f < func_count; f++) {
-            for (int k = 0; k < funcs[f].tfidf_len; k++) {
-                post_off[funcs[f].tfidf_indices[k] + SKIP_ONE]++;
-            }
-            fnorm[f] = terms_norm(funcs[f].tfidf_weights, funcs[f].tfidf_len);
-            const cbm_gbuf_node_t *fn = cbm_gbuf_find_by_id(gbuf, funcs[f].node_id);
-            is_test[f] = doc_is_test_function(fn);
-            fn_paths[f] = fn && fn->file_path ? fn->file_path : "";
-            char *tok[SEM_DOC_NAME_TOKENS];
-            int nt = fn && fn->name ? cbm_sem_tokenize(fn->name, tok, SEM_DOC_NAME_TOKENS) : 0;
-            int base = name_off[f];
-            int m = 0;
-            for (int t = 0; t < nt; t++) {
-                int idx = cbm_sem_corpus_token_index(corpus, tok[t]);
-                bool dup = false;
-                for (int u = 0; u < m; u++) {
-                    dup = dup || name_idx[base + u] == idx;
-                }
-                if (idx >= 0 && !dup) {
-                    name_idx[base + m++] = idx;
-                }
-                cbm_free(CBM_MEM_CLASS_SEMANTIC, tok[t]);
-            }
-            name_off[f + SKIP_ONE] = base + m;
+    if (!secs || !post_off || !fnorm || !is_test || !name_off || !name_idx || !res || !fn_paths ||
+        !ffile)
+        goto cleanup;
+    for (int f = 0; f < func_count; f++) {
+        for (int k = 0; k < funcs[f].tfidf_len; k++) {
+            post_off[funcs[f].tfidf_indices[k] + SKIP_ONE]++;
         }
-        for (int t = 0; t < nterms; t++) {
-            post_off[t + SKIP_ONE] += post_off[t];
-        }
-        post_f =
-            cbm_alloc(CBM_MEM_CLASS_SEMANTIC, ((size_t)post_off[nterms] + SKIP_ONE) * sizeof(int));
-        cursor = cbm_calloc(CBM_MEM_CLASS_SEMANTIC, ((size_t)nterms + SKIP_ONE) * sizeof(int));
+        fnorm[f] = terms_norm(funcs[f].tfidf_weights, funcs[f].tfidf_len);
+        const cbm_gbuf_node_t *fn = cbm_gbuf_find_by_id(gbuf, funcs[f].node_id);
+        is_test[f] = doc_is_test_function(fn);
+        fn_paths[f] = fn && fn->file_path ? fn->file_path : "";
+        int base = name_off[f];
+        int m = doc_name_indices(fn, corpus, name_idx + base);
+        if (m < 0)
+            goto cleanup;
+        name_off[f + SKIP_ONE] = base + m;
     }
-    if (post_f && cursor) {
-        for (int f = 0; f < func_count; f++) {
-            for (int k = 0; k < funcs[f].tfidf_len; k++) {
-                int t = funcs[f].tfidf_indices[k];
-                post_f[post_off[t] + cursor[t]++] = f;
-            }
-        }
-        memcpy(secs, found, (size_t)nsec * sizeof(*secs));
-        qsort(secs, (size_t)nsec, sizeof(*secs), cmp_section_node);
+    for (int t = 0; t < nterms; t++) {
+        post_off[t + SKIP_ONE] += post_off[t];
     }
+    post_f = cbm_alloc(CBM_MEM_CLASS_SEMANTIC, ((size_t)post_off[nterms] + SKIP_ONE) * sizeof(int));
+    cursor = cbm_calloc(CBM_MEM_CLASS_SEMANTIC, ((size_t)nterms + SKIP_ONE) * sizeof(int));
+    if (!post_f || !cursor)
+        goto cleanup;
+    for (int f = 0; f < func_count; f++) {
+        for (int k = 0; k < funcs[f].tfidf_len; k++) {
+            int t = funcs[f].tfidf_indices[k];
+            post_f[post_off[t] + cursor[t]++] = f;
+        }
+    }
+    memcpy(secs, found, (size_t)nsec * sizeof(*secs));
+    qsort(secs, (size_t)nsec, sizeof(*secs), cmp_section_node);
     bool placed =
-        post_f && cursor &&
         doc_files_build(gbuf, funcs, func_count, is_test, corpus, nterms, &files, ffile) &&
         doc_place_build(gbuf, secs, nsec, &files, &place);
     if (placed) {
-        int key_df = func_count / SEM_DOC_KEY_DF_DIV;
-        if (key_df < SEM_DOC_KEY_DF_MIN) {
-            key_df = SEM_DOC_KEY_DF_MIN;
-        }
-        int file_key_df = files.count / SEM_DOC_KEY_DF_DIV;
-        if (file_key_df < SEM_DOC_KEY_DF_MIN) {
-            file_key_df = SEM_DOC_KEY_DF_MIN;
-        }
         doc_ctx_t dc = {.funcs = funcs,
                         .func_count = func_count,
                         .corpus = corpus,
@@ -3144,7 +3239,7 @@ static void phase6c_doc_sections(cbm_pipeline_ctx_t *ctx, const cbm_sem_func_t *
                         .nsec = nsec,
                         .post_off = post_off,
                         .post_f = post_f,
-                        .key_df = key_df,
+                        .key_df = doc_key_df(func_count),
                         .fnorm = fnorm,
                         .is_test = is_test,
                         .name_off = name_off,
@@ -3152,45 +3247,12 @@ static void phase6c_doc_sections(cbm_pipeline_ctx_t *ctx, const cbm_sem_func_t *
                         .fpath = fn_paths,
                         .home = (const char *const *)place.home,
                         .files = &files,
-                        .file_key_df = file_key_df,
+                        .file_key_df = doc_key_df(files.count),
                         .nterms = nterms,
                         .res = res};
-        atomic_init(&dc.next, 0);
-        cbm_parallel_for_opts_t opts = {.max_workers = worker_count, .force_pthreads = false};
-        cbm_parallel_for(worker_count, doc_section_worker, &dc, opts);
-        int row_count = 0;
-        cbm_doc_candidate_t *rows = doc_candidate_rows(gbuf, &dc, &place, &row_count);
-        cbm_pipeline_set_doc_candidates(ctx->pipeline, rows, row_count);
-        cbm_log_info("pass.semantic.doc_candidates", "sections", itoa_log(nsec), "files",
-                     itoa_log(files.count), "rows", itoa_log(row_count));
-        char path[CBM_SZ_1K];
-        out = cbm_safe_getenv("CBM_SEM_DOC_SIGNALS", path, sizeof(path), NULL)
-                  ? cbm_fopen(path, "w")
-                  : NULL;
-        for (int s = 0; out && s < nsec; s++) {
-            doc_section_lines(out, gbuf, &dc, &place, s);
-        }
-        /* CBM_SEM_DOC_FUNCS=<path>: every function with its location and the
-         * test flag, for measuring candidates the TF-IDF generator does not
-         * produce (judged samples only). */
-        char fpath[CBM_SZ_1K];
-        FILE *fout = cbm_safe_getenv("CBM_SEM_DOC_FUNCS", fpath, sizeof(fpath), NULL)
-                         ? cbm_fopen(fpath, "w")
-                         : NULL;
-        for (int f = 0; fout && f < func_count; f++) {
-            const cbm_gbuf_node_t *fn = cbm_gbuf_find_by_id(gbuf, funcs[f].node_id);
-            (void)fprintf(fout, "%s\t%s:%d-%d\t%d\n",
-                          fn && fn->qualified_name ? fn->qualified_name : "?",
-                          fn && fn->file_path ? fn->file_path : "?", fn ? fn->start_line : 0,
-                          fn ? fn->end_line : 0, is_test[f] ? 1 : 0);
-        }
-        if (fout) {
-            (void)fclose(fout);
-        }
+        ok = score_doc_sections(ctx, &dc, &place, worker_count);
     }
-    if (out) {
-        (void)fclose(out);
-    }
+cleanup:
     cbm_free(CBM_MEM_CLASS_SEMANTIC, cursor);
     cbm_free(CBM_MEM_CLASS_SEMANTIC, post_f);
     cbm_free(CBM_MEM_CLASS_SEMANTIC, secs);
@@ -3204,6 +3266,165 @@ static void phase6c_doc_sections(cbm_pipeline_ctx_t *ctx, const cbm_sem_func_t *
     cbm_free(CBM_MEM_CLASS_SEMANTIC, ffile);
     doc_place_free(&place, nsec);
     doc_files_free(&files);
+    return ok;
+}
+
+static bool run_token_phases_single(cbm_gbuf_t *gbuf, cbm_gbuf_t *vector_output,
+                                    cbm_sem_func_t *funcs, const cbm_gbuf_node_t **node_ptrs,
+                                    int *token_counts, int func_count, int worker_count,
+                                    CBMHashTable **token_pools, cbm_sem_corpus_t *corpus) {
+    char **all_tokens = NULL;
+    size_t *tok_offsets = NULL;
+    CBM_PROF_START(t_phase2);
+    phase2_tokenize(node_ptrs, gbuf, &all_tokens, &tok_offsets, token_counts, func_count,
+                    worker_count, token_pools);
+    CBM_PROF_END_N("semantic_edges", "2_tokenize_parallel", t_phase2, func_count);
+    cbm_free(CBM_MEM_CLASS_SEMANTIC, node_ptrs);
+    sem_mem_mark("2_tokenize");
+
+    /* Phase 3: Build corpus (batch add), finalize, export enriched token vectors. */
+    CBM_PROF_START(t_phase3a);
+    if (all_tokens)
+        sem_tokens_hash(all_tokens, tok_offsets, token_counts, func_count);
+    bool ok = all_tokens && cbm_sem_corpus_add_docs_batch(corpus, all_tokens, tok_offsets,
+                                                          token_counts, func_count);
+    CBM_PROF_END_N("semantic_edges", "3a_corpus_batch", t_phase3a, func_count);
+    ok = ok && finish_corpus(vector_output, corpus);
+    sem_mem_mark("3_corpus");
+
+    /* Phase 4: Build per-function TF-IDF + RI vectors (PARALLEL) and store them. */
+    CBM_PROF_START(t_phase4);
+    ok = ok && phase4_build_and_store_vectors(vector_output, funcs, all_tokens, tok_offsets,
+                                              token_counts, corpus, func_count, worker_count);
+    CBM_PROF_END_N("semantic_edges", "4_build_and_store_vec", t_phase4, func_count);
+    sem_batch_free_tokens(all_tokens, tok_offsets);
+    return ok;
+}
+
+/* Consumes node_ptrs, releasing the scan array as soon as tokenization ends. */
+static cbm_sem_corpus_t *build_semantic_vectors(cbm_gbuf_t *gbuf, cbm_gbuf_t *vector_output,
+                                                cbm_sem_func_t *funcs,
+                                                const cbm_gbuf_node_t **node_ptrs, int func_count,
+                                                int worker_count) {
+    /* Phase 2: Tokenize all nodes (PARALLEL) */
+    int *token_counts =
+        cbm_calloc(CBM_MEM_CLASS_SEMANTIC, (size_t)((size_t)func_count) * (sizeof(int)));
+
+    CBMHashTable **token_pools = cbm_calloc(CBM_MEM_CLASS_SEMANTIC, (size_t)((size_t)worker_count) *
+                                                                        (sizeof(CBMHashTable *)));
+    cbm_sem_corpus_t *corpus = cbm_sem_corpus_new();
+    bool ok = token_counts && token_pools && corpus;
+    for (int w = 0; ok && w < worker_count; w++) {
+        token_pools[w] = cbm_ht_create(CBM_SZ_1K);
+        ok = token_pools[w] != NULL;
+    }
+    int batch = sem_batch_size(func_count);
+    if (ok && batch < func_count) {
+        ok = run_token_phases_batched(gbuf, vector_output, funcs, node_ptrs, token_counts,
+                                      func_count, batch, worker_count, token_pools, corpus);
+        cbm_free(CBM_MEM_CLASS_SEMANTIC, node_ptrs);
+    } else if (ok) {
+        ok = run_token_phases_single(gbuf, vector_output, funcs, node_ptrs, token_counts,
+                                     func_count, worker_count, token_pools, corpus);
+    } else {
+        cbm_free(CBM_MEM_CLASS_SEMANTIC, node_ptrs);
+    }
+    free_token_pools(token_pools, worker_count);
+    cbm_free(CBM_MEM_CLASS_SEMANTIC, token_counts);
+    if (!ok) {
+        cbm_sem_corpus_free(corpus);
+        return NULL;
+    }
+    return corpus;
+}
+
+static int score_semantic_vectors(cbm_gbuf_t *gbuf, cbm_sem_func_t *funcs, int func_count,
+                                  int worker_count) {
+    cbm_sem_config_t cfg = cbm_sem_get_config();
+    int total_edges = -1;
+    /* Phase 5: LSH hyperplanes → signatures → buckets. */
+    uint64_t *signatures = NULL;
+    sem_bucket_t **band_buckets = NULL;
+    CBM_PROF_START(t_phase5);
+    bool ok = phase5_lsh_build(funcs, func_count, worker_count, &signatures, &band_buckets);
+    CBM_PROF_END_N("semantic_edges", "5_lsh_build", t_phase5, func_count);
+
+    if (ok) {
+        cbm_log_info("pass.semantic.lsh_built", "functions", itoa_log(func_count), "bands",
+                     itoa_log(SEM_LSH_BANDS));
+        sem_mem_mark("5_lsh");
+        total_edges =
+            run_scoring_phase(gbuf, funcs, signatures, band_buckets, cfg, func_count, worker_count);
+    }
+    free_lsh_buckets(band_buckets);
+    cbm_free(CBM_MEM_CLASS_SEMANTIC, signatures);
+    sem_mem_mark("6_score");
+    return total_edges;
+}
+
+static void release_semantic_data(cbm_sem_func_t *funcs, int func_count, cbm_sem_corpus_t *corpus) {
+    CBM_PROF_START(t_phase7);
+    for (int f = 0; f < func_count; f++) {
+        cbm_free(CBM_MEM_CLASS_SEMANTIC, funcs[f].tfidf_indices);
+        cbm_free(CBM_MEM_CLASS_SEMANTIC, funcs[f].tfidf_weights);
+    }
+    cbm_free(CBM_MEM_CLASS_SEMANTIC, funcs);
+    cbm_sem_corpus_free(corpus);
+    CBM_PROF_END("semantic_edges", "7_cleanup", t_phase7);
+}
+
+static int run_semantic_phases(cbm_pipeline_ctx_t *ctx, cbm_sem_func_t *funcs,
+                               const cbm_gbuf_node_t **node_ptrs, int func_count,
+                               bool doc_candidates) {
+    cbm_gbuf_t *gbuf = ctx->gbuf;
+    cbm_gbuf_t *vector_output = gbuf;
+    int worker_count = cbm_default_worker_count(false);
+    int total_edges = 0;
+    cbm_sem_corpus_t *corpus = NULL;
+    CBM_PROF_START(t_phase1b);
+    bool ok = cbm_sem_ensure_ready() &&
+              phase1b_decode_and_build(funcs, node_ptrs, gbuf, func_count, worker_count);
+    CBM_PROF_END_N("semantic_edges", "1b_decode_build_parallel", t_phase1b, func_count);
+    if (!ok) {
+        cbm_free(CBM_MEM_CLASS_SEMANTIC, node_ptrs);
+        goto cleanup;
+    }
+    cbm_log_info("pass.semantic.collected", "functions", itoa_log(func_count));
+    sem_mem_mark("1b_decode_build");
+
+    corpus =
+        build_semantic_vectors(gbuf, vector_output, funcs, node_ptrs, func_count, worker_count);
+    ok = corpus != NULL;
+    if (!ok)
+        goto cleanup;
+    if (!doc_candidates) {
+        cbm_sem_corpus_free(corpus);
+        corpus = NULL;
+    }
+    sem_mem_mark("4_vectors");
+
+    if (vector_output) {
+        cbm_log_info("pass.semantic.vectors_stored", "count", itoa_log(func_count));
+    }
+
+    if (ctx->mode != CBM_MODE_FAST) {
+        total_edges = score_semantic_vectors(gbuf, funcs, func_count, worker_count);
+        if (total_edges < 0) {
+            ok = false;
+            goto cleanup;
+        }
+    }
+
+    /* Phase 6c: doc sections -> function candidates (doc_link_candidates). */
+    if (doc_candidates) {
+        ok = phase6c_doc_sections(ctx, funcs, func_count, corpus, worker_count);
+    } else {
+        cbm_log_info("pass.semantic.doc_candidates", "skipped", "doc_candidates_off");
+    }
+
+cleanup:
+    release_semantic_data(funcs, func_count, corpus);
+    return ok ? total_edges : -1;
 }
 
 int cbm_pipeline_pass_semantic_edges(cbm_pipeline_ctx_t *ctx) {
@@ -3213,13 +3434,13 @@ int cbm_pipeline_pass_semantic_edges(cbm_pipeline_ctx_t *ctx) {
      * vectors phase 6c scores against) and 6c, never the LSH + scoring of
      * 5-6 -- and not at all with doc candidates off. */
     bool doc_only = ctx->mode == CBM_MODE_FAST;
-    if (doc_only && !cbm_pipeline_doc_candidates_enabled(ctx->pipeline)) {
+    bool doc_candidates = cbm_pipeline_doc_candidates_enabled(ctx->pipeline);
+    if (doc_only && !doc_candidates) {
         return 0;
     }
     cbm_log_info("pass.start", "pass", "semantic_edges", "doc_only", doc_only ? "true" : "false");
 
     cbm_gbuf_t *gbuf = ctx->gbuf;
-    cbm_sem_config_t cfg = cbm_sem_get_config();
 
     CBM_PROF_START(t_phase1a);
     cbm_sem_func_t *funcs = NULL;
@@ -3227,97 +3448,13 @@ int cbm_pipeline_pass_semantic_edges(cbm_pipeline_ctx_t *ctx) {
     int func_count = phase1_scan_functions(gbuf, &funcs, &node_ptrs);
     CBM_PROF_END_N("semantic_edges", "1a_scan_seq", t_phase1a, func_count);
 
-    /* Phase 1b: Decode minhash + profile + build api/type/deco vectors (PARALLEL). */
-    cbm_sem_ensure_ready();
-    CBM_PROF_START(t_phase1b);
-    phase1b_decode_and_build(funcs, node_ptrs, gbuf, func_count, cbm_default_worker_count(false));
-    CBM_PROF_END_N("semantic_edges", "1b_decode_build_parallel", t_phase1b, func_count);
-    cbm_log_info("pass.semantic.collected", "functions", itoa_log(func_count));
-
-    if (func_count < PSE_MIN_FUNCS_FOR_PAIR) {
-        cbm_free(CBM_MEM_CLASS_SEMANTIC, funcs);
-        cbm_free(CBM_MEM_CLASS_SEMANTIC, node_ptrs);
-        cbm_log_info("pass.done", "pass", "semantic_edges", "edges", "0");
-        return 0;
+    int edges = func_count > 0
+                    ? run_semantic_phases(ctx, funcs, node_ptrs, func_count, doc_candidates)
+                    : func_count;
+    if (edges < 0) {
+        cbm_log_error("pass.semantic.failed", "reason", "incomplete semantic data");
+        return CBM_PIPELINE_ABORT_PRESERVE_DB;
     }
-
-    sem_mem_mark("1b_decode_build");
-
-    /* Phase 2: Tokenize all nodes (PARALLEL) */
-    int worker_count = cbm_default_worker_count(false);
-    char **all_tokens = NULL;   /* packed by phase2_tokenize */
-    size_t *tok_offsets = NULL; /* per function: index into all_tokens */
-    int *token_counts =
-        cbm_calloc(CBM_MEM_CLASS_SEMANTIC, (size_t)((size_t)func_count) * (sizeof(int)));
-
-    CBMHashTable **token_pools = cbm_calloc(CBM_MEM_CLASS_SEMANTIC, (size_t)((size_t)worker_count) *
-                                                                        (sizeof(CBMHashTable *)));
-    if (token_pools) {
-        for (int w = 0; w < worker_count; w++) {
-            token_pools[w] = cbm_ht_create(CBM_SZ_1K);
-        }
-    }
-    cbm_sem_corpus_t *corpus = NULL;
-    int batch = sem_batch_size(func_count);
-    if (batch < func_count) {
-        corpus = run_token_phases_batched(gbuf, funcs, node_ptrs, token_counts, func_count, batch,
-                                          worker_count, token_pools);
-        cbm_free(CBM_MEM_CLASS_SEMANTIC, node_ptrs);
-    } else {
-        CBM_PROF_START(t_phase2);
-        phase2_tokenize(node_ptrs, gbuf, &all_tokens, &tok_offsets, token_counts, func_count,
-                        worker_count, token_pools);
-        CBM_PROF_END_N("semantic_edges", "2_tokenize_parallel", t_phase2, func_count);
-        cbm_free(CBM_MEM_CLASS_SEMANTIC, node_ptrs);
-        sem_mem_mark("2_tokenize");
-
-        /* Phase 3: Build corpus (batch add), finalize, export enriched token vectors. */
-        corpus = run_corpus_phase(gbuf, all_tokens, tok_offsets, token_counts, func_count);
-        sem_mem_mark("3_corpus");
-
-        /* Phase 4: Build per-function TF-IDF + RI vectors (PARALLEL) and store them. */
-        CBM_PROF_START(t_phase4);
-        phase4_build_and_store_vectors(gbuf, funcs, all_tokens, tok_offsets, token_counts, corpus,
-                                       func_count, worker_count);
-        CBM_PROF_END_N("semantic_edges", "4_build_and_store_vec", t_phase4, func_count);
-        sem_mem_mark("4_vectors");
-    }
-
-    cbm_log_info("pass.semantic.vectors_stored", "count", itoa_log(func_count));
-
-    uint64_t *signatures = NULL;
-    sem_bucket_t **band_buckets = NULL;
-    int total_edges = 0;
-    if (!doc_only) {
-        /* Phase 5: LSH hyperplanes → signatures → buckets. */
-        CBM_PROF_START(t_phase5);
-        phase5_lsh_build(funcs, func_count, worker_count, &signatures, &band_buckets);
-        CBM_PROF_END_N("semantic_edges", "5_lsh_build", t_phase5, func_count);
-
-        cbm_log_info("pass.semantic.lsh_built", "functions", itoa_log(func_count), "bands",
-                     itoa_log(SEM_LSH_BANDS));
-        sem_mem_mark("5_lsh");
-
-        /* Phase 6: Parallel scoring + sequential edge merge. */
-        total_edges =
-            run_scoring_phase(gbuf, funcs, signatures, band_buckets, cfg, func_count, worker_count);
-
-        sem_mem_mark("6_score");
-    }
-
-    /* Phase 6c: doc sections -> function candidates (doc_link_candidates). */
-    phase6c_doc_sections(ctx, funcs, func_count, corpus, worker_count);
-
-    /* Phase 7: Cleanup */
-    CBM_PROF_START(t_phase7);
-    free_lsh_buckets(band_buckets);
-    cbm_free(CBM_MEM_CLASS_SEMANTIC, signatures);
-    cbm_log_info("pass.done", "pass", "semantic_edges", "edges", itoa_log(total_edges));
-    free_funcs_and_tokens(funcs, func_count, all_tokens, tok_offsets, token_counts, token_pools,
-                          worker_count);
-    cbm_free(CBM_MEM_CLASS_SEMANTIC, token_counts);
-    cbm_sem_corpus_free(corpus);
-    CBM_PROF_END("semantic_edges", "7_cleanup", t_phase7);
-
+    cbm_log_info("pass.done", "pass", "semantic_edges", "edges", itoa_log(edges));
     return 0;
 }

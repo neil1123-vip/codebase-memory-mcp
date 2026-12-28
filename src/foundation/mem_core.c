@@ -13,6 +13,7 @@ static void check_owned(const void *block, const char *op);
 
 #include <errno.h>
 #include <stdatomic.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -260,7 +261,39 @@ static bool core_reports_frees(void) {
 #define MEMEV_FREEING(block) ((void)0)
 #endif
 
+#if defined(CBM_MEM_TEST_API) && CBM_MEM_TEST_API
+static _Thread_local bool tl_test_alloc_armed;
+static _Thread_local bool tl_test_alloc_fired;
+static _Thread_local cbm_mem_class_t tl_test_alloc_class;
+static _Thread_local size_t tl_test_alloc_skip;
+
+void cbm_mem_test_fail_alloc_after(cbm_mem_class_t cls, size_t skip) {
+    tl_test_alloc_class = cls;
+    tl_test_alloc_skip = skip;
+    tl_test_alloc_fired = false;
+    tl_test_alloc_armed = true;
+}
+
+bool cbm_mem_test_reset_alloc_failure(void) {
+    bool fired = tl_test_alloc_fired;
+    tl_test_alloc_armed = false;
+    tl_test_alloc_fired = false;
+    return fired;
+}
+#endif
+
 void *cbm_alloc(cbm_mem_class_t cls, size_t bytes) {
+#if defined(CBM_MEM_TEST_API) && CBM_MEM_TEST_API
+    if (tl_test_alloc_armed && cls == tl_test_alloc_class) {
+        if (tl_test_alloc_skip == 0) {
+            tl_test_alloc_armed = false;
+            tl_test_alloc_fired = true;
+            errno = ENOMEM;
+            return NULL;
+        }
+        tl_test_alloc_skip--;
+    }
+#endif
     MEMEV_HINT(cls);
     void *block = CBM_BACKING_MALLOC(bytes ? bytes : CBM_ALLOC_ONE);
     MEMEV_ALLOCATED(block, bytes, 0);
@@ -280,6 +313,14 @@ void *cbm_calloc(cbm_mem_class_t cls, size_t bytes) {
     }
     class_add(cls, charge_size(block, bytes), CBM_ALLOC_ONE);
     return block;
+}
+
+void *cbm_calloc_array(cbm_mem_class_t cls, size_t count, size_t size) {
+    if (size && count > SIZE_MAX / size) {
+        errno = ENOMEM;
+        return NULL;
+    }
+    return cbm_calloc(cls, count * size);
 }
 
 #if defined(CBM_MEM_TEST_API) && CBM_MEM_TEST_API

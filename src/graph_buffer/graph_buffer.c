@@ -42,6 +42,7 @@ enum {
 #include <sqlite3.h>
 
 #include <errno.h>
+#include <limits.h>
 #include <stdatomic.h>
 #include <stdint.h> // int64_t
 #include <stdio.h>
@@ -112,12 +113,14 @@ struct cbm_gbuf {
      * come from the shared counter, so a dense array would span the whole
      * global id space in every worker and double in lockstep. */
     bool by_id_off;
+    bool incomplete; /* Some emitters cannot return an insertion error to the pipeline. */
     int64_t by_id_cap;
 
     /* Same-QN collision spans, written on export (cbm_gbuf_settle_variants).
      * key: the surviving node's own QN string, value: gb_span_vec_t*. NULL
      * until the first collision. */
     CBMHashTable *variant_spans;
+    CBMHashTable *file_packages; /* exact relative path -> package, both interned */
 
     /* Secondary node indexes */
     CBMHashTable *nodes_by_label; /* key: label, value: (node_ptr_array_t*) */
@@ -170,6 +173,13 @@ static char *heap_strdup(const char *s) {
     return cbm_mem_strdup(CBM_MEM_CLASS_GBUF_STRING, s ? s : "{}");
 }
 
+/* Insert a non-NULL value into a hash table, returning false on OOM. */
+static bool ht_try_set(CBMHashTable *ht, const char *key, void *val) {
+    uint32_t before = cbm_ht_count(ht);
+    void *prev = cbm_ht_set(ht, key, val);
+    return prev != NULL || cbm_ht_count(ht) > before;
+}
+
 /* Intern a repetitive string into the buffer's pool: identical content collapses
  * to a single heap copy owned by the pool. NULL maps to "{}" (matches
  * heap_strdup). The returned pointer is stable for the buffer's lifetime and
@@ -181,8 +191,9 @@ static const char *gb_intern(cbm_gbuf_t *gb, const char *s) {
         return found;
     }
     char *copy = cbm_mem_strdup(CBM_MEM_CLASS_GBUF_STRING, key);
-    if (copy) {
-        cbm_ht_set(gb->intern_pool, copy, copy); /* key == value == owned copy */
+    if (copy && !ht_try_set(gb->intern_pool, copy, copy)) {
+        cbm_free(CBM_MEM_CLASS_GBUF_STRING, copy);
+        return NULL;
     }
     return copy;
 }
@@ -357,8 +368,6 @@ static void edge_key_map_delete(edge_key_map_t *m, uint64_t h0, uint64_t h1) {
 }
 
 /* Get or create a node_ptr_array_t in a hash table */
-static void node_array_push(node_ptr_array_t *arr, const cbm_gbuf_node_t *node);
-
 static node_ptr_array_t *get_or_create_node_array(CBMHashTable *ht, const char *key) {
     if (!ht) {
         return NULL; /* worker buffer: no secondary indexes (cbm_gbuf_new_worker) */
@@ -366,7 +375,12 @@ static node_ptr_array_t *get_or_create_node_array(CBMHashTable *ht, const char *
     node_ptr_array_t *arr = cbm_ht_get(ht, key);
     if (!arr) {
         arr = cbm_calloc(CBM_MEM_CLASS_GBUF_INDEX, sizeof(node_ptr_array_t));
-        cbm_ht_set(ht, cbm_mem_strdup(CBM_MEM_CLASS_GBUF_INDEX, key), arr);
+        char *copy = arr ? cbm_mem_strdup(CBM_MEM_CLASS_GBUF_INDEX, key) : NULL;
+        if (!copy || !ht_try_set(ht, copy, arr)) {
+            cbm_free(CBM_MEM_CLASS_GBUF_INDEX, copy);
+            cbm_free(CBM_MEM_CLASS_GBUF_INDEX, arr);
+            return NULL;
+        }
     }
     return arr;
 }
@@ -379,7 +393,12 @@ static edge_ptr_array_t *get_or_create_edge_array(CBMHashTable *ht, const char *
     edge_ptr_array_t *arr = cbm_ht_get(ht, key);
     if (!arr) {
         arr = cbm_calloc(CBM_MEM_CLASS_GBUF_INDEX, sizeof(edge_ptr_array_t));
-        cbm_ht_set(ht, cbm_mem_strdup(CBM_MEM_CLASS_GBUF_INDEX, key), arr);
+        char *copy = arr ? cbm_mem_strdup(CBM_MEM_CLASS_GBUF_INDEX, key) : NULL;
+        if (!copy || !ht_try_set(ht, copy, arr)) {
+            cbm_free(CBM_MEM_CLASS_GBUF_INDEX, copy);
+            cbm_free(CBM_MEM_CLASS_GBUF_INDEX, arr);
+            return NULL;
+        }
     }
     return arr;
 }
@@ -436,6 +455,11 @@ static int64_t alloc_next_id(cbm_gbuf_t *gb) {
         return atomic_fetch_add_explicit(gb->shared_ids, SKIP_ONE, memory_order_relaxed);
     }
     return gb->next_id++;
+}
+
+static int64_t gb_insert_oom(cbm_gbuf_t *gb) {
+    gb->incomplete = true;
+    return 0;
 }
 
 /* Swap-remove an edge from a pointer array by ID. */
@@ -630,13 +654,6 @@ static bool id_set_has(const id_set_t *s, int64_t id) {
     }
 }
 
-/* Insert a non-NULL value into a hash table, returning false on OOM. */
-static bool ht_try_set(CBMHashTable *ht, const char *key, void *val) {
-    uint32_t before = cbm_ht_count(ht);
-    void *prev = cbm_ht_set(ht, key, val);
-    return prev != NULL || cbm_ht_count(ht) > before;
-}
-
 static void compact_edge_array_cb(const char *key, void *value, void *ud) {
     (void)key;
     (void)ud;
@@ -790,82 +807,130 @@ static void cascade_delete_edges(cbm_gbuf_t *gb, const id_set_t *deleted_ids) {
     cbm_ht_free(touched_tgt);
 }
 
-/* Register a node in primary (QN, ID) and secondary (label, name) indexes. */
-static void register_node_in_indexes(cbm_gbuf_t *gb, cbm_gbuf_node_t *node) {
-    cbm_ht_set(gb->node_by_qn, node->qualified_name, node);
-
-    if (!gb->by_id_off) {
-        if (node->id >= gb->by_id_cap) {
-            int64_t nc = gb->by_id_cap > 0 ? gb->by_id_cap : CBM_SZ_1K;
-            while (nc <= node->id) {
-                nc *= 2;
-            }
-            cbm_gbuf_node_t **grown =
-                cbm_realloc(CBM_MEM_CLASS_GBUF_INDEX, gb->by_id, (size_t)nc * sizeof(*grown));
-            if (grown) {
-                memset(grown + gb->by_id_cap, 0, (size_t)(nc - gb->by_id_cap) * sizeof(*grown));
-                gb->by_id = grown;
-                gb->by_id_cap = nc;
-            }
-        }
-        if (node->id >= 0 && node->id < gb->by_id_cap) {
-            gb->by_id[node->id] = node;
-        }
-    }
-
-    node_ptr_array_t *by_label =
-        get_or_create_node_array(gb->nodes_by_label, node->label ? node->label : "");
-    node_array_push(by_label, node);
-
-    /* A worker buffer has no name index; the flag was set with the text. */
-    if (gb->nodes_by_name && gb_name_indexed(node)) {
-        node_ptr_array_t *by_name =
-            get_or_create_node_array(gb->nodes_by_name, node->name ? node->name : "");
-        node_array_push(by_name, node);
-    }
-}
-
 /* Per-key index arrays start at two slots: on the kernel the secondary
  * indexes hold ~18M of these arrays and most keys have one or two entries,
  * so the default 8-slot start was 1 GB of empty headroom. NULL = the buffer
  * has no secondary indexes (worker buffers). */
 enum { GB_INDEX_ARRAY_FIRST_CAP = 2 };
-static void edge_array_push(edge_ptr_array_t *arr, const cbm_gbuf_edge_t *edge) {
+static bool node_array_push(node_ptr_array_t *arr, const cbm_gbuf_node_t *node) {
     if (!arr) {
-        return;
+        return false;
     }
-    cbm_da_push_min(arr, edge, GB_INDEX_ARRAY_FIRST_CAP);
-}
-static void node_array_push(node_ptr_array_t *arr, const cbm_gbuf_node_t *node) {
-    if (!arr) {
-        return;
-    }
+    int before = arr->count;
     cbm_da_push_min(arr, node, GB_INDEX_ARRAY_FIRST_CAP);
+    return arr->count > before;
+}
+
+static bool reserve_node_id(cbm_gbuf_t *gb, int64_t id) {
+    if (id < gb->by_id_cap) {
+        return true;
+    }
+    int64_t nc = gb->by_id_cap > 0 ? gb->by_id_cap : CBM_SZ_1K;
+    while (nc <= id) {
+        if ((uint64_t)nc > SIZE_MAX / sizeof(*gb->by_id) / 2)
+            return false;
+        nc *= 2;
+    }
+    cbm_gbuf_node_t **grown =
+        cbm_realloc(CBM_MEM_CLASS_GBUF_INDEX, gb->by_id, (size_t)nc * sizeof(*grown));
+    if (!grown) {
+        return false;
+    }
+    memset(grown + gb->by_id_cap, 0, (size_t)(nc - gb->by_id_cap) * sizeof(*grown));
+    gb->by_id = grown;
+    gb->by_id_cap = nc;
+    return true;
+}
+
+static bool register_node_in_indexes(cbm_gbuf_t *gb, cbm_gbuf_node_t *node) {
+    if (gb->by_id_off) {
+        return ht_try_set(gb->node_by_qn, node->qualified_name, node);
+    }
+    if (node->id < 0 || !reserve_node_id(gb, node->id)) {
+        return false;
+    }
+    node_ptr_array_t *by_label = get_or_create_node_array(gb->nodes_by_label, node->label);
+    if (!node_array_push(by_label, node)) {
+        return false;
+    }
+    node_ptr_array_t *by_name = NULL;
+    if (gb_name_indexed(node)) {
+        by_name = get_or_create_node_array(gb->nodes_by_name, node->name);
+        if (!node_array_push(by_name, node)) {
+            by_label->count--;
+            return false;
+        }
+    }
+    if (!ht_try_set(gb->node_by_qn, node->qualified_name, node)) {
+        by_label->count--;
+        if (by_name) {
+            by_name->count--;
+        }
+        return false;
+    }
+    gb->by_id[node->id] = node;
+    return true;
+}
+
+/* Own the node in the primary array before publishing it through the indexes. */
+static bool append_new_node(cbm_gbuf_t *gb, cbm_gbuf_node_t *node) {
+    int before = gb->nodes.count;
+    if (node->label && node->name && node->qualified_name && node->file_path &&
+        node->properties_json) {
+        cbm_da_push(&gb->nodes, node);
+        if (gb->nodes.count > before && register_node_in_indexes(gb, node)) {
+            return true;
+        }
+        gb->nodes.count = before;
+    }
+    free_node_strings(node);
+    cbm_free(CBM_MEM_CLASS_GBUF_NODE, node);
+    return false;
 }
 
 /* Index an edge by one key into a hash table bucket. */
-static void index_edge_by_key(CBMHashTable *ht, const char *key, cbm_gbuf_edge_t *edge) {
+static edge_ptr_array_t *index_edge_by_key(CBMHashTable *ht, const char *key,
+                                           const cbm_gbuf_edge_t *edge) {
     edge_ptr_array_t *arr = get_or_create_edge_array(ht, key);
-    edge_array_push(arr, (const cbm_gbuf_edge_t *)edge);
+    if (!arr) {
+        return NULL;
+    }
+    int before = arr->count;
+    cbm_da_push_min(arr, edge, GB_INDEX_ARRAY_FIRST_CAP);
+    return arr->count > before ? arr : NULL;
 }
 
 /* Register an edge in secondary indexes (source_type, target_type, type). */
-static void register_edge_in_indexes(cbm_gbuf_t *gb, cbm_gbuf_edge_t *edge) {
+static bool register_edge_in_indexes(cbm_gbuf_t *gb, const cbm_gbuf_edge_t *edge) {
+    if (gb->by_id_off) {
+        return true;
+    }
     char key[EDGE_KEY_BUF];
 
     make_src_type_key(key, sizeof(key), edge->source_id, edge->type);
-    index_edge_by_key(gb->edges_by_source_type, key, edge);
+    edge_ptr_array_t *by_source = index_edge_by_key(gb->edges_by_source_type, key, edge);
+    if (!by_source) {
+        return false;
+    }
 
     make_src_type_key(key, sizeof(key), edge->target_id, edge->type);
-    index_edge_by_key(gb->edges_by_target_type, key, edge);
-
-    index_edge_by_key(gb->edges_by_type, edge->type, edge);
+    edge_ptr_array_t *by_target = index_edge_by_key(gb->edges_by_target_type, key, edge);
+    if (!by_target) {
+        by_source->count--;
+        return false;
+    }
+    if (!index_edge_by_key(gb->edges_by_type, edge->type, edge)) {
+        by_target->count--;
+        by_source->count--;
+        return false;
+    }
+    return true;
 }
 
 /* Rebuild edge secondary indexes from scratch (after bulk deletion). */
-static void rebuild_edge_secondary_indexes(cbm_gbuf_t *gb) {
-    if (!gb->edges_by_type) {
-        return; /* worker buffer: nothing to rebuild */
+static bool rebuild_edge_secondary_indexes(cbm_gbuf_t *gb) {
+    if (gb->by_id_off) {
+        return true; /* worker buffer: nothing to rebuild */
     }
     cbm_ht_foreach(gb->edges_by_source_type, free_edge_array, NULL);
     cbm_ht_free(gb->edges_by_source_type);
@@ -878,13 +943,18 @@ static void rebuild_edge_secondary_indexes(cbm_gbuf_t *gb) {
     gb->edges_by_target_type = cbm_ht_create_in(CBM_MEM_CLASS_GBUF_INDEX, CBM_SZ_256);
     gb->edges_by_type = cbm_ht_create_in(CBM_MEM_CLASS_GBUF_INDEX, CBM_SZ_32);
 
+    if (!gb->edges_by_source_type || !gb->edges_by_target_type || !gb->edges_by_type)
+        return false;
     for (int i = 0; i < gb->edges.count; i++) {
-        register_edge_in_indexes(gb, gb->edges.items[i]);
+        if (!register_edge_in_indexes(gb, gb->edges.items[i]))
+            return false;
     }
+    return true;
 }
 
 /* Release all lookup hash tables (used by dump after building arrays). */
 static void release_gbuf_indexes(cbm_gbuf_t *gb) {
+    CBM_PROF_START(t_release_idx);
     cbm_ht_free(gb->node_by_qn);
     gb->node_by_qn = NULL;
     cbm_free(CBM_MEM_CLASS_GBUF_INDEX, gb->by_id);
@@ -906,6 +976,7 @@ static void release_gbuf_indexes(cbm_gbuf_t *gb) {
     cbm_ht_foreach(gb->edges_by_type, free_edge_array, NULL);
     cbm_ht_free(gb->edges_by_type);
     gb->edges_by_type = NULL;
+    CBM_PROF_END("dump", "4_release_gbuf_indexes", t_release_idx);
 }
 
 /* ── Lifecycle ──────────────────────────────────────────────────── */
@@ -933,6 +1004,12 @@ cbm_gbuf_t *cbm_gbuf_new(const char *project, const char *root_path) {
 
     gb->intern_pool = cbm_ht_create_in(CBM_MEM_CLASS_GBUF_STRING, CBM_SZ_1K);
 
+    if (!gb->project || !gb->root_path || !gb->node_by_qn || !gb->nodes_by_label ||
+        !gb->nodes_by_name || !gb->edges_by_source_type || !gb->edges_by_target_type ||
+        !gb->edges_by_type || !gb->intern_pool) {
+        cbm_gbuf_free(gb);
+        return NULL;
+    }
     return gb;
 }
 
@@ -985,6 +1062,7 @@ void cbm_gbuf_free(cbm_gbuf_t *gb) {
     if (!gb) {
         return;
     }
+    cbm_ht_free(gb->file_packages);
     if (gb->variant_spans) {
         cbm_ht_foreach(gb->variant_spans, gb_free_span_vec, NULL);
         cbm_ht_free(gb->variant_spans);
@@ -1063,18 +1141,27 @@ void cbm_gbuf_free(cbm_gbuf_t *gb) {
 
 /* ── Vector storage ──────────────────────────────────────────────── */
 
+/* The semantic pass emits vectors without checking each return value. */
+static int gb_vector_failed(cbm_gbuf_t *gb) {
+    if (gb)
+        gb->incomplete = true;
+    return GB_ERR;
+}
+
 int cbm_gbuf_store_vector(cbm_gbuf_t *gb, int64_t node_id, const uint8_t *vector, int vector_len) {
     if (!gb || !vector || vector_len <= 0) {
-        return GB_ERR;
+        return gb_vector_failed(gb);
     }
     enum { VEC_INIT_CAP = 1024, VEC_GROW = 2 };
     if (gb->dump_vector_count >= gb->dump_vector_cap) {
+        if (gb->dump_vector_cap > INT_MAX / VEC_GROW)
+            return gb_vector_failed(gb);
         int new_cap =
             gb->dump_vector_cap < VEC_INIT_CAP ? VEC_INIT_CAP : gb->dump_vector_cap * VEC_GROW;
         CBMDumpVector *grown = cbm_realloc(CBM_MEM_CLASS_SEMANTIC, gb->dump_vectors,
                                            (size_t)new_cap * sizeof(CBMDumpVector));
         if (!grown) {
-            return GB_ERR;
+            return gb_vector_failed(gb);
         }
         gb->dump_vectors = grown;
         gb->dump_vector_cap = new_cap;
@@ -1082,7 +1169,7 @@ int cbm_gbuf_store_vector(cbm_gbuf_t *gb, int64_t node_id, const uint8_t *vector
     /* Copy vector data */
     uint8_t *vec_copy = cbm_alloc(CBM_MEM_CLASS_SEMANTIC, (size_t)vector_len);
     if (!vec_copy) {
-        return GB_ERR;
+        return gb_vector_failed(gb);
     }
     memcpy(vec_copy, vector, (size_t)vector_len);
 
@@ -1098,23 +1185,30 @@ int cbm_gbuf_store_vector(cbm_gbuf_t *gb, int64_t node_id, const uint8_t *vector
 int cbm_gbuf_store_token_vector(cbm_gbuf_t *gb, const char *token, const uint8_t *vector,
                                 int vector_len, float idf) {
     if (!gb || !token || !vector || vector_len <= 0) {
-        return GB_ERR;
+        return gb_vector_failed(gb);
     }
     enum { TV_INIT_CAP = 256, TV_GROW = 2 };
     if (gb->dump_token_vec_count >= gb->dump_token_vec_cap) {
+        if (gb->dump_token_vec_cap > INT_MAX / TV_GROW)
+            return gb_vector_failed(gb);
         int new_cap =
             gb->dump_token_vec_cap < TV_INIT_CAP ? TV_INIT_CAP : gb->dump_token_vec_cap * TV_GROW;
         CBMDumpTokenVec *grown = cbm_realloc(CBM_MEM_CLASS_SEMANTIC, gb->dump_token_vecs,
                                              (size_t)new_cap * sizeof(CBMDumpTokenVec));
         if (!grown) {
-            return GB_ERR;
+            return gb_vector_failed(gb);
         }
         gb->dump_token_vecs = grown;
         gb->dump_token_vec_cap = new_cap;
     }
     uint8_t *vec_copy = cbm_alloc(CBM_MEM_CLASS_SEMANTIC, (size_t)vector_len);
     if (!vec_copy) {
-        return GB_ERR;
+        return gb_vector_failed(gb);
+    }
+    char *token_copy = cbm_mem_strdup(CBM_MEM_CLASS_SEMANTIC, token);
+    if (!token_copy) {
+        cbm_free(CBM_MEM_CLASS_SEMANTIC, vec_copy);
+        return gb_vector_failed(gb);
     }
     memcpy(vec_copy, vector, (size_t)vector_len);
 
@@ -1122,7 +1216,7 @@ int cbm_gbuf_store_token_vector(cbm_gbuf_t *gb, const char *token, const uint8_t
     gb->dump_token_vecs[idx] = (CBMDumpTokenVec){
         .id = idx + SKIP_ONE, /* 1-based sequential ID */
         .project = gb->project,
-        .token = cbm_mem_strdup(CBM_MEM_CLASS_SEMANTIC, token),
+        .token = token_copy,
         .vector = vec_copy,
         .vector_len = vector_len,
         .idf = idf,
@@ -1276,18 +1370,129 @@ static bool gb_props_have_variants(const char *props) {
     return props && strstr(props, "\"variants\"") != NULL;
 }
 
-/* Does this side carry a span: a variants list, or a definition's own span? */
-static bool gb_def_has_spans(const gb_def_t *d) {
-    return gb_props_have_variants(d->props) || (gb_variant_label(d->label) && d->start > 0);
+static bool gb_props_have_decl_identity(const char *props) {
+    return props && (strstr(props, "\"name_start_byte\"") || strstr(props, "\"decl_ambiguous\""));
 }
 
-static void gb_span_push(gb_span_vec_t *vec, gb_span_t span) {
+/* Missing or malformed properties may fall back to an empty object. OOM cannot. */
+static yyjson_doc *gb_read_props(const char *props, yyjson_read_flag flags, bool *failed) {
+    if (!props || *failed)
+        return NULL;
+    yyjson_read_err err = {0};
+    yyjson_doc *doc = yyjson_read_opts((char *)props, strlen(props), flags, &gb_yy_alc, &err);
+    *failed = !doc && err.code == YYJSON_READ_ERROR_MEMORY_ALLOCATION;
+    return doc;
+}
+
+bool cbm_gbuf_note_package(cbm_gbuf_t *gb, const char *path, const char *name) {
+    if (!gb || !path || !name || !name[0])
+        return false;
+    if (!gb->file_packages)
+        gb->file_packages = cbm_ht_create_in(CBM_MEM_CLASS_GBUF_INDEX, CBM_SZ_64);
+    const char *key = gb_intern(gb, path);
+    const char *value = gb_intern(gb, name);
+    if (!gb->file_packages || !key || !value ||
+        !ht_try_set(gb->file_packages, key, (void *)value)) {
+        gb->incomplete = true;
+        return false;
+    }
+    return true;
+}
+
+bool cbm_gbuf_same_package(const cbm_gbuf_t *gb, const char *a, const char *b) {
+    if (!gb || !gb->file_packages || !a || !b)
+        return false;
+    const char *name = cbm_ht_get(gb->file_packages, a);
+    return name && name == cbm_ht_get(gb->file_packages, b);
+}
+
+/* Line-span variants cannot distinguish two declarations on the same line. */
+static bool gb_decl_collision_ambiguous(const cbm_gbuf_node_t *node, const gb_def_t *arrival,
+                                        bool *failed) {
+    if (!gb_props_have_decl_identity(node->properties_json) &&
+        !gb_props_have_decl_identity(arrival->props)) {
+        return false;
+    }
+    yyjson_doc *left = gb_read_props(node->properties_json, 0, failed);
+    yyjson_doc *right = gb_read_props(arrival->props, 0, failed);
+    yyjson_val *a = left ? yyjson_doc_get_root(left) : NULL;
+    yyjson_val *b = right ? yyjson_doc_get_root(right) : NULL;
+    yyjson_val *aa = yyjson_obj_get(a, "decl_ambiguous");
+    yyjson_val *ba = yyjson_obj_get(b, "decl_ambiguous");
+    bool same = yyjson_is_obj(a) && yyjson_is_obj(b) && (!aa || yyjson_is_false(aa)) &&
+                (!ba || yyjson_is_false(ba)) && node->file_path && arrival->file &&
+                strcmp(node->file_path, arrival->file) == 0 && node->label && arrival->label &&
+                strcmp(node->label, arrival->label) == 0;
+    static const char *const keys[] = {"name_start_byte", "name_end_byte", "name_source_origin"};
+    for (size_t i = 0; same && i < sizeof(keys) / sizeof(keys[0]); i++) {
+        yyjson_val *av = yyjson_obj_get(a, keys[i]), *bv = yyjson_obj_get(b, keys[i]);
+        same = yyjson_is_uint(av) && yyjson_is_uint(bv) && yyjson_get_uint(av) <= UINT32_MAX &&
+               yyjson_get_uint(av) == yyjson_get_uint(bv);
+    }
+    if (same) {
+        const char *ah = yyjson_get_str(yyjson_obj_get(a, "source_sha256"));
+        const char *bh = yyjson_get_str(yyjson_obj_get(b, "source_sha256"));
+        same = yyjson_get_uint(yyjson_obj_get(a, "name_end_byte")) >
+                   yyjson_get_uint(yyjson_obj_get(a, "name_start_byte")) &&
+               yyjson_get_uint(yyjson_obj_get(a, "name_source_origin")) == 0 && ah && bh &&
+               strlen(ah) == 64 && strcmp(ah, bh) == 0;
+    }
+    yyjson_doc_free(left);
+    yyjson_doc_free(right);
+    return !same;
+}
+
+static char *gb_ambiguous_props(const char *props, bool typed_only) {
+    bool failed = false;
+    yyjson_doc *doc = gb_read_props(props, YYJSON_READ_NUMBER_AS_RAW, &failed);
+    if (failed)
+        return NULL;
+    yyjson_mut_doc *mut = yyjson_mut_doc_new(&gb_yy_alc);
+    yyjson_val *source = doc ? yyjson_doc_get_root(doc) : NULL;
+    yyjson_mut_val *root = NULL;
+    if (mut) {
+        if (yyjson_is_obj(source)) {
+            root = yyjson_val_mut_copy(mut, source);
+        } else if (!typed_only) {
+            root = yyjson_mut_obj(mut);
+        }
+    }
+    char *out = NULL;
+    if (root) {
+        yyjson_mut_obj_remove_key(root, "decl_ambiguous");
+        if (yyjson_mut_obj_add_bool(mut, root, "decl_ambiguous", true)) {
+            yyjson_mut_doc_set_root(mut, root);
+            out = yyjson_mut_write_opts(mut, 0, &gb_yy_alc, NULL, NULL);
+        }
+    }
+    yyjson_mut_doc_free(mut);
+    yyjson_doc_free(doc);
+    return out;
+}
+
+static bool gb_def_has_own_span(const gb_def_t *d) {
+    return d->start > 0 &&
+           (gb_variant_label(d->label) ||
+            (d->label && strcmp(d->label, "Field") == 0 && gb_props_have_decl_identity(d->props)));
+}
+
+/* Does this side carry a span: a variants list, or a definition's own span? */
+static bool gb_def_has_spans(const gb_def_t *d) {
+    return gb_props_have_variants(d->props) || gb_def_has_own_span(d);
+}
+
+static void gb_span_push(cbm_gbuf_t *gb, gb_span_vec_t *vec, gb_span_t span) {
+    if (!span.file) {
+        gb->incomplete = true;
+        return;
+    }
     if (vec->count == vec->cap) {
         enum { GB_SPANS_MIN = 4 };
         size_t cap = vec->cap ? vec->cap * PAIR_LEN : GB_SPANS_MIN;
         gb_span_t *grown = cbm_realloc(CBM_MEM_CLASS_GBUF_INDEX, vec->items, cap * sizeof(*grown));
         if (!grown) {
-            return; /* a lost span costs precision, never data */
+            gb->incomplete = true;
+            return;
         }
         vec->items = grown;
         vec->cap = cap;
@@ -1299,7 +1504,10 @@ static void gb_span_push(gb_span_vec_t *vec, gb_span_t span) {
  * definition. File paths are interned, so the spans outlive the props. */
 static void gb_collect_spans(cbm_gbuf_t *gb, gb_span_vec_t *vec, const gb_def_t *d) {
     if (gb_props_have_variants(d->props)) {
-        yyjson_doc *doc = yyjson_read_opts((char *)d->props, strlen(d->props), 0, &gb_yy_alc, NULL);
+        yyjson_doc *doc = gb_read_props(d->props, 0, &gb->incomplete);
+        if (gb->incomplete) {
+            return;
+        }
         yyjson_val *list = gb_variants_list(doc);
         if (list) {
             size_t i;
@@ -1310,7 +1518,7 @@ static void gb_collect_spans(cbm_gbuf_t *gb, gb_span_vec_t *vec, const gb_def_t 
                 int st = (int)yyjson_get_int(yyjson_obj_get(v, "start_line"));
                 int en = (int)yyjson_get_int(yyjson_obj_get(v, "end_line"));
                 if (f && st > 0) {
-                    gb_span_push(vec, (gb_span_t){gb_intern(gb, f), st, en});
+                    gb_span_push(gb, vec, (gb_span_t){gb_intern(gb, f), st, en});
                 }
             }
             yyjson_doc_free(doc);
@@ -1318,8 +1526,8 @@ static void gb_collect_spans(cbm_gbuf_t *gb, gb_span_vec_t *vec, const gb_def_t 
         }
         yyjson_doc_free(doc);
     }
-    if (gb_variant_label(d->label) && d->start > 0) {
-        gb_span_push(vec, (gb_span_t){gb_intern(gb, d->file ? d->file : ""), d->start, d->end});
+    if (gb_def_has_own_span(d)) {
+        gb_span_push(gb, vec, (gb_span_t){gb_intern(gb, d->file ? d->file : ""), d->start, d->end});
     }
 }
 
@@ -1328,8 +1536,26 @@ static void gb_append_spans(cbm_gbuf_t *gb, gb_span_vec_t *vec, const gb_span_ve
     for (size_t i = 0; i < from->count; i++) {
         gb_span_t span = from->items[i];
         span.file = gb_intern(gb, span.file);
-        gb_span_push(vec, span);
+        gb_span_push(gb, vec, span);
     }
+}
+
+static gb_span_vec_t *gb_variant_vector(cbm_gbuf_t *gb, const char *qn, const gb_def_t *prior) {
+    if (!gb->variant_spans)
+        gb->variant_spans = cbm_ht_create_in(CBM_MEM_CLASS_GBUF_INDEX, 0);
+    gb_span_vec_t *vec = gb->variant_spans ? cbm_ht_get(gb->variant_spans, qn) : NULL;
+    if (vec)
+        return vec;
+    if (gb->variant_spans)
+        vec = cbm_calloc(CBM_MEM_CLASS_GBUF_INDEX, sizeof(*vec));
+    if (!vec || !ht_try_set(gb->variant_spans, qn, vec)) {
+        cbm_free(CBM_MEM_CLASS_GBUF_INDEX, vec);
+        gb->incomplete = true;
+        return NULL;
+    }
+    if (prior)
+        gb_collect_spans(gb, vec, prior);
+    return vec;
 }
 
 /* A same-QN collision: gather both sides' spans for the surviving node,
@@ -1345,21 +1571,9 @@ static void gb_note_collision(cbm_gbuf_t *gb, const cbm_gbuf_node_t *existing,
     if (!existing->qualified_name || (!gb_def_has_spans(&prior) && !arrival_has)) {
         return;
     }
-    if (!gb->variant_spans) {
-        gb->variant_spans = cbm_ht_create_in(CBM_MEM_CLASS_GBUF_INDEX, 0);
-        if (!gb->variant_spans) {
-            return;
-        }
-    }
-    gb_span_vec_t *vec = cbm_ht_get(gb->variant_spans, existing->qualified_name);
-    if (!vec) {
-        vec = cbm_calloc(CBM_MEM_CLASS_GBUF_INDEX, sizeof(*vec));
-        if (!vec) {
-            return;
-        }
-        gb_collect_spans(gb, vec, &prior);
-        cbm_ht_set(gb->variant_spans, existing->qualified_name, vec);
-    }
+    gb_span_vec_t *vec = gb_variant_vector(gb, existing->qualified_name, &prior);
+    if (!vec)
+        return;
     if (arrival_spans) {
         gb_append_spans(gb, vec, arrival_spans);
     } else {
@@ -1372,21 +1586,9 @@ static void gb_adopt_spans(cbm_gbuf_t *gb, const cbm_gbuf_node_t *node, const gb
     if (!node || !node->qualified_name || !from || from->count == 0) {
         return;
     }
-    if (!gb->variant_spans) {
-        gb->variant_spans = cbm_ht_create_in(CBM_MEM_CLASS_GBUF_INDEX, 0);
-        if (!gb->variant_spans) {
-            return;
-        }
-    }
-    gb_span_vec_t *vec = cbm_ht_get(gb->variant_spans, node->qualified_name);
-    if (!vec) {
-        vec = cbm_calloc(CBM_MEM_CLASS_GBUF_INDEX, sizeof(*vec));
-        if (!vec) {
-            return;
-        }
-        cbm_ht_set(gb->variant_spans, node->qualified_name, vec);
-    }
-    gb_append_spans(gb, vec, from);
+    gb_span_vec_t *vec = gb_variant_vector(gb, node->qualified_name, NULL);
+    if (vec)
+        gb_append_spans(gb, vec, from);
 }
 
 static void gb_span_vec_free(gb_span_vec_t *vec) {
@@ -1404,9 +1606,24 @@ static void gb_drop_variant_spans(cbm_gbuf_t *gb, const char *qn) {
     }
 }
 
+static bool gb_add_variants(yyjson_mut_doc *mut, yyjson_mut_val *root, const gb_span_t *items,
+                            size_t count) {
+    yyjson_mut_val *list = yyjson_mut_obj_add_arr(mut, root, "variants");
+    if (!list)
+        return false;
+    for (size_t i = 0; i < count; i++) {
+        yyjson_mut_val *v = yyjson_mut_arr_add_obj(mut, list);
+        if (!v || !yyjson_mut_obj_add_strcpy(mut, v, "file_path", items[i].file) ||
+            !yyjson_mut_obj_add_int(mut, v, "start_line", items[i].start) ||
+            !yyjson_mut_obj_add_int(mut, v, "end_line", items[i].end))
+            return false;
+    }
+    return true;
+}
+
 /* Write a node's gathered spans into its properties: sorted, distinct, the
  * list left out only when it would say no more than the node's own span. */
-static void gb_write_variants(cbm_gbuf_node_t *node, gb_span_vec_t *vec) {
+static bool gb_write_variants(cbm_gbuf_node_t *node, gb_span_vec_t *vec) {
     qsort(vec->items, vec->count, sizeof(vec->items[0]), gb_span_cmp);
     size_t unique = 0;
     for (size_t i = 0; i < vec->count; i++) {
@@ -1419,13 +1636,14 @@ static void gb_write_variants(cbm_gbuf_node_t *node, gb_span_vec_t *vec) {
     bool only_own =
         own_is_span ? unique == SKIP_ONE && gb_span_cmp(&vec->items[0], &own) == 0 : unique == 0;
     if (only_own && !gb_props_have_variants(node->properties_json)) {
-        return;
+        return true;
     }
     /* Numbers stay as written: a pass printed them (importance 0.000000). */
     const char *props = node->properties_json;
-    yyjson_doc *doc = props ? yyjson_read_opts((char *)props, strlen(props),
-                                               YYJSON_READ_NUMBER_AS_RAW, &gb_yy_alc, NULL)
-                            : NULL;
+    bool failed = false;
+    yyjson_doc *doc = gb_read_props(props, YYJSON_READ_NUMBER_AS_RAW, &failed);
+    if (failed)
+        return false;
     yyjson_mut_doc *mut = yyjson_mut_doc_new(&gb_yy_alc);
     yyjson_mut_val *root = NULL;
     if (mut) {
@@ -1433,36 +1651,27 @@ static void gb_write_variants(cbm_gbuf_node_t *node, gb_span_vec_t *vec) {
                    ? yyjson_val_mut_copy(mut, yyjson_doc_get_root(doc))
                    : yyjson_mut_obj(mut);
     }
-    yyjson_mut_val *list = root && !only_own ? yyjson_mut_arr(mut) : NULL;
-    for (size_t i = 0; list && i < unique; i++) {
-        yyjson_mut_val *v = yyjson_mut_arr_add_obj(mut, list);
-        yyjson_mut_obj_add_strcpy(mut, v, "file_path", vec->items[i].file);
-        yyjson_mut_obj_add_int(mut, v, "start_line", vec->items[i].start);
-        yyjson_mut_obj_add_int(mut, v, "end_line", vec->items[i].end);
-    }
-    if (root && (only_own || list)) {
+    char *out = NULL;
+    if (root)
         yyjson_mut_obj_remove_key(root, "variants");
-        if (list) {
-            yyjson_mut_obj_add_val(mut, root, "variants", list);
-        }
+    if (root && (only_own || gb_add_variants(mut, root, vec->items, unique))) {
         yyjson_mut_doc_set_root(mut, root);
-        char *out = yyjson_mut_write_opts(mut, 0, &gb_yy_alc, NULL, NULL);
-        if (out) {
-            /* Only "variants" changed: the mark, and so the flag, stay. */
-            gb_node_put_props(node, out, node->typed_only);
-        }
+        out = yyjson_mut_write_opts(mut, 0, &gb_yy_alc, NULL, NULL);
     }
     yyjson_mut_doc_free(mut);
     yyjson_doc_free(doc);
+    if (!out)
+        return false;
+    gb_node_put_props(node, out, node->typed_only);
+    return true;
 }
 
 static void gb_settle_one(const char *qn, void *value, void *ud) {
     cbm_gbuf_t *gb = ud;
     gb_span_vec_t *vec = value;
     cbm_gbuf_node_t *node = gb->node_by_qn ? cbm_ht_get(gb->node_by_qn, qn) : NULL;
-    if (node && vec) {
-        gb_write_variants(node, vec);
-    }
+    if (node && vec && vec->count > 0 && !gb_write_variants(node, vec))
+        gb->incomplete = true;
     gb_span_vec_free(vec);
 }
 
@@ -1541,12 +1750,24 @@ static void gb_write_handlers(cbm_gbuf_t *gb, const gb_handler_t *h, int count) 
     if (at < sizeof("{}") || props[at - SKIP_ONE] != '}') {
         return;
     }
-    size_t size = at + sizeof(open) + sizeof("]}");
+    size_t base = sizeof(open) + sizeof("]}");
+    if (at > (size_t)INT_MAX - base) {
+        gb->incomplete = true;
+        return;
+    }
+    size_t size = at + base;
     for (int i = 0; i < count; i++) {
-        size += (strlen(h[i].handler) * ESCAPED_MAX) + sizeof("\"\",");
+        size_t len = strlen(h[i].handler);
+        if (size > (size_t)INT_MAX - sizeof("\"\",") ||
+            len > ((size_t)INT_MAX - size - sizeof("\"\",")) / ESCAPED_MAX) {
+            gb->incomplete = true;
+            return;
+        }
+        size += len * ESCAPED_MAX + sizeof("\"\",");
     }
     char *out = cbm_alloc(CBM_MEM_CLASS_GBUF_STRING, size);
     if (!out) {
+        gb->incomplete = true;
         return;
     }
     at--; /* over the closing brace */
@@ -1565,7 +1786,12 @@ static void gb_write_handlers(cbm_gbuf_t *gb, const gb_handler_t *h, int count) 
         out[at++] = '"';
     }
     memcpy(out + at, "]}", sizeof("]}"));
-    hit->edge->properties_json = (char *)gb_intern(gb, out);
+    const char *interned = gb_intern(gb, out);
+    if (interned) {
+        hit->edge->properties_json = (char *)interned;
+    } else {
+        gb->incomplete = true;
+    }
     cbm_free(CBM_MEM_CLASS_GBUF_STRING, out);
 }
 
@@ -1575,7 +1801,7 @@ static void gb_settle_handlers(cbm_gbuf_t *gb) {
     if (count > 0) {
         qsort(h, (size_t)count, sizeof(*h), gb_handler_cmp);
     }
-    for (int from = 0, to = 0; from < count; from = to) {
+    for (int from = 0, to = 0; from < count && !gb->incomplete; from = to) {
         while (to < count && h[to].source_id == h[from].source_id &&
                h[to].route_id == h[from].route_id) {
             to++;
@@ -1585,16 +1811,16 @@ static void gb_settle_handlers(cbm_gbuf_t *gb) {
     cbm_da_free(&gb->handlers);
 }
 
-void cbm_gbuf_settle_variants(cbm_gbuf_t *gb) {
-    if (gb) {
-        gb_settle_handlers(gb);
-    }
-    if (!gb || !gb->variant_spans) {
-        return;
-    }
+bool cbm_gbuf_settle_variants(cbm_gbuf_t *gb) {
+    if (!gb || gb->incomplete)
+        return false;
+    gb_settle_handlers(gb);
+    if (gb->incomplete || !gb->variant_spans)
+        return !gb->incomplete;
     cbm_ht_foreach(gb->variant_spans, gb_settle_one, gb);
     cbm_ht_free(gb->variant_spans);
     gb->variant_spans = NULL;
+    return !gb->incomplete;
 }
 
 /* ── Node operations ─────────────────────────────────────────────── */
@@ -1615,14 +1841,16 @@ static int gb_qn_claim_rank(const char *label) {
 
 /* A Swift declaration and its same-file extensions share one QN. Keep the
  * declaration's metadata even when a later extension wins the source span. */
-static char *gb_swift_type_props(const char *preferred, const char *other) {
+static char *gb_swift_type_props(const char *preferred, const char *other, bool *failed) {
     if (!preferred || !other || !strstr(preferred, "\"swift_") || !strstr(other, "\"swift_")) {
         return NULL;
     }
-    yyjson_doc *first = yyjson_read_opts((char *)preferred, strlen(preferred),
-                                         YYJSON_READ_NUMBER_AS_RAW, &gb_yy_alc, NULL);
-    yyjson_doc *second =
-        yyjson_read_opts((char *)other, strlen(other), YYJSON_READ_NUMBER_AS_RAW, &gb_yy_alc, NULL);
+    yyjson_doc *first = gb_read_props(preferred, YYJSON_READ_NUMBER_AS_RAW, failed);
+    yyjson_doc *second = gb_read_props(other, YYJSON_READ_NUMBER_AS_RAW, failed);
+    if (*failed) {
+        yyjson_doc_free(first);
+        return NULL;
+    }
     yyjson_val *left = yyjson_doc_get_root(first);
     yyjson_val *right = yyjson_doc_get_root(second);
     yyjson_val *declaration = yyjson_is_str(yyjson_obj_get(left, "swift_type_path")) ? left : right;
@@ -1645,23 +1873,16 @@ static char *gb_swift_type_props(const char *preferred, const char *other) {
             }
             yyjson_mut_doc_free(doc);
         }
+        if (!merged)
+            *failed = true;
     }
     yyjson_doc_free(second);
     yyjson_doc_free(first);
     return merged;
 }
 
-static const char *gb_swift_merge_node_props(cbm_gbuf_node_t *existing, const char *arrival,
-                                             bool arrival_wins) {
-    char *merged = arrival_wins ? gb_swift_type_props(arrival, existing->properties_json)
-                                : gb_swift_type_props(existing->properties_json, arrival);
-    if (!merged) {
-        return arrival;
-    }
-    /* New text built from both sides: its mark is searched (a Swift
-     * declaration/extension pair only). */
-    gb_node_set_props(existing, merged);
-    return merged;
+static bool gb_text_differs(const char *old, const char *new_text) {
+    return old != new_text && (!old || !new_text || strcmp(old, new_text) != 0);
 }
 
 /* Partial-type declarations (VB.NET Partial Class, the common shape of
@@ -1761,7 +1982,7 @@ static bool gb_json_next_element(const char *json, size_t body_end, size_t *curs
     return false;
 }
 
-static char *gb_union_base_classes(const char *winner, const char *loser) {
+static char *gb_union_base_classes(const char *winner, const char *loser, bool *failed) {
     static const char KEY[] = "\"base_classes\"";
     if (!winner || !loser || !strstr(loser, KEY) || winner[0] != '{') {
         return NULL;
@@ -1838,6 +2059,7 @@ static char *gb_union_base_classes(const char *winner, const char *loser) {
     size_t cap = wlen - (cut_end - cut_start) + arr_cap + 2;
     char *merged = cbm_alloc(CBM_MEM_CLASS_GBUF_STRING, cap);
     if (!merged) {
+        *failed = true;
         return NULL;
     }
     size_t pos = 0;
@@ -1866,45 +2088,142 @@ static char *gb_union_base_classes(const char *winner, const char *loser) {
     return merged;
 }
 
-static const char *gb_partial_merge_node_props(cbm_gbuf_node_t *existing, const char *arrival,
-                                               bool arrival_wins) {
-    /* The union is only valid between PARTS of one partial type (VB.NET
-     * Partial Class — extraction records the modifier as "partial":"true",
-     * and the language requires it on every part). Two same-named
-     * non-partial classes in one file (Python classes in try/except
-     * branches, C++ types under #if) must keep the winning declaration's
-     * own base list, not both. */
-    static const char PARTIAL[] = "\"partial\":\"true\"";
-    if (!arrival || !existing->properties_json || !strstr(arrival, PARTIAL) ||
-        !strstr(existing->properties_json, PARTIAL)) {
-        return arrival;
+/* Install the new memberships before dropping the old ones so OOM leaves the node queryable. */
+static bool gb_reindex_node(cbm_gbuf_t *gb, cbm_gbuf_node_t *node, const char *label,
+                            const char *name, bool typed_only) {
+    if (!gb || gb->by_id_off) {
+        return true;
     }
-    char *merged = arrival_wins ? gb_union_base_classes(arrival, existing->properties_json)
-                                : gb_union_base_classes(existing->properties_json, arrival);
-    if (!merged) {
-        return arrival;
+    bool was_named = gb_name_indexed(node);
+    bool label_changed = gb->nodes_by_label && gb_text_differs(node->label, label);
+    bool name_changed = gb->nodes_by_name && (was_named != !typed_only ||
+                                              (was_named && gb_text_differs(node->name, name)));
+    node_ptr_array_t *by_label = NULL;
+    if (label_changed) {
+        by_label = get_or_create_node_array(gb->nodes_by_label, label);
+        if (!node_array_push(by_label, node)) {
+            return false;
+        }
     }
-    gb_node_set_props(existing, merged);
-    return merged;
+    if (name_changed && !typed_only &&
+        !node_array_push(get_or_create_node_array(gb->nodes_by_name, name), node)) {
+        if (by_label) {
+            by_label->count--;
+        }
+        return false;
+    }
+    if (label_changed) {
+        remove_node_from_ptr_array(cbm_ht_get(gb->nodes_by_label, node->label), node->id);
+    }
+    if (name_changed && was_named) {
+        remove_node_from_ptr_array(cbm_ht_get(gb->nodes_by_name, node->name), node->id);
+    }
+    return true;
 }
 
-/* Keep the name index in step with the typed-only flag (cbm.h
- * CBM_PROP_TYPED_ONLY) of a node whose properties were replaced in place
- * (gb_swift_merge_node_props, gb_partial_merge_node_props,
- * cbm_gbuf_node_set_properties_json) while its
- * name stayed. `was_named` is what gb_name_indexed said BEFORE the
- * replacement. */
-static void gb_name_index_resync(cbm_gbuf_t *gb, cbm_gbuf_node_t *node, bool was_named) {
-    bool now_named = gb_name_indexed(node);
-    if (!gb || !gb->nodes_by_name || was_named == now_named) {
-        return;
+/* A definition beats a macro, then smallest path, latest start and largest name/label win.
+ * Equal claims refresh the same entity. */
+static bool gb_arrival_wins(const cbm_gbuf_node_t *node, const cbm_gbuf_node_t *arrival) {
+    int c = gb_qn_claim_rank(node->label) - gb_qn_claim_rank(arrival->label);
+    if (c == 0) {
+        c = strcmp(arrival->file_path ? arrival->file_path : "",
+                   node->file_path ? node->file_path : "");
     }
-    const char *key = node->name ? node->name : "";
-    if (was_named) {
-        remove_node_from_ptr_array(cbm_ht_get(gb->nodes_by_name, key), node->id);
-    } else {
-        node_array_push(get_or_create_node_array(gb->nodes_by_name, key), node);
+    if (c == 0) {
+        c = node->start_line - arrival->start_line;
     }
+    if (c == 0) {
+        c = strcmp(node->name ? node->name : "", arrival->name ? arrival->name : "");
+    }
+    if (c == 0) {
+        c = strcmp(node->label ? node->label : "", arrival->label ? arrival->label : "");
+    }
+    return c <= 0;
+}
+
+static bool gb_is_structural_root(const char *label) {
+    return label && (strcmp(label, "Project") == 0 || strcmp(label, "Folder") == 0);
+}
+
+static bool gb_update_existing(cbm_gbuf_t *gb, cbm_gbuf_node_t *node,
+                               const cbm_gbuf_node_t *arrival, bool typed_known,
+                               const gb_span_vec_t *spans) {
+    gb_def_t def = {arrival->label, arrival->properties_json, arrival->file_path,
+                    arrival->start_line, arrival->end_line};
+    /* Keep the Go/Java package directory and any declaration spans from its worker. */
+    if (arrival->label && strcmp(arrival->label, "Module") == 0 &&
+        gb_is_structural_root(node->label)) {
+        gb_note_collision(gb, node, &def, spans);
+        return !gb->incomplete;
+    }
+    bool wins = gb_arrival_wins(node, arrival);
+    bool failed = false;
+    /* A directory can retain the QN of a declaration it does not represent. */
+    bool ambiguous = !gb_is_structural_root(wins ? arrival->label : node->label) &&
+                     gb_decl_collision_ambiguous(node, &def, &failed);
+    char *props = wins ? gb_swift_type_props(def.props, node->properties_json, &failed)
+                       : gb_swift_type_props(node->properties_json, def.props, &failed);
+    if (failed)
+        return false;
+    static const char PARTIAL[] = "\"partial\":\"true\"";
+    if (def.props && node->properties_json && strstr(def.props, PARTIAL) &&
+        strstr(node->properties_json, PARTIAL)) {
+        const char *winner = props ? props : (wins ? def.props : node->properties_json);
+        const char *loser = wins ? node->properties_json : def.props;
+        char *united = gb_union_base_classes(winner, loser, &failed);
+        if (united || failed) {
+            cbm_free(CBM_MEM_CLASS_GBUF_STRING, props);
+            props = united;
+        }
+        if (failed) {
+            return false;
+        }
+    }
+    bool typed_only = props ? gb_props_typed_only(props) : node->typed_only;
+    if (!props && wins && def.props) {
+        props = heap_strdup(def.props);
+        if (!props) {
+            return false;
+        }
+        typed_only = typed_known ? arrival->typed_only : gb_props_typed_only(props);
+    }
+    if (ambiguous) {
+        char *marked = gb_ambiguous_props(props ? props : node->properties_json, typed_only);
+        cbm_free(CBM_MEM_CLASS_GBUF_STRING, props);
+        props = marked;
+        if (!props) {
+            return false;
+        }
+    }
+
+    char *label = node->label;
+    char *name = node->name;
+    char *file = node->file_path;
+    if (wins) {
+        label = (char *)gb_intern(gb, def.label);
+        name = heap_strdup(arrival->name);
+        file = (char *)gb_intern(gb, def.file);
+    }
+    if (!label || !name || !file || !gb_reindex_node(gb, node, label, name, typed_only)) {
+        if (wins) {
+            cbm_free(CBM_MEM_CLASS_GBUF_STRING, name);
+        }
+        cbm_free(CBM_MEM_CLASS_GBUF_STRING, props);
+        return false;
+    }
+    gb_note_collision(gb, node, &def, spans);
+    if (wins) {
+        node->label = label;
+        cbm_free(CBM_MEM_CLASS_GBUF_STRING, node->name);
+        node->name = name;
+        node->file_path = file;
+        node->start_line = def.start;
+        node->end_line = def.end;
+    }
+    if (props) {
+        gb_node_put_props(node, props, typed_only);
+    }
+    return !gb->incomplete;
 }
 
 int64_t cbm_gbuf_upsert_node(cbm_gbuf_t *gb, const char *label, const char *name,
@@ -1917,122 +2236,20 @@ int64_t cbm_gbuf_upsert_node(cbm_gbuf_t *gb, const char *label, const char *name
     /* Check if node already exists */
     cbm_gbuf_node_t *existing = cbm_ht_get(gb->node_by_qn, qualified_name);
     if (existing) {
-        /* Don't let a per-file "Module" def touch a structural directory node
-         * ("Project" root or "Folder"). In a directory-based-module language
-         * (Go/Java) a file's module_qn equals its directory QN: a root file →
-         * the project name (== the "Project" node's QN); a file in pkg/ →
-         * proj.pkg (== the "pkg/" Folder node's QN). Its always-emitted Module
-         * def collides here; the directory node is the package/module container
-         * and must keep its structural label AND its own name/file_path/range.
-         * Updating those in place set the shared node's file_path to whichever
-         * same-package file happened to be processed LAST (worker-order
-         * dependent) — the nondeterministic file attribution behind #787 — and
-         * left the Folder node exposed to delete-nodes-by-file on incremental
-         * reindex of that file. Skip the update entirely. (Both the sequential
-         * upsert and the parallel local-gbuf merge route through this function.) */
-        if (existing->label && label && strcmp(label, "Module") == 0 &&
-            (strcmp(existing->label, "Project") == 0 || strcmp(existing->label, "Folder") == 0)) {
-            return existing->id;
-        }
-        /* Same-QN arrival: distinct source entities can share a QN (C: a
-         * struct, a function and a macro with one name), and the same entity
-         * can be re-upserted with fresh content. The old code let the LAST
-         * arrival overwrite — under parallel extraction the merge order
-         * varies run to run, so WHICH entity survived flickered (xfs:
-         * Function-node count 4998 vs 5015 across two runs) and every
-         * order-sensitive consumer downstream inherited it. Pick the
-         * survivor by a canonical CONTENT rule instead, a pure function of
-         * the two candidates: smallest file_path, then LARGEST start_line,
-         * then largest name/label (a mixed-direction composite is still a
-         * total order, so the pick is commutative and scheduling-free).
-         * Line-descending within a file keeps the classic upsert contract —
-         * a later definition in the same file (macro redefinition, refresh
-         * of the same entity with new content) replaces the earlier one,
-         * deterministically, because intra-file arrival order is fixed. A
-         * full tie is the same entity re-upserted → refresh in place.
-         * Ahead of all of these, a definition beats a macro
-         * (gb_qn_claim_rank). Kind-disambiguated QNs (the real cure) remain
-         * a follow-up. */
-        int c = gb_qn_claim_rank(existing->label) - gb_qn_claim_rank(label);
-        if (c == 0) {
-            c = strcmp(file_path ? file_path : "", existing->file_path ? existing->file_path : "");
-        }
-        if (c == 0) {
-            c = existing->start_line - start_line;
-        }
-        if (c == 0) {
-            c = strcmp(existing->name ? existing->name : "", name ? name : "");
-        }
-        if (c == 0) {
-            c = strcmp(existing->label ? existing->label : "", label ? label : "");
-        }
-        gb_def_t arrival = {label, properties_json, file_path, start_line, end_line};
-        gb_note_collision(gb, existing, &arrival, NULL);
-        /* The name index holds the node by the mark it had: read it before the
-         * Swift merge, which may replace the properties in place. */
-        bool was_named = gb_name_indexed(existing);
-        properties_json = gb_swift_merge_node_props(existing, properties_json, c <= 0);
-        properties_json = gb_partial_merge_node_props(existing, properties_json, c <= 0);
-        if (c > 0) {
-            /* existing entity is the canonical winner; the merge may still
-             * have changed its mark */
-            gb_name_index_resync(gb, existing, was_named);
-            return existing->id;
-        }
-        /* The arrival wins: its properties; the variant spans both carry are
-         * written on export (cbm_gbuf_settle_variants). */
-        /* Update in-place. name/properties are strdup'd BEFORE freeing old ones
-         * (callers may pass existing->name as an argument). label/file_path are
-         * interned: gb_intern returns a stable pool pointer (idempotent even when
-         * label == existing->label), so the old value is replaced, never freed.
-         * When the surviving label/name changes, keep the secondary indexes
-         * consistent (the old code left the node listed under its ORIGINAL
-         * label/name — cbm_gbuf_find_by_label/name then missed or mis-listed it,
-         * which is how the flickering Function set reached the semantic pass). */
-        char *new_name = heap_strdup(name);
-        char *new_props = properties_json ? heap_strdup(properties_json) : NULL;
-        const char *new_label_interned = gb_intern(gb, label);
-        bool label_changed = !existing->label || !new_label_interned ||
-                             strcmp(existing->label, new_label_interned) != 0;
-        bool name_changed = !existing->name || !new_name || strcmp(existing->name, new_name) != 0;
-        /* The arrival's mark: searched once here, put with its text below. */
-        bool new_typed_only = new_props ? gb_props_typed_only(new_props) : existing->typed_only;
-        bool now_named = !new_typed_only;
-        if (label_changed) {
-            remove_node_from_ptr_array(
-                cbm_ht_get(gb->nodes_by_label, existing->label ? existing->label : ""),
-                existing->id);
-        }
-        if (name_changed || was_named != now_named) {
-            remove_node_from_ptr_array(
-                cbm_ht_get(gb->nodes_by_name, existing->name ? existing->name : ""), existing->id);
-        }
-        existing->label = (char *)new_label_interned;
-        cbm_free(CBM_MEM_CLASS_GBUF_STRING, existing->name);
-        existing->name = new_name;
-        existing->file_path = (char *)gb_intern(gb, file_path);
-        existing->start_line = start_line;
-        existing->end_line = end_line;
-        if (new_props) {
-            gb_node_put_props(existing, new_props, new_typed_only);
-        }
-        if (label_changed) {
-            node_ptr_array_t *by_label = get_or_create_node_array(
-                gb->nodes_by_label, existing->label ? existing->label : "");
-            node_array_push(by_label, existing);
-        }
-        if ((name_changed || was_named != now_named) && now_named) {
-            node_ptr_array_t *by_name =
-                get_or_create_node_array(gb->nodes_by_name, existing->name ? existing->name : "");
-            node_array_push(by_name, existing);
-        }
-        return existing->id;
+        cbm_gbuf_node_t arrival = {.label = (char *)label,
+                                   .name = (char *)name,
+                                   .file_path = (char *)file_path,
+                                   .start_line = start_line,
+                                   .end_line = end_line,
+                                   .properties_json = (char *)properties_json};
+        return gb_update_existing(gb, existing, &arrival, false, NULL) ? existing->id
+                                                                       : gb_insert_oom(gb);
     }
 
     /* Heap-allocate a new node (pointer stays stable across array growth) */
     cbm_gbuf_node_t *node = cbm_calloc(CBM_MEM_CLASS_GBUF_NODE, sizeof(cbm_gbuf_node_t));
     if (!node) {
-        return 0;
+        return gb_insert_oom(gb);
     }
 
     int64_t id = alloc_next_id(gb);
@@ -2047,11 +2264,7 @@ int64_t cbm_gbuf_upsert_node(cbm_gbuf_t *gb, const char *label, const char *name
      * buffer this is the parallel part). */
     gb_node_set_props(node, heap_strdup(properties_json));
 
-    /* Store pointer in array and register in all indexes */
-    cbm_da_push(&gb->nodes, node);
-    register_node_in_indexes(gb, node);
-
-    return id;
+    return append_new_node(gb, node) ? id : gb_insert_oom(gb);
 }
 
 int cbm_gbuf_node_set_properties_json(cbm_gbuf_t *gb, cbm_gbuf_node_t *node, const char *json) {
@@ -2060,13 +2273,17 @@ int cbm_gbuf_node_set_properties_json(cbm_gbuf_t *gb, cbm_gbuf_node_t *node, con
     }
     char *copy = heap_strdup(json);
     if (!copy) {
+        if (gb)
+            gb->incomplete = true;
         return GB_ERR;
     }
-    bool was_named = gb_name_indexed(node);
-    gb_node_set_props(node, copy);
-    /* The node leaves gb's name index when the mark appears, returns when it
-     * goes. */
-    gb_name_index_resync(gb, node, was_named);
+    bool typed_only = gb_props_typed_only(copy);
+    if (!gb_reindex_node(gb, node, node->label, node->name, typed_only)) {
+        cbm_free(CBM_MEM_CLASS_GBUF_STRING, copy);
+        gb->incomplete = true;
+        return GB_ERR;
+    }
+    gb_node_put_props(node, copy, typed_only);
     return 0;
 }
 
@@ -2448,6 +2665,66 @@ int cbm_gbuf_delete_edgeless(cbm_gbuf_t *gb, const char *label) {
     return n;
 }
 
+static sqlite3_stmt *gb_project_query(sqlite3 *db, const char *sql, const char *project) {
+    sqlite3_stmt *stmt = NULL;
+    if (!db || sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK ||
+        sqlite3_bind_text(stmt, 1, project, -1, SQLITE_STATIC) != SQLITE_OK) {
+        sqlite3_finalize(stmt);
+        return NULL;
+    }
+    return stmt;
+}
+
+static int64_t gb_load_node_row(cbm_gbuf_t *gb, sqlite3_stmt *stmt) {
+    return cbm_gbuf_upsert_node(
+        gb, (const char *)sqlite3_column_text(stmt, SKIP_ONE),
+        (const char *)sqlite3_column_text(stmt, GB_COL_2),
+        (const char *)sqlite3_column_text(stmt, GB_COL_3),
+        (const char *)sqlite3_column_text(stmt, GB_COL_4), sqlite3_column_int(stmt, GB_COL_5),
+        sqlite3_column_int(stmt, GB_COL_6), (const char *)sqlite3_column_text(stmt, GB_COL_7));
+}
+
+static bool gb_load_semantic_nodes(cbm_gbuf_t *gb, sqlite3 *db) {
+    sqlite3_stmt *stmt = gb_project_query(
+        db,
+        "SELECT id,label,name,qualified_name,file_path,start_line,end_line,"
+        " CASE WHEN label IN ('Function','Method') THEN properties ELSE '{}' END"
+        " FROM nodes WHERE project=?1 AND (label IN ('Function','Method') OR id IN ("
+        " SELECT source_id FROM edges WHERE project=?1 AND type='CALLS'"
+        " UNION SELECT target_id FROM edges WHERE project=?1 AND type='CALLS')) ORDER BY id",
+        gb->project);
+    if (!stmt)
+        return false;
+    int step;
+    while ((step = sqlite3_step(stmt)) == SQLITE_ROW) {
+        int64_t id = sqlite3_column_int64(stmt, 0);
+        cbm_gbuf_set_next_id(gb, id);
+        if (id <= 0 || gb_load_node_row(gb, stmt) != id)
+            break;
+    }
+    sqlite3_finalize(stmt);
+    return step == SQLITE_DONE;
+}
+
+int cbm_gbuf_load_semantic_corpus(cbm_gbuf_t *gb, cbm_store_t *store) {
+    sqlite3 *db = cbm_store_get_db(store);
+    if (!gb || !gb_load_semantic_nodes(gb, db))
+        return GB_ERR;
+    sqlite3_stmt *stmt = gb_project_query(
+        db, "SELECT source_id,target_id FROM edges WHERE project=?1 AND type='CALLS'", gb->project);
+    if (!stmt)
+        return GB_ERR;
+    int step;
+    while ((step = sqlite3_step(stmt)) == SQLITE_ROW) {
+        int64_t src = sqlite3_column_int64(stmt, 0);
+        int64_t tgt = sqlite3_column_int64(stmt, SKIP_ONE);
+        if (cbm_gbuf_insert_edge(gb, src, tgt, "CALLS", "{}") <= 0)
+            break;
+    }
+    sqlite3_finalize(stmt);
+    return step == SQLITE_DONE ? 0 : GB_ERR;
+}
+
 int cbm_gbuf_load_from_db(cbm_gbuf_t *gb, const char *db_path, const char *project) {
     if (!gb || !db_path || !project) {
         return CBM_NOT_FOUND;
@@ -2459,89 +2736,151 @@ int cbm_gbuf_load_from_db(cbm_gbuf_t *gb, const char *db_path, const char *proje
     }
 
     sqlite3 *db = cbm_store_get_db(store);
-    if (!db) {
-        cbm_store_close(store);
-        return CBM_NOT_FOUND;
-    }
-
-    /* First pass: find max node ID for mapping array */
-    sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(db, "SELECT MAX(id) FROM nodes WHERE project = ?", CBM_NOT_FOUND, &stmt,
-                           NULL) != SQLITE_OK) {
-        cbm_store_close(store);
-        return CBM_NOT_FOUND;
-    }
-    sqlite3_bind_text(stmt, SKIP_ONE, project, CBM_NOT_FOUND, SQLITE_STATIC);
-    int64_t max_old_id = 0;
-    if (sqlite3_step(stmt) == SQLITE_ROW) {
-        max_old_id = sqlite3_column_int64(stmt, 0);
-    }
+    int rc = GB_ERR;
+    int64_t *old_to_new = NULL;
+    sqlite3_stmt *stmt =
+        gb_project_query(db, "SELECT MAX(id) FROM nodes WHERE project = ?", project);
+    if (!stmt || sqlite3_step(stmt) != SQLITE_ROW)
+        goto done;
+    int64_t max_old_id = sqlite3_column_int64(stmt, 0);
     sqlite3_finalize(stmt);
-
-    int64_t *old_to_new =
-        cbm_calloc(CBM_MEM_CLASS_GBUF_INDEX, (size_t)(max_old_id + SKIP_ONE) * sizeof(int64_t));
-    if (!old_to_new) {
-        cbm_store_close(store);
-        return CBM_NOT_FOUND;
-    }
+    stmt = NULL;
+    if (max_old_id < 0 || (uint64_t)max_old_id >= SIZE_MAX)
+        goto done;
+    old_to_new =
+        cbm_calloc_array(CBM_MEM_CLASS_GBUF_INDEX, (size_t)max_old_id + 1, sizeof(*old_to_new));
+    if (!old_to_new)
+        goto done;
 
     /* Load all nodes */
-    if (sqlite3_prepare_v2(
-            db,
-            "SELECT id, label, name, qualified_name, file_path, start_line, end_line, properties "
-            "FROM nodes WHERE project = ? ORDER BY id",
-            CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK) {
-        cbm_free(CBM_MEM_CLASS_GBUF_INDEX, old_to_new);
-        cbm_store_close(store);
-        return CBM_NOT_FOUND;
-    }
-    sqlite3_bind_text(stmt, SKIP_ONE, project, CBM_NOT_FOUND, SQLITE_STATIC);
-
-    while (sqlite3_step(stmt) == SQLITE_ROW) {
+    stmt = gb_project_query(
+        db,
+        "SELECT id, label, name, qualified_name, file_path, start_line, end_line, properties "
+        "FROM nodes WHERE project = ? ORDER BY id",
+        project);
+    if (!stmt)
+        goto done;
+    int step;
+    while ((step = sqlite3_step(stmt)) == SQLITE_ROW) {
         int64_t old_id = sqlite3_column_int64(stmt, 0);
-        const char *label = (const char *)sqlite3_column_text(stmt, SKIP_ONE);
-        const char *name = (const char *)sqlite3_column_text(stmt, GB_COL_2);
-        const char *qn = (const char *)sqlite3_column_text(stmt, GB_COL_3);
-        const char *fp = (const char *)sqlite3_column_text(stmt, GB_COL_4);
-        int sl = sqlite3_column_int(stmt, GB_COL_5);
-        int el = sqlite3_column_int(stmt, GB_COL_6);
-        const char *props = (const char *)sqlite3_column_text(stmt, GB_COL_7);
-
-        int64_t new_id = cbm_gbuf_upsert_node(gb, label, name, qn, fp, sl, el, props);
-        if (new_id > 0 && old_id <= max_old_id) {
-            old_to_new[old_id] = new_id;
-        }
+        int64_t new_id = gb_load_node_row(gb, stmt);
+        if (new_id <= 0 || old_id < 0 || old_id > max_old_id)
+            goto done;
+        old_to_new[old_id] = new_id;
     }
+    if (step != SQLITE_DONE)
+        goto done;
     sqlite3_finalize(stmt);
 
     /* Load all edges, remap IDs */
-    if (sqlite3_prepare_v2(db,
-                           "SELECT source_id, target_id, type, properties "
-                           "FROM edges WHERE project = ?",
-                           CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK) {
-        cbm_free(CBM_MEM_CLASS_GBUF_INDEX, old_to_new);
-        cbm_store_close(store);
-        return CBM_NOT_FOUND;
-    }
-    sqlite3_bind_text(stmt, SKIP_ONE, project, CBM_NOT_FOUND, SQLITE_STATIC);
-
-    while (sqlite3_step(stmt) == SQLITE_ROW) {
+    stmt = gb_project_query(
+        db, "SELECT source_id, target_id, type, properties FROM edges WHERE project = ?", project);
+    if (!stmt)
+        goto done;
+    while ((step = sqlite3_step(stmt)) == SQLITE_ROW) {
         int64_t old_src = sqlite3_column_int64(stmt, 0);
         int64_t old_tgt = sqlite3_column_int64(stmt, SKIP_ONE);
         const char *type = (const char *)sqlite3_column_text(stmt, GB_COL_2);
         const char *props = (const char *)sqlite3_column_text(stmt, GB_COL_3);
 
-        int64_t new_src = (old_src <= max_old_id) ? old_to_new[old_src] : 0;
-        int64_t new_tgt = (old_tgt <= max_old_id) ? old_to_new[old_tgt] : 0;
-        if (new_src > 0 && new_tgt > 0) {
-            cbm_gbuf_insert_edge(gb, new_src, new_tgt, type, props);
-        }
+        if (old_src < 0 || old_src > max_old_id || old_tgt < 0 || old_tgt > max_old_id)
+            goto done;
+        int64_t new_src = old_to_new[old_src], new_tgt = old_to_new[old_tgt];
+        if (!new_src || !new_tgt || cbm_gbuf_insert_edge(gb, new_src, new_tgt, type, props) <= 0)
+            goto done;
     }
-    sqlite3_finalize(stmt);
+    if (step == SQLITE_DONE)
+        rc = 0;
 
+done:
+    sqlite3_finalize(stmt);
     cbm_free(CBM_MEM_CLASS_GBUF_INDEX, old_to_new);
     cbm_store_close(store);
-    return 0;
+    if (rc != 0)
+        gb->incomplete = true;
+    return rc;
+}
+
+static bool gb_replace_vectors(const cbm_gbuf_t *gb, sqlite3 *db) {
+    sqlite3_stmt *del =
+        gb_project_query(db, "DELETE FROM node_vectors WHERE project=?1", gb->project);
+    bool ok = del && sqlite3_step(del) == SQLITE_DONE;
+    sqlite3_finalize(del);
+    if (!ok || gb->dump_vector_count == 0)
+        return ok;
+    sqlite3_stmt *ins = gb_project_query(
+        db, "INSERT INTO node_vectors(project,node_id,vector) VALUES (?1,?2,?3)", gb->project);
+    if (!ins)
+        return false;
+    for (int i = 0; ok && i < gb->dump_vector_count; i++) {
+        const CBMDumpVector *v = &gb->dump_vectors[i];
+        ok = sqlite3_bind_int64(ins, PAIR_LEN, v->node_id) == SQLITE_OK &&
+             sqlite3_bind_blob(ins, CBM_SZ_3, v->vector, v->vector_len, SQLITE_STATIC) ==
+                 SQLITE_OK &&
+             sqlite3_step(ins) == SQLITE_DONE && sqlite3_reset(ins) == SQLITE_OK;
+    }
+    sqlite3_finalize(ins);
+    return ok;
+}
+
+static bool gb_replace_token_vectors(const cbm_gbuf_t *gb, sqlite3 *db) {
+    sqlite3_stmt *del =
+        gb_project_query(db, "DELETE FROM token_vectors WHERE project=?1", gb->project);
+    bool ok = del && sqlite3_step(del) == SQLITE_DONE;
+    sqlite3_finalize(del);
+    if (!ok || gb->dump_token_vec_count == 0)
+        return ok;
+    sqlite3_stmt *ins = gb_project_query(
+        db, "INSERT INTO token_vectors(project,token,vector,idf) VALUES (?1,?2,?3,?4)",
+        gb->project);
+    if (!ins)
+        return false;
+    /* Match the fixed-point IDF representation of the direct page writer. */
+    enum { IDF_FIXED_POINT_SCALE = 1000 };
+    for (int i = 0; ok && i < gb->dump_token_vec_count; i++) {
+        const CBMDumpTokenVec *v = &gb->dump_token_vecs[i];
+        ok =
+            sqlite3_bind_text(ins, PAIR_LEN, v->token, CBM_NOT_FOUND, SQLITE_STATIC) == SQLITE_OK &&
+            sqlite3_bind_blob(ins, CBM_SZ_3, v->vector, v->vector_len, SQLITE_STATIC) ==
+                SQLITE_OK &&
+            sqlite3_bind_int64(ins, CBM_SZ_4, (int64_t)(v->idf * IDF_FIXED_POINT_SCALE)) ==
+                SQLITE_OK &&
+            sqlite3_step(ins) == SQLITE_DONE && sqlite3_reset(ins) == SQLITE_OK;
+    }
+    sqlite3_finalize(ins);
+    return ok;
+}
+
+static bool gb_replace_semantic_edges(const cbm_gbuf_t *gb, cbm_store_t *store) {
+    static const char type[] = "SEMANTICALLY_RELATED";
+    const cbm_gbuf_edge_t **edges = NULL;
+    int count = 0;
+    if (cbm_gbuf_find_edges_by_type(gb, type, &edges, &count) != 0 ||
+        cbm_store_delete_edges_by_type(store, gb->project, type) != CBM_STORE_OK)
+        return false;
+    for (int i = 0; i < count; i++) {
+        cbm_edge_t row = {.project = gb->project,
+                          .source_id = edges[i]->source_id,
+                          .target_id = edges[i]->target_id,
+                          .type = edges[i]->type,
+                          .properties_json = edges[i]->properties_json};
+        if (cbm_store_insert_edge(store, &row) <= 0)
+            return false;
+    }
+    return true;
+}
+
+int cbm_gbuf_replace_semantic_rows(const cbm_gbuf_t *gb, cbm_store_t *store) {
+    sqlite3 *db = cbm_store_get_db(store);
+    if (!gb || gb->incomplete || !db || cbm_store_begin(store) != CBM_STORE_OK)
+        return GB_ERR;
+    bool ok = gb_replace_vectors(gb, db) && gb_replace_token_vectors(gb, db) &&
+              gb_replace_semantic_edges(gb, store) && cbm_store_commit(store) == CBM_STORE_OK;
+    if (!ok) {
+        cbm_log_error("delta.semantic_rows_failed", "reason", sqlite3_errmsg(db));
+        cbm_store_rollback(store);
+    }
+    return ok ? 0 : GB_ERR;
 }
 
 void cbm_gbuf_foreach_node(const cbm_gbuf_t *gb, cbm_gbuf_node_visitor_fn fn, void *userdata) {
@@ -2707,8 +3046,18 @@ static void gbuf_unmark_standin(cbm_gbuf_t *gb, int64_t id) {
     gb->standin_edge_ids.count--;
 }
 
-static int64_t gbuf_insert_edge(cbm_gbuf_t *gb, int64_t source_id, int64_t target_id,
-                                const char *type, const char *properties_json, bool standin) {
+static int64_t merge_edge_properties(cbm_gbuf_t *gb, cbm_gbuf_edge_t *edge, const char *props) {
+    if (edge_props_should_replace(edge->type, edge->properties_json, props)) {
+        const char *copy = gb_intern(gb, props);
+        if (!copy)
+            return gb_insert_oom(gb);
+        edge->properties_json = (char *)copy;
+    }
+    return edge->id;
+}
+
+static int64_t insert_edge(cbm_gbuf_t *gb, int64_t source_id, int64_t target_id, const char *type,
+                           const char *properties_json, bool merge_props, bool standin) {
     if (!gb || !type) {
         return 0;
     }
@@ -2723,19 +3072,18 @@ static int64_t gbuf_insert_edge(cbm_gbuf_t *gb, int64_t source_id, int64_t targe
     edge_key_slot_t *hit = edge_key_map_find(&gb->edge_by_key, h0, h1);
     cbm_gbuf_edge_t *existing = hit ? hit->edge : NULL;
     if (existing) {
-        if (edge_props_should_replace(type, existing->properties_json, properties_json)) {
-            existing->properties_json = (char *)gb_intern(gb, properties_json);
+        int64_t id =
+            merge_props ? merge_edge_properties(gb, existing, properties_json) : existing->id;
+        if (id > 0 && !standin) {
+            gbuf_unmark_standin(gb, id);
         }
-        if (!standin) {
-            gbuf_unmark_standin(gb, existing->id);
-        }
-        return existing->id;
+        return id;
     }
 
     /* Heap-allocate a new edge (pointer stays stable) */
     cbm_gbuf_edge_t *edge = cbm_calloc(CBM_MEM_CLASS_GBUF_EDGE, sizeof(cbm_gbuf_edge_t));
     if (!edge) {
-        return 0;
+        return gb_insert_oom(gb);
     }
 
     int64_t id = alloc_next_id(gb);
@@ -2744,6 +3092,10 @@ static int64_t gbuf_insert_edge(cbm_gbuf_t *gb, int64_t source_id, int64_t targe
     edge->target_id = target_id;
     edge->type = (char *)gb_intern(gb, type);
     edge->properties_json = (char *)gb_intern(gb, properties_json);
+    if (!edge->type || !edge->properties_json) {
+        cbm_free(CBM_MEM_CLASS_GBUF_EDGE, edge);
+        return gb_insert_oom(gb);
+    }
 
     /* Publication reads this primary array. Do not register a missing edge
      * in secondary indexes or report success when array growth fails. */
@@ -2751,21 +3103,28 @@ static int64_t gbuf_insert_edge(cbm_gbuf_t *gb, int64_t source_id, int64_t targe
     cbm_da_push(&gb->edges, edge);
     if (gb->edges.count != before + 1) {
         cbm_free(CBM_MEM_CLASS_GBUF_EDGE, edge);
-        return 0;
+        return gb_insert_oom(gb);
     }
 
-    /* Dedup index */
-    (void)edge_key_map_set(&gb->edge_by_key, h0, h1, edge);
-
-    /* Secondary indexes */
-    register_edge_in_indexes(gb, edge);
-
-    return id;
+    if (edge_key_map_set(&gb->edge_by_key, h0, h1, edge)) {
+        if (register_edge_in_indexes(gb, edge)) {
+            return id;
+        }
+        edge_key_map_delete(&gb->edge_by_key, h0, h1);
+    }
+    gb->edges.count = before;
+    cbm_free(CBM_MEM_CLASS_GBUF_EDGE, edge);
+    return gb_insert_oom(gb);
 }
 
 int64_t cbm_gbuf_insert_edge(cbm_gbuf_t *gb, int64_t source_id, int64_t target_id, const char *type,
                              const char *properties_json) {
-    return gbuf_insert_edge(gb, source_id, target_id, type, properties_json, false);
+    return insert_edge(gb, source_id, target_id, type, properties_json, true, false);
+}
+
+int64_t cbm_gbuf_insert_edge_if_absent(cbm_gbuf_t *gb, int64_t source_id, int64_t target_id,
+                                       const char *type, const char *properties_json) {
+    return insert_edge(gb, source_id, target_id, type, properties_json, false, false);
 }
 
 void cbm_gbuf_note_handler(cbm_gbuf_t *gb, int64_t source_id, int64_t route_id,
@@ -2773,8 +3132,17 @@ void cbm_gbuf_note_handler(cbm_gbuf_t *gb, int64_t source_id, int64_t route_id,
     if (!gb || !handler) {
         return;
     }
-    gb_handler_t one = {source_id, route_id, gb_intern(gb, handler)};
+    const char *name = gb_intern(gb, handler);
+    if (!name) {
+        gb->incomplete = true;
+        return;
+    }
+    gb_handler_t one = {source_id, route_id, name};
+    int before = gb->handlers.count;
     cbm_da_push(&gb->handlers, one);
+    if (gb->handlers.count == before) {
+        gb->incomplete = true;
+    }
 }
 
 int64_t cbm_gbuf_insert_standin_edge(cbm_gbuf_t *gb, int64_t source_id, int64_t target_id,
@@ -2783,7 +3151,7 @@ int64_t cbm_gbuf_insert_standin_edge(cbm_gbuf_t *gb, int64_t source_id, int64_t 
         return 0;
     }
     int before = gb->edges.count;
-    int64_t id = gbuf_insert_edge(gb, source_id, target_id, type, "{}", true);
+    int64_t id = insert_edge(gb, source_id, target_id, type, "{}", false, true);
     if (id <= 0 || gb->edges.count == before) {
         return id; /* failed, or the buffer held this edge already: not a stand-in */
     }
@@ -2902,9 +3270,10 @@ static int gbuf_delete_edges_if(cbm_gbuf_t *gb, gbuf_edge_pred_t drop, const voi
     }
     gb->edges.count = write_idx;
 
-    /* Rebuild edge secondary indexes */
-    rebuild_edge_secondary_indexes(gb);
-
+    if (!rebuild_edge_secondary_indexes(gb)) {
+        gb->incomplete = true;
+        return GB_ERR;
+    }
     return 0;
 }
 
@@ -2979,128 +3348,41 @@ static void free_remap_entry(const char *key, void *val, void *ud) {
     cbm_free(CBM_MEM_CLASS_GBUF_INDEX, val);
 }
 
-/* Handle QN collision: update dst node fields (src wins), record remap if IDs differ.
- * label/file_path are re-interned into dst's pool (sn's pointers belong to src). */
-static void merge_update_existing(cbm_gbuf_t *dst, cbm_gbuf_node_t *existing,
-                                  const cbm_gbuf_node_t *sn, const gb_span_vec_t *sn_spans,
-                                  CBMHashTable **remap) {
-    /* Same guard as cbm_gbuf_upsert_node: a per-file "Module" def coming from a
-     * worker-local gbuf must not touch the structural directory node ("Project"
-     * root or "Folder") that shares its QN in a directory-based-module language
-     * (Java/Go). pass_structure seeds Folder/Project nodes on the MAIN gbuf
-     * before the parallel extract, so every worker's always-emitted Module def
-     * for that package collides here; unconditional "src wins" relabelled the
-     * directory node to Module and set its file_path to whichever worker merged
-     * LAST — the nondeterministic USAGE-source misattribution of #787. Keep the
-     * structural node intact; the ID remap below still redirects the worker's
-     * edges onto the canonical node. */
-    bool module_on_container =
-        existing->label && sn->label && strcmp(sn->label, "Module") == 0 &&
-        (strcmp(existing->label, "Project") == 0 || strcmp(existing->label, "Folder") == 0);
-    if (!module_on_container) {
-        /* Canonical collision winner (determinism) — mirrors
-         * cbm_gbuf_upsert_node exactly. Distinct source entities can share a
-         * QN (C: struct/function/macro with one name); unconditional "src
-         * wins" made the survivor depend on worker merge order, flickering
-         * the node set (and every downstream consumer) run to run. Winner =
-         * smallest file_path, then LARGEST start_line, then largest
-         * name/label — one total order, commutative, scheduling-free; a full
-         * tie is the same entity → refresh from src. A definition beats a
-         * macro ahead of all of these (gb_qn_claim_rank). */
-        int c = gb_qn_claim_rank(existing->label) - gb_qn_claim_rank(sn->label);
-        if (c == 0) {
-            c = strcmp(sn->file_path ? sn->file_path : "",
-                       existing->file_path ? existing->file_path : "");
-        }
-        if (c == 0) {
-            c = existing->start_line - sn->start_line;
-        }
-        if (c == 0) {
-            c = strcmp(existing->name ? existing->name : "", sn->name ? sn->name : "");
-        }
-        if (c == 0) {
-            c = strcmp(existing->label ? existing->label : "", sn->label ? sn->label : "");
-        }
-        bool sn_wins = c <= 0;
-        gb_def_t src_def = {sn->label, sn->properties_json, sn->file_path, sn->start_line,
-                            sn->end_line};
-        gb_note_collision(dst, existing, &src_def, sn_spans);
-        /* The name index holds the node by the mark it had: read it before the
-         * Swift merge, which may replace the properties in place. */
-        bool was_named = gb_name_indexed(existing);
-        const char *properties = gb_swift_merge_node_props(existing, sn->properties_json, sn_wins);
-        if (!sn_wins) {
-            /* existing stays; the merge may still have changed its mark */
-            gb_name_index_resync(dst, existing, was_named);
-        }
-        if (sn_wins) {
-            /* src's properties; the variant spans both carry are written on
-             * export (cbm_gbuf_settle_variants). */
-            /* Keep the secondary indexes consistent when the surviving
-             * label/name changes (the old code left the node listed under its
-             * original label/name, so find_by_label/name mis-listed it). */
-            const char *new_label = gb_intern(dst, sn->label);
-            bool label_changed =
-                !existing->label || !new_label || strcmp(existing->label, new_label) != 0;
-            bool name_changed =
-                !existing->name || !sn->name || strcmp(existing->name, sn->name) != 0;
-            /* The surviving text's flag is copied, never searched: src's own,
-             * or the Swift-merged text's, set when that text was built. */
-            bool props_typed_only =
-                properties == sn->properties_json ? sn->typed_only : existing->typed_only;
-            bool now_named = sn->properties_json ? !props_typed_only : gb_name_indexed(existing);
-            if (label_changed) {
-                remove_node_from_ptr_array(
-                    cbm_ht_get(dst->nodes_by_label, existing->label ? existing->label : ""),
-                    existing->id);
-            }
-            if (name_changed || was_named != now_named) {
-                remove_node_from_ptr_array(
-                    cbm_ht_get(dst->nodes_by_name, existing->name ? existing->name : ""),
-                    existing->id);
-            }
-            existing->label = (char *)new_label;
-            cbm_free(CBM_MEM_CLASS_GBUF_STRING, existing->name);
-            existing->name = heap_strdup(sn->name);
-            existing->file_path = (char *)gb_intern(dst, sn->file_path);
-            existing->start_line = sn->start_line;
-            existing->end_line = sn->end_line;
-            if (sn->properties_json) {
-                char *copy = heap_strdup(properties);
-                if (copy) {
-                    gb_node_put_props(existing, copy, props_typed_only);
-                }
-            }
-            if (label_changed) {
-                node_ptr_array_t *by_label = get_or_create_node_array(
-                    dst->nodes_by_label, existing->label ? existing->label : "");
-                node_array_push(by_label, existing);
-            }
-            if ((name_changed || was_named != now_named) && now_named) {
-                node_ptr_array_t *by_name = get_or_create_node_array(
-                    dst->nodes_by_name, existing->name ? existing->name : "");
-                node_array_push(by_name, existing);
-            }
-        }
+/* Record the edge endpoint remap before replacing any node fields. */
+static bool merge_record_id(CBMHashTable **remap, int64_t src_id, int64_t dst_id) {
+    if (src_id == dst_id) {
+        return true;
     }
-
-    if (sn->id != existing->id) {
+    if (!*remap) {
+        *remap = cbm_ht_create(CBM_SZ_32);
         if (!*remap) {
-            *remap = cbm_ht_create(CBM_SZ_32);
+            return false;
         }
-        char key[CBM_SZ_32];
-        make_id_key(key, sizeof(key), sn->id);
-        int64_t *val = cbm_alloc(CBM_MEM_CLASS_GBUF_INDEX, sizeof(int64_t));
-        *val = existing->id;
-        cbm_ht_set(*remap, cbm_mem_strdup(CBM_MEM_CLASS_GBUF_INDEX, key), val);
     }
+    char key[CBM_SZ_32];
+    make_id_key(key, sizeof(key), src_id);
+    const int64_t *previous = cbm_ht_get(*remap, key);
+    if (previous) {
+        return *previous == dst_id;
+    }
+    int64_t *val = cbm_alloc(CBM_MEM_CLASS_GBUF_INDEX, sizeof(*val));
+    char *copy = val ? cbm_mem_strdup(CBM_MEM_CLASS_GBUF_INDEX, key) : NULL;
+    if (val) {
+        *val = dst_id;
+    }
+    if (!copy || !ht_try_set(*remap, copy, val)) {
+        cbm_free(CBM_MEM_CLASS_GBUF_INDEX, copy);
+        cbm_free(CBM_MEM_CLASS_GBUF_INDEX, val);
+        return false;
+    }
+    return true;
 }
 
 /* Copy a non-colliding src node into dst with its original ID. */
-static void merge_copy_new_node(cbm_gbuf_t *dst, const cbm_gbuf_node_t *sn) {
+static cbm_gbuf_node_t *merge_copy_new_node(cbm_gbuf_t *dst, const cbm_gbuf_node_t *sn) {
     cbm_gbuf_node_t *node = cbm_calloc(CBM_MEM_CLASS_GBUF_NODE, sizeof(cbm_gbuf_node_t));
     if (!node) {
-        return;
+        return NULL;
     }
 
     node->id = sn->id;
@@ -3114,12 +3396,14 @@ static void merge_copy_new_node(cbm_gbuf_t *dst, const cbm_gbuf_node_t *sn) {
      * sequential merge searches nothing. */
     gb_node_put_props(node, heap_strdup(sn->properties_json), sn->typed_only);
 
-    cbm_da_push(&dst->nodes, node);
-    register_node_in_indexes(dst, node);
+    if (!append_new_node(dst, node)) {
+        return NULL;
+    }
 
     if (node->id >= dst->next_id) {
         dst->next_id = node->id + SKIP_ONE;
     }
+    return node;
 }
 
 /* A node id of src as the collision remap table has it in dst. */
@@ -3134,22 +3418,29 @@ static int64_t merge_remap_id(const CBMHashTable *remap, int64_t id) {
 }
 
 /* Remap edge IDs using the collision remap table and insert into dst. */
-static void merge_remap_edges(cbm_gbuf_t *dst, cbm_gbuf_t *src, CBMHashTable *remap) {
+static bool merge_remap_edges(cbm_gbuf_t *dst, const cbm_gbuf_t *src, CBMHashTable *remap) {
     for (int i = 0; i < src->edges.count; i++) {
         cbm_gbuf_edge_t *se = src->edges.items[i];
-        cbm_gbuf_insert_edge(dst, merge_remap_id(remap, se->source_id),
-                             merge_remap_id(remap, se->target_id), se->type, se->properties_json);
+        int64_t from = merge_remap_id(remap, se->source_id);
+        int64_t to = merge_remap_id(remap, se->target_id);
+        if (cbm_gbuf_insert_edge(dst, from, to, se->type, se->properties_json) <= 0) {
+            return false;
+        }
     }
-    for (int i = 0; i < src->handlers.count; i++) {
+    for (int i = 0; i < src->handlers.count && !dst->incomplete; i++) {
         const gb_handler_t *h = &src->handlers.items[i];
         cbm_gbuf_note_handler(dst, merge_remap_id(remap, h->source_id),
                               merge_remap_id(remap, h->route_id), h->handler);
     }
+    return !dst->incomplete;
 }
 
 int cbm_gbuf_merge(cbm_gbuf_t *dst, cbm_gbuf_t *src) {
     if (!dst || !src) {
         return CBM_NOT_FOUND;
+    }
+    if (src->incomplete || dst->incomplete) {
+        return GB_ERR;
     }
     if (src->nodes.count == 0 && src->edges.count == 0) {
         return 0;
@@ -3158,15 +3449,12 @@ int cbm_gbuf_merge(cbm_gbuf_t *dst, cbm_gbuf_t *src) {
     /* ID remap for QN-colliding nodes: "src_id" → (int64_t*) dst_id.
      * Only populated when a src node's QN already exists in dst. */
     CBMHashTable *remap = NULL;
+    bool ok = true;
 
-    for (int i = 0; i < src->nodes.count; i++) {
+    for (int i = 0; ok && i < src->nodes.count; i++) {
         cbm_gbuf_node_t *sn = src->nodes.items[i];
-        if (!sn->qualified_name) {
-            continue;
-        }
-
         /* Skip nodes deleted from QN index */
-        if (!cbm_ht_get(src->node_by_qn, sn->qualified_name)) {
+        if (!sn->qualified_name || !cbm_ht_get(src->node_by_qn, sn->qualified_name)) {
             continue;
         }
 
@@ -3176,65 +3464,52 @@ int cbm_gbuf_merge(cbm_gbuf_t *dst, cbm_gbuf_t *src) {
             src->variant_spans ? cbm_ht_get(src->variant_spans, sn->qualified_name) : NULL;
         cbm_gbuf_node_t *existing = cbm_ht_get(dst->node_by_qn, sn->qualified_name);
         if (existing) {
-            merge_update_existing(dst, existing, sn, spans, &remap);
+            ok = merge_record_id(&remap, sn->id, existing->id) &&
+                 gb_update_existing(dst, existing, sn, true, spans);
         } else {
-            merge_copy_new_node(dst, sn);
-            gb_adopt_spans(dst, cbm_ht_get(dst->node_by_qn, sn->qualified_name), spans);
+            cbm_gbuf_node_t *node = merge_copy_new_node(dst, sn);
+            gb_adopt_spans(dst, node, spans);
+            ok = node && !dst->incomplete;
         }
     }
 
     /* Merge edges with optional ID remapping */
-    merge_remap_edges(dst, src, remap);
+    ok = ok && merge_remap_edges(dst, src, remap);
 
     if (remap) {
         cbm_ht_foreach(remap, free_remap_entry, NULL);
         cbm_ht_free(remap);
     }
 
-    return 0;
+    return ok ? 0 : GB_ERR;
 }
 
 /* ── Dump / Flush ────────────────────────────────────────────────── */
 
-/* Extract a string property from a properties JSON string.
- * Returns heap-allocated string or NULL. Caller must free.
- * Parses real JSON: the dump writer feeds these values into indexes whose
- * backing columns are GENERATED AS json_extract(properties,'$.<key>').
- * Naive byte slicing returned the ESCAPED text (and cut at embedded \\")
- * while json_extract yields the unescaped value — the mismatch left rows
- * "missing from index idx_edges_url_path" under PRAGMA integrity_check.
- * key_quoted ("\"key\"") is a fast pre-filter to skip the JSON parse. */
-static char *extract_prop_string(const char *props, const char *key_quoted, const char *key) {
-    if (!props || !strstr(props, key_quoted)) {
-        return NULL;
-    }
-    yyjson_doc *doc = yyjson_read(props, strlen(props), 0);
-    if (!doc) {
-        return NULL;
-    }
-    char *out = NULL;
-    yyjson_val *v = yyjson_obj_get(yyjson_doc_get_root(doc), key);
-    if (v && yyjson_is_str(v)) {
-        const char *sv = yyjson_get_str(v);
-        out = cbm_mem_strdup(CBM_MEM_CLASS_DUMP, sv);
-    }
+/* Keep both index keys in sync with SQLite's unescaped json_extract values.
+ * A failed copy cannot be treated as a missing key (#768). */
+static bool dump_edge_keys(CBMDumpEdge *edge) {
+    const char *props = edge->properties;
+    bool imports = edge->type && !strcmp(edge->type, "IMPORTS");
+    if (!strstr(props, "\"url_path\"") && !(imports && strstr(props, "\"local_name\"")))
+        return true;
+    bool failed = false;
+    yyjson_doc *doc = gb_read_props(props, 0, &failed);
+    if (!doc)
+        return !failed;
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    const char *url = yyjson_get_str(yyjson_obj_get(root, "url_path"));
+    const char *local = imports ? yyjson_get_str(yyjson_obj_get(root, "local_name")) : NULL;
+    edge->url_path = cbm_mem_strdup(CBM_MEM_CLASS_DUMP, url);
+    edge->local_name = cbm_mem_strdup(CBM_MEM_CLASS_DUMP, local);
+    bool ok = (!url || edge->url_path) && (!local || edge->local_name);
     yyjson_doc_free(doc);
-    return out;
-}
-
-static char *extract_url_path(const char *props) {
-    return extract_prop_string(props, "\"url_path\"", "url_path");
-}
-
-/* local_name feeds the hand-built sqlite_autoindex_edges_1 — its backing
- * column local_name_gen is GENERATED only for IMPORTS edges (#768). */
-static char *extract_local_name(const char *props) {
-    return extract_prop_string(props, "\"local_name\"", "local_name");
+    return ok;
 }
 
 /* Remap a temp edge ID to its final sequential ID, or 0 if out of range. */
 static int64_t remap_id(const int64_t *temp_to_final, int64_t max_temp_id, int64_t temp_id) {
-    return (temp_id < max_temp_id) ? temp_to_final[temp_id] : 0;
+    return (temp_id > 0 && temp_id < max_temp_id) ? temp_to_final[temp_id] : 0;
 }
 
 /* Build dump-ready node array with sequential IDs. Populates temp_to_final mapping. */
@@ -3249,6 +3524,8 @@ static CBMDumpNode *build_dump_nodes(cbm_gbuf_t *gb, int live_count, int64_t *te
                                      cbm_gbuf_node_t ***src_out) {
     size_t cap = (size_t)(live_count > 0 ? live_count : SKIP_ONE);
     CBMDumpNode *dump_nodes = cbm_alloc(CBM_MEM_CLASS_DUMP, cap * sizeof(CBMDumpNode));
+    if (!dump_nodes)
+        return NULL;
     /* Parallel gbuf-node pointers so a streamed partition can free its heavy
      * properties_json after the rows are persisted. NULL on OOM disables the
      * per-partition free (the dump still succeeds). */
@@ -3290,11 +3567,18 @@ static CBMDumpNode *build_dump_nodes(cbm_gbuf_t *gb, int live_count, int64_t *te
     return dump_nodes;
 }
 
-/* Build dump-ready edge array with remapped IDs. Returns url_paths and
- * local_names (heap string arrays owned by the caller) via out params. */
+static void free_dump_edges(CBMDumpEdge *edges, int count) {
+    for (int i = 0; i < count; i++) {
+        cbm_free(CBM_MEM_CLASS_DUMP, (void *)edges[i].url_path);
+        cbm_free(CBM_MEM_CLASS_DUMP, (void *)edges[i].local_name);
+    }
+    cbm_free(CBM_MEM_CLASS_DUMP, edges);
+}
+
+/* Each remapped edge owns both generated index keys. */
 static CBMDumpEdge *build_dump_edges(cbm_gbuf_t *gb, const int64_t *temp_to_final,
-                                     int64_t max_temp_id, int *out_count, char ***out_url_paths,
-                                     char ***out_local_names) {
+                                     int64_t max_temp_id, int *out_count) {
+    CBM_PROF_START(t_build_edges);
     /* Count valid edges (both endpoints resolved) */
     int valid_edges = 0;
     for (int i = 0; i < gb->edges.count; i++) {
@@ -3307,8 +3591,8 @@ static CBMDumpEdge *build_dump_edges(cbm_gbuf_t *gb, const int64_t *temp_to_fina
 
     size_t edge_cap = (size_t)(valid_edges > 0 ? valid_edges : SKIP_ONE);
     CBMDumpEdge *dump_edges = cbm_alloc(CBM_MEM_CLASS_DUMP, edge_cap * sizeof(CBMDumpEdge));
-    char **url_paths = cbm_calloc(CBM_MEM_CLASS_DUMP, edge_cap * sizeof(char *));
-    char **local_names = cbm_calloc(CBM_MEM_CLASS_DUMP, edge_cap * sizeof(char *));
+    if (!dump_edges)
+        return NULL;
     int idx = 0;
 
     for (int i = 0; i < gb->edges.count; i++) {
@@ -3319,15 +3603,6 @@ static CBMDumpEdge *build_dump_edges(cbm_gbuf_t *gb, const int64_t *temp_to_fina
             continue;
         }
 
-        char *url_path = extract_url_path(e->properties_json);
-        url_paths[idx] = url_path;
-
-        /* IMPORTS only — mirrors the local_name_gen CASE in the edges DDL. */
-        char *local_name = (e->type && strcmp(e->type, "IMPORTS") == 0)
-                               ? extract_local_name(e->properties_json)
-                               : NULL;
-        local_names[idx] = local_name;
-
         const char *props = e->properties_json ? e->properties_json : "{}";
         dump_edges[idx] = (CBMDumpEdge){
             .id = idx + SKIP_ONE,
@@ -3336,15 +3611,16 @@ static CBMDumpEdge *build_dump_edges(cbm_gbuf_t *gb, const int64_t *temp_to_fina
             .target_id = tgt,
             .type = e->type,
             .properties = props,
-            .url_path = url_path ? url_path : "",
-            .local_name = local_name ? local_name : "",
         };
+        if (!dump_edge_keys(&dump_edges[idx])) {
+            free_dump_edges(dump_edges, idx + SKIP_ONE);
+            return NULL;
+        }
         idx++;
     }
 
     *out_count = idx;
-    *out_url_paths = url_paths;
-    *out_local_names = local_names;
+    CBM_PROF_END_N("dump", "3_build_dump_edges", t_build_edges, idx);
     return dump_edges;
 }
 
@@ -3361,6 +3637,7 @@ static void remap_sort_dedup_vectors(cbm_gbuf_t *gb, const int64_t *temp_to_fina
             gb->dump_vectors[remapped].node_id = new_id;
             remapped++;
         } else {
+            cbm_free(CBM_MEM_CLASS_SEMANTIC, (void *)gb->dump_vectors[i].vector);
             dropped++;
         }
     }
@@ -3380,6 +3657,7 @@ static void remap_sort_dedup_vectors(cbm_gbuf_t *gb, const int64_t *temp_to_fina
         for (int i = 0; i < gb->dump_vector_count; i++) {
             if (i + GB_DEDUP_LOOKAHEAD < gb->dump_vector_count &&
                 gb->dump_vectors[i].node_id == gb->dump_vectors[i + GB_DEDUP_LOOKAHEAD].node_id) {
+                cbm_free(CBM_MEM_CLASS_SEMANTIC, (void *)gb->dump_vectors[i].vector);
                 continue;
             }
             gb->dump_vectors[deduped++] = gb->dump_vectors[i];
@@ -3422,21 +3700,8 @@ static void log_dump_failed(int rc, int failure_errno, int node_count, int edge_
     cbm_log_error("gbuf.dump_failed", "rc", b1, "errno", b2, "nodes", b3, "edges", b4);
 }
 
-static void free_dump_resources(char **url_paths, char **local_names, int edge_count,
-                                CBMDumpEdge *dump_edges, CBMDumpNode *dump_nodes,
-                                int64_t *temp_to_final) {
-    for (int i = 0; i < edge_count; i++) {
-        cbm_free(CBM_MEM_CLASS_DUMP, url_paths[i]);
-        cbm_free(CBM_MEM_CLASS_DUMP, local_names[i]);
-    }
-    cbm_free(CBM_MEM_CLASS_DUMP, url_paths);
-    cbm_free(CBM_MEM_CLASS_DUMP, local_names);
-    cbm_free(CBM_MEM_CLASS_DUMP, dump_edges);
-    cbm_free(CBM_MEM_CLASS_DUMP, dump_nodes);
-    cbm_free(CBM_MEM_CLASS_DUMP, temp_to_final);
-}
-
 static int count_live_nodes(cbm_gbuf_t *gb) {
+    CBM_PROF_START(t_count);
     int count = 0;
     for (int i = 0; i < gb->nodes.count; i++) {
         cbm_gbuf_node_t *n = gb->nodes.items[i];
@@ -3444,6 +3709,7 @@ static int count_live_nodes(cbm_gbuf_t *gb) {
             count++;
         }
     }
+    CBM_PROF_END_N("dump", "1_count_live_nodes", t_count, count);
     return count;
 }
 
@@ -3464,58 +3730,14 @@ static void release_and_remap_vectors(cbm_gbuf_t *gb, const int64_t *temp_to_fin
     CBM_PROF_END_N("dump", "5_vector_remap_sort", t_vec_remap, gb->dump_vector_count);
 }
 
-int cbm_gbuf_dump_to_sqlite(cbm_gbuf_t *gb, const char *path) {
-    if (!gb || !path) {
-        return CBM_NOT_FOUND;
-    }
-    cbm_gbuf_settle_variants(gb);
-
-    CBM_PROF_START(t_count);
-    int live_count = count_live_nodes(gb);
-    CBM_PROF_END_N("dump", "1_count_live_nodes", t_count, live_count);
-
-    CBM_PROF_START(t_build_nodes);
-    int64_t max_temp_id = gb->next_id;
-    int64_t *temp_to_final = cbm_calloc(CBM_MEM_CLASS_DUMP, (size_t)max_temp_id * sizeof(int64_t));
-    if (!temp_to_final) {
-        log_dump_failed(CBM_NOT_FOUND, errno, 0, 0);
-        return CBM_NOT_FOUND;
-    }
-
-    int node_idx = 0;
-    cbm_gbuf_node_t **src_nodes = NULL;
-    CBMDumpNode *dump_nodes =
-        build_dump_nodes(gb, live_count, temp_to_final, max_temp_id, &node_idx, &src_nodes);
-    CBM_PROF_END_N("dump", "2_build_dump_nodes", t_build_nodes, node_idx);
-
-    /* Release ALL lookup indexes NOW: nothing between here and finalize reads
-     * them (stream-append uses dump_nodes/src_nodes, build_dump_edges uses
-     * temp_to_final + gb->edges, the vector remap uses temp_to_final). At
-     * kernel scale they are ~3.8 GB (hash buckets + key strings + pointer
-     * arrays); releasing them only AFTER edge building made them coexist with
-     * every dump-side transient array — the dump-phase RSS peak. */
-    CBM_PROF_START(t_release_idx);
-    release_gbuf_indexes(gb);
-    CBM_PROF_END("dump", "4_release_gbuf_indexes", t_release_idx);
-
-    char indexed_at[CBM_SZ_64];
-    generate_iso_timestamp(indexed_at, sizeof(indexed_at));
-
-    /* Stream node rows to the DB in partitions. Under memory pressure, free each
-     * partition's heavy properties_json once persisted — the heavy column is
-     * write-once and never read again, so this bounds the dump/finalize peak.
-     * The DB output is identical whether or not freeing engages, so non-pressure
-     * runs (and tests) leave the gbuf intact (the budget>0 guard keeps an
-     * uninitialized budget from ever triggering the free). */
-    cbm_db_writer_t *w = cbm_writer_open(path);
-    if (!w) {
-        log_dump_failed(CBM_NOT_FOUND, errno, node_idx, 0);
-        cbm_free(CBM_MEM_CLASS_DUMP, src_nodes);
-        cbm_free(CBM_MEM_CLASS_DUMP, dump_nodes);
-        cbm_free(CBM_MEM_CLASS_DUMP, temp_to_final);
-        return CBM_NOT_FOUND;
-    }
-
+/* Stream node rows to the DB in partitions. Under memory pressure, free each
+ * partition's heavy properties_json once persisted — the heavy column is
+ * write-once and never read again, so this bounds the dump/finalize peak.
+ * The DB output is identical whether or not freeing engages, so non-pressure
+ * runs (and tests) leave the gbuf intact (the budget>0 guard keeps an
+ * uninitialized budget from ever triggering the free). */
+static int stream_dump_nodes(cbm_db_writer_t *w, CBMDumpNode *dump_nodes,
+                             cbm_gbuf_node_t **src_nodes, int node_idx) {
     CBM_PROF_START(t_append);
     enum { DUMP_PARTITION_NODES = 1 << 16 };
     bool free_heavy = false;
@@ -3544,49 +3766,97 @@ int cbm_gbuf_dump_to_sqlite(cbm_gbuf_t *gb, const char *path) {
             cbm_mem_collect();
         }
     }
+    int append_errno = errno;
     CBM_PROF_END_N("dump", "2b_stream_append_nodes", t_append, node_idx);
+    errno = append_errno;
+    return rc;
+}
 
+int cbm_gbuf_dump_to_sqlite(cbm_gbuf_t *gb, const char *path) {
+    if (!path || !cbm_gbuf_settle_variants(gb)) {
+        return CBM_NOT_FOUND;
+    }
+
+    int live_count = count_live_nodes(gb);
+
+    CBM_PROF_START(t_build_nodes);
+    int64_t max_temp_id = gb->next_id;
+    int64_t *temp_to_final = cbm_calloc(CBM_MEM_CLASS_DUMP, (size_t)max_temp_id * sizeof(int64_t));
+
+    int node_idx = 0;
+    cbm_gbuf_node_t **src_nodes = NULL;
+    CBMDumpNode *dump_nodes = temp_to_final ? build_dump_nodes(gb, live_count, temp_to_final,
+                                                               max_temp_id, &node_idx, &src_nodes)
+                                            : NULL;
+    CBM_PROF_END_N("dump", "2_build_dump_nodes", t_build_nodes, node_idx);
+
+    if (!dump_nodes) {
+        cbm_free(CBM_MEM_CLASS_DUMP, temp_to_final);
+        log_dump_failed(CBM_NOT_FOUND, ENOMEM, 0, 0);
+        return CBM_NOT_FOUND;
+    }
+
+    /* Release ALL lookup indexes NOW: nothing between here and finalize reads
+     * them (stream-append uses dump_nodes/src_nodes, build_dump_edges uses
+     * temp_to_final + gb->edges, the vector remap uses temp_to_final). At
+     * kernel scale they are ~3.8 GB (hash buckets + key strings + pointer
+     * arrays); releasing them only AFTER edge building made them coexist with
+     * every dump-side transient array — the dump-phase RSS peak. */
+    release_gbuf_indexes(gb);
+
+    char indexed_at[CBM_SZ_64];
+    generate_iso_timestamp(indexed_at, sizeof(indexed_at));
+
+    cbm_db_writer_t *w = cbm_writer_open(path);
+    if (!w) {
+        gb->incomplete = true;
+        log_dump_failed(CBM_NOT_FOUND, errno, node_idx, 0);
+        cbm_free(CBM_MEM_CLASS_DUMP, src_nodes);
+        cbm_free(CBM_MEM_CLASS_DUMP, dump_nodes);
+        cbm_free(CBM_MEM_CLASS_DUMP, temp_to_final);
+        return CBM_NOT_FOUND;
+    }
+
+    int rc = stream_dump_nodes(w, dump_nodes, src_nodes, node_idx);
     int edge_idx = 0;
-    char **url_paths = NULL;
-    char **local_names = NULL;
     CBMDumpEdge *dump_edges = NULL;
     if (rc == 0) {
-        CBM_PROF_START(t_build_edges);
-        dump_edges =
-            build_dump_edges(gb, temp_to_final, max_temp_id, &edge_idx, &url_paths, &local_names);
-        CBM_PROF_END_N("dump", "3_build_dump_edges", t_build_edges, edge_idx);
+        dump_edges = build_dump_edges(gb, temp_to_final, max_temp_id, &edge_idx);
+    }
+
+    int failure_errno = errno;
+    if (!dump_edges) {
+        cbm_writer_abort(w);
+        if (rc == 0) {
+            rc = CBM_NOT_FOUND;
+            failure_errno = ENOMEM;
+        }
+    } else {
         release_and_remap_vectors(gb, temp_to_final, max_temp_id);
+        CBM_PROF_START(t_finalize);
+        rc = cbm_writer_finalize(w, gb->project, gb->root_path, indexed_at, dump_nodes, node_idx,
+                                 dump_edges, edge_idx, gb->dump_vectors, gb->dump_vector_count,
+                                 gb->dump_token_vecs, gb->dump_token_vec_count);
+        failure_errno = errno;
+        CBM_PROF_END_N("dump", "6_write_db_finalize", t_finalize, node_idx + edge_idx);
     }
-
-    /* Finalize: nodes-table interior + edges/vectors/metadata/indexes/sqlite_master.
-     * Frees w and closes the file; handles a prior append error cleanly. */
-    CBM_PROF_START(t_finalize);
-    int frc = cbm_writer_finalize(w, gb->project, gb->root_path, indexed_at, dump_nodes, node_idx,
-                                  dump_edges, edge_idx, gb->dump_vectors, gb->dump_vector_count,
-                                  gb->dump_token_vecs, gb->dump_token_vec_count);
-    /* Read errno before anything else can touch it: the profiling macro
-     * below is already one library call away from losing the reason. */
-    int finalize_errno = errno;
-    CBM_PROF_END_N("dump", "6_write_db_finalize", t_finalize, node_idx + edge_idx);
-    if (rc == 0) {
-        rc = frc;
-    }
-
     if (rc != 0) {
-        log_dump_failed(rc, finalize_errno, node_idx, edge_idx);
+        gb->incomplete = true;
+        log_dump_failed(rc, failure_errno, node_idx, edge_idx);
     } else {
         log_dump_summary(node_idx, edge_idx);
     }
-    free_dump_resources(url_paths, local_names, edge_idx, dump_edges, dump_nodes, temp_to_final);
+    free_dump_edges(dump_edges, edge_idx);
+    cbm_free(CBM_MEM_CLASS_DUMP, dump_nodes);
+    cbm_free(CBM_MEM_CLASS_DUMP, temp_to_final);
     cbm_free(CBM_MEM_CLASS_DUMP, src_nodes);
     return rc;
 }
 
 int cbm_gbuf_flush_to_store(cbm_gbuf_t *gb, cbm_store_t *store) {
-    if (!gb || !store) {
+    if (!store || !cbm_gbuf_settle_variants(gb)) {
         return CBM_NOT_FOUND;
     }
-    cbm_gbuf_settle_variants(gb);
 
     /* Upsert project */
     cbm_store_upsert_project(store, gb->project, gb->root_path);
@@ -3658,10 +3928,9 @@ int cbm_gbuf_flush_to_store(cbm_gbuf_t *gb, cbm_store_t *store) {
 }
 
 int cbm_gbuf_merge_into_store(cbm_gbuf_t *gb, cbm_store_t *store) {
-    if (!gb || !store) {
+    if (!store || !cbm_gbuf_settle_variants(gb)) {
         return CBM_NOT_FOUND;
     }
-    cbm_gbuf_settle_variants(gb);
 
     /* Begin bulk mode — no project wipe */
     cbm_store_begin(store);

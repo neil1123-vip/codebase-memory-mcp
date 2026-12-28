@@ -40,6 +40,7 @@ enum { DEFAULT_CORES = 1, MIN_WORKERS = 1, CBM_WORKERS_MAX = 256 };
 #include <sys/sysctl.h>
 #else /* Linux */
 /* limits.h for ULLONG_MAX, stdio.h for fopen/fread, stdlib.h for strto*. */
+#include <errno.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -179,14 +180,16 @@ int cbm_detect_cgroup_cpus(const char *cgroup_root) {
     return n > 0 ? (int)n : MIN_WORKERS;
 }
 
-/* Effective memory limit from a cgroup file tree. See header for contract. */
-size_t cbm_detect_cgroup_mem(const char *cgroup_root) {
+static const char linux_cgroup_root[] = "/sys/fs/cgroup";
+
+static size_t cgroup_memory_limit(const char *cgroup_root, bool *v2) {
     char path[CBM_PATH_MAX];
     char buf[CBM_SZ_64];
 
     /* cgroup v2: "<root>/memory.max" — "max" or integer bytes. */
     snprintf(path, sizeof(path), "%s/memory.max", cgroup_root);
-    if (read_small_file(path, buf, sizeof(buf)) > 0) {
+    *v2 = read_small_file(path, buf, sizeof(buf)) > 0;
+    if (*v2) {
         if (strncmp(buf, "max", 3) == 0) {
             return 0;
         }
@@ -213,7 +216,75 @@ size_t cbm_detect_cgroup_mem(const char *cgroup_root) {
     return (size_t)n;
 }
 
-static cbm_system_info_t detect_system_linux(void) {
+/* Effective memory limit from a cgroup file tree. See header for contract. */
+size_t cbm_detect_cgroup_mem(const char *cgroup_root) {
+    bool v2;
+    return cgroup_memory_limit(cgroup_root, &v2);
+}
+
+static bool cgroup_memory_bytes(const char *value, unsigned long long *bytes) {
+    char *end = NULL;
+    if (*value < '0' || *value > '9') {
+        return false;
+    }
+    errno = 0;
+    *bytes = strtoull(value, &end, CBM_DECIMAL_BASE);
+    return errno == 0 && (*end == '\0' || *end == '\n');
+}
+
+static unsigned long long cgroup_inactive_file(const char *path, const char *field) {
+    FILE *stat_file = fopen(path, "re");
+    if (!stat_file) {
+        return 0;
+    }
+    char line[CBM_SZ_128];
+    size_t field_len = strlen(field);
+    unsigned long long inactive = 0;
+    while (fgets(line, sizeof(line), stat_file)) {
+        if (strncmp(line, field, field_len) == 0) {
+            if (!cgroup_memory_bytes(line + field_len, &inactive)) {
+                inactive = 0;
+            }
+            break;
+        }
+    }
+    (void)fclose(stat_file);
+    return inactive;
+}
+
+size_t cbm_cgroup_available_ram(const char *root, size_t available, size_t limit, bool v2) {
+    if (!limit || !available) {
+        return available;
+    }
+    if (available > limit) {
+        available = limit;
+    }
+    char path[CBM_PATH_MAX];
+    char value[CBM_SZ_64];
+    int n = snprintf(path, sizeof(path), "%s/%s", root,
+                     v2 ? "memory.current" : "memory/memory.usage_in_bytes");
+    unsigned long long used;
+    if (n < 0 || (size_t)n >= sizeof(path) || read_small_file(path, value, sizeof(value)) <= 0 ||
+        !cgroup_memory_bytes(value, &used)) {
+        return available;
+    }
+    if (used <= limit - available) {
+        return available;
+    }
+    n = snprintf(path, sizeof(path), "%s/%s", root, v2 ? "memory.stat" : "memory/memory.stat");
+    unsigned long long inactive = 0;
+    if (n >= 0 && (size_t)n < sizeof(path)) {
+        inactive = cgroup_inactive_file(path, v2 ? "inactive_file " : "total_inactive_file ");
+    }
+    /* Stats and usage are separate samples. A stale larger cache count cannot underflow. */
+    used = used > inactive ? used - inactive : 0;
+    /* Zero denotes an unknown reading to the callers. */
+    enum { MIN_MEASURED_FREE_BYTES = 1 };
+    size_t spare = used < limit ? limit - (size_t)used : MIN_MEASURED_FREE_BYTES;
+    return spare < available ? spare : available;
+}
+
+static cbm_system_info_t detect_system_linux(size_t *cgroup_limit, bool *cgroup_v2) {
     cbm_system_info_t info;
     memset(&info, 0, sizeof(info));
 
@@ -229,11 +300,12 @@ static cbm_system_info_t detect_system_linux(void) {
 
     /* Cgroup-aware overrides. min(cgroup, host) defends against
      * mis-mounted cgroups that report values larger than the host. */
-    int cg_cpus = cbm_detect_cgroup_cpus("/sys/fs/cgroup");
+    int cg_cpus = cbm_detect_cgroup_cpus(linux_cgroup_root);
     info.total_cores = (cg_cpus > 0 && cg_cpus < host_cpus) ? cg_cpus : host_cpus;
     info.perf_cores = info.total_cores; /* Linux doesn't distinguish P/E */
 
-    size_t cg_ram = cbm_detect_cgroup_mem("/sys/fs/cgroup");
+    size_t cg_ram = cgroup_memory_limit(linux_cgroup_root, cgroup_v2);
+    *cgroup_limit = cg_ram;
     info.total_ram = (cg_ram > 0 && (host_ram == 0 || cg_ram < host_ram)) ? cg_ram : host_ram;
 
     return info;
@@ -285,27 +357,36 @@ static cbm_system_info_t detect_system_windows(void) {
  * before first use, and no reader can observe a half-written struct. */
 enum { INFO_EMPTY = 0, INFO_CLAIMED = 1, INFO_READY = 2 };
 static _Atomic int info_state = INFO_EMPTY;
-static cbm_system_info_t cached_info;
-
-static cbm_system_info_t detect_system_now(void) {
-#ifdef _WIN32
-    return detect_system_windows();
-#elif defined(__APPLE__)
-    return detect_system_macos();
-#elif defined(__NetBSD__) || defined(__FreeBSD__) || defined(__OpenBSD__)
-    return detect_system_bsd();
-#else
-    return detect_system_linux();
+typedef struct {
+    cbm_system_info_t info;
+#ifdef __linux__
+    size_t cgroup_limit;
+    bool cgroup_v2;
 #endif
+} system_snapshot_t;
+static system_snapshot_t cached_info;
+
+static system_snapshot_t detect_system_now(void) {
+    system_snapshot_t snapshot = {0};
+#ifdef _WIN32
+    snapshot.info = detect_system_windows();
+#elif defined(__APPLE__)
+    snapshot.info = detect_system_macos();
+#elif defined(__NetBSD__) || defined(__FreeBSD__) || defined(__OpenBSD__)
+    snapshot.info = detect_system_bsd();
+#else
+    snapshot.info = detect_system_linux(&snapshot.cgroup_limit, &snapshot.cgroup_v2);
+#endif
+    return snapshot;
 }
 
-cbm_system_info_t cbm_system_info(void) {
+static system_snapshot_t system_snapshot(void) {
     if (atomic_load_explicit(&info_state, memory_order_acquire) == INFO_READY) {
         return cached_info;
     }
     /* Detection only reads the OS (sysconf/sysctl/GetSystemInfo), so racing
      * threads doing it twice during startup costs a little and changes nothing. */
-    cbm_system_info_t local = detect_system_now();
+    system_snapshot_t local = detect_system_now();
     int expected = INFO_EMPTY;
     if (atomic_compare_exchange_strong_explicit(&info_state, &expected, INFO_CLAIMED,
                                                 memory_order_acq_rel, memory_order_relaxed)) {
@@ -313,6 +394,10 @@ cbm_system_info_t cbm_system_info(void) {
         atomic_store_explicit(&info_state, INFO_READY, memory_order_release);
     }
     return local;
+}
+
+cbm_system_info_t cbm_system_info(void) {
+    return system_snapshot().info;
 }
 
 int cbm_default_worker_count(bool initial) {
@@ -367,12 +452,13 @@ size_t cbm_system_available_ram(void) {
      * purgeable pages are reclaimed on demand. */
     mach_port_t host = mach_host_self();
     vm_size_t page_size = 0;
-    if (host_page_size(host, &page_size) != KERN_SUCCESS || page_size == 0) {
-        return 0;
-    }
     vm_statistics64_data_t vm_stat = {0};
     mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
-    if (host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&vm_stat, &count) != KERN_SUCCESS) {
+    bool ok =
+        host_page_size(host, &page_size) == KERN_SUCCESS && page_size != 0 &&
+        host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&vm_stat, &count) == KERN_SUCCESS;
+    (void)mach_port_deallocate(mach_task_self(), host);
+    if (!ok) {
         return 0;
     }
     uint64_t pages = (uint64_t)vm_stat.free_count + (uint64_t)vm_stat.inactive_count +
@@ -395,7 +481,12 @@ size_t cbm_system_available_ram(void) {
         }
     }
     (void)fclose(meminfo);
-    return available;
+    system_snapshot_t snapshot = system_snapshot();
+    if (snapshot.info.total_ram && available > snapshot.info.total_ram) {
+        available = snapshot.info.total_ram;
+    }
+    return cbm_cgroup_available_ram(linux_cgroup_root, available, snapshot.cgroup_limit,
+                                    snapshot.cgroup_v2);
 #else
     return 0; /* BSD: unknown rather than guessed */
 #endif

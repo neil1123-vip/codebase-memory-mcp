@@ -7,6 +7,7 @@
  */
 #include "ui/httpd.h"
 #include "foundation/compat_thread.h"
+#include "foundation/constants.h"
 
 #include <ctype.h>
 #include <limits.h>
@@ -131,13 +132,32 @@ static bool socket_would_block(void) {
 #endif
 }
 
-static bool socket_set_nonblocking(cbm_sock_t fd) {
+/* Linux and FreeBSD can set both flags when creating the socket. */
+static cbm_sock_t socket_open(cbm_sock_t listener) {
+#if defined(__linux__) || defined(__FreeBSD__)
+    int flags = SOCK_CLOEXEC | SOCK_NONBLOCK;
+    return listener == CBM_SOCK_BAD ? socket(AF_INET, SOCK_STREAM | flags, 0)
+                                    : accept4(listener, NULL, NULL, flags);
+#else
+    cbm_sock_t fd =
+        listener == CBM_SOCK_BAD ? socket(AF_INET, SOCK_STREAM, 0) : accept(listener, NULL, NULL);
+    if (fd == CBM_SOCK_BAD)
+        return fd;
 #ifdef _WIN32
     u_long enabled = 1;
-    return ioctlsocket(fd, FIONBIO, &enabled) == 0;
+    bool configured = ioctlsocket(fd, FIONBIO, &enabled) == 0;
 #else
-    int flags = fcntl(fd, F_GETFL, 0);
-    return flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
+    int fd_flags = fcntl(fd, F_GETFD);
+    int status_flags = fcntl(fd, F_GETFL);
+    bool configured = fd_flags >= 0 && status_flags >= 0 &&
+                      fcntl(fd, F_SETFD, fd_flags | FD_CLOEXEC) == 0 &&
+                      fcntl(fd, F_SETFL, status_flags | O_NONBLOCK) == 0;
+#endif
+    if (!configured) {
+        cbm_sock_close(fd);
+        return CBM_SOCK_BAD;
+    }
+    return fd;
 #endif
 }
 
@@ -226,7 +246,7 @@ cbm_httpd_t *cbm_httpd_listen(int port) {
     }
 #endif
 
-    cbm_sock_t fd = socket(AF_INET, SOCK_STREAM, 0);
+    cbm_sock_t fd = socket_open(CBM_SOCK_BAD);
     if (fd == CBM_SOCK_BAD)
         return NULL;
 
@@ -247,8 +267,7 @@ cbm_httpd_t *cbm_httpd_listen(int port) {
     addr.sin_port = htons((unsigned short)port);
     addr.sin_addr.s_addr = htonl(0x7F000001); /* 127.0.0.1 */
 
-    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(fd, 16) != 0 ||
-        !socket_set_nonblocking(fd)) {
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(fd, 16) != 0) {
         cbm_sock_close(fd);
         return NULL;
     }
@@ -276,6 +295,19 @@ cbm_httpd_t *cbm_httpd_listen(int port) {
 int cbm_httpd_port(const cbm_httpd_t *d) {
     return d ? d->port : -1;
 }
+
+#if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS && !defined(_WIN32)
+static bool socket_has_lifecycle_flags(cbm_sock_t fd) {
+    int fd_flags = fcntl(fd, F_GETFD);
+    int status_flags = fcntl(fd, F_GETFL);
+    return fd_flags >= 0 && (fd_flags & FD_CLOEXEC) && status_flags >= 0 &&
+           (status_flags & O_NONBLOCK);
+}
+
+bool cbm_httpd_socket_flags_for_test(const cbm_httpd_t *d, const cbm_http_conn_t *c) {
+    return socket_has_lifecycle_flags(d->fd) && socket_has_lifecycle_flags(c->fd);
+}
+#endif
 
 void cbm_httpd_set_recv_deadline_ms(cbm_httpd_t *d, int ms) {
     if (d && ms > 0) {
@@ -364,7 +396,7 @@ cbm_http_conn_t *cbm_httpd_accept(cbm_httpd_t *d, int timeout_ms) {
     if (wait_readable(d->fd, timeout_ms) != 1)
         return NULL;
 
-    cbm_sock_t cfd = accept(d->fd, NULL, NULL);
+    cbm_sock_t cfd = socket_open(d->fd);
     if (cfd == CBM_SOCK_BAD)
         return NULL;
 
@@ -378,11 +410,6 @@ cbm_http_conn_t *cbm_httpd_accept(cbm_httpd_t *d, int timeout_ms) {
 #ifdef SO_NOSIGPIPE
     setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif
-
-    if (!socket_set_nonblocking(cfd)) {
-        cbm_sock_close(cfd);
-        return NULL;
-    }
 
     cbm_http_conn_t *c = calloc(1, sizeof(*c));
     if (!c) {
@@ -459,6 +486,15 @@ static bool copy_header_value(const char *val, const char *val_end, char *out, s
     return true;
 }
 
+static bool atlas_selection_head(const char *data, size_t len) {
+    static const char impact[] = "GET /api/impact-analysis?";
+    static const char symbol[] = "GET /api/symbol?";
+    size_t impact_len = sizeof(impact) - SKIP_ONE;
+    size_t symbol_len = sizeof(symbol) - SKIP_ONE;
+    return (len >= impact_len && !memcmp(data, impact, impact_len)) ||
+           (len >= symbol_len && !memcmp(data, symbol, symbol_len));
+}
+
 int cbm_http_parse_head(const char *data, size_t len, cbm_http_req_t *req, size_t *body_offset,
                         size_t *content_length) {
     memset(req, 0, sizeof(*req));
@@ -467,7 +503,9 @@ int cbm_http_parse_head(const char *data, size_t len, cbm_http_req_t *req, size_
 
     /* Scan for the CRLFCRLF terminator. While scanning, enforce the strict
      * byte rules: no raw NUL, no LF that is not preceded by CR. */
-    size_t scan = len < CBM_HTTP_MAX_HEAD ? len : CBM_HTTP_MAX_HEAD;
+    bool selection = atlas_selection_head(data, len);
+    size_t cap = selection ? CBM_HTTP_MAX_HEAD : CBM_HTTP_DEFAULT_HEAD;
+    size_t scan = len < cap ? len : cap;
     size_t head_end = 0; /* offset just past CRLFCRLF */
     for (size_t i = 0; i < scan; i++) {
         char ch = data[i];
@@ -481,7 +519,7 @@ int cbm_http_parse_head(const char *data, size_t len, cbm_http_req_t *req, size_
         }
     }
     if (head_end == 0)
-        return len >= CBM_HTTP_MAX_HEAD ? 431 : CBM_HTTP_NEED_MORE;
+        return len >= cap ? 431 : CBM_HTTP_NEED_MORE;
 
     /* ── Request line: METHOD SP request-target SP HTTP/1.x ── */
     const char *line = data;
@@ -531,7 +569,10 @@ int cbm_http_parse_head(const char *data, size_t len, cbm_http_req_t *req, size_
     req->path[plen] = '\0';
     if (qmark) {
         size_t qlen = tlen - plen - 1;
-        if (qlen >= sizeof(req->query))
+        /* Atlas uses reversible paths and qualified names before URL encoding. */
+        bool indexed = !strcmp(req->path, "/api/tree") || !strcmp(req->path, "/api/symbol");
+        size_t query_cap = selection || indexed ? sizeof(req->query) : CBM_SZ_2K;
+        if (qlen >= query_cap)
             return 400;
         memcpy(req->query, qmark + 1, qlen);
         req->query[qlen] = '\0';
@@ -817,9 +858,32 @@ static int hex_val(char ch) {
     return -1;
 }
 
-bool cbm_http_query_param(const char *query, const char *name, char *buf, int bufsz) {
+static int decode_query_value(const char *v, const char *end, char *buf, int bufsz) {
+    int out = 0;
+    while (v < end) {
+        char ch = *v++;
+        if (ch == '+') {
+            ch = ' ';
+        } else if (ch == '%') {
+            if (end - v < 2)
+                return -1;
+            int hi = hex_val(v[0]);
+            int lo = hex_val(v[1]);
+            if (hi < 0 || lo < 0 || (hi == 0 && lo == 0))
+                return -1;
+            ch = (char)((hi << 4) | lo);
+            v += 2;
+        }
+        if (out >= bufsz - 1)
+            return -1;
+        buf[out++] = ch;
+    }
+    return out;
+}
+
+int cbm_http_query_param_size(const char *query, const char *name, char *buf, int bufsz) {
     if (!query || !name || !buf || bufsz <= 0)
-        return false;
+        return -1;
     buf[0] = '\0';
     size_t name_len = strlen(name);
 
@@ -832,40 +896,15 @@ bool cbm_http_query_param(const char *query, const char *name, char *buf, int bu
         size_t klen = eq ? (size_t)(eq - p) : (size_t)(pair_end - p);
 
         if (klen == name_len && memcmp(p, name, name_len) == 0) {
-            if (!eq)
-                return false; /* present but no value */
-            /* Percent-decode the value into buf. */
-            const char *v = eq + 1;
-            int out = 0;
-            while (v < pair_end) {
-                char ch = *v;
-                if (ch == '+') {
-                    ch = ' ';
-                    v++;
-                } else if (ch == '%') {
-                    if (pair_end - v < 3) /* needs two hex digits */
-                        return false;
-                    int hi = hex_val(v[1]);
-                    int lo = hex_val(v[2]);
-                    if (hi < 0 || lo < 0)
-                        return false;
-                    ch = (char)((hi << 4) | lo);
-                    if (ch == '\0')
-                        return false; /* decoded NUL never allowed */
-                    v += 3;
-                } else {
-                    v++;
-                }
-                if (out >= bufsz - 1) {
-                    buf[0] = '\0';
-                    return false; /* oversize — reject, never truncate */
-                }
-                buf[out++] = ch;
-            }
-            buf[out] = '\0';
-            return out > 0;
+            int out = eq ? decode_query_value(eq + 1, pair_end, buf, bufsz) : -1;
+            buf[out < 0 ? 0 : out] = '\0';
+            return out;
         }
         p = (*pair_end == '&') ? pair_end + 1 : pair_end;
     }
-    return false;
+    return 0;
+}
+
+bool cbm_http_query_param(const char *query, const char *name, char *buf, int bufsz) {
+    return cbm_http_query_param_size(query, name, buf, bufsz) > 0;
 }

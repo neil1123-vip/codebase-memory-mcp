@@ -84,6 +84,15 @@ size_t cbm_mem_allocator_committed(void);
 /* Total budget in bytes. */
 size_t cbm_mem_budget(void);
 
+/* Refresh an idle daemon's aggregate without changing the process budget.
+ * Explicit budgets and unavailable readings keep the previous aggregate. */
+size_t cbm_mem_dispatch_budget(size_t previous, size_t cached);
+
+#if defined(CBM_MEM_TEST_API)
+/* A zero ceiling restores live sampling. */
+void cbm_mem_set_dispatch_sample_for_tests(size_t ceiling, size_t available);
+#endif
+
 /* TEST HOOK: overwrite the budget directly, bypassing cbm_mem_init's
  * init-once guard (a setenv+re-init dance in tests is a silent no-op once
  * some earlier init won the guard — the poisoned budget then leaks into

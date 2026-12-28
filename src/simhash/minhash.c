@@ -17,6 +17,7 @@
 #include "tree_sitter/api.h"
 
 #include <stddef.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -368,18 +369,23 @@ static uint32_t band_hash(const cbm_minhash_t *fp, int band) {
     return (uint32_t)(h & LSH_BUCKET_MASK);
 }
 
-static void bucket_push(lsh_bucket_t *bucket, int entry_index) {
+static bool bucket_push(lsh_bucket_t *bucket, int entry_index) {
     if (bucket->count >= bucket->cap) {
+        if (bucket->cap > INT_MAX / GROW_FACTOR ||
+            (size_t)bucket->cap > SIZE_MAX / GROW_FACTOR / sizeof(*bucket->items)) {
+            return false;
+        }
         int new_cap = bucket->cap < BUCKET_INIT_CAP ? BUCKET_INIT_CAP : bucket->cap * GROW_FACTOR;
         int *new_items =
             cbm_realloc(CBM_MEM_CLASS_SEMANTIC, bucket->items, (size_t)new_cap * sizeof(int));
         if (!new_items) {
-            return;
+            return false;
         }
         bucket->items = new_items;
         bucket->cap = new_cap;
     }
     bucket->items[bucket->count++] = entry_index;
+    return true;
 }
 
 cbm_lsh_index_t *cbm_lsh_new(void) {
@@ -388,32 +394,40 @@ cbm_lsh_index_t *cbm_lsh_new(void) {
     return idx;
 }
 
-void cbm_lsh_insert(cbm_lsh_index_t *idx, const cbm_lsh_entry_t *entry) {
+bool cbm_lsh_insert(cbm_lsh_index_t *idx, const cbm_lsh_entry_t *entry) {
     if (!idx || !entry || !entry->fingerprint) {
-        return;
+        return false;
     }
 
     /* Store a copy of the entry */
     if (idx->entry_count >= idx->entry_cap) {
+        if (idx->entry_cap > INT_MAX / GROW_FACTOR ||
+            (size_t)idx->entry_cap > SIZE_MAX / GROW_FACTOR / sizeof(*idx->entries)) {
+            return false;
+        }
         int new_cap =
             idx->entry_cap < ENTRY_INIT_CAP ? ENTRY_INIT_CAP : idx->entry_cap * GROW_FACTOR;
         cbm_lsh_entry_t *new_entries = cbm_realloc(CBM_MEM_CLASS_SEMANTIC, idx->entries,
                                                    (size_t)new_cap * sizeof(cbm_lsh_entry_t));
         if (!new_entries) {
-            return;
+            return false;
         }
         idx->entries = new_entries;
         idx->entry_cap = new_cap;
     }
-    int entry_idx = idx->entry_count;
-    idx->entries[entry_idx] = *entry;
-    idx->entry_count++;
-
-    /* Insert index into each band's bucket */
+    lsh_bucket_t *buckets[CBM_LSH_BANDS];
     for (int b = 0; b < CBM_LSH_BANDS; b++) {
         uint32_t h = band_hash(entry->fingerprint, b);
-        bucket_push(&idx->bands[b][h], entry_idx);
+        buckets[b] = &idx->bands[b][h];
+        if (!bucket_push(buckets[b], idx->entry_count)) {
+            while (b > 0) {
+                buckets[--b]->count--;
+            }
+            return false;
+        }
     }
+    idx->entries[idx->entry_count++] = *entry;
+    return true;
 }
 
 /* O(1) seen-set: open-addressing hash table on node_id for dedup. */

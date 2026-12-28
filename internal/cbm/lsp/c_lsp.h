@@ -117,6 +117,7 @@ typedef struct {
 
     // Flags
     bool cpp_mode;        // C++ features enabled
+    bool prescanning_file_scope; // The C declaration walk follows this pre-scan.
     bool test_macro_names; // GoogleTest heads are named as the def walk names them
                            // (CBMFileResult.cpp_test_macro_names, cbm_cpp_test_macro_name)
     bool in_template;     // currently inside template declaration
@@ -275,6 +276,13 @@ bool cbm_run_c_lsp_cross_with_registry_with_test_owners(
     CBMTypeRegistry *reg, const char **include_paths, const char **include_ns_qns,
     int include_count, TSTree *cached_tree, CBMResolvedCallArray *out,
     CBMSourceOrigin source_origin, const CBMFileResult *test_owners, bool test_macro_names);
+
+// Pipeline entry. Retain RAW header evidence on both registry paths.
+bool cbm_run_c_lsp_cross_for_file(CBMArena *arena, const char *source, int source_len,
+                                  const char *module_qn, bool cpp_mode, CBMTypeRegistry *reg,
+                                  CBMLSPDef *defs, int def_count, const char **include_paths,
+                                  const char **include_ns_qns, int include_count,
+                                  CBMFileResult *file, CBMResolvedCallArray *out);
 
 // Register C stdlib types and functions into a registry.
 void cbm_c_stdlib_register(CBMTypeRegistry *reg, CBMArena *arena);

@@ -75,6 +75,27 @@ int cbm_daemon_ipc_receive_frame_bounded(cbm_daemon_ipc_connection_t *connection
                                          uint32_t timeout_ms, uint32_t max_payload_length,
                                          cbm_daemon_frame_t *frame_out, uint8_t **payload_out);
 
+/* Wait indefinitely for the first byte and then use one frame_timeout_ms
+ * deadline for the remaining header and payload. Before the first byte the
+ * reader can reap its last request. A true callback result ends idle ticks. */
+typedef bool (*cbm_daemon_ipc_idle_fn)(void *context);
+int cbm_daemon_ipc_receive_frame_idle(cbm_daemon_ipc_connection_t *connection,
+                                      uint32_t frame_timeout_ms, cbm_daemon_frame_t *frame_out,
+                                      uint8_t **payload_out, cbm_daemon_ipc_idle_fn on_idle,
+                                      void *context);
+
+#ifdef CBM_ENABLE_TEST_SEAMS
+bool cbm_daemon_ipc_send_header_prefix_for_testing(cbm_daemon_ipc_connection_t *connection,
+                                                   size_t prefix_length);
+#ifdef _WIN32
+bool cbm_daemon_ipc_local_transition_fail_startup_close_for_testing(
+    cbm_daemon_ipc_local_transition_t *transition);
+#else
+bool cbm_daemon_ipc_socket_flags_for_test(const cbm_daemon_ipc_listener_t *listener,
+                                          const cbm_daemon_ipc_connection_t *connection);
+#endif
+#endif
+
 /* Bounded receive of an answer the peer queued before it closed, on a
  * connection whose send just failed. A daemon at capacity or stopping answers
  * from its accept loop without reading the request and closes at once; when

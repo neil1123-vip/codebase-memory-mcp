@@ -47,12 +47,15 @@
 #include "test_framework.h"
 #include "test_helpers.h"
 #include "cbm.h"
+#include <discover/userconfig.h>
 #include <mcp/mcp.h>
 #include <store/store.h>
 #include <pipeline/pipeline.h>
 #include <pipeline/pipeline_internal.h>
 #include <pipeline/lsp_surface.h>
 #include <foundation/log.h>
+#include <foundation/mem.h>
+#include <foundation/mem_core.h>
 
 #include <string.h>
 #include <stdlib.h>
@@ -95,8 +98,10 @@ static cbm_store_t *ei_index_files(EILangProj *lp, const EILangFile *files, int 
     ei_to_fwd_slashes(lp->tmpdir);
 
     for (int i = 0; i < nfiles; i++) {
-        char path[700];
-        snprintf(path, sizeof(path), "%s/%s", lp->tmpdir, files[i].name);
+        char path[CBM_SZ_4K];
+        int len = snprintf(path, sizeof(path), "%s/%s", lp->tmpdir, files[i].name);
+        if (len < 0 || (size_t)len >= sizeof(path))
+            return NULL;
         /* Create intermediate directories for sub-path fixtures. */
         char *slash = strrchr(path, '/');
         if (slash && slash > path + strlen(lp->tmpdir)) {
@@ -104,7 +109,7 @@ static cbm_store_t *ei_index_files(EILangProj *lp, const EILangFile *files, int 
             cbm_mkdir_p(path, 0755);
             *slash = '/';
         }
-        FILE *f = fopen(path, "wb");
+        FILE *f = cbm_fopen(path, "wb");
         if (!f)
             return NULL;
         fputs(files[i].content, f);
@@ -296,17 +301,16 @@ typedef struct {
     const char *target;
 } EIFileEdgeExpect;
 
-static int ei_file_edges_match(const EILangFile *files, int nfiles, const EIFileEdgeExpect *want,
-                               int nwant, int expected_count, const char *target_label) {
-    EILangProj lp;
-    cbm_store_t *store = ei_index_files(&lp, files, nfiles);
-    int ok = store && cbm_store_count_edges_by_type(store, lp.project, "IMPORTS") == expected_count;
+static int ei_store_file_edges_match(cbm_store_t *store, const char *project,
+                                     const EIFileEdgeExpect *want, int nwant, int expected_count,
+                                     const char *target_label) {
+    int ok = store && cbm_store_count_edges_by_type(store, project, "IMPORTS") == expected_count;
     if (store && !ok) {
-        int got = cbm_store_count_edges_by_type(store, lp.project, "IMPORTS");
+        int got = cbm_store_count_edges_by_type(store, project, "IMPORTS");
         fprintf(stderr, "  [IMPORTS] FAIL count=%d expected==%d\n", got, expected_count);
     }
     for (int i = 0; store && i < nwant; i++) {
-        int64_t source_id = ei_node_id_for_file_label(store, lp.project, want[i].importer, "File");
+        int64_t source_id = ei_node_id_for_file_label(store, project, want[i].importer, "File");
         cbm_edge_t *edges = NULL;
         int edge_count = 0;
         int found = 0;
@@ -338,9 +342,728 @@ static int ei_file_edges_match(const EILangFile *files, int nfiles, const EIFile
             ok = 0;
         }
     }
+    return ok;
+}
+
+static int ei_file_edges_match(const EILangFile *files, int nfiles, const EIFileEdgeExpect *want,
+                               int nwant, int expected_count, const char *target_label) {
+    EILangProj lp;
+    cbm_store_t *store = ei_index_files(&lp, files, nfiles);
+    int ok = ei_store_file_edges_match(store, lp.project, want, nwant, expected_count, target_label);
     ei_cleanup(&lp, store);
     return ok;
 }
+
+TEST(ei_dynamic_imports_link_static_runtime_modules) {
+    static const EILangFile files[] = {
+        {"src/panel.tsx", "export const Panel = lazy(() => import('./' + ('view' as const)));\n"},
+        {"src/view.tsx", "export default function View() { return <div/>; }\n"},
+        {"src/load.ts", "type Shape = import('./types').Shape;\n"
+                        "type API = typeof import('./types');\n"
+                        "export async function load(path: string) {\n"
+                        "  await import(<string>/* static */ './asserted');\n"
+                        "  await import(<'./types'>path);\n"
+                        "  await import('./' + path); return import(/* lazy */ `./${'handler'}`);\n"
+                        "}\n"},
+        {"src/types.ts", "export interface Shape {}\n"},
+        {"src/asserted.ts", "export const value = 1;\n"},
+        {"src/handler.ts", "export function handle() {}\n"},
+        {"src/start.js", "export const start = () => import('.\\x2fworker.js');\n"},
+        {"src/choose.js", "const folder = '.\\x2f', worker = folder + 'worker.js',\n"
+                          "      path = true ? worker : './types', start = import(path);\n"
+                          "export { start };\n"},
+        {"src/worker.js", "export function work() {}\n"},
+    };
+    static const EIFileEdgeExpect want[] = {{"src/panel.tsx", "src/view.tsx"},
+                                            {"src/load.ts", "src/asserted.ts"},
+                                            {"src/load.ts", "src/handler.ts"},
+                                            {"src/start.js", "src/worker.js"},
+                                            {"src/choose.js", "src/worker.js"}};
+    ASSERT_TRUE(ei_file_edges_match(files, (int)(sizeof(files) / sizeof(files[0])), want,
+                                    (int)(sizeof(want) / sizeof(want[0])), 5, NULL));
+    PASS();
+}
+
+TEST(ei_es_modules_load_relative_cjs_only_with_bound_require) {
+    static const EILangFile files[] = {
+        {"package.json", "{\"type\":\"module\"}"},
+        {"dep.cjs", "module.exports = 1;\n"},
+        {"load.mjs", "import { createRequire } from 'node:module';\n"
+                     "const require = createRequire(import.meta.url);\n"
+                     "export function load() { return require('./dep.cjs'); }\n"},
+        {"load.js", "import { createRequire as make } from 'module';\n"
+                    "export const require = make(import.meta.url);\n"
+                    "const path = './dep.cjs'; require(path);\n"},
+        {"unbound.mjs", "require('./dep.cjs');\n"},
+        {"unbound.js", "require('./dep.cjs');\n"},
+    };
+    static const EIFileEdgeExpect want[] = {{"load.mjs", "dep.cjs"}, {"load.js", "dep.cjs"}};
+    ASSERT_TRUE(ei_file_edges_match(files, 6, want, 2, 2, NULL));
+    PASS();
+}
+
+TEST(ei_js_package_type_edits_refresh_import_edges) {
+    static const EILangFile files[] = {
+        {"package.json", "{\"type\":\"module\"}"},
+        {"dep.js", "const value = 1;\n"},
+        {"load.js", "const path = './dep.js'; const dep = require(path);\n"},
+        {"literal.js", "require('./dep.js');\n"},
+        {"override.cjs", "const path = './dep.js'; const dep = require(path);\n"},
+        {"dynamic.js", "const path = './dep.js'; const dep = import(path);\n"},
+        {"escaped.js", "require('./\\144ep.js');\n"},
+        {"nested/package.json", "{\"type\":\"commonjs\"}"},
+        {"nested/src/load.js", "const path = '../../dep.js'; const dep = require(path);\n"},
+        {"plain/package.json", "{}"},
+        {"plain/load.js", "const path = '../dep.js'; const dep = require(path);\n"},
+        {"broken/package.json", "{\"type\":"},
+        {"broken/load.js", "const path = '../dep.js'; const dep = require(path);\n"},
+    };
+    /* The final three edges are present only when the root package is CommonJS. */
+    static const EIFileEdgeExpect want[] = {
+        {"override.cjs", "dep.js"},  {"dynamic.js", "dep.js"}, {"nested/src/load.js", "dep.js"},
+        {"plain/load.js", "dep.js"}, {"load.js", "dep.js"},    {"escaped.js", "dep.js"},
+        {"literal.js", "dep.js"},
+    };
+    static const EILangFile commonjs = {"package.json",
+                                        "{\"type\":\"commonjs\",\"type\":\"custom\"}"};
+    int commonjs_count = (int)(sizeof(want) / sizeof(want[0]));
+    int module_count = commonjs_count - 3;
+    EILangProj lp;
+    cbm_store_t *store = ei_index_files(&lp, files, (int)(sizeof(files) / sizeof(files[0])));
+    bool initial =
+        ei_store_file_edges_match(store, lp.project, want, module_count, module_count, NULL);
+    if (store)
+        store = ei_rewrite_and_reindex(&lp, store, &commonjs);
+    bool added =
+        ei_store_file_edges_match(store, lp.project, want, commonjs_count, commonjs_count, NULL);
+    if (store)
+        store = ei_rewrite_and_reindex(&lp, store, &files[0]);
+    bool removed =
+        ei_store_file_edges_match(store, lp.project, want, module_count, module_count, NULL);
+    /* Keep the definition names stable so this exercises closure repair. */
+    const EILangFile edit = {"load.js",
+                             "const path = './dep' + '.js'; const dep = require(path);\n"};
+    if (store)
+        store = ei_rewrite_and_reindex(&lp, store, &edit);
+    bool unchanged =
+        ei_store_file_edges_match(store, lp.project, want, module_count, module_count, NULL);
+#if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
+    unchanged = unchanged &&
+                cbm_pipeline_incremental_test_last_route() == CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR;
+#endif
+    ei_cleanup(&lp, store);
+    ASSERT_TRUE(initial);
+    ASSERT_TRUE(added);
+    ASSERT_TRUE(removed);
+    ASSERT_TRUE(unchanged);
+    PASS();
+}
+
+TEST(ei_js_package_unknown_and_duplicate_types) {
+    static const EILangFile files[] = {
+        {"package.json", "{\"type\":\"module\"}"},
+        {"dep.cjs", "module.exports = 42;\n"},
+        {"custom/package.json", "{\"type\":\"custom\"}"},
+        {"custom/load.js", "const target = '../dep.cjs'; require(target);\n"},
+        {"cjs/package.json", "{\"type\":\"commonjs\",\"type\":\"custom\"}"},
+        {"cjs/load.js", "require('../\\144ep.cjs');\n"},
+        {"esm/package.json", "{\"type\":\"module\",\"type\":\"custom\"}"},
+        {"esm/load.js", "require('../dep.cjs');\n"},
+        {"invalid/package.json", "{\"type\":false,\"type\":\"commonjs\"}"},
+        {"invalid/load.js", "require('../dep.cjs');\n"},
+        {"last/package.json", "{\"type\":\"commonjs\",\"type\":\"module\"}"},
+        {"last/load.js", "require('../dep.cjs');\n"},
+    };
+    static const EIFileEdgeExpect want[] = {{"custom/load.js", "dep.cjs"},
+                                            {"cjs/load.js", "dep.cjs"}};
+    ASSERT_TRUE(
+        ei_file_edges_match(files, (int)(sizeof(files) / sizeof(files[0])), want, 2, 2, NULL));
+    PASS();
+}
+
+enum { EI_LARGE_PACKAGE_PADDING = 1024 * 1024 };
+
+static char *ei_large_package(size_t *length) {
+    const char prefix[] = "\xef\xbb\xbf{\"metadata\":\"";
+    const char suffix[] =
+        "\",\"type\":\"commonjs\",\"name\":\"@fixture/large-manifest\",\"main\":\"entry.ts\"}";
+    *length = sizeof(prefix) - 1 + EI_LARGE_PACKAGE_PADDING + sizeof(suffix) - 1;
+    char *package = malloc(*length + 2);
+    if (!package)
+        return NULL;
+    memcpy(package, prefix, sizeof(prefix) - 1);
+    memset(package + sizeof(prefix) - 1, 'p', EI_LARGE_PACKAGE_PADDING);
+    memcpy(package + *length - (sizeof(suffix) - 1), suffix, sizeof(suffix));
+    return package;
+}
+
+#if defined(CBM_MEM_TEST_API) && CBM_MEM_TEST_API
+static int ei_reindex_package_under_budget(const EILangProj *lp, const EILangFile *file) {
+    char path[700];
+    snprintf(path, sizeof(path), "%s/%s", lp->tmpdir, file->name);
+    FILE *manifest = fopen(path, "wb");
+    if (!manifest)
+        return CBM_NOT_FOUND;
+    bool written = fputs(file->content, manifest) >= 0;
+    if (fclose(manifest) != 0 || !written)
+        return CBM_NOT_FOUND;
+
+    cbm_pipeline_t *pipeline = cbm_pipeline_new(lp->tmpdir, lp->dbpath, CBM_MODE_FULL);
+    if (!pipeline)
+        return CBM_NOT_FOUND;
+    size_t saved_budget = cbm_mem_budget();
+    cbm_mem_set_budget_for_tests(EI_LARGE_PACKAGE_PADDING);
+    cbm_mem_set_charged_for_tests(1);
+    int rc = cbm_pipeline_run(pipeline);
+    cbm_mem_set_charged_for_tests(0);
+    cbm_mem_set_budget_for_tests(saved_budget);
+    cbm_pipeline_free(pipeline);
+    return rc;
+}
+#endif
+
+TEST(ei_large_js_package_controls_imports_and_survives_budget_rejection) {
+    size_t length;
+    char *package = ei_large_package(&length);
+    ASSERT_NOT_NULL(package);
+    const EILangFile files[] = {
+        {"package.json", package},
+        {"load.js", "const path = './relative.cjs'; require(path);\n"},
+        {"relative.cjs", "module.exports = 1;\n"},
+        {"use.ts", "import { value } from '@fixture/large-manifest'; export const v = value;\n"},
+        {"entry.ts", "export const value = 2;\n"},
+    };
+    const EIFileEdgeExpect want[] = {{"load.js", "relative.cjs"}, {"use.ts", "entry.ts"}};
+    EILangProj lp;
+    cbm_store_t *store = ei_index_files(&lp, files, (int)(sizeof(files) / sizeof(files[0])));
+    bool initial = ei_store_file_edges_match(store, lp.project, want, 2, 2, NULL);
+
+    package[length] = 'x';
+    package[length + 1] = '\0';
+    bool preserved = true;
+#if defined(CBM_MEM_TEST_API) && CBM_MEM_TEST_API
+    if (store) {
+        cbm_store_close(store);
+        int rc = ei_reindex_package_under_budget(&lp, &files[0]);
+        store = cbm_store_open_path(lp.dbpath);
+        preserved = rc == CBM_PIPELINE_ABORT_PRESERVE_DB &&
+                    ei_store_file_edges_match(store, lp.project, want, 2, 2, NULL);
+    }
+#endif
+    if (store)
+        store = ei_rewrite_and_reindex(&lp, store, &files[0]);
+    bool invalid = ei_store_file_edges_match(store, lp.project, NULL, 0, 0, NULL);
+    ei_cleanup(&lp, store);
+    free(package);
+    ASSERT_TRUE(initial);
+    ASSERT_TRUE(preserved);
+    ASSERT_TRUE(invalid);
+    PASS();
+}
+
+#if defined(CBM_MEM_TEST_API) && CBM_MEM_TEST_API
+static int ei_reindex_package_with_workers(const EILangProj *lp, const EILangFile *update,
+                                           bool parallel) {
+    const char *workers = getenv("CBM_WORKERS");
+    const char *single = getenv("CBM_INDEX_SINGLE_THREAD");
+    char *saved_workers = workers ? strdup(workers) : NULL;
+    char *saved_single = single ? strdup(single) : NULL;
+    int rc = CBM_NOT_FOUND;
+    if ((!workers || saved_workers) && (!single || saved_single)) {
+        cbm_unsetenv("CBM_INDEX_SINGLE_THREAD");
+        cbm_setenv("CBM_WORKERS", parallel ? "2" : "1", 1);
+        rc = ei_reindex_package_under_budget(lp, update);
+#if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
+        if (cbm_pipeline_worker_count_test_last() != (parallel ? 2 : 1))
+            rc = CBM_NOT_FOUND;
+#endif
+        saved_workers ? cbm_setenv("CBM_WORKERS", saved_workers, 1) : cbm_unsetenv("CBM_WORKERS");
+        if (saved_single)
+            cbm_setenv("CBM_INDEX_SINGLE_THREAD", saved_single, 1);
+    }
+    free(saved_workers);
+    free(saved_single);
+    return rc;
+}
+
+static int ei_package_map_budget_rejection(bool parallel) {
+    /* More than 50 source files exercise the parallel manifest merge. */
+    enum { base = 4, padding = 50 };
+    EILangFile files[base + padding] = {
+        {"package.json", "\xef\xbb\xbf{\"name\":\"@fixture/large-manifest\",\"main\":\"old.ts\"}"},
+        {"use.ts", "import { value } from '@fixture/large-manifest'; export const v = value;\n"},
+        {"old.ts", "export const value = 1;\n"},
+        {"entry.ts", "export const value = 2;\n"},
+    };
+    char names[padding][32];
+    for (int i = 0; parallel && i < padding; i++) {
+        snprintf(names[i], sizeof(names[i]), "padding%d.ts", i);
+        files[base + i] = (EILangFile){names[i], "export {};\n"};
+    }
+    const EIFileEdgeExpect before = {"use.ts", "old.ts"};
+    const EIFileEdgeExpect after = {"use.ts", "entry.ts"};
+    size_t length;
+    char *package = ei_large_package(&length);
+    ASSERT_NOT_NULL(package);
+    const EILangFile update = {"package.json", package};
+    EILangProj lp;
+    cbm_store_t *store = ei_index_files(&lp, files, parallel ? base + padding : base);
+    bool initial = ei_store_file_edges_match(store, lp.project, &before, 1, 1, NULL);
+    int rc = CBM_NOT_FOUND;
+    if (store) {
+        cbm_store_close(store);
+        rc = ei_reindex_package_with_workers(&lp, &update, parallel);
+        store = cbm_store_open_path(lp.dbpath);
+    }
+    bool preserved = ei_store_file_edges_match(store, lp.project, &before, 1, 1, NULL);
+    if (store)
+        store = ei_rewrite_and_reindex(&lp, store, &update);
+    bool updated = ei_store_file_edges_match(store, lp.project, &after, 1, 1, NULL);
+    ei_cleanup(&lp, store);
+    free(package);
+    ASSERT_TRUE(initial);
+    ASSERT_EQ(rc, CBM_PIPELINE_ABORT_PRESERVE_DB);
+    ASSERT_TRUE(preserved);
+    ASSERT_TRUE(updated);
+    PASS();
+}
+
+TEST(ei_large_package_map_budget_rejection_preserves_typescript_import) {
+    return ei_package_map_budget_rejection(false);
+}
+
+TEST(ei_parallel_package_map_budget_rejection_preserves_typescript_import) {
+    return ei_package_map_budget_rejection(true);
+}
+#endif
+
+TEST(ei_deep_js_package_boundary) {
+    char package[192], caller[192], dep[192];
+    char path[131];
+    for (int i = 0; i < 65; i++)
+        memcpy(path + i * 2, "d/", 2);
+    path[130] = '\0';
+    snprintf(package, sizeof(package), "%spackage.json", path);
+    snprintf(caller, sizeof(caller), "%sload.js", path);
+    snprintf(dep, sizeof(dep), "%sdep.js", path);
+    const EILangFile files[] = {
+        {"package.json", "{\"type\":\"module\"}"},
+        {package, "{\"name\":\"@fixture/deep\",\"main\":\"dep.js\",\"type\":\"commonjs\"}"},
+        {caller, "const name = './dep.js'; require(name);\n"},
+        {dep, "module.exports = 1;\n"},
+        {"use.ts", "import value from '@fixture/deep'; export const loaded = value;\n"},
+    };
+    const EIFileEdgeExpect want[] = {{caller, dep}, {"use.ts", dep}};
+    ASSERT_TRUE(ei_file_edges_match(files, 5, want, 2, 2, NULL));
+    PASS();
+}
+
+TEST(ei_long_js_package_entry_and_subpath_are_not_truncated) {
+    char directory[1016];
+    memset(directory, 'd', sizeof(directory) - 1);
+    for (size_t i = 200; i < sizeof(directory) - 1; i += 201)
+        directory[i] = '/';
+    directory[sizeof(directory) - 1] = '\0';
+    char manifest_path[CBM_SZ_4K], target_path[CBM_SZ_4K], subpath[CBM_SZ_4K];
+    snprintf(manifest_path, sizeof(manifest_path), "%s/package.json", directory);
+    snprintf(target_path, sizeof(target_path), "%s/abcdefgXYZ.ts", directory);
+    snprintf(subpath, sizeof(subpath), "%s/abcdefgXYZ/extra", directory);
+    static const char package[] = "{\"name\":\"@fixture/long\",\"main\":\"abcdefgXYZ.ts\"}";
+    cbm_pkg_entries_t entries = {0};
+    bool parsed = cbm_pkgmap_try_parse("package.json", manifest_path, package,
+                                       (int)sizeof(package) - 1, &entries);
+    CBMHashTable *map = parsed ? cbm_pkgmap_build(&entries, 1, "proj") : NULL;
+    CBMHashTable *saved = cbm_pipeline_get_pkgmap();
+    cbm_pipeline_set_pkgmap(map);
+    cbm_pipeline_ctx_t ctx = {.project_name = "proj"};
+    char *exact = cbm_pipeline_resolve_module(&ctx, "use.ts", "@fixture/long");
+    char *prefixed = cbm_pipeline_resolve_module(&ctx, "use.ts", "@fixture/long/extra");
+    cbm_pipeline_set_pkgmap(saved);
+    char *expected = cbm_pipeline_fqn_module(ctx.project_name, target_path);
+    char *expected_subpath = cbm_pipeline_fqn_module(ctx.project_name, subpath);
+    bool exact_matches = exact && expected && strcmp(exact, expected) == 0;
+    bool prefixed_matches = prefixed && expected_subpath && strcmp(prefixed, expected_subpath) == 0;
+    free(exact);
+    free(prefixed);
+    free(expected);
+    free(expected_subpath);
+    cbm_pkgmap_free(map);
+    cbm_pkg_entries_free(&entries);
+    ASSERT_TRUE(exact_matches);
+    ASSERT_TRUE(prefixed_matches);
+    PASS();
+}
+
+TEST(ei_long_relative_imports_keep_the_full_directory) {
+    char dir[2401], caller[2500], file[2500], key[2500];
+    for (size_t i = 0; i < sizeof(dir) - 1; i += 12)
+        memcpy(dir + i, "long-folder/", 12);
+    dir[sizeof(dir) - 1] = '\0';
+    snprintf(caller, sizeof(caller), "%sapp/main.ts", dir);
+    snprintf(file, sizeof(file), "%slib/index.ts", dir);
+    cbm_gbuf_t *gbuf = cbm_gbuf_new("p", "/tmp");
+    ASSERT_NOT_NULL(gbuf);
+    cbm_pipeline_ctx_t ctx = {.project_name = "p", .gbuf = gbuf};
+    int64_t mod = cbm_gbuf_upsert_node(gbuf, "Module", file, "p.lib.index", file, 1, 1, "{}");
+    CBMImport imp = {.module_path = "../lib"};
+    const cbm_gbuf_node_t *hit = cbm_pipeline_resolve_import_node(
+        &ctx, caller, "p.main.ts.__file__", CBM_LANG_TYPESCRIPT, &imp, NULL, NULL);
+    bool found_module = mod > 0 && hit && hit->id == mod;
+    snprintf(file, sizeof(file), "%sbase", dir);
+    char *folder = cbm_pipeline_fqn_folder("p", file);
+    ASSERT_NOT_NULL(folder);
+    snprintf(key, sizeof(key), "%s/", folder);
+    free(folder);
+    int64_t base = cbm_gbuf_upsert_node(gbuf, "Folder", "base", key, file, 0, 0, "{}");
+    imp.module_path = file;
+    hit = cbm_pipeline_resolve_import_node(&ctx, "kustomization.yaml", "p.kustomization.__file__",
+                                           CBM_LANG_KUSTOMIZE, &imp, NULL, NULL);
+    bool found_folder = base > 0 && hit && hit->id == base;
+    cbm_gbuf_free(gbuf);
+    ASSERT_TRUE(found_module);
+    ASSERT_TRUE(found_folder);
+    PASS();
+}
+
+TEST(ei_repo_join_respects_the_final_component_and_root) {
+    char path[sizeof("app/dep")];
+    bool exact = cbm_repo_rel_join("app", "./dep", path, sizeof(path)) && !strcmp(path, "app/dep");
+    bool too_long = cbm_repo_rel_join("app", "deps", path, sizeof(path));
+    bool outside = cbm_repo_rel_join("app", "../../dep", path, sizeof(path));
+    bool anchored = cbm_repo_rel_join("app", "\x01top", path, sizeof(path)) && !strcmp(path, "top");
+    ASSERT_TRUE(exact && anchored);
+    ASSERT_FALSE(too_long || outside);
+    PASS();
+}
+
+/* Use the live resolver with a synthetic graph so the boundary does not
+ * depend on the host filesystem's maximum path length. */
+static int64_t ei_add_import_target(cbm_gbuf_t *gbuf, const char *rel, const char *name,
+                                    bool module) {
+    char *qn = cbm_pipeline_fqn_compute("p", rel, module ? NULL : "__file__");
+    int64_t id =
+        qn ? cbm_gbuf_upsert_node(gbuf, module ? "Module" : "File", name, qn, rel, 1, 1, "{}") : 0;
+    free(qn);
+    return id;
+}
+
+static void ei_repeat_dir(char *out, size_t count, const char *component) {
+    size_t len = strlen(component);
+    for (size_t i = 0; i < count; i++) {
+        memcpy(out + i * len, component, len);
+    }
+    out[count * len] = '\0';
+}
+
+TEST(ei_long_typescript_namespace_import_keeps_module_target) {
+    char dir[1019], path[1040], specifier[1040];
+    ei_repeat_dir(dir, 84, "long-folder/");
+    memcpy(dir + 1008, "subfolder/", sizeof("subfolder/"));
+    snprintf(path, sizeof(path), "%sBadActual.ts", dir);
+    snprintf(specifier, sizeof(specifier), "./%sBadActual", dir);
+    cbm_gbuf_t *gbuf = cbm_gbuf_new("p", "/tmp");
+    ASSERT_NOT_NULL(gbuf);
+    char *member_qn = cbm_pipeline_fqn_compute("p", path, "Bad");
+    int64_t module = ei_add_import_target(gbuf, path, "BadActual", true);
+    int64_t member =
+        member_qn ? cbm_gbuf_upsert_node(gbuf, "Function", "Bad", member_qn, path, 1, 1, "{}") : 0;
+    free(member_qn);
+    cbm_pipeline_ctx_t ctx = {.project_name = "p", .gbuf = gbuf};
+    CBMImport imp = {.local_name = "dep", .module_path = specifier};
+    const cbm_gbuf_node_t *hit = cbm_pipeline_resolve_import_node(
+        &ctx, "Main.ts", "p.Main.__file__", CBM_LANG_TYPESCRIPT, &imp, NULL, NULL);
+    int64_t target = hit ? hit->id : 0;
+    cbm_gbuf_free(gbuf);
+    ASSERT_GT(module, 0);
+    ASSERT_GT(member, 0);
+    ASSERT_EQ(target, module);
+    PASS();
+}
+
+TEST(ei_long_rust_module_fallback_uses_full_path) {
+    char prefix[1021] = "crate::", specifier[1040];
+    char dir[925], path[960], decoy[960];
+    ei_repeat_dir(prefix + sizeof("crate::") - 1, 84, "longModule::");
+    strcat(prefix, "abc::");
+    snprintf(specifier, sizeof(specifier), "%sBadActual::*", prefix);
+    ei_repeat_dir(dir, 84, "longModule/");
+    snprintf(path, sizeof(path), "%sabc/BadActual.rs", dir);
+    snprintf(decoy, sizeof(decoy), "%sabc/Bad.rs", dir);
+    cbm_gbuf_t *gbuf = cbm_gbuf_new("p", "/tmp");
+    ASSERT_NOT_NULL(gbuf);
+    /* Distinct display names keep this on the module-path fallback. */
+    int64_t expected = ei_add_import_target(gbuf, path, "target", true);
+    int64_t wrong = ei_add_import_target(gbuf, decoy, "decoy", true);
+    cbm_pipeline_ctx_t ctx = {.project_name = "p", .gbuf = gbuf};
+    CBMImport imp = {.local_name = "*", .module_path = specifier};
+    char importer[1040];
+    ei_repeat_dir(importer, 85, "long-folder/");
+    strcat(importer, "main.rs");
+    const cbm_gbuf_node_t *hit =
+        cbm_pipeline_resolve_import_node(&ctx, importer, NULL, CBM_LANG_RUST, &imp, NULL, NULL);
+    int64_t target = hit ? hit->id : 0;
+    /* A deep importer still belongs to the crate when Cargo.toml is indexed. */
+    int64_t manifest = ei_add_import_target(gbuf, "Cargo.toml", "Cargo.toml", false);
+    bool escaped = cbm_pipeline_resolve_import_node(&ctx, importer, NULL, CBM_LANG_RUST, &imp, NULL,
+                                                    NULL) != NULL;
+    cbm_gbuf_free(gbuf);
+    ASSERT_GT(expected, 0);
+    ASSERT_GT(wrong, 0);
+    ASSERT_EQ(target, expected);
+    ASSERT_GT(manifest, 0);
+    ASSERT_FALSE(escaped);
+    PASS();
+}
+
+TEST(ei_long_header_lookup_does_not_match_truncated_path) {
+    char dir[1021], caller[1040], decoy[1024];
+    ei_repeat_dir(dir, 85, "long-folder/");
+    snprintf(caller, sizeof(caller), "%smain.cpp", dir);
+    snprintf(decoy, sizeof(decoy), "%smis", dir);
+    cbm_gbuf_t *gbuf = cbm_gbuf_new("p", "/tmp");
+    ASSERT_NOT_NULL(gbuf);
+    int64_t id = ei_add_import_target(gbuf, decoy, "mis", false);
+    cbm_pipeline_ctx_t ctx = {.project_name = "p", .gbuf = gbuf};
+    CBMImport imp = {.module_path = "missing.h"};
+    bool unbound =
+        !cbm_pipeline_resolve_import_node(&ctx, caller, NULL, CBM_LANG_CPP, &imp, NULL, NULL);
+    cbm_gbuf_free(gbuf);
+    ASSERT_GT(id, 0);
+    ASSERT_TRUE(unbound);
+    PASS();
+}
+
+TEST(ei_long_just_sibling_keeps_the_full_path) {
+    char dir[1021], caller[1040], target[1040], decoy[1024];
+    ei_repeat_dir(dir, 85, "long-folder/");
+    snprintf(caller, sizeof(caller), "%sJustfile", dir);
+    snprintf(target, sizeof(target), "%scommon.just", dir);
+    snprintf(decoy, sizeof(decoy), "%scom", dir);
+    cbm_gbuf_t *gbuf = cbm_gbuf_new("p", "/tmp");
+    ASSERT_NOT_NULL(gbuf);
+    int64_t expected = ei_add_import_target(gbuf, target, "common", true);
+    int64_t wrong = ei_add_import_target(gbuf, decoy, "com", true);
+    cbm_pipeline_ctx_t ctx = {.project_name = "p", .gbuf = gbuf};
+    CBMImport imp = {.module_path = "common.just"};
+    const cbm_gbuf_node_t *hit =
+        cbm_pipeline_resolve_import_node(&ctx, caller, NULL, CBM_LANG_JUST, &imp, NULL, NULL);
+    bool correct = hit && hit->id == expected;
+    cbm_gbuf_free(gbuf);
+    ASSERT_GT(expected, 0);
+    ASSERT_GT(wrong, 0);
+    ASSERT_TRUE(correct);
+    PASS();
+}
+
+TEST(ei_long_namespace_resolves_original_key_and_bucket_qn) {
+    char ns[1040], prefix[1024], target[1040];
+    ei_repeat_dir(ns, 85, "longPackage.");
+    memcpy(ns + 1020, "Common", sizeof("Common"));
+    memcpy(prefix, ns, sizeof(prefix) - 1);
+    prefix[sizeof(prefix) - 1] = '\0';
+    ei_repeat_dir(target, 85, "long-folder/");
+    memcpy(target + 1020, "Target.cs", sizeof("Target.cs"));
+    const char *names[] = {prefix, ns, ns};
+    const char *files[] = {"Decoy.cs", target, "Other.cs"};
+    cbm_gbuf_t *gbuf = cbm_gbuf_new("p", "/tmp");
+    ASSERT_NOT_NULL(gbuf);
+    CBMHashTable *map = cbm_pipeline_namespace_map_build_names("p", names, files, 3);
+    int64_t expected = ei_add_import_target(gbuf, target, "Target.cs", false);
+    int64_t wrong = ei_add_import_target(gbuf, files[0], "Decoy.cs", false);
+    (void)ei_add_import_target(gbuf, files[2], "Other.cs", false);
+    cbm_pipeline_ctx_t ctx = {.project_name = "p", .gbuf = gbuf};
+    CBMImport imp = {.module_path = ns};
+    const cbm_gbuf_node_t *hit =
+        cbm_pipeline_resolve_import_node(&ctx, "Main.cs", NULL, CBM_LANG_CSHARP, &imp, map, NULL);
+    bool correct = map && hit && hit->id == expected;
+    cbm_pipeline_namespace_map_free(map);
+    cbm_gbuf_free(gbuf);
+    ASSERT_GT(expected, 0);
+    ASSERT_GT(wrong, 0);
+    ASSERT_TRUE(correct);
+    PASS();
+}
+
+TEST(ei_go_package_filter_honors_extension_overrides) {
+    static const char config[] = "{\"extra_extensions\":{\".cbmgo\":\"go\",\".go\":\"java\"}}";
+    cbm_gbuf_t *gbuf = cbm_gbuf_new("p", "/tmp");
+    ASSERT_NOT_NULL(gbuf);
+    cbm_file_info_t files[] = {
+        {.rel_path = "a/Local.cbmgo", .language = CBM_LANG_GO},
+        {.rel_path = "z/Codec.go", .language = CBM_LANG_JAVA},
+        {.rel_path = "Use.scala", .language = CBM_LANG_SCALA},
+    };
+    const char *namespaces[] = {"local", "shared.pkg", NULL};
+    cbm_file_namespace_t stored = {.rel_path = "a/Other.cbmgo", .namespace_name = "shared.pkg"};
+    int64_t local_id = ei_add_import_target(gbuf, files[0].rel_path, "Local.cbmgo", false);
+    int64_t codec_id = ei_add_import_target(gbuf, files[1].rel_path, "Codec.go", false);
+    int64_t other_id = ei_add_import_target(gbuf, stored.rel_path, "Other.cbmgo", false);
+    cbm_pipeline_ctx_t ctx = {.project_name = "p",
+                              .gbuf = gbuf,
+                              .stored_namespaces = &stored,
+                              .stored_namespace_count = 1};
+    cbm_userconfig_t *user_config = NULL;
+    ASSERT_EQ(cbm_userconfig_from_project_bytes(CBM_USERCONFIG_SOURCE_PRESENT, config,
+                                                sizeof(config) - 1, &user_config),
+              CBM_USERCONFIG_SNAPSHOT_OK);
+    const cbm_userconfig_t *previous = cbm_get_user_lang_config();
+    cbm_set_user_lang_config(user_config);
+    CBMHashTable *map = NULL;
+    cbm_scala_index_t *scala_index = NULL;
+    cbm_pipeline_import_maps_build(&ctx, files, 3, namespaces, &map, &scala_index);
+    CBMImport imp = {.module_path = "shared.pkg", .local_name = "*"};
+    const cbm_gbuf_node_t *target = cbm_pipeline_resolve_import_node(
+        &ctx, files[2].rel_path, NULL, CBM_LANG_SCALA, &imp, map, scala_index);
+    const cbm_gbuf_node_t *local = cbm_gbuf_find_by_id(gbuf, local_id);
+    const cbm_gbuf_node_t *codec = cbm_gbuf_find_by_id(gbuf, codec_id);
+    const char *bucket = map ? cbm_ht_get(map, "shared.pkg") : NULL;
+    bool map_ok =
+        bucket && codec && strcmp(bucket, codec->qualified_name) == 0 && !cbm_ht_has(map, "local");
+    bool scala_ok = target && target->id == codec_id;
+    bool saved_package = local && strstr(local->properties_json, "\"package\":\"local\"");
+    cbm_set_user_lang_config(previous);
+    cbm_userconfig_free(user_config);
+    cbm_pipeline_import_maps_free(map, scala_index);
+    cbm_gbuf_free(gbuf);
+
+    ASSERT_GT(other_id, 0);
+    ASSERT_TRUE(map_ok);
+    ASSERT_TRUE(scala_ok);
+    ASSERT_TRUE(saved_package);
+    PASS();
+}
+
+TEST(ei_frozen_deploy_package_requires_explicit_listing) {
+    const char *root = th_mktempdir("cbm_frozen_deploy_package");
+    ASSERT_NOT_NULL(root);
+    char source[512];
+    snprintf(source, sizeof(source), "%s/source", root);
+    ei_to_fwd_slashes(source);
+    bool written =
+        th_write_file(TH_PATH(source, "use.ts"), "import { value } from '@fixture/deploy';\n") == 0 &&
+        th_write_file(TH_PATH(source, "deploy/entry.ts"), "export const value = 1;\n") == 0 &&
+        th_write_file(TH_PATH(source, "deploy/package.json"),
+                      "{\"name\":\"@fixture/deploy\",\"main\":\"entry.ts\"}") == 0;
+    cbm_git_context_t git = {.is_git = true,
+                             .root_exists = true,
+                             .input_path = source,
+                             .worktree_root = source,
+                             .git_dir = "",
+                             .git_common_dir = "",
+                             .canonical_root = source,
+                             .branch = "fixture",
+                             .branch_slug = "fixture",
+                             .head_sha = "1111111111111111111111111111111111111111",
+                             .base_sha = "2222222222222222222222222222222222222222"};
+    static const cbm_pipeline_frozen_file_t files[] = {{"use.ts", CBM_LANG_TYPESCRIPT},
+                                                       {"deploy/entry.ts", CBM_LANG_TYPESCRIPT},
+                                                       {"deploy/package.json", CBM_LANG_JSON}};
+    const EIFileEdgeExpect edge = {"use.ts", "deploy/entry.ts"};
+    bool matches[2] = {false, false};
+    for (int i = 0; written && i < 2; i++) {
+        char db[512];
+        snprintf(db, sizeof(db), "%s/candidate%d.db", root, i);
+        ei_to_fwd_slashes(db);
+        cbm_pipeline_frozen_inputs_t inputs = {.source_root = source,
+                                               .candidate_db_path = db,
+                                               .project = "fixture",
+                                               .config_state = CBM_USERCONFIG_SOURCE_ABSENT,
+                                               .pinned_git = &git,
+                                               .files = files,
+                                               .file_count = i == 0 ? 2 : 3};
+        cbm_pipeline_frozen_t *owner = NULL;
+        if (cbm_pipeline_frozen_create(&inputs, &owner) == CBM_PIPELINE_FROZEN_OK &&
+            cbm_pipeline_frozen_build(owner) == CBM_PIPELINE_FROZEN_OK) {
+            cbm_store_t *store = cbm_store_open_path_query(db);
+            matches[i] = ei_store_file_edges_match(store, inputs.project, &edge, i, i, NULL);
+            cbm_store_close(store);
+        }
+        cbm_pipeline_frozen_free(owner);
+    }
+    th_cleanup(root);
+    ASSERT_TRUE(written);
+    ASSERT_TRUE(matches[0]);
+    ASSERT_TRUE(matches[1]);
+    PASS();
+}
+
+#if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
+static const char ei_package_snapshot[] = "{\"name\":\"@fixture/race\",\"main\":\"new.ts\"}";
+static const char ei_package_transient[] = "{\"name\":\"@fixture/race\",\"main\":\"alt.ts\"}";
+
+static struct {
+    char path[700];
+    bool attempted;
+    bool restored;
+    int write_rc;
+} ei_package_race;
+
+static void ei_swap_package_after_snapshot(const char *line) {
+    if (!ei_package_race.attempted && strstr(line, "msg=pipeline.route path=full")) {
+        ei_package_race.attempted = true;
+        ei_package_race.write_rc = th_write_file(ei_package_race.path, ei_package_transient);
+    }
+}
+
+static void ei_restore_package_before_publication(void *path) {
+    ei_package_race.restored = true;
+    (void)th_write_file(path, ei_package_snapshot);
+}
+
+TEST(ei_same_length_package_snapshot_race_preserves_previous_index) {
+    static const EILangFile files[] = {
+        {"package.json", "{\"name\":\"@fixture/race\",\"main\":\"old.ts\"}"},
+        {"use.ts", "import { value } from '@fixture/race'; export const loaded = value;\n"},
+        {"old.ts", "export const value = 1;\n"},
+        {"new.ts", "export const value = 2;\n"},
+        {"alt.ts", "export const value = 3;\n"},
+    };
+    const EIFileEdgeExpect before = {"use.ts", "old.ts"};
+    const EIFileEdgeExpect after = {"use.ts", "new.ts"};
+    EILangProj lp;
+    cbm_store_t *store = ei_index_files(&lp, files, 5);
+    bool initial = ei_store_file_edges_match(store, lp.project, &before, 1, 1, NULL);
+    int rc = CBM_NOT_FOUND;
+    int write_rc = -1;
+    ei_package_race.attempted = false;
+    ei_package_race.restored = false;
+    ei_package_race.write_rc = -1;
+    snprintf(ei_package_race.path, sizeof(ei_package_race.path), "%s/package.json", lp.tmpdir);
+    if (store && th_write_file(ei_package_race.path, ei_package_snapshot) == 0) {
+        cbm_store_close(store);
+        CBMLogLevel level = cbm_log_get_level();
+        CBMLogFormat format = cbm_log_get_format();
+        cbm_log_set_level(CBM_LOG_INFO);
+        cbm_log_set_format(CBM_LOG_FORMAT_TEXT);
+        cbm_log_set_sink(ei_swap_package_after_snapshot);
+        cbm_pipeline_incremental_test_before_final_manifest_once(
+            ei_restore_package_before_publication, ei_package_race.path);
+        cbm_pipeline_t *pipeline = cbm_pipeline_new(lp.tmpdir, lp.dbpath, CBM_MODE_FULL);
+        rc = cbm_pipeline_run(pipeline);
+        cbm_pipeline_free(pipeline);
+        cbm_pipeline_incremental_test_reset_faults();
+        cbm_log_set_sink(NULL);
+        cbm_log_set_format(format);
+        cbm_log_set_level(level);
+        write_rc = ei_package_race.write_rc;
+        store = cbm_store_open_path(lp.dbpath);
+    }
+    bool preserved = ei_store_file_edges_match(store, lp.project, &before, 1, 1, NULL);
+    const EILangFile update = {"package.json", ei_package_snapshot};
+    if (store)
+        store = ei_rewrite_and_reindex(&lp, store, &update);
+    bool retried = ei_store_file_edges_match(store, lp.project, &after, 1, 1, NULL);
+    ei_cleanup(&lp, store);
+    ASSERT_EQ(sizeof(ei_package_snapshot), sizeof(ei_package_transient));
+    ASSERT_TRUE(initial);
+    ASSERT_EQ(write_rc, 0);
+    ASSERT_EQ(rc, CBM_PIPELINE_ABORT_PRESERVE_DB);
+    ASSERT_FALSE(ei_package_race.restored);
+    ASSERT_TRUE(preserved);
+    ASSERT_TRUE(retried);
+    PASS();
+}
+#endif
 
 TEST(ei_relative_astro_css_imports_issue2558) {
     static const EILangFile f[] = {
@@ -535,6 +1258,71 @@ TEST(ei_typescript_named_relative_import) {
         {"main.ts", "import { helper } from './util';\n\n"
                     "export function run(y: number): number { return helper(y); }\n"}};
     ASSERT_TRUE(ei_edge_present(f, 2, "IMPORTS", 1));
+    PASS();
+}
+
+static bool ei_index_node_projection(const char *repo, const char *dbpath) {
+    cbm_pipeline_t *p = cbm_pipeline_new(repo, dbpath, CBM_MODE_FULL);
+    bool ok = p && cbm_pipeline_set_project_name(p, "ei-node-projection") &&
+              cbm_pipeline_run(p) == 0;
+    cbm_pipeline_free(p);
+    return ok;
+}
+
+TEST(ei_node_builtin_import_projection) {
+    static const char initial[] =
+        "{ const path = require('node:path'); path.join('a', 'b'); }\n"
+        "{ const path = require('./node/path.cjs'); path.join('a', 'b'); }\n";
+    static const char edited[] =
+        "{ const path = require('./node/path.cjs'); path.join('a', 'b'); }\n"
+        "{ const path = require('node:path'); path.join('edited', 'b'); }\n";
+    static const EILangFile files[] = {
+        {"node/path.cjs", "exports.join = (a, b) => a + b;\n"},
+        {"builtin.cjs", "const path = require('node:path'); path.join('a', 'b');\n"},
+        {"decoy.js", "export function os() {}\n"},
+        {"builtin.mjs", "import os from 'node:os'; os.platform();\n"},
+        {"collision.cjs", initial},
+    };
+    static const EIFileEdgeExpect want[] = {{"collision.cjs", "node/path.cjs"}};
+    const char *tmp = th_mktempdir("cbm-ei-node");
+    ASSERT_NOT_NULL(tmp);
+    char repo[512], incremental_db[512], full_db[512];
+    snprintf(repo, sizeof(repo), "%s/repo", tmp);
+    snprintf(incremental_db, sizeof(incremental_db), "%s/incremental.db", tmp);
+    snprintf(full_db, sizeof(full_db), "%s/full.db", tmp);
+    bool wrote = true;
+    for (size_t i = 0; wrote && i < sizeof(files) / sizeof(files[0]); i++) {
+        wrote = th_write_file(TH_PATH(repo, files[i].name), files[i].content) == 0;
+    }
+    const char *project = "ei-node-projection";
+    cbm_store_t *store = wrote && ei_index_node_projection(repo, incremental_db)
+                             ? cbm_store_open_path_query(incremental_db)
+                             : NULL;
+    bool initial_ok = ei_store_file_edges_match(store, project, want, 1, 1, NULL);
+    cbm_store_close(store);
+
+    bool edit_ok = wrote && th_write_file(TH_PATH(repo, "collision.cjs"), edited) == 0;
+    bool update_ok = edit_ok && ei_index_node_projection(repo, incremental_db);
+#if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
+    cbm_incremental_route_t route = cbm_pipeline_incremental_test_last_route();
+#endif
+    store = update_ok ? cbm_store_open_path_query(incremental_db) : NULL;
+    bool updated_ok = ei_store_file_edges_match(store, project, want, 1, 1, NULL);
+    cbm_store_close(store);
+
+    store = edit_ok && ei_index_node_projection(repo, full_db) ? cbm_store_open_path_query(full_db)
+                                                              : NULL;
+    bool full_ok = ei_store_file_edges_match(store, project, want, 1, 1, NULL);
+    cbm_store_close(store);
+    th_rmtree(tmp);
+    ASSERT_TRUE(initial_ok);
+    ASSERT_TRUE(edit_ok);
+    ASSERT_TRUE(update_ok);
+#if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
+    ASSERT_EQ(route, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+#endif
+    ASSERT_TRUE(updated_ok);
+    ASSERT_TRUE(full_ok);
     PASS();
 }
 
@@ -1958,6 +2746,58 @@ TEST(ei_py_external_base_never_inherits_project_class) {
     PASS();
 }
 
+TEST(ei_long_python_external_imports_reject_unrelated_symbols) {
+    char deep[160], wide[1100], source[1600], qualified[1600];
+    ei_repeat_dir(deep, 65, "a.");
+    memset(wide, 'b', sizeof(wide) - 1);
+    wide[sizeof(wide) - 1] = '\0';
+    /* Truncating the second module at 1023 bytes leaves 'mask' as its parent. */
+    snprintf(source, sizeof(source),
+             "from %smissing import victim\nfrom mask.%s import other\n"
+             "def run():\n    victim()\n    other()\n",
+             deep, wide);
+    const EILangFile files[] = {
+        {"main.py", source},
+        {"mask.py", "pass\n"},
+        {"decoy.py", "def victim(): pass\ndef other(): pass\n"},
+    };
+    EILangProj lp;
+    cbm_store_t *store = ei_index_files(&lp, files, 3);
+    int imports =
+        store ? ei_file_to_file_edges(store, lp.project, "main.py", "decoy.py", "IMPORTS") : -1;
+    int calls =
+        store ? ei_file_to_file_edges(store, lp.project, "main.py", "decoy.py", "CALLS") : -1;
+    ei_cleanup(&lp, store);
+    ASSERT_EQ(imports, 0);
+    ASSERT_EQ(calls, 0);
+    snprintf(source, sizeof(source), "%s%s.victim as v", deep, wide);
+    snprintf(qualified, sizeof(qualified), "p.src.%s%s.victim", deep, wide);
+    ASSERT_TRUE(cbm_python_import_path_matches_qn(source, "victim", qualified));
+    ASSERT_FALSE(cbm_python_import_path_matches_qn(source, "victim", "p.src.decoy.victim"));
+    PASS();
+}
+
+TEST(ei_long_python_local_is_not_importable) {
+    char rel[600];
+    ei_repeat_dir(rel, 43, "long_folder/");
+    memcpy(rel + 516, "getpass/x.py", sizeof("getpass/x.py"));
+    const EILangFile files[] = {
+        {rel, "def outer():\n    def getpass(prompt):\n        return prompt\n"
+              "    return getpass('?')\n"},
+        {"y.py", "from getpass import getpass\n\ndef ask():\n    return getpass('Password')\n"},
+    };
+    EILangProj lp;
+    cbm_store_t *store = ei_index_files(&lp, files, 2);
+    int inner = store ? ei_file_to_file_edges(store, lp.project, rel, rel, "CALLS") : -1;
+    int imports = store ? ei_file_to_file_edges(store, lp.project, "y.py", rel, "IMPORTS") : -1;
+    int calls = store ? ei_file_to_file_edges(store, lp.project, "y.py", rel, "CALLS") : -1;
+    ei_cleanup(&lp, store);
+    ASSERT_EQ(inner, 1);
+    ASSERT_EQ(imports, 0);
+    ASSERT_EQ(calls, 0);
+    PASS();
+}
+
 /* C++: header include should resolve to the header file node, not the same-stem
  * source node. Also exercises angle-bracket include resolution. */
 TEST(ei_cpp_header_include_targets_header_file) {
@@ -2499,6 +3339,36 @@ static const EIEdgeRow ei_kotlin_rows[] = {
 TEST(ei_kotlin_calls_follow_the_import) {
     ASSERT_TRUE(ei_edge_table("kotlin-import", ei_kotlin_files, EI_COUNT(ei_kotlin_files),
                               ei_kotlin_rows, EI_COUNT(ei_kotlin_rows), 0));
+    PASS();
+}
+
+TEST(ei_long_scala_package_and_member_keep_exact_targets) {
+    char ns[1040], prefix[1024], target[600];
+    ei_repeat_dir(ns, 85, "longPackage.");
+    memcpy(ns + 1020, "Common", sizeof("Common"));
+    memcpy(prefix, ns, sizeof(prefix) - 1);
+    prefix[sizeof(prefix) - 1] = '\0';
+    ei_repeat_dir(target, 43, "long-folder/");
+    memcpy(target + 516, "Codec.scala", sizeof("Codec.scala"));
+    char original_src[1200], decoy_src[1200], consumer_src[2300];
+    snprintf(original_src, sizeof(original_src),
+             "package %s\nclass Codec\nobject Codec { def load(): Int = 1 }\n", ns);
+    snprintf(decoy_src, sizeof(decoy_src), "package %s\nobject Decoy\n", prefix);
+    snprintf(consumer_src, sizeof(consumer_src),
+             "import %s._\nimport %s.Codec.load\nobject Consumer { def run(): Int = load() }\n", ns,
+             ns);
+    const EILangFile files[] = {
+        {target, original_src}, {"Decoy.scala", decoy_src}, {"Consumer.scala", consumer_src}};
+    EILangProj lp;
+    cbm_store_t *store = ei_index_files(&lp, files, 3);
+    int imports =
+        store ? ei_file_to_file_edges(store, lp.project, "Consumer.scala", target, "IMPORTS") : -1;
+    int wrong =
+        store ? ei_file_to_file_edges(store, lp.project, "Consumer.scala", "Decoy.scala", "IMPORTS")
+              : -1;
+    ei_cleanup(&lp, store);
+    ASSERT_EQ(imports, 2);
+    ASSERT_EQ(wrong, 0);
     PASS();
 }
 
@@ -3231,8 +4101,10 @@ TEST(ei_ts_explicit_export_update_keeps_targets) {
     static const ei_barrel_call_t calls[] = {
         {"useSafe", "src.evil.evil", "src.good.safe"},
         {"useLate", "src.late.lateFn", "src.good.lateSafe"},
-        {"useExt", "src.app.decoy.ext", "src.good.ext"}, /* the name guess */
+        {"useExt", "src.app.decoy.ext", "src.good.ext"},
     };
+    /* An external explicit export cannot come from a same-named local file. */
+    const int expected[] = {1, 1, 0};
     static const cbm_incremental_route_t routes[] = {CBM_INCREMENTAL_ROUTE_NONE,
                                                      CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR,
                                                      CBM_INCREMENTAL_ROUTE_LEGACY_PARTIAL};
@@ -3255,7 +4127,7 @@ TEST(ei_ts_explicit_export_update_keeps_targets) {
                                             sizeof(strategy)));
             printf("  [ts/explicit-update] round %d %s: right=%d star=%d strategy=%s\n", round,
                    calls[i].caller, right, star, strategy);
-            ASSERT_EQ(right, 1);
+            ASSERT_EQ(right, expected[i]);
             ASSERT_EQ(star, 0);
         }
     }
@@ -3709,8 +4581,11 @@ TEST(ei_ts_every_change_that_importers_see_counts) {
          EI_PLAIN("export class E extends Base { go(b: number) { return 1; } }"), false},
         {"default value", EI_PLAIN("export function E(a: number) { return 1; }"),
          EI_PLAIN("export function E(a: number = 1) { return 1; }"), false},
-        {"fields of built-in types", EI_PLAIN("export interface E { part: Base; a: string }"),
-         EI_PLAIN("export interface E { part: Base; a?: any; b: number; c: null }"), false},
+        {"fields of built-in types",
+         EI_PLAIN("export interface E { part: Base; a: string; b: number; c: null }"),
+         EI_PLAIN("export interface E { part: Base; a?: any; b: boolean; c: string }"), false},
+        {"added fields of built-in types", EI_PLAIN("export interface E { part: Base; a: string }"),
+         EI_PLAIN("export interface E { part: Base; a?: any; b: number; c: null }"), true},
     };
 #undef EI_CLASS
 #undef EI_PLAIN
@@ -3750,6 +4625,45 @@ TEST(ei_ts_every_change_that_importers_see_counts) {
     PASS();
 }
 
+#if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS
+TEST(ei_scala_partial_symbol_index_preserves_previous_import) {
+    static const EILangFile files[] = {
+        {"Old.scala", "package model\nobject Old { def value: Int = 1 }\n"},
+        {"New.scala", "package model\nobject New { def value: Int = 2 }\n"},
+        {"Consumer.scala", "import model.Old\nobject Consumer { def run(): Int = Old.value }\n"},
+    };
+    static const EILangFile updated = {
+        "Consumer.scala", "import model.New\nobject Consumer { def run(): Int = New.value }\n"};
+    const EIFileEdgeExpect before = {"Consumer.scala", "Old.scala"};
+    const EIFileEdgeExpect after = {"Consumer.scala", "New.scala"};
+    EILangProj lp;
+    cbm_store_t *store = ei_index_files(&lp, files, 3);
+    bool initial = ei_store_file_edges_match(store, lp.project, &before, 1, 1, NULL);
+    char path[700];
+    snprintf(path, sizeof(path), "%s/%s", lp.tmpdir, updated.name);
+    int rc = CBM_NOT_FOUND;
+    if (store && th_write_file(path, updated.content) == 0) {
+        cbm_store_close(store);
+        cbm_pipeline_t *p = cbm_pipeline_new(lp.tmpdir, lp.dbpath, CBM_MODE_FULL);
+        cbm_pipeline_test_set_fault_mask(p, CBM_PIPELINE_TEST_FAULT_SCALA_SYMBOL_NULL);
+        if (p)
+            rc = cbm_pipeline_run(p);
+        cbm_pipeline_free(p);
+        store = cbm_store_open_path(lp.dbpath);
+    }
+    bool preserved = ei_store_file_edges_match(store, lp.project, &before, 1, 1, NULL);
+    if (store)
+        store = ei_rewrite_and_reindex(&lp, store, &updated);
+    bool retried = ei_store_file_edges_match(store, lp.project, &after, 1, 1, NULL);
+    ei_cleanup(&lp, store);
+    ASSERT_TRUE(initial);
+    ASSERT_EQ(rc, CBM_PIPELINE_ABORT_PRESERVE_DB);
+    ASSERT_TRUE(preserved);
+    ASSERT_TRUE(retried);
+    PASS();
+}
+#endif
+
 /* ═══════════════════════════════════════════════════════════════════════════
  * RED REPRODUCTION — Rust
  *
@@ -3764,6 +4678,22 @@ TEST(ei_rust_mod_plus_use) {
         {"a.rs", "pub fn f(x: i32) -> i32 { x + 1 }\n"},
         {"main.rs", "mod a;\nuse crate::a::f;\n\nfn main() { let _ = f(1); }\n"}};
     ASSERT_TRUE(ei_edge_present(f, 2, "IMPORTS", 1));
+    PASS();
+}
+
+TEST(ei_rust_scoped_use_overflow_stays_unresolved) {
+    char long_path[1021], deep_path[196], source[1350];
+    ei_repeat_dir(long_path, 85, "longmodule::");
+    ei_repeat_dir(deep_path, 65, "a::");
+    snprintf(source, sizeof(source),
+             "use crate::%svictim;\nuse crate::%sother_victim;\nfn main() {}\n", long_path,
+             deep_path);
+    const EILangFile files[] = {
+        {"Cargo.toml", "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\n"},
+        {"src/main.rs", source},
+        {"src/unrelated.rs", "pub fn victim() {}\npub fn other_victim() {}\n"},
+    };
+    ASSERT_TRUE(ei_edge_count_is(files, 3, "IMPORTS", 0));
     PASS();
 }
 
@@ -4242,6 +5172,24 @@ static int ei_import_target_path(cbm_store_t *store, const char *project, const 
     return matches;
 }
 
+TEST(ei_long_java_import_does_not_bind_truncated_symbol) {
+    char package[1021], source[1200];
+    ei_repeat_dir(package, 85, "longPackage.");
+    snprintf(source, sizeof(source), "import %sBadActual;\npublic class Main {}\n", package);
+    const EILangFile files[] = {{"Main.java", source}, {"Bad.java", "public class Bad {}\n"}};
+    EILangProj lp;
+    cbm_store_t *store = ei_index_files(&lp, files, 2);
+    ASSERT_NOT_NULL(store);
+    char target[64];
+    int count =
+        ei_import_target_path(store, lp.project, "Main.java", "BadActual", target, sizeof(target));
+    int64_t decoy = ei_node_id_for_file_label(store, lp.project, "Bad.java", "Class");
+    ei_cleanup(&lp, store);
+    ASSERT_GT(decoy, 0);
+    ASSERT_EQ(count, 0);
+    PASS();
+}
+
 /* Index `files` and check every expectation for `importer`. Returns 1 when
  * all hold; prints each mismatch so a RED names the fabricated target. */
 static int ei_php_imports_match(const EILangFile *files, int nfiles, const char *importer,
@@ -4276,7 +5224,7 @@ static int ei_php_imports_match(const EILangFile *files, int nfiles, const char 
                 import_count++;
             }
         }
-        char got[512];
+        char got[CBM_SZ_4K];
         int edge_count = ei_import_target_path(store, lp.project, importer, want[i].local_name, got,
                                                sizeof(got));
         const char *expect = want[i].want_path ? want[i].want_path : "";
@@ -4613,6 +5561,29 @@ TEST(ei_php_extends_fully_qualified_and_alias_parallel_issue3124) {
     PASS();
 }
 
+TEST(ei_long_php_base_resolves_declared_namespace) {
+    char ns[1040];
+    ei_repeat_dir(ns, 85, "LongPackage\\");
+    memcpy(ns + 1020, "Common", sizeof("Common"));
+    char base[1200], child[1200];
+    snprintf(base, sizeof(base), "<?php\nnamespace %s;\nclass ParentType {}\n", ns);
+    snprintf(child, sizeof(child), "<?php\nclass Child extends \\%s\\ParentType {}\n", ns);
+    const EILangFile files[] = {
+        {"Child.php", child},
+        {"Wrong.php", "<?php\nclass ParentType {}\n"},
+        {"Right.php", base},
+    };
+    EILangProj lp;
+    cbm_store_t *store = ei_index_files(&lp, files, 3);
+    char target[40] = "";
+    int count =
+        store ? ei_php_base_path(store, lp.project, "Child.php", target, sizeof(target)) : -1;
+    ei_cleanup(&lp, store);
+    ASSERT_EQ(count, 1);
+    ASSERT_STR_EQ(target, "Right.php");
+    PASS();
+}
+
 /* Control (no composer.json): a namespace declared by several project files
  * resolves each class import to the file that declares that class, not to the
  * first file of the namespace. */
@@ -4632,6 +5603,310 @@ TEST(ei_php_declared_namespace_per_class_file_issue1186) {
     ASSERT_TRUE(ei_php_imports_match(f, 4, "main.php", want, 3));
     PASS();
 }
+
+TEST(ei_long_php_declared_namespace_and_psr4_precedence) {
+    char ns[1040];
+    ei_repeat_dir(ns, 85, "LongPackage\\");
+    memcpy(ns + 1020, "Common", sizeof("Common"));
+    char target[1200], consumer[1200];
+    snprintf(target, sizeof(target), "<?php\nnamespace %s;\nclass Widget {}\n", ns);
+    snprintf(consumer, sizeof(consumer), "<?php\nuse %s\\Widget;\nfunction run() {}\n", ns);
+    const EILangFile files[] = {
+        {"Declared.php", target},
+        {"Main.php", consumer},
+        {"composer.json", "{\"autoload\":{\"psr-4\":{\"LongPackage\\\\\":\"canonical/\"}}}"},
+    };
+    const EIPhpImportExpect direct = {"Widget", "Declared.php"};
+    const EIPhpImportExpect covered_missing = {"Widget", NULL};
+    ASSERT_TRUE(ei_php_imports_match(files, 2, "Main.php", &direct, 1));
+    ASSERT_TRUE(ei_php_imports_match(files, 3, "Main.php", &covered_missing, 1));
+    PASS();
+}
+
+TEST(ei_long_composer_psr4_keeps_manifest_directory) {
+    char dir[1021], manifest[1060], expected[1060], decoy[1060];
+    /* Cross the old 64-level scan limit without changing the byte boundary. */
+#ifdef __APPLE__
+    ei_repeat_dir(dir, 68, "long-folder/"); /* Leave room under Darwin's PATH_MAX. */
+#else
+    ei_repeat_dir(dir, 85, "long-folder/");
+#endif
+    snprintf(manifest, sizeof(manifest), "%sowner/composer.json", dir);
+    snprintf(expected, sizeof(expected), "%sowner/service/Widget.php", dir);
+    snprintf(decoy, sizeof(decoy), "%sown/Widget.php", dir);
+    static const char composer[] = "{\"autoload-dev\":{\"psr-4\":{\"Local\\\\\":\"./service/\"}}}";
+    const EILangFile files[] = {
+        {manifest, composer},
+        {expected, EI_PHP_CLASS("Local", "Widget")},
+        {decoy, EI_PHP_CLASS("Local", "Widget") "class FallbackOnly {}\n"},
+        {"Main.php", "<?php\nuse Local\\Widget;\nuse Local\\FallbackOnly;\nfunction run() {}\n"},
+    };
+    /* A missed manifest always resolves FallbackOnly by declaration. */
+    const EIPhpImportExpect want[] = {{"Widget", expected}, {"FallbackOnly", NULL}};
+    ASSERT_TRUE(ei_php_imports_match(files, 4, "Main.php", want, 2));
+    PASS();
+}
+
+TEST(ei_long_manifest_directories_survive_package_resolution) {
+    static const struct {
+        const char *manifest, *content, *specifier, *target;
+    } cases[] = {
+        {"composer.json", "{\"autoload\":{\"psr-4\":{\"Local\\\\\":\"src/\"}}}",
+         "Local\\Nested\\Widget", "src/Nested/Widget"},
+        {"pubspec.yaml", "name: library\n", "library", "lib"},
+        {"pom.xml", "<groupId>org</groupId><artifactId>core</artifactId>", "org.core",
+         "src/main/java"},
+        {"build.gradle", "group = 'example'\n", "example", "src/main/java"},
+        {"mix.exs", "app: :demo,\n", "demo", "lib/demo"},
+        {"tool.gemspec", "s.name = 'tool'\n", "tool", "lib/tool"},
+        {"Package.swift", ".target(name: \"Kit\")", "Kit", "Sources/Kit"},
+    };
+    char dir[1040], manifest[1100], target[1100];
+    ei_repeat_dir(dir, 86, "long-folder/");
+    cbm_pipeline_ctx_t ctx = {.project_name = "p"};
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        snprintf(manifest, sizeof(manifest), "%s%s", dir, cases[i].manifest);
+        snprintf(target, sizeof(target), "%s%s", dir, cases[i].target);
+        cbm_pkg_entries_t entries = {0};
+        bool parsed = cbm_pkgmap_try_parse(cases[i].manifest, manifest, cases[i].content,
+                                           (int)strlen(cases[i].content), &entries);
+        CBMHashTable *map = cbm_pkgmap_build(&entries, 1, "p");
+        CBMHashTable *saved = cbm_pipeline_get_pkgmap();
+        cbm_pipeline_set_pkgmap(map);
+        char *got = cbm_pipeline_resolve_module(&ctx, "main", cases[i].specifier);
+        cbm_pipeline_set_pkgmap(saved);
+        char *want = cbm_pipeline_fqn_module("p", target);
+        bool match = parsed && got && want && strcmp(got, want) == 0;
+        free(got);
+        free(want);
+        cbm_pkgmap_free(map);
+        cbm_pkg_entries_free(&entries);
+        if (!match)
+            FAIL(cases[i].manifest);
+    }
+    PASS();
+}
+
+TEST(ei_pkgmap_rejects_stale_manifest_size_and_missing_file) {
+    const char content[] = "module example.com/fixture\n";
+    char *root = th_mktempdir("cbm_pkgmap_read");
+    ASSERT_NOT_NULL(root);
+    const char *file = TH_PATH(root, "go.mod");
+    ASSERT_EQ(th_write_file(file, content), 0);
+    cbm_file_info_t manifest = {.rel_path = "go.mod", .size = sizeof(content)};
+    CBMHashTable *map = NULL;
+    int short_read = cbm_pkgmap_build_from_repo(root, &manifest, 1, "repo", NULL, 0, &map);
+    bool empty_after_short_read = map == NULL;
+    cbm_pkgmap_free(map);
+
+    manifest.size = 0;
+    int grew = cbm_pkgmap_build_from_repo(root, &manifest, 1, "repo", NULL, 0, &map);
+    bool empty_after_growth = map == NULL;
+    cbm_pkgmap_free(map);
+
+    manifest.rel_path = "missing/go.mod";
+    manifest.size = sizeof(content) - 1;
+    int missing = cbm_pkgmap_build_from_repo(root, &manifest, 1, "repo", NULL, 0, &map);
+    bool empty_after_missing = map == NULL;
+    cbm_pkgmap_free(map);
+
+    manifest.rel_path = "go.mod";
+    int retry = cbm_pkgmap_build_from_repo(root, &manifest, 1, "repo", NULL, 0, &map);
+    bool restored = cbm_ht_has(map, "example.com/fixture");
+    cbm_pkgmap_free(map);
+
+    ASSERT_EQ(th_write_file(file, ""), 0);
+    manifest.size = 0;
+    int empty_file = cbm_pkgmap_build_from_repo(root, &manifest, 1, "repo", NULL, 0, &map);
+    bool no_mapping = map == NULL;
+    cbm_pkgmap_free(map);
+    th_cleanup(root);
+
+    ASSERT_EQ(short_read, CBM_PIPELINE_ABORT_PRESERVE_DB);
+    ASSERT_EQ(grew, CBM_PIPELINE_ABORT_PRESERVE_DB);
+    ASSERT_EQ(missing, CBM_PIPELINE_ABORT_PRESERVE_DB);
+    ASSERT_TRUE(empty_after_short_read && empty_after_growth && empty_after_missing);
+    ASSERT_EQ(retry, 0);
+    ASSERT_TRUE(restored);
+    ASSERT_EQ(empty_file, 0);
+    ASSERT_TRUE(no_mapping);
+    PASS();
+}
+
+#if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS
+typedef struct {
+    const char *destination;
+    bool moved;
+} ei_pkgmap_child_move_t;
+
+static void ei_pkgmap_move_child(const char *path, void *context) {
+    ei_pkgmap_child_move_t *move = context;
+    move->moved = cbm_rename_replace(path, move->destination) == 0;
+}
+
+TEST(ei_pkgmap_child_open_failure_aborts_manifest_scan) {
+    char *root = th_mktempdir("cbm_pkgmap_child_open");
+    ASSERT_NOT_NULL(root);
+    ASSERT_EQ(th_write_file(TH_PATH(root, "go.mod"), "module example.com/root\n"), 0);
+    ASSERT_EQ(th_write_file(TH_PATH(root, "child/go.mod"), "module example.com/child\n"), 0);
+
+    ei_pkgmap_child_move_t move = {.destination = TH_PATH(root, "moved")};
+    cbm_pkgmap_test_before_child_open_once(ei_pkgmap_move_child, &move);
+    CBMHashTable *map = NULL;
+    int failed = cbm_pkgmap_build_from_repo(root, NULL, 0, "repo", NULL, 0, &map);
+    cbm_pkgmap_test_before_child_open_once(NULL, NULL);
+    bool preserved = map == NULL;
+    cbm_pkgmap_free(map);
+
+    int restored = cbm_rename_replace(move.destination, TH_PATH(root, "child"));
+    int retry = cbm_pkgmap_build_from_repo(root, NULL, 0, "repo", NULL, 0, &map);
+    bool complete =
+        map && cbm_ht_has(map, "example.com/root") && cbm_ht_has(map, "example.com/child");
+    cbm_pkgmap_free(map);
+    int cleanup = th_rmtree(root);
+
+    ASSERT_TRUE(move.moved && preserved);
+    ASSERT_EQ(failed, CBM_PIPELINE_ABORT_PRESERVE_DB);
+    ASSERT_EQ(restored, 0);
+    ASSERT_EQ(retry, 0);
+    ASSERT_TRUE(complete);
+    ASSERT_EQ(cleanup, 0);
+    PASS();
+}
+#endif
+
+#ifndef _WIN32
+TEST(ei_pkgmap_resolves_explicit_root_symlink_only) {
+    const char go_mod[] = "module example.com/fixture\n";
+    char *fixture = th_mktempdir("cbm_pkgmap_root_link");
+    ASSERT_NOT_NULL(fixture);
+    ASSERT_EQ(th_write_file(TH_PATH(fixture, "checkout/go.mod"), go_mod), 0);
+    ASSERT_EQ(
+        th_write_file(TH_PATH(fixture, "checkout/extra/Package.swift"), ".target(name: \"Kit\")\n"),
+        0);
+    ASSERT_EQ(th_write_file(TH_PATH(fixture, "outside/go.mod"), "module example.com/outside\n"), 0);
+    ASSERT_EQ(symlink("checkout", TH_PATH(fixture, "alias")), 0);
+    ASSERT_EQ(symlink("../outside", TH_PATH(fixture, "checkout/linked-dir")), 0);
+    ASSERT_EQ(symlink("../../outside/go.mod", TH_PATH(fixture, "checkout/extra/go.mod")), 0);
+
+    const char *alias = TH_PATH(fixture, "alias");
+    const cbm_file_info_t go_file = {.rel_path = "go.mod", .size = sizeof(go_mod) - 1};
+    CBMHashTable *map = NULL;
+    int listed = cbm_pkgmap_build_from_repo(alias, &go_file, 1, "repo", NULL, 0, &map);
+    bool internal_only = cbm_ht_has(map, "example.com/fixture") && cbm_ht_has(map, "Kit") &&
+                         !cbm_ht_has(map, "example.com/outside");
+    cbm_pkgmap_free(map);
+
+    cbm_pkg_entries_t entries = {0};
+    int scanned = cbm_pkgmap_scan_repo(alias, &entries, NULL, 0);
+    cbm_pkg_entries_free(&entries);
+    int cleanup = th_rmtree(fixture);
+
+    ASSERT_EQ(listed, 0);
+    ASSERT_TRUE(internal_only);
+    ASSERT_EQ(scanned, 2);
+    ASSERT_EQ(cleanup, 0);
+    PASS();
+}
+#endif
+
+#if defined(CBM_MEM_TEST_API) && CBM_MEM_TEST_API
+TEST(ei_pkgmap_go_mapping_failure_aborts_manifest_scan) {
+    const char source[] = "module example.com/fixture\n";
+    char *root = th_mktempdir("cbm_pkgmap_go_alloc");
+    ASSERT_NOT_NULL(root);
+    ASSERT_EQ(th_write_file(TH_PATH(root, "nested/go.mod"), source), 0);
+    const cbm_file_info_t file = {.rel_path = "nested/go.mod", .size = sizeof(source) - 1};
+    const size_t blocks = cbm_mem_class_live_blocks(CBM_MEM_CLASS_OTHER);
+    bool rejected = true;
+    /* Isolate field allocations from platform-specific path allocations. */
+    for (size_t skip = 0; skip < 3; skip++) {
+        cbm_pkg_entries_t entries = {0};
+        cbm_mem_test_fail_alloc_after(CBM_MEM_CLASS_OTHER, skip);
+        bool parsed =
+            cbm_pkgmap_try_parse("go.mod", file.rel_path, source, sizeof(source) - 1, &entries);
+        bool injected = cbm_mem_test_reset_alloc_failure();
+        CBMHashTable *map = NULL;
+        int rc = cbm_pkgmap_build_checked(&entries, 1, "repo", &map);
+        rejected = rejected && injected && !parsed && entries.count == 0 &&
+                   rc == CBM_PIPELINE_ABORT_PRESERVE_DB && !map;
+        cbm_pkgmap_free(map);
+        cbm_pkg_entries_free(&entries);
+    }
+
+    CBMHashTable *map = NULL;
+    int rc = cbm_pkgmap_build_from_repo(root, &file, 1, "repo", NULL, 0, &map);
+    const char *entry = map ? cbm_ht_get(map, "example.com/fixture") : NULL;
+    bool recovered = entry && strcmp(entry, "repo.nested") == 0;
+    cbm_pkgmap_free(map);
+    th_cleanup(root);
+
+    ASSERT_TRUE(rejected);
+    ASSERT_EQ(rc, 0);
+    ASSERT_TRUE(recovered);
+    ASSERT_EQ(cbm_mem_class_live_blocks(CBM_MEM_CLASS_OTHER), blocks);
+    PASS();
+}
+
+TEST(ei_pkgmap_pyproject_mapping_failure_rolls_back_only_current_manifest) {
+    const char go[] = "module example.com/previous\n";
+    const char project[] = "[project]\nname = 'fixture-package'\n";
+    const size_t blocks = cbm_mem_class_live_blocks(CBM_MEM_CLASS_OTHER);
+    cbm_pkg_entries_t entries = {0};
+    ASSERT_TRUE(cbm_pkgmap_try_parse("go.mod", "go.mod", go, sizeof(go) - 1, &entries));
+
+    /* Fail the alternate name after the first Python mapping was collected. */
+    cbm_mem_test_fail_alloc_after(CBM_MEM_CLASS_OTHER, 2);
+    bool parsed = cbm_pkgmap_try_parse("pyproject.toml", "nested/pyproject.toml", project,
+                                       sizeof(project) - 1, &entries);
+    bool injected = cbm_mem_test_reset_alloc_failure();
+    bool rolled_back = entries.failed && entries.count == 1 &&
+                       strcmp(entries.items[0].pkg_name, "example.com/previous") == 0;
+    CBMHashTable *map = NULL;
+    int rc = cbm_pkgmap_build_checked(&entries, 1, "repo", &map);
+    bool rejected = rc == CBM_PIPELINE_ABORT_PRESERVE_DB && !map;
+    cbm_pkgmap_free(map);
+    cbm_pkg_entries_free(&entries);
+
+    bool retry = cbm_pkgmap_try_parse("pyproject.toml", "nested/pyproject.toml", project,
+                                      sizeof(project) - 1, &entries);
+    bool recovered =
+        retry && entries.count == 2 &&
+        strcmp(entries.items[0].entry_rel, "nested/src/fixture_package/__init__") == 0 &&
+        strcmp(entries.items[1].entry_rel, "nested/fixture_package/__init__") == 0;
+    cbm_pkg_entries_free(&entries);
+
+    ASSERT_TRUE(injected && !parsed && rolled_back && rejected);
+    ASSERT_TRUE(recovered);
+    ASSERT_EQ(cbm_mem_class_live_blocks(CBM_MEM_CLASS_OTHER), blocks);
+    PASS();
+}
+
+TEST(ei_pkgmap_swift_literal_failure_rolls_back_partial_manifest) {
+    const char source[] = ".target(name: \"First\", path: \"first\")\n"
+                          ".target(name: \"Second\", path: \"second\")\n";
+    cbm_pkg_entries_t entries = {0};
+    /* The first target allocates two literals, two entry fields and a manifest reference. */
+    cbm_mem_test_fail_alloc_after(CBM_MEM_CLASS_OTHER, 5);
+    bool parsed = cbm_pkgmap_try_parse("Package.swift", "Package.swift", source, sizeof(source) - 1,
+                                       &entries);
+    bool injected = cbm_mem_test_reset_alloc_failure();
+    bool rolled_back = entries.count == 0;
+    CBMHashTable *map = NULL;
+    int rc = cbm_pkgmap_build_checked(&entries, 1, "repo", &map);
+    bool rejected = map == NULL && rc == CBM_PIPELINE_ABORT_PRESERVE_DB;
+    cbm_pkgmap_free(map);
+    cbm_pkg_entries_free(&entries);
+
+    bool retry = cbm_pkgmap_try_parse("Package.swift", "Package.swift", source, sizeof(source) - 1,
+                                      &entries);
+    bool recovered = retry && entries.count == 2 && !entries.failed;
+    cbm_pkg_entries_free(&entries);
+    ASSERT_TRUE(injected && !parsed && rolled_back && rejected);
+    ASSERT_TRUE(recovered);
+    PASS();
+}
+#endif
 
 /* No namespace declarations anywhere: an empty map must still block vendor
  * name guessing, while an imported global project class remains valid. */
@@ -5469,6 +6744,31 @@ TEST(ei_typescript_solution_config_edits_match_fresh_index) {
 SUITE(edge_imports) {
     RUN_TEST(ei_typescript_solution_references_scope_conflicting_aliases);
     RUN_TEST(ei_typescript_solution_config_edits_match_fresh_index);
+    RUN_TEST(ei_dynamic_imports_link_static_runtime_modules);
+    RUN_TEST(ei_es_modules_load_relative_cjs_only_with_bound_require);
+    RUN_TEST(ei_js_package_type_edits_refresh_import_edges);
+    RUN_TEST(ei_js_package_unknown_and_duplicate_types);
+    RUN_TEST(ei_large_js_package_controls_imports_and_survives_budget_rejection);
+#if defined(CBM_MEM_TEST_API) && CBM_MEM_TEST_API
+    RUN_TEST(ei_large_package_map_budget_rejection_preserves_typescript_import);
+    RUN_TEST(ei_parallel_package_map_budget_rejection_preserves_typescript_import);
+#endif
+    RUN_TEST(ei_deep_js_package_boundary);
+    RUN_TEST(ei_long_js_package_entry_and_subpath_are_not_truncated);
+    RUN_TEST(ei_long_relative_imports_keep_the_full_directory);
+    RUN_TEST(ei_long_typescript_namespace_import_keeps_module_target);
+    RUN_TEST(ei_long_rust_module_fallback_uses_full_path);
+    RUN_TEST(ei_repo_join_respects_the_final_component_and_root);
+    RUN_TEST(ei_long_header_lookup_does_not_match_truncated_path);
+    RUN_TEST(ei_long_just_sibling_keeps_the_full_path);
+    RUN_TEST(ei_long_namespace_resolves_original_key_and_bucket_qn);
+    RUN_TEST(ei_go_package_filter_honors_extension_overrides);
+    RUN_TEST(ei_long_python_local_is_not_importable);
+    RUN_TEST(ei_long_python_external_imports_reject_unrelated_symbols);
+    RUN_TEST(ei_frozen_deploy_package_requires_explicit_listing);
+#if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
+    RUN_TEST(ei_same_length_package_snapshot_race_preserves_previous_index);
+#endif
     RUN_TEST(ei_relative_astro_css_imports_issue2558);
     RUN_TEST(ei_nix_parent_relative_import_issue2797);
     RUN_TEST(ei_thrift_parent_relative_import_issue2797);
@@ -5485,6 +6785,7 @@ SUITE(edge_imports) {
 
     /* ── GREEN GUARDS — TypeScript (must stay passing) ── */
     RUN_TEST(ei_typescript_named_relative_import);
+    RUN_TEST(ei_node_builtin_import_projection);
     RUN_TEST(ei_typescript_dotted_relative_import_targets_source_module_issue1682);
     RUN_TEST(ei_typescript_dotted_alias_import_targets_source_module);
     RUN_TEST(ei_typescript_alias_import_spelling_index_targets_index_module);
@@ -5529,6 +6830,7 @@ SUITE(edge_imports) {
 
     /* ── GREEN GUARDS — Scala package-aware resolution ── */
     RUN_TEST(ei_scala_package_imports_ignore_physical_layout);
+    RUN_TEST(ei_long_scala_package_and_member_keep_exact_targets);
     RUN_TEST(ei_java_import_ignores_scala_package_prefix);
     RUN_TEST(ei_scala_imports_java_class_from_mixed_package);
     RUN_TEST(ei_java_import_of_mixed_package_binds_java_file);
@@ -5555,9 +6857,13 @@ SUITE(edge_imports) {
     RUN_TEST(ei_ts_field_types_follow_an_update_however_they_are_found);
     RUN_TEST(ei_ts_every_change_that_importers_see_counts);
     RUN_TEST(ei_typescript_long_reexport_names_keep_whole_properties);
+#if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS
+    RUN_TEST(ei_scala_partial_symbol_index_preserves_previous_import);
+#endif
 
     /* ── RED REPRODUCTIONS — Rust (expected to FAIL until pipeline fixed) ── */
     RUN_TEST(ei_rust_mod_plus_use);
+    RUN_TEST(ei_rust_scoped_use_overflow_stays_unresolved);
     RUN_TEST(ei_rust_use_crate_path);
     RUN_TEST(ei_rust_grouped_use);
     RUN_TEST(ei_rust_aliased_use);
@@ -5583,6 +6889,7 @@ SUITE(edge_imports) {
     RUN_TEST(ei_java_multiple_imports);
     RUN_TEST(ei_java_interface_import);
     RUN_TEST(ei_java_static_wildcard_import);
+    RUN_TEST(ei_long_java_import_does_not_bind_truncated_symbol);
 
     /* ── RED REPRODUCTIONS — C# (expected to FAIL until pipeline fixed) ── */
     RUN_TEST(ei_csharp_basic_using);
@@ -5611,7 +6918,23 @@ SUITE(edge_imports) {
     RUN_TEST(ei_php_undeclared_namespace_no_composer_no_edge_issue1186);
     RUN_TEST(ei_php_extends_fully_qualified_and_alias_issue3124);
     RUN_TEST(ei_php_extends_fully_qualified_and_alias_parallel_issue3124);
+    RUN_TEST(ei_long_php_base_resolves_declared_namespace);
     RUN_TEST(ei_php_declared_namespace_per_class_file_issue1186);
+    RUN_TEST(ei_long_php_declared_namespace_and_psr4_precedence);
+    RUN_TEST(ei_long_composer_psr4_keeps_manifest_directory);
+    RUN_TEST(ei_long_manifest_directories_survive_package_resolution);
+    RUN_TEST(ei_pkgmap_rejects_stale_manifest_size_and_missing_file);
+#if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS
+    RUN_TEST(ei_pkgmap_child_open_failure_aborts_manifest_scan);
+#endif
+#ifndef _WIN32
+    RUN_TEST(ei_pkgmap_resolves_explicit_root_symlink_only);
+#endif
+#if defined(CBM_MEM_TEST_API) && CBM_MEM_TEST_API
+    RUN_TEST(ei_pkgmap_go_mapping_failure_aborts_manifest_scan);
+    RUN_TEST(ei_pkgmap_pyproject_mapping_failure_rolls_back_only_current_manifest);
+    RUN_TEST(ei_pkgmap_swift_literal_failure_rolls_back_partial_manifest);
+#endif
     RUN_TEST(ei_php_vendor_use_empty_namespace_map_issue1186);
     RUN_TEST(ei_php_global_use_keeps_php_candidate_issue1186);
     RUN_TEST(ei_php_declared_functions_and_alias_issue1186);

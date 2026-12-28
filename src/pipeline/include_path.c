@@ -19,6 +19,7 @@
 #include "foundation/mem_core.h"
 #include "foundation/sha256.h"
 #include "graph_buffer/graph_buffer.h"
+#include "pipeline/cancellable_sort.h"
 #include "pipeline/pipeline_internal.h"
 
 #include <stdatomic.h>
@@ -2115,9 +2116,11 @@ static cbm_include_path_verdict_t ip_dart_package(const cbm_include_universe_t *
     *namesakes = 0;
     const char *name = uri + IP_PACKAGE_SCHEME_LEN;
     const char *slash = strchr(name, '/');
-    const char *path = slash ? slash + SKIP_ONE : NULL;
+    if (!slash)
+        return CBM_INCLUDE_PATH_NONE;
+    const char *path = slash + SKIP_ONE;
     char pname[IP_PATH_MAX];
-    size_t nl = slash ? (size_t)(slash - name) : 0;
+    size_t nl = (size_t)(slash - name);
     if (nl == 0 || nl >= sizeof(pname) || !path[0] || strpbrk(path, "\\%?#")) {
         return CBM_INCLUDE_PATH_NONE;
     }
@@ -2222,7 +2225,7 @@ static cbm_include_path_verdict_t ip_dart_relative(const cbm_include_universe_t 
     bool clamped = false;
     char sub[IP_PATH_MAX];
     int k = ip_uri_join(sub, sizeof(sub), dir, uri, in_lib, &clamped);
-    if (k == IP_URI_LEAVES || (clamped && !any_pubspec && (!own->read || !own->name))) {
+    if (k == IP_URI_LEAVES || (clamped && !any_pubspec && (!own || !own->read || !own->name))) {
         /* out of the repository; or out of lib/ in a package whose library
          * names are unknown (its pubspec is not read whole) */
         return CBM_INCLUDE_PATH_NONE;
@@ -2474,8 +2477,10 @@ static int ip_strcmp_ptr(const void *a, const void *b) {
     return strcmp(*(const char *const *)a, *(const char *const *)b);
 }
 
-int cbm_include_path_inventory_digest(const cbm_file_info_t *files, int count,
-                                      char out[CBM_SHA256_HEX_LEN + 1]) {
+int cbm_include_path_inventory_digest_checked(const cbm_file_info_t *files, int count,
+                                              char out[CBM_SHA256_HEX_LEN + 1],
+                                              cbm_include_inventory_cancel_fn cancelled,
+                                              void *context) {
     const char **sorted =
         count > 0 ? cbm_alloc(CBM_MEM_CLASS_OTHER, (size_t)count * sizeof(*sorted)) : NULL;
     if (count > 0 && !sorted) {
@@ -2484,6 +2489,9 @@ int cbm_include_path_inventory_digest(const cbm_file_info_t *files, int count,
     size_t n = 0;
     bool has_cfml = ip_has_cfml(files, count);
     for (int i = 0; i < count; i++) {
+        if (cancelled && cancelled(context)) {
+            goto stopped;
+        }
         const char *rel = files[i].rel_path;
         const char *base = rel ? strrchr(rel, '/') : NULL;
         base = base ? base + SKIP_ONE : rel;
@@ -2494,14 +2502,26 @@ int cbm_include_path_inventory_digest(const cbm_file_info_t *files, int count,
         }
     }
     if (n > SKIP_ONE) {
-        qsort((void *)sorted, n, sizeof(*sorted), ip_strcmp_ptr);
+        const char *scratch;
+        if (!cancelled) {
+            qsort(sorted, n, sizeof(*sorted), ip_strcmp_ptr);
+        } else if (!cbm_cancellable_sort(sorted, n, sizeof(*sorted), ip_strcmp_ptr, cancelled,
+                                         context, &scratch)) {
+            goto stopped;
+        }
     }
     cbm_sha256_ctx sha;
     cbm_sha256_init(&sha);
     static const char version[] = "include-inventory-v1";
     cbm_sha256_update(&sha, version, sizeof(version));
     for (size_t i = 0; i < n; i++) {
+        if (cancelled && cancelled(context)) {
+            goto stopped;
+        }
         cbm_sha256_update(&sha, sorted[i], strlen(sorted[i]) + SKIP_ONE);
+    }
+    if (cancelled && cancelled(context)) {
+        goto stopped;
     }
     cbm_free(CBM_MEM_CLASS_OTHER, (void *)sorted);
     uint8_t digest[CBM_SHA256_DIGEST_LEN];
@@ -2513,4 +2533,13 @@ int cbm_include_path_inventory_digest(const cbm_file_info_t *files, int count,
     }
     out[CBM_SHA256_HEX_LEN] = '\0';
     return 0;
+
+stopped:
+    cbm_free(CBM_MEM_CLASS_OTHER, (void *)sorted);
+    return CBM_NOT_FOUND;
+}
+
+int cbm_include_path_inventory_digest(const cbm_file_info_t *files, int count,
+                                      char out[CBM_SHA256_HEX_LEN + 1]) {
+    return cbm_include_path_inventory_digest_checked(files, count, out, NULL, NULL);
 }

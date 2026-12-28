@@ -506,9 +506,8 @@ TEST(index_parse_partial_reported) {
     ASSERT_EQ(cbm_store_coverage_get(store, lp.project, &rows, &cov_count), CBM_STORE_OK);
     int marked = 0;
     for (int i = 0; i < cov_count; i++) {
-        if (rows[i].rel_path && strstr(rows[i].rel_path, "split.c")) {
-            ASSERT_NOT_NULL(rows[i].kind);
-            ASSERT_STR_EQ("parse_partial", rows[i].kind);
+        if (rows[i].rel_path && strstr(rows[i].rel_path, "split.c") &&
+            rows[i].kind && strcmp(rows[i].kind, "parse_partial") == 0) {
             ASSERT_NOT_NULL(rows[i].detail);
             ASSERT_GT((int)strlen(rows[i].detail), 0);
             marked = 1;
@@ -1008,7 +1007,59 @@ TEST(index_relative_repo_path_canonicalized) {
 #endif /* !_WIN32 */
 }
 
+/* A no-op must report persisted gaps, including categories that are counted
+ * without showing examples. Each displayed category gets its own five rows. */
+TEST(index_unchanged_reports_bounded_persisted_examples) {
+    RProj lp = {0};
+    snprintf(lp.tmpdir, sizeof(lp.tmpdir), "/tmp/cbm_resil_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(lp.tmpdir));
+    rh_to_fwd_slashes(lp.tmpdir);
+    for (int i = 6; i >= 0; i--) {
+        char name[32];
+        snprintf(name, sizeof(name), "sample%d.py", i);
+        ri_write_text(lp.tmpdir, name, "x = 1\n");
+    }
+    cbm_store_t *store = ri_index_capture(&lp, NULL);
+    ASSERT_NOT_NULL(store);
+    ASSERT_EQ(rh_count_label(store, lp.project, "File"), 7);
+    ASSERT_EQ(cbm_store_exec(
+                  store, "WITH kinds(kind) AS (VALUES('callback_context'),('parse_partial'),"
+                         "('parse_unusable'),('unresolved_calls'),('read'),('not_indexed_file'),"
+                         "('not_indexed_dir'),('call_summary')) "
+                         "INSERT OR REPLACE INTO index_coverage(project,rel_path,kind,detail) "
+                         "SELECT project,rel_path,kind,'2-13' FROM file_hashes,kinds "
+                         "WHERE rel_path GLOB 'sample*.py' ORDER BY rel_path DESC;"),
+              CBM_STORE_OK);
+    cbm_store_close(store);
+    char args[700];
+    snprintf(args, sizeof(args), "{\"repo_path\":\"%s\"}", lp.tmpdir);
+    char *response = cbm_mcp_handle_tool(lp.srv, "index_repository", args);
+    ASSERT_NOT_NULL(response);
+    yyjson_doc *doc = yyjson_read(response, strlen(response), 0);
+    yyjson_val *result = yyjson_obj_get(yyjson_doc_get_root(doc), "structuredContent");
+    ASSERT_NOT_NULL(result);
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(result, "unresolved_calls_count")), 7);
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(result, "skipped_count")), 7);
+    const char *groups[] = {"analysis_limited", "parse_partial", "parse_unusable", "skipped"};
+    for (size_t i = 0; i < sizeof(groups) / sizeof(groups[0]); i++) {
+        yyjson_val *group = yyjson_obj_get(result, groups[i]);
+        ASSERT_EQ(yyjson_get_int(yyjson_obj_get(group, "count")), 7);
+        ASSERT_TRUE(yyjson_is_true(yyjson_obj_get(group, "truncated")));
+        ASSERT_EQ(yyjson_arr_size(yyjson_obj_get(group, "files")), 5);
+        ASSERT_STR_EQ(yyjson_get_str(yyjson_ptr_get(group, "/files/0/path")), "sample0.py");
+        ASSERT_STR_EQ(yyjson_get_str(yyjson_ptr_get(group, "/files/4/path")), "sample4.py");
+    }
+    ASSERT_EQ(yyjson_get_int(yyjson_ptr_get(result, "/parse_unusable/files/0/range_end")), 13);
+    ASSERT_EQ(yyjson_get_int(yyjson_ptr_get(result, "/analysis_limited/omitted")), 2);
+    ASSERT_NULL(yyjson_obj_get(result, "logfile"));
+    yyjson_doc_free(doc);
+    free(response);
+    rh_cleanup(&lp, NULL);
+    PASS();
+}
+
 SUITE(index_resilience) {
+    RUN_TEST(index_unchanged_reports_bounded_persisted_examples);
     RUN_TEST(index_oversized_file_reported);
     RUN_TEST(index_clean_run_no_logfile);
     RUN_TEST(index_long_log_override_writes_no_cut_path);

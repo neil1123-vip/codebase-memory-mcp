@@ -397,6 +397,10 @@ size_t cbm_doclink_perl_plain_text(const char *in, size_t len, char *out, size_t
     if (!out || cap == 0) {
         return 0;
     }
+    if (!in || !len) {
+        out[0] = '\0';
+        return 0;
+    }
     pl_out_t o = {.buf = out, .cap = cap - SKIP_ONE};
     pl_codes_t st = {.depth = 0};
     int drop_depth = 0; /* an X<> or Z<> is open at this depth: no text */
@@ -404,7 +408,7 @@ size_t cbm_doclink_perl_plain_text(const char *in, size_t len, char *out, size_t
     char ent[PL_ENT_MAX];
     size_t ent_len = 0;
     size_t i = 0;
-    while (in && i < len && !st.overflow) {
+    while (i < len && !st.overflow) {
         size_t next = i;
         int ev = pl_code_step(&st, in, i, len, &next);
         if (ev == PL_EV_OPEN && drop_depth == 0 && ent_depth == 0) {
@@ -431,7 +435,7 @@ size_t cbm_doclink_perl_plain_text(const char *in, size_t len, char *out, size_t
     if (ent_depth != 0) {
         pl_out_entity(&o, ent, ent_len, false);
     }
-    if (in && i < len) {
+    if (i < len) {
         pl_out_text(&o, in + i, len - i); /* nested too deep: the rest as written */
     }
     pl_out_end(&o);
@@ -1621,18 +1625,22 @@ static void pl_put_heading(pl_sb_t *sb, const pl_sec_t *sec, const char *key) {
 
 /* The text after an =item's bullet (`*`) or number (`1.`), or NULL when the
  * item has neither. */
-static const char *pl_after_bullet(const char *key) {
+static const char *pl_after_bullet(const char *key, size_t len) {
+    const char *end = key + len;
     const char *p = key;
     if (*p == '*') {
         p++;
     } else {
-        while (isdigit((unsigned char)*p)) {
+        while (p < end && isdigit((unsigned char)*p)) {
             p++;
         }
         if (p == key) {
             return NULL;
         }
-        p += *p == '.';
+        p += p < end && *p == '.';
+    }
+    if (p == end) {
+        return p;
     }
     return (*p == ' ' || *p == '\0') ? pl_skip_spaces(p) : NULL;
 }
@@ -1645,8 +1653,9 @@ static void pl_put_headings(const pl_scan_t *s, pl_sb_t *sb) {
     for (int i = 0; i < s->nsecs; i++) {
         const pl_sec_t *sec = &s->secs[i];
         char key[CBM_DOCLINK_PERL_KEY_MAX];
-        cbm_doclink_perl_plain_text(s->src + sec->hb, sec->he - sec->hb, key, sizeof(key));
-        const char *rest = sec->item ? pl_after_bullet(key) : NULL;
+        size_t key_len =
+            cbm_doclink_perl_plain_text(s->src + sec->hb, sec->he - sec->hb, key, sizeof(key));
+        const char *rest = sec->item && key_len > 0 ? pl_after_bullet(key, key_len) : NULL;
         if (!rest) {
             pl_put_heading(sb, sec, key);
         } else if (key[0] == '*') {

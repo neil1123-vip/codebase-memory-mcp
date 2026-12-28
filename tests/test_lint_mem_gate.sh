@@ -12,11 +12,8 @@
 # Reverting the suffix group in FINDING_RE (scripts/lint-mem-gate.py) turns
 # both red.
 #
-# The gate runs from inside the fixture directory with RELATIVE paths. On the
-# Windows leg python3 is a native MSYS2 build: MSYS converts path ARGUMENTS for
-# it, but never the diagnostic text on stdin, so an absolute /c/... path in a
-# finding would not resolve there, and a C:/... one would not parse (the file
-# field ends at the first colon).
+# Obtain the native absolute path from the same Python that runs the gate.
+# MSYS converts path arguments but never the diagnostic text on stdin.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -96,6 +93,26 @@ if ! grep -qF 'sample.c:6: possible null dereference [clang-analyzer-core.NullDe
     ! grep -qF '1 finding(s) unaccounted for' "$FIX/unlisted.err"; then
     fail "the gate did not report the unwhitelisted suffixed finding under its plain check name"
     show "$FIX/unlisted.err"
+fi
+
+native="$(cd "$FIX" && python3 -c 'import os; print(os.path.abspath("sample.c"))' | tr -d '\r')"
+printf '%s\n' "$native:2:12: warning: possible null dereference $SUFFIX" \
+    | run_gate 2> "$FIX/absolute.err" || fail "absolute path did not match the whitelist"
+grep -q '1 argued false positive' "$FIX/absolute.err" || fail "absolute diagnostic was dropped"
+
+rc=0
+printf '%s\n' "C:\\project\\file.c:6:12: error: possible null dereference $SUFFIX" \
+    | run_gate 2> "$FIX/drive.err" || rc=$?
+[ "$rc" -eq 1 ] || fail "Windows drive-letter diagnostic was dropped"
+
+if (cd "$ROOT" && make -f Makefile.cbm lint-mem-ci LINT_SRCS=src/main.c \
+    CLANG_TIDY="sh -c 'echo analyzer-started >&2; exit 1'") \
+    > "$FIX/tool.err" 2>&1; then
+    fail "an analyzer that failed without findings passed the memory gate"
+fi
+if ! grep -qx 'analyzer-started' "$FIX/tool.err"; then
+    fail "make failed before running the analyzer"
+    show "$FIX/tool.err"
 fi
 
 if [ "$failures" -ne 0 ]; then

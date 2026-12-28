@@ -19,10 +19,15 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #ifdef _WIN32
 #include <windows.h>
 #include <psapi.h>
+/* Older SDK target levels hide the Windows 10 job-list attribute. */
+#ifndef PROC_THREAD_ATTRIBUTE_JOB_LIST
+#define PROC_THREAD_ATTRIBUTE_JOB_LIST ProcThreadAttributeValue(13, FALSE, TRUE, FALSE)
+#endif
 #include "win_utf8.h" /* cbm_utf8_to_wide — spawn the worker with a wide command line so a
                        * non-ASCII repo path survives CreateProcess (#423/#20) */
 #include <stdlib.h>   /* free */
@@ -30,11 +35,18 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <signal.h>
 #ifdef __APPLE__
 #include <paths.h>
 #include <libproc.h>
 #include <spawn.h>
+#endif
+#ifdef __FreeBSD__
+#include <sys/param.h>
+#include <sys/proc.h>
+#include <sys/sysctl.h>
+#include <sys/user.h>
 #endif
 extern char **environ;
 #ifdef __linux__
@@ -439,7 +451,7 @@ struct cbm_subprocess {
     bool timed_out;
     bool termination_started;
     bool force_sent;
-    bool root_reaped;
+    bool root_reaped; /* Exit observed. A POSIX session can defer collecting its status. */
     uint64_t force_started_ms;
     bool containment_failed;
     cbm_proc_result_t result;
@@ -448,6 +460,7 @@ struct cbm_subprocess {
     wchar_t *environment;
     HANDLE process;
     HANDLE job;
+    HANDLE job_completion_port;
     DWORD process_id;
     bool root_forced;
 #else
@@ -457,6 +470,10 @@ struct cbm_subprocess {
 #endif
     pid_t pid;
     pid_t pgid;
+    bool posix_session;
+    bool posix_wait_pending;
+    bool session_empty_observed;
+    struct cbm_subprocess *reap_next;
 #endif
 };
 
@@ -591,7 +608,7 @@ static cbm_proc_tree_rss_status_t cbm_subprocess_tree_rss_platform(cbm_subproces
  * all-process scan cannot decide membership: proc_pidinfo answers EPERM for
  * every process of another user, so "not in our group" and "in our group but
  * unreadable" would look the same. Returns the member count, or -1. */
-static int cbm_tree_rss_list_group(pid_t pgid, pid_t **pids_out) {
+static int cbm_posix_list_pids(uint32_t type, uint32_t typeinfo, pid_t **pids_out) {
     int capacity = 64;
     pid_t *pids = NULL;
     for (;;) {
@@ -602,8 +619,7 @@ static int cbm_tree_rss_list_group(pid_t pgid, pid_t **pids_out) {
         }
         pids = grown;
         errno = 0;
-        int bytes =
-            proc_listpids(PROC_PGRP_ONLY, (uint32_t)pgid, pids, capacity * (int)sizeof(*pids));
+        int bytes = proc_listpids(type, typeinfo, pids, capacity * (int)sizeof(*pids));
         if (bytes < 0 || (bytes == 0 && errno != 0)) {
             cbm_free(CBM_MEM_CLASS_OTHER, pids);
             return -1;
@@ -637,7 +653,9 @@ static int cbm_tree_rss_member_rusage(pid_t pid, bool root, struct rusage_info_v
 static cbm_proc_tree_rss_status_t cbm_subprocess_tree_rss_platform(cbm_subprocess_t *process,
                                                                    uint64_t *rss_bytes) {
     pid_t *pids = NULL;
-    int count = cbm_tree_rss_list_group(process->pgid, &pids);
+    int count = process->posix_session
+                    ? cbm_posix_list_pids(PROC_ALL_PIDS, 0, &pids)
+                    : cbm_posix_list_pids(PROC_PGRP_ONLY, (uint32_t)process->pgid, &pids);
     if (count < 0) {
         return CBM_PROC_TREE_RSS_ERROR;
     }
@@ -646,7 +664,7 @@ static cbm_proc_tree_rss_status_t cbm_subprocess_tree_rss_platform(cbm_subproces
     int measured = 0;
     bool failed = false;
     for (int index = 0; index < count && !failed; index++) {
-        if (pids[index] <= 0) {
+        if (pids[index] <= 0 || (process->posix_session && getsid(pids[index]) != process->pid)) {
             continue;
         }
         bool root = pids[index] == process->pid;
@@ -672,6 +690,74 @@ static cbm_proc_tree_rss_status_t cbm_subprocess_tree_rss_platform(cbm_subproces
     }
     *rss_bytes = total;
     return CBM_PROC_TREE_RSS_OK;
+}
+#elif defined(__FreeBSD__)
+static bool cbm_freebsd_list_members(int kind, pid_t id, struct kinfo_proc **members,
+                                     size_t *count) {
+    int mib[] = {CTL_KERN, KERN_PROC, kind, (int)id};
+    for (int attempt = 0; attempt < 3; attempt++) {
+        size_t bytes = 0;
+        if (sysctl(mib, 4, NULL, &bytes, NULL, 0) != 0) {
+            return false;
+        }
+        /* Allocate a slot even for an empty snapshot: NULL requests a size
+         * estimate, while a non-NULL buffer requests the actual list. */
+        size_t capacity = bytes > 0 ? bytes : sizeof(**members);
+        struct kinfo_proc *snapshot = cbm_alloc(CBM_MEM_CLASS_OTHER, capacity);
+        if (!snapshot) {
+            return false;
+        }
+        size_t used = capacity;
+        if (sysctl(mib, 4, snapshot, &used, NULL, 0) == 0) {
+            *members = snapshot;
+            *count = used / sizeof(*snapshot);
+            return true;
+        }
+        int error = errno;
+        cbm_free(CBM_MEM_CLASS_OTHER, snapshot);
+        if (error != ENOMEM) {
+            return false;
+        }
+    }
+    return false;
+}
+
+static cbm_proc_tree_rss_status_t cbm_subprocess_tree_rss_platform(cbm_subprocess_t *process,
+                                                                   uint64_t *rss_bytes) {
+    long page_size = sysconf(_SC_PAGESIZE);
+    struct kinfo_proc *members = NULL;
+    size_t count = 0;
+    int kind = process->posix_session ? KERN_PROC_SESSION : KERN_PROC_PGRP;
+    if (page_size <= 0 || !cbm_freebsd_list_members(kind, process->pgid, &members, &count)) {
+        return CBM_PROC_TREE_RSS_ERROR;
+    }
+    uint64_t total = 0;
+    bool measured = false;
+    bool failed = false;
+    for (size_t i = 0; i < count && !failed; i++) {
+        const struct kinfo_proc *member = &members[i];
+        if (member->ki_stat == SZOMB || member->ki_rssize < 0) {
+            continue;
+        }
+#ifdef CBM_ENABLE_TEST_SEAMS
+        int fault = cbm_tree_rss_member_fault(member->ki_pid == process->pid);
+        if (fault != 0) {
+            failed = fault != ESRCH;
+            continue;
+        }
+#endif
+        uint64_t pages = (uint64_t)member->ki_rssize;
+        uint64_t bytes =
+            pages > UINT64_MAX / (uint64_t)page_size ? UINT64_MAX : pages * (uint64_t)page_size;
+        cbm_rss_add_saturated(&total, bytes);
+        measured = true;
+    }
+    cbm_free(CBM_MEM_CLASS_OTHER, members);
+    if (failed) {
+        return CBM_PROC_TREE_RSS_ERROR;
+    }
+    *rss_bytes = total;
+    return measured ? CBM_PROC_TREE_RSS_OK : CBM_PROC_TREE_RSS_EMPTY;
 }
 #else
 static bool cbm_proc_pid_name(const char *name) {
@@ -700,21 +786,13 @@ static cbm_linux_stat_t cbm_linux_stat_failure(int error) {
     return error == ENOENT || error == ESRCH ? CBM_LINUX_STAT_GONE : CBM_LINUX_STAT_UNREADABLE;
 }
 
-static cbm_linux_stat_t cbm_linux_proc_stat_line(const char *pid_name, bool root, char *line,
+static cbm_linux_stat_t cbm_linux_proc_stat_line(const char *pid_name, char *line,
                                                  size_t line_size) {
     char path[64];
     int length = snprintf(path, sizeof(path), "/proc/%s/stat", pid_name);
     if (length <= 0 || length >= (int)sizeof(path)) {
         return CBM_LINUX_STAT_UNREADABLE;
     }
-#ifdef CBM_ENABLE_TEST_SEAMS
-    int fault = cbm_tree_rss_member_fault(root);
-    if (fault != 0) {
-        return cbm_linux_stat_failure(fault);
-    }
-#else
-    (void)root;
-#endif
     errno = 0;
     FILE *stat_file = cbm_fopen(path, "rb");
     if (!stat_file) {
@@ -730,11 +808,10 @@ static cbm_linux_stat_t cbm_linux_proc_stat_line(const char *pid_name, bool root
     return CBM_LINUX_STAT_OK;
 }
 
-static cbm_linux_stat_t cbm_linux_proc_stat(const char *pid_name, bool root, pid_t *group,
+static cbm_linux_stat_t cbm_linux_proc_stat(const char *pid_name, pid_t *group, pid_t *session,
                                             int64_t *rss_pages) {
     char stat_line[4096];
-    cbm_linux_stat_t status =
-        cbm_linux_proc_stat_line(pid_name, root, stat_line, sizeof(stat_line));
+    cbm_linux_stat_t status = cbm_linux_proc_stat_line(pid_name, stat_line, sizeof(stat_line));
     if (status != CBM_LINUX_STAT_OK) {
         return status;
     }
@@ -746,10 +823,9 @@ static cbm_linux_stat_t cbm_linux_proc_stat(const char *pid_name, bool root, pid
     char *save = NULL;
     char *token = strtok_r(command_end + 2, " ", &save);
     int field = 3;
-    bool have_group = false;
     bool have_rss = false;
     while (token) {
-        if (field == 5 || field == 24) {
+        if (field == 5 || field == 6 || field == 24) {
             char *end = NULL;
             long long value = strtoll(token, &end, 10);
             if (!end || *end != '\0') {
@@ -757,7 +833,8 @@ static cbm_linux_stat_t cbm_linux_proc_stat(const char *pid_name, bool root, pid
             }
             if (field == 5) {
                 *group = (pid_t)value;
-                have_group = true;
+            } else if (field == 6) {
+                *session = (pid_t)value;
             } else {
                 *rss_pages = (int64_t)value;
                 have_rss = true;
@@ -767,7 +844,7 @@ static cbm_linux_stat_t cbm_linux_proc_stat(const char *pid_name, bool root, pid
         token = strtok_r(NULL, " ", &save);
         field++;
     }
-    return have_group && have_rss ? CBM_LINUX_STAT_OK : CBM_LINUX_STAT_UNREADABLE;
+    return have_rss ? CBM_LINUX_STAT_OK : CBM_LINUX_STAT_UNREADABLE;
 }
 
 static cbm_proc_tree_rss_status_t cbm_subprocess_tree_rss_platform(cbm_subprocess_t *process,
@@ -791,14 +868,25 @@ static cbm_proc_tree_rss_status_t cbm_subprocess_tree_rss_platform(cbm_subproces
             continue;
         }
         pid_t group = 0;
+        pid_t session = 0;
         int64_t pages = 0;
         bool root_entry = strtol(entry->d_name, NULL, 10) == (long)process->pid;
-        cbm_linux_stat_t status = cbm_linux_proc_stat(entry->d_name, root_entry, &group, &pages);
+        cbm_linux_stat_t status;
+#ifdef CBM_ENABLE_TEST_SEAMS
+        int fault = cbm_tree_rss_member_fault(root_entry);
+        if (fault) {
+            status = cbm_linux_stat_failure(fault);
+        } else
+#endif
+        {
+            status = cbm_linux_proc_stat(entry->d_name, &group, &session, &pages);
+        }
         if (status != CBM_LINUX_STAT_OK) {
             failed = root_entry || status != CBM_LINUX_STAT_GONE;
             continue;
         }
-        if (group != process->pgid || pages < 0) {
+        bool member = process->posix_session ? session == process->pid : group == process->pgid;
+        if (!member || pages < 0) {
             continue;
         }
         uint64_t page_count = (uint64_t)pages;
@@ -860,6 +948,7 @@ static void cbm_subprocess_result_init(cbm_proc_result_t *result) {
     result->job_memory_limit_bytes = 0;
     result->peak_job_memory_bytes = 0;
     result->job_memory_available = false;
+    result->job_memory_limit_hit = false;
 }
 
 #ifdef _WIN32
@@ -1013,7 +1102,7 @@ static bool cbm_subprocess_copy_environment(cbm_subprocess_t *process, const cha
 }
 #endif
 
-static void cbm_subprocess_free_config(cbm_subprocess_t *process) {
+static void cbm_subprocess_clear_config(cbm_subprocess_t *process) {
     if (!process) {
         return;
     }
@@ -1040,9 +1129,128 @@ static void cbm_subprocess_free_config(cbm_subprocess_t *process) {
     cbm_arena_destroy(&process->stdout_arena);
 #ifndef _WIN32
     cbm_git_child_env_free(process->envp);
+#else
+    if (process->job_completion_port) {
+        CloseHandle(process->job_completion_port);
+    }
 #endif
+}
+
+static void cbm_subprocess_free_config(cbm_subprocess_t *process) {
+    cbm_subprocess_clear_config(process);
     free(process);
 }
+
+#ifndef _WIN32
+/* One reaper per process, started only for a late exit. No wait-any call can
+ * consume the status of a normally owned child. */
+static pthread_mutex_t g_posix_reap_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_posix_reap_ready = PTHREAD_COND_INITIALIZER;
+static cbm_subprocess_t *g_posix_reap_head;
+static bool g_posix_reap_started;
+static atomic_bool g_posix_spawn_closed;
+static atomic_uint g_posix_spawn_inflight;
+
+#ifdef CBM_ENABLE_TEST_SEAMS
+static _Thread_local bool g_refuse_posix_reaper;
+
+void cbm_subprocess_refuse_reaper_for_testing(bool refuse) {
+    g_refuse_posix_reaper = refuse;
+}
+#endif
+
+static void *cbm_posix_reap_children(void *unused) {
+    (void)unused;
+    sigset_t all_signals;
+    sigfillset(&all_signals);
+    (void)pthread_sigmask(SIG_BLOCK, &all_signals, NULL);
+    for (;;) {
+        (void)pthread_mutex_lock(&g_posix_reap_mutex);
+        while (!g_posix_reap_head) {
+            (void)pthread_cond_wait(&g_posix_reap_ready, &g_posix_reap_mutex);
+        }
+        cbm_subprocess_t **link = &g_posix_reap_head;
+        while (*link) {
+            cbm_subprocess_t *process = *link;
+            int status = 0;
+            pid_t waited = waitpid(process->pid, &status, WNOHANG);
+            if ((waited == process->pid && (WIFEXITED(status) || WIFSIGNALED(status))) ||
+                (waited < 0 && errno == ECHILD)) {
+                *link = process->reap_next;
+                free(process);
+            } else {
+                link = &process->reap_next;
+            }
+        }
+        bool pending = g_posix_reap_head != NULL;
+        (void)pthread_mutex_unlock(&g_posix_reap_mutex);
+        if (pending) {
+            const struct timespec pause = {0, 50000000L};
+            (void)cbm_nanosleep(&pause, NULL);
+        }
+    }
+    return NULL;
+}
+
+static bool cbm_posix_prepare_reaper(void) {
+#ifdef CBM_ENABLE_TEST_SEAMS
+    if (g_refuse_posix_reaper) {
+        return false;
+    }
+#endif
+    (void)pthread_mutex_lock(&g_posix_reap_mutex);
+    if (!g_posix_reap_started) {
+        pthread_attr_t attrs;
+        if (pthread_attr_init(&attrs) == 0) {
+            pthread_t thread;
+            (void)pthread_attr_setstacksize(&attrs, 128U * 1024U);
+            bool detached = pthread_attr_setdetachstate(&attrs, PTHREAD_CREATE_DETACHED) == 0;
+            g_posix_reap_started =
+                detached && pthread_create(&thread, &attrs, cbm_posix_reap_children, NULL) == 0;
+            (void)pthread_attr_destroy(&attrs);
+        }
+    }
+    bool started = g_posix_reap_started;
+    (void)pthread_mutex_unlock(&g_posix_reap_mutex);
+    return started;
+}
+
+static void cbm_posix_release_process(cbm_subprocess_t *process) {
+    if (!process->posix_wait_pending) {
+        cbm_subprocess_free_config(process);
+        return;
+    }
+    cbm_subprocess_clear_config(process);
+    (void)pthread_mutex_lock(&g_posix_reap_mutex);
+    process->reap_next = g_posix_reap_head;
+    g_posix_reap_head = process;
+    (void)pthread_cond_signal(&g_posix_reap_ready);
+    (void)pthread_mutex_unlock(&g_posix_reap_mutex);
+}
+
+static bool cbm_posix_collected(pid_t pid, int flags) {
+    int status = 0;
+    pid_t waited = waitpid(pid, &status, flags);
+    return (waited == pid && (WIFEXITED(status) || WIFSIGNALED(status))) ||
+           (waited < 0 && errno == ECHILD);
+}
+
+static void cbm_posix_reap_failed_spawn(cbm_subprocess_t *process) {
+    if (process->posix_wait_pending && cbm_posix_collected(process->pid, WNOHANG)) {
+        process->posix_wait_pending = false;
+    }
+    if (process->posix_wait_pending && !cbm_posix_prepare_reaper()) {
+        /* The spawn API cannot return a child on failure. When even a
+         * deferred reaper cannot start, collect the already-killed child here. */
+        pid_t waited;
+        do {
+            waited = waitpid(process->pid, NULL, 0);
+        } while (waited < 0 && errno == EINTR);
+        process->posix_wait_pending = false;
+    }
+    cbm_posix_release_process(process);
+}
+#endif
 
 static cbm_subprocess_t *cbm_subprocess_copy_opts(const cbm_proc_opts_t *opts) {
     if (!opts || !opts->bin || !opts->bin[0]) {
@@ -1059,12 +1267,16 @@ static cbm_subprocess_t *cbm_subprocess_copy_opts(const cbm_proc_opts_t *opts) {
         return NULL;
     }
 #ifdef _WIN32
+    if (opts->windows_stdout_handle &&
+        (opts->stdout_file || GetFileType(opts->windows_stdout_handle) != FILE_TYPE_DISK)) {
+        return NULL;
+    }
     if (opts->windows_cmd_payload &&
         (!opts->windows_cmd_payload[0] || opts->argv || !cbm_win_cmd_path_is_absolute(opts->bin))) {
         return NULL;
     }
 #else
-    if (opts->windows_cmd_payload) {
+    if (opts->windows_cmd_payload || (opts->posix_stdout_fd && opts->stdout_file)) {
         return NULL;
     }
 #endif
@@ -1151,6 +1363,7 @@ static cbm_subprocess_t *cbm_subprocess_copy_opts(const cbm_proc_opts_t *opts) {
     process->delete_log_on_exit = opts->delete_log_on_exit;
     process->strip_git_repo_env = opts->strip_git_repo_env;
 #ifndef _WIN32
+    process->posix_session = opts->posix_session;
     /* Built before the spawn: the fork child may only assign it (malloc is
      * not async-signal-safe there). Fail closed rather than inherit GIT_DIR. */
     if (opts->strip_git_repo_env) {
@@ -1230,12 +1443,41 @@ static cbm_proc_poll_t cbm_subprocess_publish_terminal(cbm_subprocess_t *process
     return CBM_PROC_POLL_TERMINAL;
 }
 
+#ifdef _WIN32
+enum { CBM_WIN_JOB_MESSAGE_BATCH = 64 };
+
+/* Return true once no more packets are immediately available. */
+static bool cbm_win_drain_job_messages(cbm_subprocess_t *process) {
+    if (!process->job_completion_port) {
+        return true;
+    }
+    for (unsigned i = 0; i < CBM_WIN_JOB_MESSAGE_BATCH; i++) {
+        DWORD message;
+        ULONG_PTR key;
+        OVERLAPPED *detail;
+        if (!GetQueuedCompletionStatus(process->job_completion_port, &message, &key, &detail, 0)) {
+            return true;
+        }
+        if (key == (ULONG_PTR)process->job && message == JOB_OBJECT_MSG_JOB_MEMORY_LIMIT) {
+            process->result.job_memory_limit_hit = true;
+        }
+    }
+    /* shortcut: hard-limit packets can be lost, use a worker-side OOM report when available. */
+    return false;
+}
+#endif
+
 static cbm_proc_poll_t cbm_subprocess_finish(cbm_subprocess_t *process, cbm_proc_result_t *out) {
     if (!cbm_subprocess_begin_terminal_transition(process)) {
         return CBM_PROC_POLL_ERROR;
     }
     process->result.tree_quiesced = true;
     process->result.supervision_failed = false;
+#ifdef _WIN32
+    if (!cbm_win_drain_job_messages(process)) {
+        return CBM_PROC_POLL_RUNNING;
+    }
+#endif
     if (process->log_file && process->on_log_line) {
         return CBM_PROC_POLL_RUNNING;
     }
@@ -1244,6 +1486,16 @@ static cbm_proc_poll_t cbm_subprocess_finish(cbm_subprocess_t *process, cbm_proc
 
 static cbm_proc_poll_t cbm_subprocess_finish_failed(cbm_subprocess_t *process,
                                                     cbm_proc_result_t *out) {
+#ifndef _WIN32
+    if (process->posix_wait_pending && cbm_posix_collected(process->pid, WNOHANG)) {
+        process->posix_wait_pending = false;
+    }
+    if (process->posix_wait_pending && !cbm_posix_prepare_reaper()) {
+        /* Keep the live PID with its polling owner when a thread cannot be
+         * created. The next poll can collect an exit or retry the handoff. */
+        return CBM_PROC_POLL_RUNNING;
+    }
+#endif
     if (!cbm_subprocess_begin_terminal_transition(process)) {
         return CBM_PROC_POLL_ERROR;
     }
@@ -1318,29 +1570,230 @@ static wchar_t *cbm_win_stdin_path(cbm_subprocess_t *process) {
     return prefixed;
 }
 
-static void cbm_win_close_spawn_handles(HANDLE nul, HANDLE input, HANDLE log, HANDLE stdout_capture,
-                                        LPPROC_THREAD_ATTRIBUTE_LIST attrs, bool attrs_init) {
+typedef struct {
+    HANDLE nul;
+    HANDLE input;
+    HANDLE log;
+    HANDLE stdout_capture;
+} cbm_win_spawn_io_t;
+
+static void cbm_win_close_spawn_handles(const cbm_win_spawn_io_t *io,
+                                        LPPROC_THREAD_ATTRIBUTE_LIST attrs) {
     if (attrs) {
-        if (attrs_init) {
-            DeleteProcThreadAttributeList(attrs);
+        DeleteProcThreadAttributeList(attrs);
+        cbm_free(CBM_MEM_CLASS_OTHER, attrs);
+    }
+    const HANDLE handles[] = {io->stdout_capture, io->log, io->input, io->nul};
+    for (size_t i = 0; i < sizeof(handles) / sizeof(handles[0]); i++) {
+        if (handles[i] != INVALID_HANDLE_VALUE) {
+            CloseHandle(handles[i]);
         }
-        free(attrs);
-    }
-    if (stdout_capture != INVALID_HANDLE_VALUE) {
-        CloseHandle(stdout_capture);
-    }
-    if (log != INVALID_HANDLE_VALUE) {
-        CloseHandle(log);
-    }
-    if (input != INVALID_HANDLE_VALUE) {
-        CloseHandle(input);
-    }
-    if (nul != INVALID_HANDLE_VALUE) {
-        CloseHandle(nul);
     }
 }
 
-static int cbm_subprocess_spawn_win(cbm_subprocess_t *process) {
+#ifdef CBM_ENABLE_TEST_SEAMS
+static _Thread_local bool *g_observe_job_at_create;
+static _Thread_local bool g_inject_job_limit;
+
+void cbm_subprocess_inject_job_limit_for_testing(bool enabled) {
+    g_inject_job_limit = enabled;
+}
+
+bool cbm_subprocess_job_memory_limit_hit_for_testing(const cbm_subprocess_t *process) {
+    return process->result.job_memory_limit_hit;
+}
+
+void cbm_subprocess_observe_job_at_create_for_testing(bool *assigned) {
+    g_observe_job_at_create = assigned;
+}
+#endif
+
+static void cbm_win_log_spawn_error(const char *stage, DWORD error) {
+    char code[16];
+    (void)snprintf(code, sizeof(code), "%lu", (unsigned long)error);
+    cbm_log_warn("subprocess.windows_spawn_failed", "stage", stage, "win32_error", code);
+}
+
+static HANDLE cbm_win_open_job_completion_port(HANDLE job, size_t memory_limit_bytes) {
+    if (!memory_limit_bytes) {
+        return NULL;
+    }
+    HANDLE port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 1);
+    if (!port) {
+        return NULL;
+    }
+    JOBOBJECT_ASSOCIATE_COMPLETION_PORT association = {.CompletionKey = job,
+                                                       .CompletionPort = port};
+    if (!SetInformationJobObject(job, JobObjectAssociateCompletionPortInformation, &association,
+                                 sizeof(association))) {
+        CloseHandle(port);
+        return NULL;
+    }
+#ifdef CBM_ENABLE_TEST_SEAMS
+    if (g_inject_job_limit) {
+        for (unsigned i = 0; i < CBM_WIN_JOB_MESSAGE_BATCH; i++) {
+            (void)PostQueuedCompletionStatus(port, JOB_OBJECT_MSG_NEW_PROCESS, (ULONG_PTR)job,
+                                             NULL);
+        }
+        (void)PostQueuedCompletionStatus(port, JOB_OBJECT_MSG_JOB_MEMORY_LIMIT, (ULONG_PTR)job,
+                                         NULL);
+    }
+#endif
+    return port;
+}
+
+static HANDLE cbm_win_create_job(cbm_subprocess_t *process) {
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits;
+    ZeroMemory(&limits, sizeof(limits));
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (process->memory_limit_bytes > 0) {
+        limits.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
+        limits.JobMemoryLimit = (SIZE_T)process->memory_limit_bytes;
+    }
+    HANDLE job = CreateJobObjectW(NULL, NULL);
+    if (!job ||
+        !SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits))) {
+        if (job) {
+            CloseHandle(job);
+        }
+        return NULL;
+    }
+    process->job_completion_port =
+        cbm_win_open_job_completion_port(job, process->memory_limit_bytes);
+    return job;
+}
+
+static LPPROC_THREAD_ATTRIBUTE_LIST cbm_win_prepare_job_attributes(HANDLE *job) {
+    /* Bind every child to the kill-on-close job at creation. Otherwise a
+     * supervisor killed before assigning the job leaves a suspended child
+     * holding its inherited stdin, stdout and log handles. */
+    const DWORD attr_count = 2;
+    SIZE_T attrs_size = 0;
+    (void)InitializeProcThreadAttributeList(NULL, attr_count, 0, &attrs_size);
+    LPPROC_THREAD_ATTRIBUTE_LIST attrs = cbm_alloc(CBM_MEM_CLASS_OTHER, attrs_size);
+    if (!attrs) {
+        return NULL;
+    }
+    if (!InitializeProcThreadAttributeList(attrs, attr_count, 0, &attrs_size)) {
+        cbm_free(CBM_MEM_CLASS_OTHER, attrs);
+        return NULL;
+    }
+    /* The attribute list borrows the caller's job handle slot. */
+    if (!UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST, job, sizeof(*job),
+                                   NULL, NULL)) {
+        cbm_win_log_spawn_error("job_list", GetLastError());
+        DeleteProcThreadAttributeList(attrs);
+        cbm_free(CBM_MEM_CLASS_OTHER, attrs);
+        return NULL;
+    }
+    return attrs;
+}
+
+static bool cbm_win_open_spawn_stdin(cbm_subprocess_t *process, SECURITY_ATTRIBUTES *security,
+                                     HANDLE *input) {
+    wchar_t *path = cbm_win_stdin_path(process);
+    /* Validate before any output can be truncated and recheck the opened handle. */
+    const DWORD rejected =
+        FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE;
+    DWORD attributes = path ? GetFileAttributesW(path) : INVALID_FILE_ATTRIBUTES;
+    if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & rejected)) {
+        return false;
+    }
+    *input =
+        CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, security,
+                    OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    BY_HANDLE_FILE_INFORMATION info;
+    return *input != INVALID_HANDLE_VALUE && GetFileType(*input) == FILE_TYPE_DISK &&
+           GetFileInformationByHandle(*input, &info) && !(info.dwFileAttributes & rejected);
+}
+
+static HANDLE cbm_win_open_spawn_output(const char *file, SECURITY_ATTRIBUTES *security) {
+    wchar_t *path = cbm_path_to_wide(file);
+    if (!path) {
+        return INVALID_HANDLE_VALUE;
+    }
+    HANDLE output =
+        CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    security, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    free(path);
+    return output;
+}
+
+static bool cbm_win_open_spawn_io(cbm_subprocess_t *process, HANDLE stdout_handle,
+                                  cbm_win_spawn_io_t *io) {
+    SECURITY_ATTRIBUTES security;
+    ZeroMemory(&security, sizeof(security));
+    security.nLength = sizeof(security);
+    security.bInheritHandle = TRUE;
+    io->nul = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                          &security, OPEN_EXISTING, 0, NULL);
+    if (io->nul == INVALID_HANDLE_VALUE ||
+        (process->stdin_file && !cbm_win_open_spawn_stdin(process, &security, &io->input))) {
+        return false;
+    }
+    if (process->log_file) {
+        /* FILE_SHARE_WRITE keeps POSIX parity: on unix nothing stops a
+         * second producer from appending to the redirected log while the
+         * child holds it (supervision wrappers rely on that), and the
+         * log's owner-only directory is what gates who can. Without it
+         * the child's handle mandatory-locks every other writer out. */
+        io->log = cbm_win_open_spawn_output(process->log_file, &security);
+        if (io->log == INVALID_HANDLE_VALUE) {
+            return false;
+        }
+    }
+
+    if (stdout_handle) {
+        HANDLE self = GetCurrentProcess();
+        HANDLE writer = NULL;
+        if (!DuplicateHandle(self, stdout_handle, self, &writer, FILE_GENERIC_WRITE, TRUE, 0)) {
+            return false;
+        }
+        io->stdout_capture = writer;
+    } else if (process->stdout_file) {
+        io->stdout_capture = cbm_win_open_spawn_output(process->stdout_file, &security);
+        if (io->stdout_capture == INVALID_HANDLE_VALUE) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool cbm_win_create_suspended_child(cbm_subprocess_t *process, HANDLE job,
+                                           const wchar_t *bin, wchar_t *cmdline,
+                                           STARTUPINFOEXW *startup, PROCESS_INFORMATION *child) {
+    DWORD flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP |
+                  CREATE_NO_WINDOW;
+    /* Scrubbing remains authoritative even when explicit overrides are present. */
+    wchar_t *env = process->environment;
+    if (!env && process->strip_git_repo_env) {
+        env = cbm_git_child_env_block();
+        if (!env) {
+            return false;
+        }
+    }
+    if (env) {
+        flags |= CREATE_UNICODE_ENVIRONMENT;
+    }
+    BOOL created = CreateProcessW(bin, cmdline, NULL, NULL, TRUE, flags, (LPVOID)env, NULL,
+                                  &startup->StartupInfo, child);
+    DWORD create_error = created ? ERROR_SUCCESS : GetLastError();
+#ifdef CBM_ENABLE_TEST_SEAMS
+    if (created && g_observe_job_at_create) {
+        BOOL assigned = FALSE;
+        *g_observe_job_at_create = IsProcessInJob(child->hProcess, job, &assigned) && assigned;
+    }
+#endif
+    if (!process->environment) {
+        cbm_git_child_env_free(env); /* CreateProcessW copied the block into the child */
+    }
+    if (!created) {
+        cbm_win_log_spawn_error("create_process", create_error);
+    }
+    return created;
+}
+
+static int cbm_subprocess_spawn_win(cbm_subprocess_t *process, HANDLE stdout_handle) {
     char cmdline[8192];
     bool built =
         process->windows_cmd_payload
@@ -1350,124 +1803,34 @@ static int cbm_subprocess_spawn_win(cbm_subprocess_t *process) {
     if (!built) {
         return -1;
     }
-    /* Everything a failure must release, so every failure leaves through
-     * the one exit at the end. */
     HANDLE job = NULL;
-    HANDLE nul = INVALID_HANDLE_VALUE;
-    HANDLE input = INVALID_HANDLE_VALUE;
-    HANDLE log = INVALID_HANDLE_VALUE;
-    HANDLE stdout_capture = INVALID_HANDLE_VALUE;
+    cbm_win_spawn_io_t io = {INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE,
+                             INVALID_HANDLE_VALUE};
     LPPROC_THREAD_ATTRIBUTE_LIST attrs = NULL;
-    bool attrs_init = false;
     wchar_t *wbin = cbm_utf8_to_wide(process->bin);
     wchar_t *wcmdline = cbm_utf8_to_wide(cmdline);
     if (!wbin || !wcmdline) {
         goto fail;
     }
 
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits;
-    ZeroMemory(&limits, sizeof(limits));
-    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    if (process->memory_limit_bytes > 0) {
-        limits.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
-        limits.JobMemoryLimit = (SIZE_T)process->memory_limit_bytes;
+    job = cbm_win_create_job(process);
+    if (!job) {
+        goto fail;
     }
-    job = CreateJobObjectW(NULL, NULL);
-    if (!job ||
-        !SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits))) {
+    attrs = cbm_win_prepare_job_attributes(&job);
+    if (!attrs || !cbm_win_open_spawn_io(process, stdout_handle, &io)) {
         goto fail;
     }
 
-    SECURITY_ATTRIBUTES security;
-    ZeroMemory(&security, sizeof(security));
-    security.nLength = sizeof(security);
-    security.bInheritHandle = TRUE;
-    nul = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                      &security, OPEN_EXISTING, 0, NULL);
-    if (nul == INVALID_HANDLE_VALUE) {
-        goto fail;
-    }
-    if (process->stdin_file) {
-        wchar_t *winput = cbm_win_stdin_path(process);
-        /* Validate before any output can be truncated; recheck the opened
-         * handle rather than relying only on path attributes. */
-        DWORD attributes = winput ? GetFileAttributesW(winput) : INVALID_FILE_ATTRIBUTES;
-        if (attributes != INVALID_FILE_ATTRIBUTES &&
-            !(attributes &
-              (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE))) {
-            /* No write sharing: the input stays immutable. Delete sharing
-             * as for the log below. */
-            input = CreateFileW(winput, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
-                                &security, OPEN_EXISTING,
-                                FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
-        }
-        BY_HANDLE_FILE_INFORMATION input_info;
-        if (input == INVALID_HANDLE_VALUE || GetFileType(input) != FILE_TYPE_DISK ||
-            !GetFileInformationByHandle(input, &input_info) ||
-            (input_info.dwFileAttributes &
-             (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE))) {
-            goto fail;
+    HANDLE inherit[] = {io.nul, io.input, io.log, io.stdout_capture};
+    SIZE_T inherit_count = 1;
+    for (size_t i = 1; i < sizeof(inherit) / sizeof(inherit[0]); i++) {
+        if (inherit[i] != INVALID_HANDLE_VALUE) {
+            inherit[inherit_count++] = inherit[i];
         }
     }
-    if (process->log_file) {
-        wchar_t *wlog = cbm_path_to_wide(process->log_file);
-        if (wlog) {
-            /* FILE_SHARE_WRITE keeps POSIX parity: on unix nothing stops a
-             * second producer from appending to the redirected log while the
-             * child holds it (supervision wrappers rely on that), and the
-             * log's owner-only directory is what gates who can. Without it
-             * the child's handle mandatory-locks every other writer out.
-             * FILE_SHARE_DELETE is the same parity for the owner's cleanup:
-             * a killed descendant can hold its inherited handle for a moment
-             * after the Job stops counting it (the count drops before the
-             * handle table is closed), and without delete sharing the
-             * owner's unlink then failed and left the file behind. With it,
-             * NTFS removes the name at once (POSIX delete semantics) and the
-             * folder can go too. Delete sharing grants no write access. */
-            log = CreateFileW(wlog, GENERIC_WRITE,
-                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, &security,
-                              CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-            free(wlog);
-        }
-        if (log == INVALID_HANDLE_VALUE) {
-            goto fail;
-        }
-    }
-
-    if (process->stdout_file) {
-        wchar_t *wstdout = cbm_path_to_wide(process->stdout_file);
-        if (wstdout) {
-            /* Shared exactly as the log above. */
-            stdout_capture = CreateFileW(wstdout, GENERIC_WRITE,
-                                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                         &security, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-            free(wstdout);
-        }
-        if (stdout_capture == INVALID_HANDLE_VALUE) {
-            goto fail;
-        }
-    }
-
-    HANDLE inherit[4];
-    SIZE_T inherit_count = 0;
-    inherit[inherit_count++] = nul;
-    if (input != INVALID_HANDLE_VALUE) {
-        inherit[inherit_count++] = input;
-    }
-    if (log != INVALID_HANDLE_VALUE) {
-        inherit[inherit_count++] = log;
-    }
-    if (stdout_capture != INVALID_HANDLE_VALUE) {
-        inherit[inherit_count++] = stdout_capture;
-    }
-    SIZE_T attrs_size = 0;
-    (void)InitializeProcThreadAttributeList(NULL, 1, 0, &attrs_size);
-    attrs = (LPPROC_THREAD_ATTRIBUTE_LIST)malloc(attrs_size);
-    attrs_init = attrs && InitializeProcThreadAttributeList(attrs, 1, 0, &attrs_size);
-    bool attrs_ready = attrs_init && UpdateProcThreadAttribute(
-                                         attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherit,
-                                         inherit_count * sizeof(inherit[0]), NULL, NULL);
-    if (!attrs_ready) {
+    if (!UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherit,
+                                   inherit_count * sizeof(inherit[0]), NULL, NULL)) {
         goto fail;
     }
 
@@ -1475,49 +1838,21 @@ static int cbm_subprocess_spawn_win(cbm_subprocess_t *process) {
     ZeroMemory(&startup, sizeof(startup));
     startup.StartupInfo.cb = sizeof(startup);
     startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-    startup.StartupInfo.hStdInput = input != INVALID_HANDLE_VALUE ? input : nul;
-    startup.StartupInfo.hStdOutput = stdout_capture != INVALID_HANDLE_VALUE
-                                         ? stdout_capture
-                                         : (log != INVALID_HANDLE_VALUE ? log : nul);
-    startup.StartupInfo.hStdError = log != INVALID_HANDLE_VALUE ? log : nul;
+    startup.StartupInfo.hStdInput = io.input != INVALID_HANDLE_VALUE ? io.input : io.nul;
+    startup.StartupInfo.hStdError = io.log != INVALID_HANDLE_VALUE ? io.log : io.nul;
+    startup.StartupInfo.hStdOutput = io.stdout_capture != INVALID_HANDLE_VALUE
+                                         ? io.stdout_capture
+                                         : startup.StartupInfo.hStdError;
     startup.lpAttributeList = attrs;
 
-    PROCESS_INFORMATION child;
-    ZeroMemory(&child, sizeof(child));
-    DWORD flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP |
-                  CREATE_NO_WINDOW;
-    /* Scrubbing remains authoritative even when explicit overrides are present. */
-    wchar_t *env = process->environment;
-    if (!env && process->strip_git_repo_env) {
-        env = cbm_git_child_env_block();
+    PROCESS_INFORMATION child = {0};
+    if (!cbm_win_create_suspended_child(process, job, wbin, wcmdline, &startup, &child)) {
+        goto fail;
     }
-    if (env) {
-        flags |= CREATE_UNICODE_ENVIRONMENT;
-    }
-    BOOL created = (!process->strip_git_repo_env || env) &&
-                   CreateProcessW(wbin, wcmdline, NULL, NULL, TRUE, flags, (LPVOID)env, NULL,
-                                  &startup.StartupInfo, &child);
-    if (!process->environment) {
-        cbm_git_child_env_free(env); /* CreateProcessW copied the block into the child */
-    }
-    cbm_win_close_spawn_handles(nul, input, log, stdout_capture, attrs, attrs_init);
+    cbm_win_close_spawn_handles(&io, attrs);
     free(wbin);
     free(wcmdline);
-    if (!created) {
-        CloseHandle(job);
-        return -1;
-    }
 
-    /* Assignment while suspended closes the process-creation race: no worker
-     * instruction executes unless all descendants are already contained. */
-    if (!AssignProcessToJobObject(job, child.hProcess)) {
-        (void)TerminateProcess(child.hProcess, 1);
-        (void)WaitForSingleObject(child.hProcess, 5000);
-        CloseHandle(child.hThread);
-        CloseHandle(child.hProcess);
-        CloseHandle(job);
-        return -1;
-    }
     if (ResumeThread(child.hThread) == (DWORD)-1) {
         /* KILL_ON_JOB_CLOSE terminates the still-suspended contained process. */
         CloseHandle(job);
@@ -1534,7 +1869,7 @@ static int cbm_subprocess_spawn_win(cbm_subprocess_t *process) {
     return 0;
 
 fail:
-    cbm_win_close_spawn_handles(nul, input, log, stdout_capture, attrs, attrs_init);
+    cbm_win_close_spawn_handles(&io, attrs);
     if (job) {
         CloseHandle(job);
     }
@@ -1554,6 +1889,14 @@ static bool cbm_win_job_active(cbm_subprocess_t *process, bool *known) {
     *known = true;
     return accounting.ActiveProcesses != 0;
 }
+
+#ifdef CBM_ENABLE_TEST_SEAMS
+bool cbm_subprocess_job_quiesced_for_testing(cbm_subprocess_t *process) {
+    bool known;
+    return process && WaitForSingleObject(process->process, 0) == WAIT_OBJECT_0 &&
+           !cbm_win_job_active(process, &known);
+}
+#endif
 
 static void cbm_win_capture_job_memory(cbm_subprocess_t *process) {
     process->result.job_memory_limit_bytes = process->memory_limit_bytes;
@@ -1661,6 +2004,7 @@ static cbm_proc_poll_t cbm_subprocess_poll_win(cbm_subprocess_t *process, cbm_pr
         cbm_win_capture_job_memory(process);
         return cbm_subprocess_finish(process, out);
     }
+    (void)cbm_win_drain_job_messages(process);
     return CBM_PROC_POLL_RUNNING;
 }
 
@@ -1725,6 +2069,16 @@ void cbm_subprocess_hold_parent_until_child_exits_for_testing(int spawns) {
     g_hold_until_exit = spawns > 0 ? spawns : 0;
 }
 static int g_observe_exiting = 0;
+static _Thread_local bool g_postpone_posix_force;
+static _Thread_local void (*g_before_launch)(void);
+
+void cbm_subprocess_before_launch_for_testing(void (*hook)(void)) {
+    g_before_launch = hook;
+}
+
+void cbm_subprocess_postpone_force_for_testing(bool postpone) {
+    g_postpone_posix_force = postpone;
+}
 void cbm_subprocess_observe_exiting_child_for_testing(int spawns) {
     g_observe_exiting = spawns > 0 ? spawns : 0;
 }
@@ -1764,6 +2118,30 @@ static void cbm_spawn_backoff(int attempt) {
     (void)cbm_nanosleep_full(&delay);
 }
 
+static bool cbm_posix_begin_launch(void) {
+#ifdef CBM_ENABLE_TEST_SEAMS
+    if (g_before_launch)
+        g_before_launch();
+#endif
+    atomic_fetch_add(&g_posix_spawn_inflight, 1);
+    if (!atomic_load(&g_posix_spawn_closed)) {
+        return true;
+    }
+    atomic_fetch_sub(&g_posix_spawn_inflight, 1);
+    errno = ECANCELED;
+    return false;
+}
+
+static void cbm_posix_end_launch(pid_t pid, int saved_errno) {
+    /* A child created concurrently with shutdown can already be outside the
+     * worker's group. Kill its root before reporting that creation is done. */
+    if (pid > 0 && atomic_load(&g_posix_spawn_closed)) {
+        (void)kill(pid, SIGKILL);
+    }
+    atomic_fetch_sub(&g_posix_spawn_inflight, 1);
+    errno = saved_errno;
+}
+
 /* fork() fails with EAGAIN under the same pressure posix_spawn does, and the
  * fallback path must not be less robust than the primary one. */
 static pid_t cbm_fork_with_retry(void) {
@@ -1782,7 +2160,13 @@ static pid_t cbm_fork_with_retry(void) {
             continue;
         }
 #endif
+        if (!cbm_posix_begin_launch()) {
+            return -1;
+        }
         pid_t pid = fork();
+        if (pid != 0) {
+            cbm_posix_end_launch(pid, errno);
+        }
         if (pid >= 0 || (errno != EAGAIN && errno != ENOMEM)) {
             return pid;
         }
@@ -1869,9 +2253,11 @@ cbm_fd_close_strategy_t cbm_posix_close_fds_from(int lowfd, long max_fd) {
     /* close() takes an int, so no descriptor lies above INT_MAX. The sweep is
      * exported, so it clamps here instead of trusting every caller's bound:
      * an int loop variable must never wrap in a fork child. */
+#if LONG_MAX > INT_MAX
     if (max_fd > INT_MAX) {
         max_fd = INT_MAX;
     }
+#endif
     for (int fd = lowfd; fd < max_fd; fd++) {
         (void)close(fd);
     }
@@ -1896,7 +2282,7 @@ cbm_fd_close_strategy_t cbm_subprocess_close_fds_from_for_testing(int lowfd, lon
  * "bogus binary => child exits 127" contract across platforms. */
 static void cbm_posix_child_exec(cbm_subprocess_t *process, int input, int output, int error,
                                  long max_fd) {
-    if (setpgid(0, 0) < 0) {
+    if ((process->posix_session ? setsid() : setpgid(0, 0)) < 0) {
         _exit(127);
     }
     cbm_posix_reset_child_signals();
@@ -1998,10 +2384,11 @@ static int cbm_posix_spawn_apple(cbm_subprocess_t *process, int input, int outpu
     sigset_t all_signals;
     sigemptyset(&empty_mask);
     sigfillset(&all_signals);
-    short flags = (short)(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK |
-                          POSIX_SPAWN_CLOEXEC_DEFAULT);
+    short containment = process->posix_session ? POSIX_SPAWN_SETSID : POSIX_SPAWN_SETPGROUP;
+    short flags =
+        containment | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_CLOEXEC_DEFAULT;
     bool configured = posix_spawnattr_setflags(&attr, flags) == 0 &&
-                      posix_spawnattr_setpgroup(&attr, 0) == 0 &&
+                      (process->posix_session || posix_spawnattr_setpgroup(&attr, 0) == 0) &&
                       posix_spawnattr_setsigmask(&attr, &empty_mask) == 0 &&
                       posix_spawnattr_setsigdefault(&attr, &all_signals) == 0 &&
                       posix_spawn_file_actions_adddup2(&actions, input, STDIN_FILENO) == 0 &&
@@ -2012,9 +2399,11 @@ static int cbm_posix_spawn_apple(cbm_subprocess_t *process, int input, int outpu
     if (!environment) {
         environment = process->envp ? process->envp : environ;
     }
-    int rc = configured
-                 ? posix_spawnp(&pid, process->bin, &actions, &attr, process->argv, environment)
-                 : -1;
+    int rc = -1;
+    if (configured && cbm_posix_begin_launch()) {
+        rc = posix_spawnp(&pid, process->bin, &actions, &attr, process->argv, environment);
+        cbm_posix_end_launch(rc == 0 ? pid : -1, errno);
+    }
     (void)posix_spawn_file_actions_destroy(&actions);
     (void)posix_spawnattr_destroy(&attr);
     if (configured && rc == 0 && pid > 0) {
@@ -2061,7 +2450,7 @@ static bool cbm_posix_child_reapable(pid_t pid) {
     }
 }
 
-static int cbm_subprocess_spawn_posix(cbm_subprocess_t *process) {
+static int cbm_subprocess_spawn_posix(cbm_subprocess_t *process, const int *stdout_fd) {
     int input_flags = O_RDONLY;
 #ifdef O_CLOEXEC
     input_flags |= O_CLOEXEC;
@@ -2087,7 +2476,10 @@ static int cbm_subprocess_spawn_posix(cbm_subprocess_t *process) {
         }
     }
     const char *target = process->log_file ? process->log_file : "/dev/null";
-    int output_flags = O_WRONLY | O_CREAT | O_TRUNC;
+    /* Reject a FIFO before it can wait for a reader. The supervisor's
+     * deadline starts only after spawn. O_NONBLOCK has no effect on regular
+     * files, and is unnecessary for the default /dev/null sink. */
+    int output_flags = O_WRONLY | O_CREAT | O_TRUNC | O_NONBLOCK;
 #ifdef O_CLOEXEC
     output_flags |= O_CLOEXEC;
 #endif
@@ -2113,7 +2505,17 @@ static int cbm_subprocess_spawn_posix(cbm_subprocess_t *process) {
     }
 
     int stdout_capture = -1;
-    if (process->stdout_file) {
+    if (stdout_fd) {
+        struct stat st;
+        int flags = fcntl(*stdout_fd, F_GETFL);
+        if (flags < 0 || (flags & O_ACCMODE) == O_RDONLY || fstat(*stdout_fd, &st) != 0 ||
+            !(S_ISREG(st.st_mode) || S_ISFIFO(st.st_mode)) ||
+            (stdout_capture = fcntl(*stdout_fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1)) < 0) {
+            (void)close(input);
+            (void)close(output);
+            return -1;
+        }
+    } else if (process->stdout_file) {
         stdout_capture =
             cbm_posix_fd_at_least_three(open(process->stdout_file, output_flags, 0600));
         struct stat stdout_status;
@@ -2184,6 +2586,15 @@ static int cbm_subprocess_spawn_posix(cbm_subprocess_t *process) {
         (void)close(stdout_capture);
     }
 
+    process->pid = pid;
+    process->pgid = pid;
+    process->posix_wait_pending = true;
+    /* A fork child must establish its own session before exec. The parent
+     * cannot call setpgid first since that would prevent the child's setsid. */
+    if (process->posix_session) {
+        return 0;
+    }
+
 #ifdef CBM_ENABLE_TEST_SEAMS
     if (g_hold_until_exit > 0) {
         g_hold_until_exit--;
@@ -2220,17 +2631,8 @@ static int cbm_subprocess_spawn_posix(cbm_subprocess_t *process) {
     }
     if (!contained) {
         (void)kill(pid, SIGKILL);
-        int status = 0;
-        for (int attempt = 0; attempt < 4; attempt++) {
-            if (waitpid(pid, &status, 0) >= 0 || errno != EINTR) {
-                break;
-            }
-        }
         return -1;
     }
-
-    process->pid = pid;
-    process->pgid = pid;
     return 0;
 }
 
@@ -2239,6 +2641,124 @@ static bool cbm_posix_group_active(cbm_subprocess_t *process) {
         return true;
     }
     return errno != ESRCH; /* EPERM/other errors fail closed as still active */
+}
+
+static void cbm_posix_signal_session_member(pid_t member, pid_t session, int signum) {
+#if defined(__linux__) && defined(SYS_pidfd_open) && defined(SYS_pidfd_send_signal)
+    int descriptor = (int)syscall(SYS_pidfd_open, member, 0U);
+    if (descriptor >= 0) {
+        int error = 0;
+        if (getsid(member) == session) {
+            if (syscall(SYS_pidfd_send_signal, descriptor, signum, NULL, 0U) != 0) {
+                error = errno;
+            }
+        }
+        (void)close(descriptor);
+        if (error != ENOSYS && error != EPERM) {
+            return;
+        }
+    } else if (errno == ESRCH) {
+        return;
+    }
+#endif
+    if (getsid(member) == session) {
+        (void)kill(member, signum);
+    }
+}
+
+/* Zombies have released their descriptors, even if an unrelated adopter has
+ * not collected the exit status yet. They cannot start further descendants. */
+static bool cbm_posix_session_active(pid_t session, pid_t except, int signum) {
+    bool active = false;
+#ifdef __APPLE__
+    pid_t *pids = NULL;
+    int count = cbm_posix_list_pids(PROC_ALL_PIDS, 0, &pids);
+    if (count < 0) {
+        return true;
+    }
+    for (int i = 0; i < count; i++) {
+        pid_t member = pids[i];
+        if (member > 1 && member != except && getsid(member) == session) {
+            active = true;
+            if (signum) {
+                cbm_posix_signal_session_member(member, session, signum);
+            }
+        }
+    }
+    cbm_free(CBM_MEM_CLASS_OTHER, pids);
+#elif defined(__FreeBSD__)
+    struct kinfo_proc *members = NULL;
+    size_t count = 0;
+    if (!cbm_freebsd_list_members(KERN_PROC_SESSION, session, &members, &count)) {
+        return true;
+    }
+    for (size_t i = 0; i < count; i++) {
+        pid_t member = members[i].ki_pid;
+        if (member > 1 && member != except && members[i].ki_stat != SZOMB) {
+            active = true;
+            if (signum) {
+                cbm_posix_signal_session_member(member, session, signum);
+            }
+        }
+    }
+    cbm_free(CBM_MEM_CLASS_OTHER, members);
+#else
+    DIR *proc = opendir("/proc");
+    if (!proc) {
+        return true;
+    }
+    for (;;) {
+        errno = 0;
+        struct dirent *entry = readdir(proc);
+        if (!entry) {
+            active = active || errno != 0;
+            break;
+        }
+        if (!cbm_proc_pid_name(entry->d_name)) {
+            continue;
+        }
+        pid_t member = (pid_t)strtol(entry->d_name, NULL, 10);
+        if (member <= 1 || member == except || getsid(member) != session) {
+            continue;
+        }
+        char line[4096];
+        cbm_linux_stat_t status = cbm_linux_proc_stat_line(entry->d_name, line, sizeof(line));
+        if (status == CBM_LINUX_STAT_GONE) {
+            continue;
+        }
+        const char *command_end = status == CBM_LINUX_STAT_OK ? strrchr(line, ')') : NULL;
+        if (command_end && command_end[1] == ' ' &&
+            (command_end[2] == 'Z' || command_end[2] == 'X')) {
+            continue;
+        }
+        active = true;
+        if (signum) {
+            cbm_posix_signal_session_member(member, session, signum);
+        }
+    }
+    (void)closedir(proc);
+#endif
+    return active;
+}
+
+void cbm_subprocess_stop_own_session(void) {
+    pid_t self = getpid();
+    if (getsid(0) != self) {
+        return;
+    }
+    /* Slow setup and retry backoffs do not hold a launch slot. A slot still
+     * active after the sweep can only belong to a spawn already in progress. */
+    atomic_store(&g_posix_spawn_closed, true);
+    uint64_t deadline = cbm_now_ms() + CBM_SUBPROCESS_FORCE_SETTLE_MS;
+    for (;;) {
+        bool creating = atomic_load(&g_posix_spawn_inflight) != 0;
+        bool active = cbm_posix_session_active(self, self, SIGKILL);
+        if ((!creating && !active) || cbm_now_ms() >= deadline) {
+            break;
+        }
+        const struct timespec retry = {0, 10000000L};
+        (void)cbm_nanosleep(&retry, NULL);
+    }
 }
 
 static void cbm_posix_begin_termination(cbm_subprocess_t *process, uint64_t now) {
@@ -2257,6 +2777,11 @@ static void cbm_posix_force_tree(cbm_subprocess_t *process, uint64_t now) {
     if (process->force_started_ms == 0) {
         process->force_started_ms = now;
     }
+#ifdef CBM_ENABLE_TEST_SEAMS
+    if (g_postpone_posix_force) {
+        return;
+    }
+#endif
     if (kill(-process->pgid, SIGKILL) == 0) {
         process->result.forced = true;
         process->force_sent = true;
@@ -2267,38 +2792,112 @@ static void cbm_posix_force_tree(cbm_subprocess_t *process, uint64_t now) {
     }
 }
 
-static void cbm_posix_capture_root(cbm_subprocess_t *process, int status) {
+static void cbm_posix_classify_root(cbm_subprocess_t *process, int code, int term_signal) {
     process->root_reaped = true;
-    if (WIFEXITED(status)) {
-        process->result.exit_code = WEXITSTATUS(status);
-        process->result.term_signal = 0;
-        process->result.outcome =
-            cbm_proc_classify(true, process->result.exit_code, 0, process->timed_out);
-    } else if (WIFSIGNALED(status)) {
-        process->result.exit_code = -1;
-        process->result.term_signal = WTERMSIG(status);
-        process->result.outcome =
-            cbm_proc_classify(false, -1, process->result.term_signal, process->timed_out);
-    } else {
-        process->result.exit_code = -1;
-        process->result.term_signal = 0;
-        process->result.outcome = process->timed_out ? CBM_PROC_HANG : CBM_PROC_KILLED;
+    process->result.exit_code = code;
+    process->result.term_signal = term_signal;
+    process->result.outcome = cbm_proc_classify(code >= 0, code, term_signal, process->timed_out);
+}
+
+static cbm_proc_poll_t cbm_posix_poll_session(cbm_subprocess_t *process, cbm_proc_result_t *out,
+                                              uint64_t now) {
+    if (!process->root_reaped) {
+        siginfo_t info = {0};
+        /* Keep the root PID reserved while inspecting descendants. No other
+         * session can acquire its ID until our direct child is reaped. */
+        if (waitid(P_PID, (id_t)process->pid, &info, WEXITED | WNOWAIT | WNOHANG) == 0) {
+            if (info.si_pid == process->pid) {
+                bool exited = info.si_code == CLD_EXITED;
+                cbm_posix_classify_root(process, exited ? info.si_status : -1,
+                                        exited ? 0 : info.si_status);
+            }
+        } else if (errno != EINTR) {
+            process->posix_wait_pending = errno != ECHILD;
+            return cbm_subprocess_finish_failed(process, out);
+        }
     }
+
+    bool cancel = cbm_subprocess_cancellation_requested(process);
+    bool quiet = !process->root_reaped && process->quiet_timeout_ms > 0 &&
+                 now - process->last_activity_ms >= (uint64_t)process->quiet_timeout_ms;
+    if (!process->termination_started && !cancel && !quiet && !process->root_reaped) {
+        return CBM_PROC_POLL_RUNNING;
+    }
+    if (!process->termination_started && (cancel || quiet)) {
+        process->timed_out = quiet && !cancel;
+        process->termination_started = true;
+        process->termination_started_ms = now;
+        if (!process->root_reaped) {
+            (void)kill(process->pid, SIGTERM);
+        }
+        (void)cbm_posix_session_active(process->pid, process->pid, SIGTERM);
+    }
+
+    bool force = process->termination_started &&
+                 now - process->termination_started_ms >= (uint64_t)process->cancel_grace_ms;
+    if (force) {
+        if (process->force_started_ms == 0) {
+            process->force_started_ms = now;
+        }
+        if (!process->root_reaped) {
+            (void)kill(process->pid, SIGKILL);
+        }
+    }
+    bool active = cbm_posix_session_active(process->pid, process->pid, force ? SIGKILL : 0);
+    if (active && !process->termination_started) {
+        process->termination_started = true;
+        process->termination_started_ms = now;
+        (void)cbm_posix_session_active(process->pid, process->pid, SIGTERM);
+    }
+    if (force && (active || !process->root_reaped)) {
+        process->result.forced = true;
+    }
+    if (process->root_reaped && !active) {
+        /* Require a second scan after the root's exit. A helper might have
+         * forked or exited while the first process listing was being read. */
+        if (!process->session_empty_observed) {
+            process->session_empty_observed = true;
+            return CBM_PROC_POLL_RUNNING;
+        }
+        int status = 0;
+        pid_t waited = waitpid(process->pid, &status, WNOHANG);
+        if (waited == process->pid && (WIFEXITED(status) || WIFSIGNALED(status))) {
+            process->posix_wait_pending = false;
+            return cbm_subprocess_finish(process, out);
+        }
+        if (waited < 0 && errno != EINTR) {
+            process->posix_wait_pending = errno != ECHILD;
+            return cbm_subprocess_finish_failed(process, out);
+        }
+    } else {
+        process->session_empty_observed = false;
+    }
+    if (process->force_started_ms != 0 &&
+        now - process->force_started_ms >= CBM_SUBPROCESS_FORCE_SETTLE_MS) {
+        return cbm_subprocess_finish_failed(process, out);
+    }
+    return CBM_PROC_POLL_RUNNING;
 }
 
 static cbm_proc_poll_t cbm_subprocess_poll_posix(cbm_subprocess_t *process,
                                                  cbm_proc_result_t *out) {
     uint64_t now = cbm_now_ms();
+    if (process->posix_session) {
+        return cbm_posix_poll_session(process, out, now);
+    }
 
     if (!process->root_reaped) {
         int status = 0;
         pid_t waited = waitpid(process->pid, &status, WNOHANG);
-        if (waited == process->pid) {
-            cbm_posix_capture_root(process, status);
+        if (waited == process->pid && (WIFEXITED(status) || WIFSIGNALED(status))) {
+            process->posix_wait_pending = false;
+            cbm_posix_classify_root(process, WIFEXITED(status) ? WEXITSTATUS(status) : -1,
+                                    WIFSIGNALED(status) ? WTERMSIG(status) : 0);
         } else if (waited < 0 && errno != EINTR) {
             /* ECHILD means another reaper consumed the status. Other permanent
              * wait failures are treated the same: retain containment, stop the
              * tree, and never spin forever on the failed wait operation. */
+            process->posix_wait_pending = errno != ECHILD;
             process->root_reaped = true;
             process->result.outcome = process->timed_out ? CBM_PROC_HANG : CBM_PROC_KILLED;
             process->result.exit_code = -1;
@@ -2331,6 +2930,9 @@ static cbm_proc_poll_t cbm_subprocess_poll_posix(cbm_subprocess_t *process,
         return cbm_subprocess_finish_failed(process, out);
     }
     if (process->root_reaped && !group_active) {
+        if (process->posix_wait_pending) {
+            return cbm_subprocess_finish_failed(process, out);
+        }
         return cbm_subprocess_finish(process, out);
     }
     return CBM_PROC_POLL_RUNNING;
@@ -2348,14 +2950,20 @@ int cbm_subprocess_spawn(const cbm_proc_opts_t *opts, cbm_subprocess_t **out) {
         return -1;
     }
 #ifdef _WIN32
-    int spawn_rc = cbm_subprocess_spawn_win(process);
-#else
-    int spawn_rc = cbm_subprocess_spawn_posix(process);
-#endif
+    int spawn_rc = cbm_subprocess_spawn_win(process, opts->windows_stdout_handle);
     if (spawn_rc != 0) {
         cbm_subprocess_free_config(process);
         return -1;
     }
+#else
+    int spawn_rc = !atomic_load(&g_posix_spawn_closed)
+                       ? cbm_subprocess_spawn_posix(process, opts->posix_stdout_fd)
+                       : -1;
+    if (spawn_rc != 0) {
+        cbm_posix_reap_failed_spawn(process);
+        return -1;
+    }
+#endif
     process->last_activity_ms = cbm_now_ms();
     *out = process;
     return 0;
@@ -2373,6 +2981,14 @@ cbm_proc_poll_t cbm_subprocess_poll(cbm_subprocess_t *process, cbm_proc_result_t
         return CBM_PROC_POLL_TERMINAL;
     }
     if (lifecycle == CBM_SUBPROCESS_DRAINING) {
+#ifdef _WIN32
+        if (!cbm_win_drain_job_messages(process)) {
+            return CBM_PROC_POLL_RUNNING;
+        }
+        if (!process->log_file || !process->on_log_line) {
+            return cbm_subprocess_publish_terminal(process, out, true);
+        }
+#endif
         cbm_tail_result_t tail = cbm_subprocess_poll_log(process, true);
         if (tail.status == CBM_TAIL_MORE) {
             return CBM_PROC_POLL_RUNNING;
@@ -2391,6 +3007,25 @@ cbm_proc_poll_t cbm_subprocess_poll(cbm_subprocess_t *process, cbm_proc_result_t
 #else
     return cbm_subprocess_poll_posix(process, out);
 #endif
+}
+
+void cbm_subprocess_wait_for_poll(const cbm_subprocess_t *process, int max_ms) {
+    if (!process || max_ms <= 0) {
+        return;
+    }
+    int state = atomic_load_explicit(&process->lifecycle, memory_order_acquire);
+    if (state == CBM_SUBPROCESS_DRAINING || state == CBM_SUBPROCESS_TERMINAL) {
+        return; /* The remaining log batches are already available. */
+    }
+#ifdef _WIN32
+    /* After root exit a surviving descendant still needs paced job checks. */
+    if (!process->root_reaped &&
+        WaitForSingleObject(process->process, (DWORD)max_ms) != WAIT_FAILED) {
+        return;
+    }
+#endif
+    const struct timespec delay = {max_ms / 1000L, (max_ms % 1000L) * 1000L * 1000L};
+    (void)cbm_nanosleep(&delay, NULL);
 }
 
 bool cbm_subprocess_request_cancel(cbm_subprocess_t *process) {
@@ -2421,11 +3056,14 @@ void cbm_subprocess_destroy(cbm_subprocess_t *process) {
 #ifdef _WIN32
     CloseHandle(process->process);
     CloseHandle(process->job);
-#endif
     cbm_subprocess_free_config(process);
+#else
+    cbm_posix_release_process(process);
+#endif
 }
 
 int cbm_subprocess_run(const cbm_proc_opts_t *opts, cbm_proc_result_t *out) {
+    enum { SYNC_POLL_MS = 10 };
     cbm_proc_result_t local;
     if (!out) {
         out = &local;
@@ -2445,7 +3083,6 @@ int cbm_subprocess_run(const cbm_proc_opts_t *opts, cbm_proc_result_t *out) {
         }
         /* A valid owned handle has no ERROR state; invalid-argument errors are
          * rejected before this compatibility loop is entered. */
-        const struct timespec delay = {0, 10000000L}; /* 10 ms */
-        (void)cbm_nanosleep(&delay, NULL);
+        cbm_subprocess_wait_for_poll(process, SYNC_POLL_MS);
     }
 }

@@ -189,6 +189,25 @@ CONNECT_LOOPBACK = (
 )
 
 
+def _unix_socket_witness(masked: str, scope: FunctionRange) -> bool:
+    body = masked[scope.body_start + 1 : scope.body_end - 1]
+    # Bind the flagged call to its immediate constant initialization and
+    # require the unflagged fallback to live in the alternate platform branch.
+    return re.match(
+        r"\s*#[ \t]*if[ \t]+defined\s*\(\s*__linux__\s*\)\s*\|\|\s*"
+        r"defined\s*\(\s*__FreeBSD__\s*\)[ \t]*\n"
+        r"\s*int\s+flags\s*=\s*SOCK_CLOEXEC\s*\|\s*SOCK_NONBLOCK\s*;"
+        r"\s*int\s+fd\s*=\s*listener_fd\s*<\s*0\s*\?\s*"
+        r"socket\s*\(\s*AF_UNIX\s*,\s*SOCK_STREAM\s*\|\s*flags\s*,\s*0\s*\)"
+        r"\s*:\s*accept4\s*\(\s*listener_fd\s*,\s*NULL\s*,\s*NULL\s*,\s*flags\s*\)\s*;"
+        r"\s*#[ \t]*else[ \t]*\n"
+        rf"\s*int\s+fd\s*=\s*listener_fd\s*<\s*0\s*\?\s*{SOCKET_UNIX}"
+        r"\s*:\s*accept\s*\(\s*listener_fd\s*,\s*NULL\s*,\s*NULL\s*\)\s*;"
+        r"\s*#[ \t]*endif\b",
+        body,
+    ) is not None
+
+
 def _loopback_connect_witness(masked: str, call: Call, scope: FunctionRange) -> bool:
     body = masked[scope.body_start + 1 : scope.body_end - 1]
     call_offset = call.start - scope.body_start - 1
@@ -215,7 +234,8 @@ def _semantic_ok(masked: str, calls: Sequence[Call], allowance: Allowance) -> bo
     if any(scope is None or scope.name != allowance.scope for scope in scopes):
         return False
     if allowance.transport == "unix" and allowance.function == "socket":
-        return all(_fullmatch(SOCKET_UNIX, call) for call in calls)
+        scope = scopes[0] if len(calls) == 2 else None
+        return scope is not None and _unix_socket_witness(masked, scope)
     if allowance.transport == "unix" and allowance.function == "connect":
         if not all(_fullmatch(CONNECT_UNIX, call) for call in calls):
             return False
@@ -336,6 +356,39 @@ socket (AF_INET6, SOCK_STREAM, 0); socket(AF_INET, SOCK_STREAM, 0);
         "comments, literals, whitespace, or same-line calls were counted incorrectly",
     )
     _require([call.line for call in scanned] == [5, 5, 6], "call line mapping changed")
+
+    unix_socket = r'''
+static int local_socket_open(int listener_fd) {
+#if defined(__linux__) || defined(__FreeBSD__)
+    int flags = SOCK_CLOEXEC | SOCK_NONBLOCK;
+    int fd = listener_fd < 0 ? socket(AF_UNIX, SOCK_STREAM | flags, 0)
+                             : accept4(listener_fd, NULL, NULL, flags);
+#else
+    int fd = listener_fd < 0 ? socket(AF_UNIX, SOCK_STREAM, 0) : accept(listener_fd, NULL, NULL);
+#endif
+    return fd;
+}
+'''
+    unix_allowance = Allowance(
+        "src/daemon/ipc.c", "socket", 2, "unix", "local_socket_open", "self-test"
+    )
+    masked = _mask_non_code(unix_socket)
+    _require(
+        _semantic_ok(masked, _scan_calls(masked), unix_allowance),
+        "reviewed Unix socket branches were rejected",
+    )
+    for before, after in (
+        ("AF_UNIX, SOCK_STREAM |", "AF_INET, SOCK_STREAM |"),
+        ("AF_UNIX, SOCK_STREAM, 0", "AF_INET, SOCK_STREAM, 0"),
+        ("SOCK_NONBLOCK;", "SOCK_NONBLOCK;\n    flags = other_flags;"),
+        ("\n    return fd;", "\n    socket(AF_UNIX, SOCK_STREAM, 0);\n    return fd;"),
+        ("local_socket_open", "other_helper"),
+    ):
+        masked = _mask_non_code(unix_socket.replace(before, after))
+        _require(
+            not _semantic_ok(masked, _scan_calls(masked), unix_allowance),
+            f"changed Unix socket witness was accepted: {after}",
+        )
 
     safe = r'''
 static bool loopback_probe(main_daemon_ctl_socket_t socket_handle, int port) {

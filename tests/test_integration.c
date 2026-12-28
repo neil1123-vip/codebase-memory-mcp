@@ -708,6 +708,88 @@ TEST(store_bfs_multi_excludes_seeds_and_takes_min_hop) {
     PASS();
 }
 
+TEST(store_bfs_multi_both_is_union_of_directed_walks) {
+    cbm_store_t *s = cbm_store_open_memory();
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(cbm_store_upsert_project(s, "impact", "/tmp/impact"), CBM_STORE_OK);
+    enum { SEED, SECOND, CALLER, DEPENDENCY, SHARED, UPSTREAM, SIBLING, REFERENCE, NODE_COUNT };
+    const char *names[] = {
+        "seed", "second", "caller", "dependency", "shared", "upstream", "sibling", "reference",
+    };
+    int64_t ids[NODE_COUNT];
+    for (int i = 0; i < NODE_COUNT; i++) {
+        cbm_node_t node = {.project = "impact",
+                           .label = "Function",
+                           .name = names[i],
+                           .qualified_name = names[i],
+                           .file_path = "m.c"};
+        ids[i] = cbm_store_upsert_node(s, &node);
+        ASSERT_GT(ids[i], 0);
+    }
+
+    /* SHARED is reached in one inbound hop and two outbound hops. SIBLING
+     * would require changing direction mid-walk. SECOND must stay excluded. */
+    const int calls[][2] = {
+        {CALLER, SEED},     {SEED, DEPENDENCY}, {DEPENDENCY, SHARED}, {SHARED, SEED},
+        {UPSTREAM, CALLER}, {CALLER, SIBLING},  {SECOND, SEED},
+    };
+    for (size_t i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {
+        cbm_edge_t edge = {.project = "impact",
+                           .source_id = ids[calls[i][0]],
+                           .target_id = ids[calls[i][1]],
+                           .type = "CALLS"};
+        ASSERT_GT(cbm_store_insert_edge(s, &edge), 0);
+    }
+    cbm_edge_t reference = {
+        .project = "impact",
+        .source_id = ids[SEED],
+        .target_id = ids[REFERENCE],
+        .type = "REFERENCES",
+    };
+    ASSERT_GT(cbm_store_insert_edge(s, &reference), 0);
+
+    int64_t seeds[] = {ids[SEED], ids[SECOND], ids[SEED]};
+    const int expected[] = {CALLER, DEPENDENCY, SHARED, UPSTREAM};
+    const char *types[] = {"CALLS", "IMPORTS"};
+    cbm_traverse_result_t tr;
+    bool truncated;
+    ASSERT_EQ(cbm_store_bfs_multi(s, seeds, 3, "both", types, 2, 2, 4, &tr, &truncated),
+              CBM_STORE_OK);
+    ASSERT_FALSE(truncated);
+    ASSERT_EQ(tr.visited_count, 4);
+    for (int i = 0; i < tr.visited_count; i++) {
+        ASSERT_EQ(tr.visited[i].node.id, ids[expected[i]]);
+        ASSERT_EQ(tr.visited[i].hop, i < 3 ? 1 : 2);
+    }
+    cbm_store_traverse_free(&tr);
+
+    ASSERT_EQ(cbm_store_bfs_multi(s, seeds, 3, "both", NULL, 0, 2, 2, &tr, &truncated),
+              CBM_STORE_OK);
+    ASSERT_TRUE(truncated);
+    ASSERT_EQ(tr.visited_count, 2);
+    ASSERT_EQ(tr.visited[0].node.id, ids[CALLER]);
+    ASSERT_EQ(tr.visited[1].node.id, ids[DEPENDENCY]);
+    cbm_store_traverse_free(&tr);
+
+    ASSERT_EQ(cbm_store_exec(s, "CREATE TEMP TRIGGER fail_seed BEFORE INSERT ON bfs_seeds "
+                                "BEGIN SELECT RAISE(FAIL, 'seed insert failed'); END;"),
+              CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_bfs_multi(s, seeds, 3, "both", NULL, 0, 2, 4, &tr, &truncated),
+              CBM_STORE_ERR);
+    ASSERT_FALSE(truncated);
+    ASSERT_EQ(tr.visited_count, 0);
+    ASSERT_NULL(tr.visited);
+    cbm_store_close(s);
+    PASS();
+}
+
+enum { BFS_TEST_SQL_CANCEL_POLL = 4 };
+
+static bool bfs_cancel_on_sql_progress(void *context) {
+    int *polls = context;
+    return ++*polls == BFS_TEST_SQL_CANCEL_POLL;
+}
+
 /* The memory-safety ceiling reports truncation instead of silently capping.
  * A star of N callees from one seed, ceiling = N/2, must return exactly N/2
  * rows with *truncated = true. */
@@ -724,7 +806,7 @@ TEST(store_bfs_multi_reports_truncation_at_ceiling) {
                       .end_line = 2};
     int64_t hub_id = cbm_store_upsert_node(s, &hub);
     ASSERT_GT(hub_id, 0);
-    enum { N = 40, CEIL = 20 };
+    enum { N = 128, CEIL = N / 2 };
     for (int i = 0; i < N; i++) {
         char qn[32];
         snprintf(qn, sizeof(qn), "cap.c%02d", i);
@@ -746,6 +828,31 @@ TEST(store_bfs_multi_reports_truncation_at_ceiling) {
               CBM_STORE_OK);
     ASSERT_EQ(tr.visited_count, CEIL);
     ASSERT_TRUE(truncated);
+    cbm_store_traverse_free(&tr);
+
+    /* A zero-row cap permits only the startup, seeding and first scan polls in
+     * C. The fourth poll must come from SQLite while preparing or walking. */
+    int polls = 0;
+    ASSERT_EQ(cbm_store_bfs_multi_cancellable(s, &hub_id, 1, "outbound", NULL, 0, 5, 0, &tr,
+                                              &truncated, bfs_cancel_on_sql_progress, &polls),
+              CBM_STORE_CANCELLED);
+    ASSERT_EQ(polls, BFS_TEST_SQL_CANCEL_POLL);
+    ASSERT_FALSE(truncated);
+    ASSERT_EQ(tr.visited_count, 0);
+    ASSERT_NULL(tr.visited);
+
+    /* Re-acquiring the native progress handler verifies cleanup after interrupt. */
+    ASSERT_EQ(cbm_store_exec(s, "UPDATE nodes SET file_path = NULL, properties = NULL "
+                                "WHERE qualified_name = 'cap.c00';"),
+              CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_bfs_multi_cancellable(s, &hub_id, 1, "outbound", NULL, 0, 5, N, &tr,
+                                              &truncated, bfs_cancel_on_sql_progress, &polls),
+              CBM_STORE_OK);
+    ASSERT_EQ(tr.visited_count, N);
+    ASSERT_FALSE(truncated);
+    ASSERT_STR_EQ(tr.visited[0].node.qualified_name, "cap.c00");
+    ASSERT_NULL(tr.visited[0].node.file_path);
+    ASSERT_NULL(tr.visited[0].node.properties_json);
     cbm_store_traverse_free(&tr);
     cbm_store_close(s);
     PASS();
@@ -840,6 +947,7 @@ SUITE(integration) {
     RUN_TEST(integ_store_bfs_traversal);
     RUN_TEST(store_bfs_edges_survive_large_visited_set);
     RUN_TEST(store_bfs_multi_excludes_seeds_and_takes_min_hop);
+    RUN_TEST(store_bfs_multi_both_is_union_of_directed_walks);
     RUN_TEST(store_bfs_multi_reports_truncation_at_ceiling);
 
     /* Pipeline API tests (no db needed) */

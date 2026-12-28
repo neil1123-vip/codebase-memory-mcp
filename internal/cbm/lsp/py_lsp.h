@@ -11,6 +11,8 @@
 // The method_names_str of a PyStarImport record that leaves out the same names
 // as the module's star record before it (pass_lsp_cross.c writes them once).
 #define CBM_PY_STAR_SAME_NAMES "|"
+/* Shared by the freshly collected and stored Python namespace paths. */
+void cbm_py_mark_module_classes(CBMLSPDef *defs, int count, const CBMPyNamespaceFacts *facts);
 
 // Lambda body record. When a lambda is assigned to a name (`fn =
 // lambda x: x.method()`), we stash its parameter list + body so the
@@ -59,6 +61,7 @@ typedef struct {
     CBMArena *arena;
     const char *source;
     int source_len;
+    const char *project_name;
     const CBMTypeRegistry *registry;
     /* Writable head of the registry chain (the per-file overlay, or the
      * per-file registry on the non-cross path); refinements go here via
@@ -245,6 +248,12 @@ void cbm_py_lsp_test_bind_external_classes(PyLSPContext *ctx, TSNode root);
 // Status variants distinguish memo/depth failure; bool wrappers report success.
 // Existing no-op/parser exits retain their previous behavior.
 // rel_path: the file's path, as for cbm_run_py_lsp; the bool wrappers pass NULL.
+
+CBMLSPStatus cbm_run_py_lsp_cross_in_project_status(
+    CBMArena *arena, const char *source, int source_len, const char *module_qn,
+    const char *rel_path, const char *project_name, CBMTypeRegistry *reg, CBMLSPDef *defs, int def_count,
+    const char **import_names, const char **import_qns, int import_count, TSTree *cached_tree,
+    CBMResolvedCallArray *out, CBMCallArray *synthetic_calls);
 
 CBMLSPStatus cbm_run_py_lsp_cross_status(CBMArena *arena, const char *source, int source_len,
                                          const char *module_qn, const char *rel_path,

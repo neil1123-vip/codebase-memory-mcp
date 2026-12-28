@@ -87,6 +87,11 @@ void cbm_pipeline_get_resource_violation(const cbm_pipeline_t *p,
  * CPU headroom; foreground pipelines retain the initial-index all-core policy. */
 void cbm_pipeline_set_background(cbm_pipeline_t *p, bool background);
 
+/* Independent of CPU headroom. Automatic discovery requires a Git root
+ * and prunes temporary directories, including during manifest rechecks. */
+void cbm_pipeline_set_automatic(cbm_pipeline_t *p);
+bool cbm_pipeline_is_automatic(const cbm_pipeline_t *p);
+
 /* Resolve the worker policy for this pipeline, including environment and
  * crash-recovery overrides. */
 int cbm_pipeline_worker_count(const cbm_pipeline_t *p);
@@ -242,6 +247,13 @@ void cbm_pipeline_unlock(void);
  * Caller must free() the returned string. */
 char *cbm_pipeline_fqn_compute(const char *project, const char *rel_path, const char *name);
 
+/* Discovered paths use '/' as the only separator on POSIX. Caller frees each result. */
+char *cbm_pipeline_fqn_file(const char *project, const char *path);
+char *cbm_pipeline_fqn_repo_folder(const char *project, const char *path);
+char *cbm_pipeline_fqn_repo_module(const char *project, const char *path, bool module_is_dir);
+/* The already extension-stripped path of a repository module. */
+char *cbm_pipeline_fqn_repo_module_stem(const char *project, const char *path);
+
 /* Module QN: project.dir.parts (no name). Caller must free(). */
 char *cbm_pipeline_fqn_module(const char *project, const char *rel_path);
 
@@ -263,7 +275,7 @@ char *cbm_pipeline_fqn_folder(const char *project, const char *rel_dir);
 /* Resolve an import specifier that uses a relative path (./foo, ../bar, .foo,
  * or an unqualified local name like "foo.h") against the importing file's
  * path.  Returns a malloc'd normalized relative path without extension
- * (e.g. "src/api/helpers") suitable for passing to cbm_pipeline_fqn_module,
+ * (e.g. "src/api/helpers") suitable for passing to cbm_pipeline_fqn_repo_module_stem,
  * or NULL if the specifier is not a relative path (bare module names like
  * "lodash", "django", "github.com/foo/bar" return NULL — the caller should
  * treat those as external/unresolvable). Handles ".", "..", and leading
@@ -274,6 +286,13 @@ char *cbm_pipeline_resolve_relative_import(const char *source_rel, const char *m
  * Replaces / and : with -, collapses --, trims leading -.
  * Caller must free() the returned string. */
 char *cbm_project_name_from_path(const char *abs_path);
+
+/* Sanitize a nonempty index label without accessing the filesystem, or derive
+ * the name from repo_path when no label is supplied. Caller frees. */
+char *cbm_project_name_for_index(const char *repo_path, const char *name_override);
+
+/* Release the name returned by the project-name functions. */
+void cbm_project_name_free(char *name);
 
 /* The name-mapping half of cbm_project_name_from_path, WITHOUT path
  * canonicalization: maps any string to the stored project-name form (unsafe

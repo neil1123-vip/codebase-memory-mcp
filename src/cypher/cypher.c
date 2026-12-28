@@ -13,6 +13,7 @@
 #include "foundation/limits.h"
 #include "foundation/log.h"
 #include "foundation/hash_table.h"
+#include "foundation/mem.h"
 #include "foundation/mem_core.h"
 #include "foundation/str_util.h"
 
@@ -3297,39 +3298,222 @@ static bool check_inline_props(const cbm_node_t *n, const cbm_prop_filter_t *pro
 
 /* ── Result building helpers ────────────────────────────────────── */
 
+/* Bound bytes held by all live result builders in one query. */
+#define CYPHER_RESULT_BUDGET ((size_t)128 * 1024 * 1024)
+
 typedef struct {
+    size_t limit;
+    size_t used;
+    bool exhausted;
+} result_budget_t;
+
+typedef struct {
+    result_budget_t *budget;
     const char ***rows;
     int row_count;
     int row_cap;
+    size_t table_bytes;
     const char **columns;
     int col_count;
+    bool oom;
 } result_builder_t;
 
-static void rb_init(result_builder_t *rb) {
-    memset(rb, 0, sizeof(*rb));
-    rb->row_cap = CBM_SZ_32;
-    rb->rows = malloc(rb->row_cap * sizeof(const char **));
+static void rb_budget_exhausted(result_builder_t *rb) {
+    rb->budget->exhausted = true;
+    rb->oom = true;
+}
+
+static size_t rb_charge(const void *block, size_t requested) {
+    size_t usable = cbm_mem_usable_size(block);
+    return usable > requested ? usable : requested;
+}
+
+static void *rb_alloc(result_builder_t *rb, size_t bytes, size_t *charged) {
+    if (rb->oom) {
+        return NULL;
+    }
+    size_t available = rb->budget->limit - rb->budget->used;
+    if (bytes > available) {
+        rb_budget_exhausted(rb);
+        return NULL;
+    }
+    void *block = cbm_alloc(CBM_MEM_CLASS_OTHER, bytes);
+    if (!block) {
+        rb->oom = true;
+        return NULL;
+    }
+    size_t actual = rb_charge(block, bytes);
+    if (actual > available) {
+        cbm_free(CBM_MEM_CLASS_OTHER, block);
+        rb_budget_exhausted(rb);
+        return NULL;
+    }
+    *charged = actual;
+    rb->budget->used += actual;
+    return block;
+}
+
+static void rb_release(result_budget_t *budget, void *block, size_t charge) {
+    if (budget) {
+        budget->used -= charge;
+    }
+    cbm_free(CBM_MEM_CLASS_OTHER, block);
+}
+
+/* Return the replacement even if allocator rounding exceeds the limit, so the
+ * caller keeps it reachable for cleanup. The sticky error prevents further work. */
+static void *rb_resize(result_builder_t *rb, void *block, size_t bytes, size_t *charge) {
+    size_t other = rb->budget->used - *charge;
+    size_t available = rb->budget->limit - other;
+    if (bytes > available) {
+        rb_budget_exhausted(rb);
+        return NULL;
+    }
+    void *grown = block ? cbm_realloc(CBM_MEM_CLASS_OTHER, block, bytes)
+                        : cbm_alloc(CBM_MEM_CLASS_OTHER, bytes);
+    if (!grown) {
+        rb->oom = true;
+        return NULL;
+    }
+    *charge = rb_charge(grown, bytes);
+    rb->budget->used = other + *charge;
+    if (*charge > available) {
+        rb_budget_exhausted(rb);
+    }
+    return grown;
+}
+
+static bool rb_reserve_rows(result_builder_t *rb, int additional) {
+    if (additional <= rb->row_cap - rb->row_count) {
+        return true;
+    }
+    if (additional > INT_MAX - rb->row_count) {
+        rb_budget_exhausted(rb);
+        return false;
+    }
+    int needed = rb->row_count + additional;
+    int grown = rb->row_cap ? rb->row_cap * PAIR_LEN : CBM_SZ_32;
+    int capacity = grown > needed ? grown : needed;
+    /* Realloc replaces the original table; every other live block stays charged. */
+    size_t used_without_table = rb->budget->used - rb->table_bytes;
+    size_t available = rb->budget->limit - used_without_table;
+    size_t available_slots = available / sizeof(*rb->rows);
+    if ((size_t)needed > available_slots) {
+        rb_budget_exhausted(rb);
+        return false;
+    }
+    if ((size_t)capacity > available_slots) {
+        size_t spare_slots = available_slots - (size_t)needed;
+        capacity = needed + (int)(spare_slots / PAIR_LEN);
+    }
+    size_t bytes = (size_t)capacity * sizeof(*rb->rows);
+    const char ***rows = rb_resize(rb, rb->rows, bytes, &rb->table_bytes);
+    if (!rows) {
+        return false;
+    }
+    rb->rows = rows;
+    rb->row_cap = capacity;
+    return !rb->oom;
+}
+
+/* Owning header for the public cell pointers and trailing string storage.
+ * The saved charge also covers platforms without usable-size introspection. */
+typedef struct {
+    size_t charge;
+    const char *cells[];
+} result_row_t;
+
+static const char **rb_copy_row(result_builder_t *rb, const char **values, int count) {
+    size_t lengths[CBM_SZ_128 +
+                   CBM_CYPHER_ORDER_KEYS_MAX]; /* The widest projection uses the same bound. */
+    if (count > CBM_SZ_128 + CBM_CYPHER_ORDER_KEYS_MAX) {
+        return NULL;
+    }
+    size_t slots = count > 0 ? (size_t)count : SKIP_ONE;
+    size_t bytes = sizeof(result_row_t) + (slots * sizeof(const char *));
+    for (int i = 0; i < count; i++) {
+        size_t len = values[i] ? strlen(values[i]) : 0;
+        if (len >= SIZE_MAX - bytes) {
+            return NULL;
+        }
+        lengths[i] = len + SKIP_ONE;
+        bytes += lengths[i];
+    }
+    size_t charge = 0;
+    result_row_t *row = rb_alloc(rb, bytes, &charge);
+    if (!row) {
+        return NULL;
+    }
+    row->charge = charge;
+    char *cell = (char *)(row->cells + slots);
+    for (int i = 0; i < count; i++) {
+        memcpy(cell, values[i] ? values[i] : "", lengths[i]);
+        row->cells[i] = cell;
+        cell += lengths[i];
+    }
+    return row->cells;
+}
+
+static void rb_release_row(result_budget_t *budget, const char **cells) {
+    if (cells) {
+        result_row_t *row = (result_row_t *)((char *)cells - offsetof(result_row_t, cells));
+        rb_release(budget, row, row->charge);
+    }
 }
 
 static void rb_set_columns(result_builder_t *rb, const char **cols, int count) {
-    rb->columns = malloc((count > 0 ? (size_t)count : SKIP_ONE) * sizeof(const char *));
     for (int i = 0; i < count; i++) {
-        rb->columns[i] = heap_strdup(cols[i]);
+        if (!cols[i]) {
+            rb->oom = true;
+            return;
+        }
     }
-    rb->col_count = count;
+    if (!rb->oom) {
+        rb->columns = rb_copy_row(rb, cols, count);
+        rb->oom = !rb->columns;
+        rb->col_count = rb->oom ? 0 : count;
+    }
 }
 
 static void rb_add_row(result_builder_t *rb, const char **values) {
-    if (rb->row_count >= rb->row_cap) {
-        rb->row_cap *= PAIR_LEN;
-        rb->rows = safe_realloc(rb->rows, rb->row_cap * sizeof(const char **));
+    if (!rb_reserve_rows(rb, SKIP_ONE)) {
+        rb->oom = true;
+        return;
     }
-    const char **row =
-        malloc((rb->col_count > 0 ? (size_t)rb->col_count : SKIP_ONE) * sizeof(const char *));
-    for (int i = 0; i < rb->col_count; i++) {
-        row[i] = values[i] ? heap_strdup(values[i]) : heap_strdup("");
+    const char **row = rb_copy_row(rb, values, rb->col_count);
+    if (!row) {
+        rb->oom = true;
+        return;
     }
     rb->rows[rb->row_count++] = row;
+}
+
+static bool cypher_deadline_sample(int index);
+
+static bool rb_append_rows(result_builder_t *rb, result_builder_t *branch) {
+    if (!branch->row_count) {
+        return true;
+    }
+    if (!rb_reserve_rows(rb, branch->row_count)) {
+        return false;
+    }
+    /* Wider branches are projected onto the first branch's columns. */
+    if (branch->col_count > rb->col_count) {
+        for (int i = 0; i < branch->row_count && !rb->oom; i++) {
+            if (cypher_deadline_sample(i)) {
+                return false;
+            }
+            rb_add_row(rb, branch->rows[i]);
+            rb_release_row(branch->budget, branch->rows[i]);
+            branch->rows[i] = NULL;
+        }
+        return !rb->oom;
+    }
+    /* Move the rows. rb_free still owns the branch headers and pointer array. */
+    memcpy(rb->rows + rb->row_count, branch->rows, (size_t)branch->row_count * sizeof(*rb->rows));
+    rb->row_count += branch->row_count;
+    branch->row_count = 0;
+    return true;
 }
 
 /* ── DISTINCT while projecting (#1364) ─────────────────────────────
@@ -3342,40 +3526,58 @@ static void rb_add_row(result_builder_t *rb, const char **values) {
  * rows past the cap are probed (no insert) solely to decide `truncated`. */
 typedef struct {
     CBMHashTable *seen; /* row key -> the same heap key; NULL = not DISTINCT */
+    size_t keys_charge;
 } rb_distinct_t;
 
-static void rb_distinct_init(rb_distinct_t *d, bool distinct) {
-    d->seen = distinct ? cbm_ht_create(CBM_SZ_64) : NULL;
+static void rb_distinct_init(result_builder_t *rb, rb_distinct_t *d, bool distinct) {
+    if (distinct && !rb->oom) {
+        d->seen = cbm_ht_create(CBM_SZ_64);
+        rb->oom = !d->seen;
+    }
 }
 
-static void rb_distinct_free_key(const char *key, void *value, void *userdata) {
+static void rb_free_key(const char *key, void *value, void *userdata) {
     (void)key;
     (void)userdata;
     cbm_free(CBM_MEM_CLASS_OTHER, value);
 }
 
-static void rb_distinct_free(rb_distinct_t *d) {
+static void rb_distinct_free(result_budget_t *budget, rb_distinct_t *d) {
     if (d->seen) {
-        cbm_ht_foreach(d->seen, rb_distinct_free_key, NULL);
+        cbm_ht_foreach(d->seen, rb_free_key, NULL);
         cbm_ht_free(d->seen);
         d->seen = NULL;
     }
+    budget->used -= d->keys_charge;
+    d->keys_charge = 0;
+}
+
+/* The insertion API also returns NULL when it accepts a new key. */
+static bool rb_table_add(CBMHashTable *table, const char *key, void *value) {
+    uint32_t count = cbm_ht_count(table);
+    cbm_ht_set(table, key, value);
+    return cbm_ht_count(table) != count;
 }
 
 /* Length-prefixed row key ("<len>:<value>" per column), so no value content
  * can make two different rows collide. NULL projects as "" (as rb_add_row). */
-static char *rb_distinct_row_key(const char **vals, int n) {
+static char *rb_distinct_row_key(result_builder_t *rb, const char **vals, size_t *charge) {
     size_t total = SKIP_ONE;
-    for (int i = 0; i < n; i++) {
-        total += (vals[i] ? strlen(vals[i]) : 0) + CBM_SZ_32;
+    for (int i = 0; i < rb->col_count; i++) {
+        size_t len = vals[i] ? strlen(vals[i]) : 0;
+        if (total > SIZE_MAX - CBM_SZ_32 || len > SIZE_MAX - total - CBM_SZ_32) {
+            rb_budget_exhausted(rb);
+            return NULL;
+        }
+        total += len + CBM_SZ_32;
     }
-    char *key = cbm_alloc(CBM_MEM_CLASS_OTHER, total);
+    char *key = rb_alloc(rb, total, charge);
     if (!key) {
         return NULL;
     }
     size_t pos = 0;
     key[0] = '\0';
-    for (int i = 0; i < n; i++) {
+    for (int i = 0; i < rb->col_count; i++) {
         const char *v = vals[i] ? vals[i] : "";
         int w = snprintf(key + pos, total - pos, "%zu:%s", strlen(v), v);
         if (w > 0) {
@@ -3385,31 +3587,27 @@ static char *rb_distinct_row_key(const char **vals, int n) {
     return key;
 }
 
-/* Admission for one projected row. Returns false for a row DISTINCT already
- * holds. On true, *key_out is the key to hand to rb_distinct_keep (NULL when
- * not DISTINCT, or when the key allocation failed — the row is then admitted
- * without de-duplication rather than dropped). */
-static bool rb_distinct_is_new(const rb_distinct_t *d, const char **vals, int n, char **key_out) {
-    *key_out = NULL;
+/* Return whether the row is new, remembering it only when it will be kept. */
+static bool rb_distinct_is_new(result_builder_t *rb, rb_distinct_t *d, const char **vals,
+                               bool remember) {
     if (!d->seen) {
         return true;
     }
-    char *key = rb_distinct_row_key(vals, n);
+    size_t charge = 0;
+    char *key = rb_distinct_row_key(rb, vals, &charge);
     if (!key) {
-        return true;
-    }
-    if (cbm_ht_has(d->seen, key)) {
-        cbm_free(CBM_MEM_CLASS_OTHER, key);
         return false;
     }
-    *key_out = key;
-    return true;
-}
-
-static void rb_distinct_keep(rb_distinct_t *d, char *key) {
-    if (key) {
-        cbm_ht_set(d->seen, key, key);
+    bool new_row = !cbm_ht_has(d->seen, key);
+    if (new_row && remember) {
+        if (rb_table_add(d->seen, key, key)) {
+            d->keys_charge += charge;
+            return true;
+        }
+        rb->oom = true;
     }
+    rb_release(rb->budget, key, charge);
+    return new_row && !rb->oom;
 }
 
 /* Add one projected row under a row cap, de-duplicating when DISTINCT.
@@ -3417,32 +3615,24 @@ static void rb_distinct_keep(rb_distinct_t *d, char *key) {
  * stops there, and flags truncation when the cap is the engine budget. A
  * duplicate past the cap is neither kept nor evidence of truncation. */
 static bool rb_add_row_capped(result_builder_t *rb, rb_distinct_t *d, const char **vals, int cap) {
-    char *key = NULL;
-    if (!rb_distinct_is_new(d, vals, rb->col_count, &key)) {
+    bool full = rb->row_count >= cap;
+    if (!rb_distinct_is_new(rb, d, vals, !full)) {
         return true;
     }
-    if (rb->row_count >= cap) {
-        cbm_free(CBM_MEM_CLASS_OTHER, key);
+    if (full) {
         return false;
     }
-    rb_distinct_keep(d, key);
     rb_add_row(rb, vals);
     return true;
 }
 
 /* ── Main execution ─────────────────────────────────────────────── */
 
-/* Hard ceiling: queries returning more than this trigger an error instead of data.
- * Prevents accidental multi-GB JSON payloads from unbounded MATCH (n) RETURN n. */
-#define CYPHER_RESULT_CEILING 100000
+/* Legacy upper bound for callers that supply a positive row limit. */
+#define CYPHER_LEGACY_RESULT_CEILING 100000
 
-/* Wall-clock execution deadline (#601). The row ceiling above only fires once
- * rows exist, but an unbounded `OPTIONAL MATCH` over the full node set (or a
- * GROUP BY with ~one group per node) does O(bindings x groups) work and can run
- * for minutes — exhausting RAM/CPU — before a single row is produced, so the
- * ceiling never trips and the caller just hangs. A monotonic deadline aborts
- * such runaway queries with a clear, actionable error. Checked (throttled) in
- * the scan, expansion and aggregation hot loops. */
+/* Wall-clock execution deadline (#601). Bound work even before a result row
+ * exists, e.g. during a full-graph expansion or a grouped aggregation. */
 #define CYPHER_DEADLINE_BUDGET_MS 30000  /* 30s: generous for legit heavy queries */
 #define CYPHER_DEADLINE_CHECK_MASK 0x3FF /* sample the clock every 1024 iterations */
 
@@ -3494,6 +3684,11 @@ static bool cypher_deadline_exceeded(void) {
         return true;
     }
     return false;
+}
+
+static bool cypher_deadline_sample(int index) {
+    return index != 0 && ((unsigned int)index & (unsigned int)CYPHER_DEADLINE_CHECK_MASK) == 0 &&
+           cypher_deadline_exceeded();
 }
 
 /* Test-only: force the execution budget (ms) for subsequent queries on this
@@ -3716,6 +3911,10 @@ static void scan_pattern_nodes(cbm_store_t *store, const char *project, cbm_node
         cbm_store_find_nodes_by_label(store, project, first->label, out_nodes, out_count);
     } else {
         cbm_store_find_nodes(store, project, out_nodes, out_count);
+    }
+    if (!*out_nodes) {
+        *out_count = 0;
+        return;
     }
     /* Apply inline property filters — free rejected nodes' strings */
     if (first->prop_count > 0) {
@@ -4016,46 +4215,57 @@ static void expand_pattern_rels(cbm_store_t *store, cbm_pattern_t *pat, binding_
 /* Compare items a and b; positive means a sorts after b. */
 typedef int (*cypher_index_cmp_fn)(const void *ctx, int a, int b);
 
-/* Stable sort of idx[0..n). Both this and the bubble sorts it replaces are
- * stable, so for any consistent ordering they give the same permutation. An
- * item moves before an earlier one only when cmp(earlier, item) > 0, which is
- * the bubble sorts' swap test. Without scratch memory it degrades to an
- * insertion sort with the same test and result. */
-static void cypher_stable_sort(int *idx, int n, cypher_index_cmp_fn cmp, const void *ctx) {
-    if (n < PAIR_LEN) {
-        return;
-    }
-    int *tmp = cbm_alloc(CBM_MEM_CLASS_OTHER, (size_t)n * sizeof(int));
-    if (!tmp) {
-        for (int i = SKIP_ONE; i < n; i++) {
-            for (int j = i; j > 0 && cmp(ctx, idx[j - SKIP_ONE], idx[j]) > 0; j--) {
-                int swap = idx[j];
-                idx[j] = idx[j - SKIP_ONE];
-                idx[j - SKIP_ONE] = swap;
-            }
+static bool cypher_index_insertion_sort(int *idx, int n, cypher_index_cmp_fn cmp, const void *ctx) {
+    for (int i = SKIP_ONE; i < n; i++) {
+        if (cypher_deadline_sample(i)) {
+            return false;
         }
-        return;
+        for (int j = i; j > 0 && cmp(ctx, idx[j - SKIP_ONE], idx[j]) > 0; j--) {
+            int swap = idx[j];
+            idx[j] = idx[j - SKIP_ONE];
+            idx[j - SKIP_ONE] = swap;
+        }
+    }
+    return true;
+}
+
+static void cypher_merge_indexes(const int *idx, int *tmp, int64_t lo, int64_t mid, int64_t hi,
+                                 cypher_index_cmp_fn cmp, const void *ctx) {
+    int64_t i = lo;
+    int64_t j = mid;
+    int64_t k = lo;
+    while (i < mid && j < hi) {
+        tmp[k++] = cmp(ctx, idx[i], idx[j]) > 0 ? idx[j++] : idx[i++];
+    }
+    while (i < mid) {
+        tmp[k++] = idx[i++];
+    }
+    while (j < hi) {
+        tmp[k++] = idx[j++];
+    }
+}
+
+/* Equal keys keep input order in both the merge and insertion sorts. */
+static bool cypher_stable_sort(int *idx, int *tmp, int n, cypher_index_cmp_fn cmp,
+                               const void *ctx) {
+    if (n < PAIR_LEN) {
+        return true;
+    }
+    if (!tmp) {
+        return cypher_index_insertion_sort(idx, n, cmp, ctx);
     }
     for (int64_t width = SKIP_ONE; width < n; width *= PAIR_LEN) {
+        if (n > CYPHER_DEADLINE_CHECK_MASK && cypher_deadline_exceeded()) {
+            return false;
+        }
         for (int64_t lo = 0; lo < n; lo += PAIR_LEN * width) {
             int64_t mid = lo + width < n ? lo + width : n;
             int64_t hi = mid + width < n ? mid + width : n;
-            int64_t i = lo;
-            int64_t j = mid;
-            int64_t k = lo;
-            while (i < mid && j < hi) {
-                tmp[k++] = cmp(ctx, idx[i], idx[j]) > 0 ? idx[j++] : idx[i++];
-            }
-            while (i < mid) {
-                tmp[k++] = idx[i++];
-            }
-            while (j < hi) {
-                tmp[k++] = idx[j++];
-            }
+            cypher_merge_indexes(idx, tmp, lo, mid, hi, cmp, ctx);
         }
         memcpy(idx, tmp, (size_t)n * sizeof(int));
     }
-    cbm_free(CBM_MEM_CLASS_OTHER, tmp);
+    return true;
 }
 
 /* String key → the index it was first recorded with. Keys are copied: the
@@ -4217,25 +4427,16 @@ static void rb_apply_order_by(result_builder_t *rb, const cbm_return_clause_t *r
     }
     int n = rb->row_count;
     rb_order_ctx_t ctx = {.cols = cols, .numeric = numeric, .descs = descs, .keys = keys};
-    int *idx = cbm_alloc(CBM_MEM_CLASS_OTHER, (size_t)n * sizeof(int));
-    const char ***rows = cbm_alloc(CBM_MEM_CLASS_OTHER, (size_t)n * sizeof(const char **));
-    if (!idx || !rows) {
-        /* No scratch memory: insertion sort in place, same comparisons. */
-        cbm_free(CBM_MEM_CLASS_OTHER, idx);
-        cbm_free(CBM_MEM_CLASS_OTHER, rows);
-        for (int i = SKIP_ONE; i < n; i++) {
-            for (int j = i; j > 0 && rb_order_compare_rows(&ctx, rb->rows[j - SKIP_ONE],
-                                                           rb->rows[j], NULL, NULL) > 0;
-                 j--) {
-                const char **tmp = rb->rows[j];
-                rb->rows[j] = rb->rows[j - SKIP_ONE];
-                rb->rows[j - SKIP_ONE] = tmp;
-            }
-        }
-        return;
-    }
-    int *values = cbm_alloc(CBM_MEM_CLASS_OTHER, (size_t)n * (size_t)keys * sizeof(int));
-    for (int r = 0; r < n; r++) {
+    size_t index_bytes = 0;
+    size_t rows_bytes = 0;
+    size_t values_bytes = 0;
+    int *idx = rb_alloc(rb, (size_t)n * PAIR_LEN * sizeof(*idx), &index_bytes);
+    const char ***rows = idx ? rb_alloc(rb, (size_t)n * sizeof(*rows), &rows_bytes) : NULL;
+    size_t values_size = (size_t)n * (size_t)keys * sizeof(int);
+    int *values = rows && values_size <= (rb->budget->limit - rb->budget->used) / PAIR_LEN
+                      ? rb_alloc(rb, values_size, &values_bytes)
+                      : NULL;
+    for (int r = 0; rows && !rb->oom && r < n; r++) {
         idx[r] = r;
         rows[r] = rb->rows[r];
         for (int k = 0; values && k < keys; k++) {
@@ -4245,13 +4446,14 @@ static void rb_apply_order_by(result_builder_t *rb, const cbm_return_clause_t *r
     }
     ctx.rows = rows;
     ctx.values = values;
-    cypher_stable_sort(idx, n, rb_order_compare, &ctx);
-    for (int r = 0; r < n; r++) {
-        rb->rows[r] = rows[idx[r]];
+    if (rows && !rb->oom && cypher_stable_sort(idx, idx + n, n, rb_order_compare, &ctx)) {
+        for (int r = 0; r < n; r++) {
+            rb->rows[r] = rows[idx[r]];
+        }
     }
-    cbm_free(CBM_MEM_CLASS_OTHER, values);
-    cbm_free(CBM_MEM_CLASS_OTHER, rows);
-    cbm_free(CBM_MEM_CLASS_OTHER, idx);
+    rb_release(rb->budget, values, values_bytes);
+    rb_release(rb->budget, rows, rows_bytes);
+    rb_release(rb->budget, idx, index_bytes);
 }
 
 static void rb_apply_skip_limit(result_builder_t *rb, int skip_n, int limit,
@@ -4259,19 +4461,13 @@ static void rb_apply_skip_limit(result_builder_t *rb, int skip_n, int limit,
     /* Skip */
     if (skip_n > 0 && skip_n < rb->row_count) {
         for (int i = 0; i < skip_n; i++) {
-            for (int c = 0; c < rb->col_count; c++) {
-                safe_str_free(&rb->rows[i][c]);
-            }
-            free(rb->rows[i]);
+            rb_release_row(rb->budget, rb->rows[i]);
         }
         memmove(rb->rows, rb->rows + skip_n, (rb->row_count - skip_n) * sizeof(const char **));
         rb->row_count -= skip_n;
     } else if (skip_n >= rb->row_count) {
         for (int i = 0; i < rb->row_count; i++) {
-            for (int c = 0; c < rb->col_count; c++) {
-                safe_str_free(&rb->rows[i][c]);
-            }
-            free(rb->rows[i]);
+            rb_release_row(rb->budget, rb->rows[i]);
         }
         rb->row_count = 0;
     }
@@ -4281,113 +4477,56 @@ static void rb_apply_skip_limit(result_builder_t *rb, int skip_n, int limit,
             g_cypher_truncated = true;
         }
         for (int i = limit; i < rb->row_count; i++) {
-            for (int c = 0; c < rb->col_count; c++) {
-                safe_str_free(&rb->rows[i][c]);
-            }
-            free(rb->rows[i]);
+            rb_release_row(rb->budget, rb->rows[i]);
         }
         rb->row_count = limit;
     }
-}
-
-/* A row's DISTINCT identity: every column, length-prefixed so no value can
- * run into the next — equal keys exactly when every column is equal. Built in
- * *buf (grown as needed); NULL when out of memory. */
-static const char *rb_row_key(const result_builder_t *rb, const char **row, char **buf,
-                              size_t *cap) {
-    size_t need = SKIP_ONE;
-    for (int c = 0; c < rb->col_count; c++) {
-        need += strlen(row[c]) + CBM_SZ_32;
-    }
-    if (need > *cap) {
-        char *grown = cbm_realloc(CBM_MEM_CLASS_OTHER, *buf, need);
-        if (!grown) {
-            return NULL;
-        }
-        *buf = grown;
-        *cap = need;
-    }
-    size_t used = 0;
-    for (int c = 0; c < rb->col_count; c++) {
-        size_t len = strlen(row[c]);
-        char prefix[CBM_SZ_32];
-        int prefix_len = snprintf(prefix, sizeof(prefix), "%zu:", len);
-        if (prefix_len <= 0 || (size_t)prefix_len >= sizeof(prefix) ||
-            (size_t)prefix_len + len >= *cap - used) {
-            return NULL; /* cannot happen: `need` reserved this */
-        }
-        memcpy(*buf + used, prefix, (size_t)prefix_len);
-        used += (size_t)prefix_len;
-        memcpy(*buf + used, row[c], len);
-        used += len;
-    }
-    (*buf)[used] = '\0';
-    return *buf;
-}
-
-/* Whether row i equals one of the first `kept` rows, column by column. */
-static bool rb_row_seen_before(const result_builder_t *rb, int i, int kept) {
-    for (int j = 0; j < kept; j++) {
-        bool same = true;
-        for (int c = 0; c < rb->col_count && same; c++) {
-            same = strcmp(rb->rows[i][c], rb->rows[j][c]) == 0;
-        }
-        if (same) {
-            return true;
-        }
-    }
-    return false;
 }
 
 static void rb_apply_distinct(result_builder_t *rb) {
     if (rb->row_count <= SKIP_ONE) {
         return;
     }
-    cypher_key_index_t seen = {0};
-    char *key_buf = NULL;
-    size_t key_cap = 0;
+    rb_distinct_t seen = {0};
+    rb_distinct_init(rb, &seen, true);
     int kept = 0;
-    for (int i = 0; i < rb->row_count; i++) {
-        const char *key = rb_row_key(rb, rb->rows[i], &key_buf, &key_cap);
-        seen.failed = seen.failed || !key;
-        int found = key_index_find(&seen, key);
-        bool dup = found == KEY_INDEX_UNKNOWN ? rb_row_seen_before(rb, i, kept) : found >= 0;
-        if (!dup) {
-            key_index_add(&seen, key, kept);
+    for (int i = 0; i < rb->row_count && !rb->oom; i++) {
+        if (cypher_deadline_sample(i)) {
+            break;
+        }
+        if (rb_distinct_is_new(rb, &seen, rb->rows[i], true)) {
             if (kept != i) {
                 rb->rows[kept] = rb->rows[i];
+                rb->rows[i] = NULL;
             }
             kept++;
-        } else {
-            for (int c = 0; c < rb->col_count; c++) {
-                safe_str_free(&rb->rows[i][c]);
-            }
-            free(rb->rows[i]);
+        } else if (!rb->oom) {
+            rb_release_row(rb->budget, rb->rows[i]);
+            rb->rows[i] = NULL;
         }
     }
-    rb->row_count = kept;
-    key_index_free(&seen);
-    cbm_free(CBM_MEM_CLASS_OTHER, key_buf);
+    /* Retain the original extent on failure so cleanup reaches unvisited rows. */
+    if (!rb->oom && !g_cypher_timed_out) {
+        rb->row_count = kept;
+    }
+    rb_distinct_free(rb->budget, &seen);
 }
 
 static void rb_free(result_builder_t *rb) {
     for (int i = 0; i < rb->row_count; i++) {
-        for (int c = 0; c < rb->col_count; c++) {
-            safe_str_free(&rb->rows[i][c]);
-        }
-        free(rb->rows[i]);
+        rb_release_row(rb->budget, rb->rows[i]);
     }
-    free(rb->rows);
-    for (int i = 0; i < rb->col_count; i++) {
-        safe_str_free(&rb->columns[i]);
-    }
-    free(rb->columns);
+    rb_release(rb->budget, rb->rows, rb->table_bytes);
+    rb_release_row(rb->budget, rb->columns);
 }
 
 /* ── Get projection value for a binding + return item ─────────── */
 
 /* Build a JSON list of a node's non-null property keys: keys(n). */
 static const char *node_keys_list(const cbm_node_t *n, char *buf, size_t buf_sz) {
+    if (buf_sz < 3) {
+        return "[]";
+    }
     const struct {
         const char *k;
         bool present;
@@ -4399,25 +4538,22 @@ static const char *node_keys_list(const cbm_node_t *n, char *buf, size_t buf_sz)
         {"start_line", n->start_line > 0},
         {"end_line", n->end_line > 0},
     };
-    size_t pos = 0;
+    size_t pos = 1;
     bool first = true;
-    if (pos < buf_sz - SKIP_ONE) {
-        buf[pos++] = '[';
-    }
-    for (size_t i = 0; i < sizeof(ks) / sizeof(ks[0]) && pos < buf_sz - SKIP_ONE; i++) {
+    buf[0] = '[';
+    for (size_t i = 0; i < sizeof(ks) / sizeof(ks[0]); i++) {
         if (!ks[i].present) {
             continue;
         }
-        int w = snprintf(buf + pos, buf_sz - pos, "%s\"%s\"", first ? "" : ",", ks[i].k);
-        if (w < 0 || (size_t)w >= buf_sz - pos) {
+        size_t room = buf_sz - pos - SKIP_ONE; /* Reserve the closing bracket. */
+        int w = snprintf(buf + pos, room, "%s\"%s\"", first ? "" : ",", ks[i].k);
+        if (w < 0 || (size_t)w >= room) {
             break;
         }
         pos += (size_t)w;
         first = false;
     }
-    if (pos < buf_sz - SKIP_ONE) {
-        buf[pos++] = ']';
-    }
+    buf[pos++] = ']';
     buf[pos] = '\0';
     return buf;
 }
@@ -4741,6 +4877,20 @@ static int with_order_compare(const void *context, int a, int b) {
     return cmp;
 }
 
+/* No scratch memory: insertion sort in place, using the same comparisons. */
+static void with_order_insertion_sort(binding_t *bindings, int count,
+                                      const cbm_return_clause_t *wc) {
+    for (int i = SKIP_ONE; i < count; i++) {
+        for (int j = i;
+             j > 0 && with_order_compare_bindings(wc, &bindings[j - SKIP_ONE], &bindings[j]) > 0;
+             j--) {
+            binding_t swap = bindings[j];
+            bindings[j] = bindings[j - SKIP_ONE];
+            bindings[j - SKIP_ONE] = swap;
+        }
+    }
+}
+
 /* Sort bindings by the ORDER BY key list (virtual variables), stably. */
 static void sort_bindings(binding_t *vbindings, int count, const cbm_return_clause_t *wc) {
     if (count < PAIR_LEN || wc->order_key_count <= 0) {
@@ -4767,23 +4917,14 @@ static void sort_bindings(binding_t *vbindings, int count, const cbm_return_clau
             ctx.numbered[cell] = ready && end != ctx.values[cell];
         }
     }
-    if (ready) {
-        cypher_stable_sort(idx, count, with_order_compare, &ctx);
+    int *tmp = ready ? cbm_alloc(CBM_MEM_CLASS_OTHER, (size_t)count * sizeof(*tmp)) : NULL;
+    if (ready && cypher_stable_sort(idx, tmp, count, with_order_compare, &ctx)) {
         for (int i = 0; i < count; i++) {
             sorted[i] = vbindings[idx[i]];
         }
         memcpy(vbindings, sorted, (size_t)count * sizeof(binding_t));
-    } else {
-        /* No scratch memory: insertion sort in place, same comparisons. */
-        for (int i = SKIP_ONE; i < count; i++) {
-            for (int j = i; j > 0 && with_order_compare_bindings(wc, &vbindings[j - SKIP_ONE],
-                                                                 &vbindings[j]) > 0;
-                 j--) {
-                binding_t tmp = vbindings[j];
-                vbindings[j] = vbindings[j - SKIP_ONE];
-                vbindings[j - SKIP_ONE] = tmp;
-            }
-        }
+    } else if (!g_cypher_timed_out) {
+        with_order_insertion_sort(vbindings, count, wc);
     }
     for (size_t c = 0; ctx.values && c < cells; c++) {
         cbm_free(CBM_MEM_CLASS_OTHER, ctx.values[c]);
@@ -4792,6 +4933,7 @@ static void sort_bindings(binding_t *vbindings, int count, const cbm_return_clau
     cbm_free(CBM_MEM_CLASS_OTHER, ctx.numbered);
     cbm_free(CBM_MEM_CLASS_OTHER, ctx.numbers);
     cbm_free(CBM_MEM_CLASS_OTHER, idx);
+    cbm_free(CBM_MEM_CLASS_OTHER, tmp);
     cbm_free(CBM_MEM_CLASS_OTHER, sorted);
 }
 
@@ -4994,8 +5136,8 @@ static void with_agg_format(const char *func, with_agg_t *agg, int ci, char *buf
  * which no property accessor exposes. It used to live in .qualified_name, so
  * alias.qualified_name / keys(alias) returned the variable name as data (#2208). */
 static void with_add_vbinding_var(binding_t *vb, const char *alias, const char *val) {
-    cbm_node_t vn = {.name = heap_strdup(val), .project = heap_strdup(alias)};
-    if (vb->var_count < CYP_BUF_16) {
+    if (vb->var_count < CYP_MAX_VARS) {
+        cbm_node_t vn = {.name = heap_strdup(val), .project = heap_strdup(alias)};
         vb->var_names[vb->var_count] = vn.project;
         vb->var_nodes[vb->var_count] = vn;
         vb->var_count++;
@@ -5404,7 +5546,9 @@ typedef struct {
     ret_agg_entry_t *aggs;
     int agg_count;
     int agg_cap;
-    cypher_key_index_t groups;
+    size_t aggs_charge;
+    CBMHashTable *groups;
+    size_t group_keys_charge;
     int visible;
     const char *hidden_keys[CBM_CYPHER_ORDER_KEYS_MAX];
     int hidden_count;
@@ -5432,7 +5576,7 @@ static void ret_sink_init_star_after_with(ret_sink_t *s, const cbm_query_t *q) {
     rb_set_columns(s->rb, s->vars, s->vc);
     s->cap = s->max_rows;
     s->cap_is_engine_budget = true;
-    rb_distinct_init(&s->seen, s->ret->distinct);
+    rb_distinct_init(s->rb, &s->seen, s->ret->distinct);
 }
 
 static void ret_sink_init_star(ret_sink_t *s, cbm_query_t *q) {
@@ -5447,7 +5591,7 @@ static void ret_sink_init_star(ret_sink_t *s, cbm_query_t *q) {
         s->cap = ret->limit; /* DISTINCT: the cap counts distinct rows (#1364) */
         s->cap_is_engine_budget = false;
     }
-    rb_distinct_init(&s->seen, ret->distinct);
+    rb_distinct_init(s->rb, &s->seen, ret->distinct);
 }
 
 /* Format an aggregate value into buf based on function name */
@@ -5472,8 +5616,8 @@ static void format_collect_list(char **items, int item_count, char *buf, size_t 
 }
 
 static void format_agg_value(const char *func, int count, double sum, double min_val,
-                             double max_val, char ***collect_lists, int *collect_counts, int ci,
-                             char *buf, size_t buf_sz) {
+                             double max_val, char **collected, int collected_count, char *buf,
+                             size_t buf_sz) {
     if (strcmp(func, "SUM") == 0) {
         snprintf(buf, buf_sz, "%.10g", sum);
     } else if (strcmp(func, "AVG") == 0) {
@@ -5483,44 +5627,37 @@ static void format_agg_value(const char *func, int count, double sum, double min
     } else if (strcmp(func, "MAX") == 0) {
         snprintf(buf, buf_sz, "%.10g", max_val);
     } else if (strcmp(func, "COLLECT") == 0) {
-        format_collect_list(collect_lists[ci], collect_counts[ci], buf, buf_sz);
+        format_collect_list(collected, collected_count, buf, buf_sz);
     } else {
         snprintf(buf, buf_sz, "%d", count);
     }
 }
 
-/* RETURN aggregation entry (ret_agg_entry_t, declared with ret_sink_t) */
+typedef struct {
+    double sum, min, max;
+    int count;
+    char **collected;
+    int collected_count;
+    int collected_cap;
+    size_t list_charge;
+    size_t strings_charge;
+    CBMHashTable *distinct;
+} ret_agg_cell_t;
+
 struct ret_agg_entry {
-    char group_key[CBM_SZ_1K];
     const char **group_vals;
-    double *sums;
-    int *counts;
-    double *mins, *maxs;
-    char ***collect_lists;
-    int *collect_counts;
-    CBMHashTable **distinct_sets; /* per-item hash over a COUNT(DISTINCT) list (lazy) */
+    ret_agg_cell_t *cells;
+    size_t cells_charge;
 };
 
-/* Initialize a new RETURN aggregation group */
-static void ret_agg_init_group(ret_agg_entry_t *entry, const char *key, int item_count,
+static void ret_agg_init_group(result_builder_t *rb, ret_agg_entry_t *entry, int item_count,
                                const char **vals) {
-    snprintf(entry->group_key, sizeof(entry->group_key), "%s", key);
-    entry->group_vals = calloc(item_count, sizeof(const char *));
-    entry->sums = calloc(item_count, sizeof(double));
-    entry->counts = calloc(item_count, sizeof(int));
-    /* calloc: the sentinel loop below overwrites every slot, but the bound
-     * equality with the accumulate loop is invisible to path-sensitive
-     * analysis; zeroed backing keeps any modeled mismatch defined. */
-    entry->mins = calloc(item_count, sizeof(double));
-    entry->maxs = calloc(item_count, sizeof(double));
-    entry->collect_lists = calloc(item_count, sizeof(char **));
-    entry->collect_counts = calloc(item_count, sizeof(int));
-    entry->distinct_sets =
-        cbm_calloc(CBM_MEM_CLASS_OTHER, (size_t)item_count * sizeof(CBMHashTable *));
-    for (int ci = 0; ci < item_count; ci++) {
-        entry->mins[ci] = CYP_DBL_MAX;
-        entry->maxs[ci] = -CYP_DBL_MAX;
-        entry->group_vals[ci] = heap_strdup(vals[ci]);
+    entry->group_vals = rb_copy_row(rb, vals, item_count);
+    rb->oom = !entry->group_vals;
+    entry->cells_charge = 0;
+    entry->cells = rb_alloc(rb, (size_t)item_count * sizeof(*entry->cells), &entry->cells_charge);
+    for (int ci = 0; entry->cells && ci < item_count; ci++) {
+        entry->cells[ci] = (ret_agg_cell_t){.min = CYP_DBL_MAX, .max = -CYP_DBL_MAX};
     }
 }
 
@@ -5543,65 +5680,101 @@ static bool binding_has_value(binding_t *b, const char *var, const char *prop) {
     return binding_get_edge(b, var) != NULL || binding_get(b, var) != NULL;
 }
 
-static void ret_agg_accumulate(ret_agg_entry_t *entry, cbm_return_clause_t *ret, binding_t *b) {
-    for (int ci = 0; ci < ret->count; ci++) {
-        if (!is_aggregate_func(ret->items[ci].func)) {
-            continue;
+static bool ret_agg_seen(const ret_agg_cell_t *cell, const char *value) {
+    if (cell->distinct) {
+        return cbm_ht_has(cell->distinct, value);
+    }
+    for (int i = 0; i < cell->collected_count; i++) {
+        if (strcmp(cell->collected[i], value) == 0) {
+            return true;
         }
-        if (strcmp(ret->items[ci].func, "COUNT") == 0 &&
-            !binding_has_value(b, ret->items[ci].variable, ret->items[ci].property)) {
-            continue;
-        }
-        entry->counts[ci]++;
-        const char *raw = binding_get_virtual(b, ret->items[ci].variable, ret->items[ci].property);
-        double dv = strtod(raw, NULL);
-        entry->sums[ci] += dv;
-        if (dv < entry->mins[ci]) {
-            entry->mins[ci] = dv;
-        }
-        if (dv > entry->maxs[ci]) {
-            entry->maxs[ci] = dv;
-        }
-        if (strcmp(ret->items[ci].func, "COLLECT") == 0) {
-            int idx = entry->collect_counts[ci];
-            entry->collect_lists[ci] = string_list_reserve(entry->collect_lists[ci], idx);
-            if (!entry->collect_lists[ci]) {
-                entry->collect_counts[ci] = 0;
-                continue;
-            }
-            entry->collect_lists[ci][idx] = heap_strdup(raw);
-            entry->collect_counts[ci]++;
-        } else if (ret->items[ci].distinct && strcmp(ret->items[ci].func, "COUNT") == 0) {
-            /* COUNT(DISTINCT x): track unique values; emit the set size (#239). */
-            distinct_list_add(&entry->collect_lists[ci], &entry->collect_counts[ci],
-                              &entry->distinct_sets[ci], raw);
+    }
+    return false;
+}
+
+static void ret_agg_index_collected(result_builder_t *rb, ret_agg_cell_t *cell, char *value) {
+    if (cell->distinct) {
+        rb->oom = !rb_table_add(cell->distinct, value, value);
+    } else if (cell->collected_count == DISTINCT_SET_MIN) {
+        cell->distinct = cbm_ht_create(CBM_SZ_32);
+        rb->oom = !cell->distinct;
+        for (int i = 0; i < cell->collected_count && !rb->oom; i++) {
+            char *collected = cell->collected[i];
+            rb->oom = !rb_table_add(cell->distinct, collected, collected);
         }
     }
 }
 
-/* Free RETURN aggregation entries */
-static void ret_agg_free(ret_agg_entry_t *aggs, int agg_count, int item_count) {
-    for (int a = 0; a < agg_count; a++) {
-        for (int ci = 0; ci < item_count; ci++) {
-            safe_str_free(&aggs[a].group_vals[ci]);
-            if (aggs[a].distinct_sets && aggs[a].distinct_sets[ci]) {
-                cbm_ht_free(aggs[a].distinct_sets[ci]);
-            }
-            for (int j = 0; j < aggs[a].collect_counts[ci]; j++) {
-                free(aggs[a].collect_lists[ci][j]);
-            }
-            free(aggs[a].collect_lists[ci]);
-        }
-        free(aggs[a].group_vals);
-        free(aggs[a].sums);
-        free(aggs[a].counts);
-        free(aggs[a].mins);
-        free(aggs[a].maxs);
-        free(aggs[a].collect_lists);
-        free(aggs[a].collect_counts);
-        cbm_free(CBM_MEM_CLASS_OTHER, aggs[a].distinct_sets);
+static void ret_agg_collect(result_builder_t *rb, ret_agg_cell_t *cell, const char *value,
+                            bool distinct) {
+    if (distinct && ret_agg_seen(cell, value)) {
+        return;
     }
-    free(aggs);
+    if (cell->collected_count == cell->collected_cap) {
+        int cap = cell->collected_cap ? cell->collected_cap * PAIR_LEN : CYP_INIT_CAP4;
+        char **grown =
+            rb_resize(rb, cell->collected, (size_t)cap * sizeof(*grown), &cell->list_charge);
+        if (!grown) {
+            return;
+        }
+        cell->collected = grown;
+        cell->collected_cap = cap;
+    }
+    size_t len = strlen(value);
+    size_t charged = 0;
+    char *copy = rb_alloc(rb, len + SKIP_ONE, &charged);
+    if (!copy) {
+        return;
+    }
+    memcpy(copy, value, len);
+    copy[len] = '\0';
+    cell->collected[cell->collected_count++] = copy;
+    cell->strings_charge += charged;
+    if (distinct) {
+        ret_agg_index_collected(rb, cell, copy);
+    }
+}
+
+static void ret_agg_accumulate(result_builder_t *rb, ret_agg_entry_t *entry,
+                               cbm_return_clause_t *ret, binding_t *b) {
+    for (int ci = 0; ci < ret->count && !rb->oom; ci++) {
+        if (!is_aggregate_func(ret->items[ci].func)) {
+            continue;
+        }
+        bool count = strcmp(ret->items[ci].func, "COUNT") == 0;
+        if (count && !binding_has_value(b, ret->items[ci].variable, ret->items[ci].property)) {
+            continue;
+        }
+        ret_agg_cell_t *cell = &entry->cells[ci];
+        cell->count++;
+        const char *raw = binding_get_virtual(b, ret->items[ci].variable, ret->items[ci].property);
+        double dv = strtod(raw, NULL);
+        cell->sum += dv;
+        if (dv < cell->min) {
+            cell->min = dv;
+        }
+        if (dv > cell->max) {
+            cell->max = dv;
+        }
+        bool distinct = count && ret->items[ci].distinct;
+        if (distinct || strcmp(ret->items[ci].func, "COLLECT") == 0) {
+            ret_agg_collect(rb, cell, raw, distinct);
+        }
+    }
+}
+
+static void ret_agg_free(result_budget_t *budget, ret_agg_entry_t *entry, int item_count) {
+    for (int i = 0; entry->cells && i < item_count; i++) {
+        ret_agg_cell_t *cell = &entry->cells[i];
+        cbm_ht_free(cell->distinct);
+        for (int j = 0; j < cell->collected_count; j++) {
+            cbm_free(CBM_MEM_CLASS_OTHER, cell->collected[j]);
+        }
+        rb_release(budget, cell->collected, cell->list_charge + cell->strings_charge);
+    }
+    rb_release(budget, entry->cells, entry->cells_charge);
+    rb_release_row(budget, entry->group_vals);
+    *entry = (ret_agg_entry_t){0};
 }
 
 /* Execute RETURN with aggregation */
@@ -5638,15 +5811,11 @@ static void ret_agg_emit_row(cbm_return_clause_t *ret, ret_agg_entry_t *agg, res
             row[ci] = agg->group_vals[ci];
             continue;
         }
-        if (ret->items[ci].distinct && strcmp(ret->items[ci].func, "COUNT") == 0) {
-            /* COUNT(DISTINCT x) — number of unique values accumulated (#239). */
-            snprintf(bufs[ci], sizeof(bufs[ci]), "%d", agg->collect_counts[ci]);
-            row[ci] = bufs[ci];
-            continue;
-        }
-        format_agg_value(ret->items[ci].func, agg->counts[ci], agg->sums[ci], agg->mins[ci],
-                         agg->maxs[ci], agg->collect_lists, agg->collect_counts, ci, bufs[ci],
-                         sizeof(bufs[ci]));
+        const ret_agg_cell_t *cell = &agg->cells[ci];
+        bool count_distinct = ret->items[ci].distinct && strcmp(ret->items[ci].func, "COUNT") == 0;
+        int count = count_distinct ? cell->collected_count : cell->count;
+        format_agg_value(ret->items[ci].func, count, cell->sum, cell->min, cell->max,
+                         cell->collected, cell->collected_count, bufs[ci], sizeof(bufs[ci]));
         row[ci] = bufs[ci];
     }
     rb_add_row(rb, row);
@@ -5680,9 +5849,48 @@ static void ret_agg_emit_empty_row(cbm_return_clause_t *ret, result_builder_t *r
     rb_add_row(rb, row);
 }
 
+/* The table owns a key and its index together, independent of group array growth. */
+typedef struct {
+    int index;
+    char key[];
+} ret_agg_group_key_t;
+
+static int ret_agg_add_group(ret_sink_t *s, const char *key, const char **vals) {
+    result_builder_t *rb = s->rb;
+    if (s->agg_count == s->agg_cap) {
+        int cap = s->agg_cap ? s->agg_cap * PAIR_LEN : CYP_INIT_CAP8;
+        ret_agg_entry_t *grown =
+            rb_resize(rb, s->aggs, (size_t)cap * sizeof(*grown), &s->aggs_charge);
+        if (!grown) {
+            return CBM_NOT_FOUND;
+        }
+        s->aggs = grown;
+        s->agg_cap = cap;
+    }
+    size_t len = strlen(key);
+    size_t charge = 0;
+    ret_agg_group_key_t *copy = rb_alloc(rb, sizeof(*copy) + len + SKIP_ONE, &charge);
+    if (!copy) {
+        return CBM_NOT_FOUND;
+    }
+    int index = s->agg_count;
+    copy->index = index;
+    memcpy(copy->key, key, len);
+    copy->key[len] = '\0';
+    if (!rb_table_add(s->groups, copy->key, copy)) {
+        rb_release(rb->budget, copy, charge);
+        rb->oom = true;
+        return CBM_NOT_FOUND;
+    }
+    s->group_keys_charge += charge;
+    s->agg_count++;
+    ret_agg_init_group(rb, &s->aggs[index], s->ret->count, vals);
+    return index;
+}
+
 static void ret_sink_feed_agg(ret_sink_t *s, binding_t *bindings, int bind_count) {
     cbm_return_clause_t *ret = s->ret;
-    for (int bi = 0; bi < bind_count && !s->done; bi++) {
+    for (int bi = 0; bi < bind_count && !s->done && !s->rb->oom; bi++) {
         /* #601: a whole-graph GROUP BY visits every binding. Abort if we blow
          * the wall-clock budget. */
         if (((s->fed + bi) & CYPHER_DEADLINE_CHECK_MASK) == 0 && cypher_deadline_exceeded()) {
@@ -5694,22 +5902,18 @@ static void ret_sink_feed_agg(ret_sink_t *s, binding_t *bindings, int bind_count
         char valbufs[CBM_SZ_32][CBM_SZ_512];
         ret_agg_build_key(ret, &bindings[bi], key, sizeof(key), vals, valbufs);
 
-        int found = key_index_find(&s->groups, key);
-        for (int a = 0; found == KEY_INDEX_UNKNOWN && a < s->agg_count; a++) {
-            if (strcmp(s->aggs[a].group_key, key) == 0) {
-                found = a;
+        if (!s->groups) {
+            s->groups = cbm_ht_create(CBM_SZ_32);
+            if (!s->groups) {
+                s->rb->oom = true;
+                break;
             }
         }
-        if (found < 0) {
-            if (s->agg_count >= s->agg_cap) {
-                s->agg_cap *= PAIR_LEN;
-                s->aggs = safe_realloc(s->aggs, s->agg_cap * sizeof(ret_agg_entry_t));
-            }
-            found = s->agg_count++;
-            ret_agg_init_group(&s->aggs[found], key, ret->count, vals);
-            key_index_add(&s->groups, s->aggs[found].group_key, found);
+        const ret_agg_group_key_t *group = cbm_ht_get(s->groups, key);
+        int found = group ? group->index : ret_agg_add_group(s, key, vals);
+        if (!s->rb->oom && found >= 0) {
+            ret_agg_accumulate(s->rb, &s->aggs[found], ret, &bindings[bi]);
         }
-        ret_agg_accumulate(&s->aggs[found], ret, &bindings[bi]);
     }
 }
 
@@ -5746,8 +5950,11 @@ static void build_return_columns(result_builder_t *rb, cbm_return_clause_t *ret)
 /* Row projections (simple RETURN, RETURN *, RETURN * after WITH): one row per
  * binding until the row cap is full. */
 static void ret_sink_feed_rows(ret_sink_t *s, binding_t *bindings, int bind_count) {
-    for (int bi = 0; bi < bind_count && !s->done; bi++) {
-        const char *vals[CBM_SZ_128];
+    for (int bi = 0; bi < bind_count && !s->done && !s->rb->oom; bi++) {
+        if (cypher_deadline_sample(bi)) {
+            break;
+        }
+        const char *vals[CBM_SZ_128 + CBM_CYPHER_ORDER_KEYS_MAX];
         char func_bufs[CBM_SZ_32][CBM_SZ_512];
         if (s->kind == RET_SINK_SIMPLE) {
             for (int ci = 0; ci < s->ret->count; ci++) {
@@ -5777,16 +5984,16 @@ static void ret_sink_feed_rows(ret_sink_t *s, binding_t *bindings, int bind_coun
 
 /* Build default 3-column headers (name, qualified_name, label) per variable */
 static void build_default_columns(result_builder_t *rb, const char **vars, int vc) {
-    int col_n = vc * CYP_EDGE_COLS;
+    int col_n = 0;
     const char *col_names[CYP_COL_BUF];
     for (int v = 0; v < vc; v++) {
         char buf[CBM_SZ_128];
         snprintf(buf, sizeof(buf), "%s.name", vars[v]);
-        col_names[(size_t)v * CYP_EDGE_COLS] = heap_strdup(buf);
+        col_names[col_n++] = heap_strdup(buf);
         snprintf(buf, sizeof(buf), "%s.qualified_name", vars[v]);
-        col_names[((size_t)v * CYP_EDGE_COLS) + SKIP_ONE] = heap_strdup(buf);
+        col_names[col_n++] = heap_strdup(buf);
         snprintf(buf, sizeof(buf), "%s.label", vars[v]);
-        col_names[((size_t)v * CYP_EDGE_COLS) + PAIR_LEN] = heap_strdup(buf);
+        col_names[col_n++] = heap_strdup(buf);
     }
     rb_set_columns(rb, col_names, col_n);
     for (int i = 0; i < col_n; i++) {
@@ -5811,7 +6018,10 @@ static void ret_sink_init_default(ret_sink_t *s, const cbm_pattern_t *pat0) {
 
 static void ret_sink_feed_default(ret_sink_t *s, binding_t *bindings, int bind_count) {
     result_builder_t *rb = s->rb;
-    for (int bi = 0; bi < bind_count && rb->row_count < s->max_rows; bi++) {
+    for (int bi = 0; bi < bind_count && rb->row_count < s->max_rows && !rb->oom; bi++) {
+        if (cypher_deadline_sample(bi)) {
+            break;
+        }
         const char *vals[CYP_COL_BUF];
         for (int v = 0; v < s->vc; v++) {
             cbm_node_t *n = binding_get(&bindings[bi], s->vars[v]);
@@ -5829,7 +6039,9 @@ static void ret_sink_init(ret_sink_t *s, cbm_query_t *q, int max_rows, result_bu
     s->ret = q->ret;
     s->rb = rb;
     s->max_rows = max_rows;
-    rb_init(rb);
+    if (!rb_reserve_rows(rb, SKIP_ONE)) {
+        return;
+    }
     cbm_return_clause_t *ret = q->ret;
     if (!ret) {
         ret_sink_init_default(s, &q->patterns[0]);
@@ -5849,8 +6061,6 @@ static void ret_sink_init(ret_sink_t *s, cbm_query_t *q, int max_rows, result_bu
         build_return_columns(rb, ret);
         if (s->has_agg) {
             s->kind = RET_SINK_AGG;
-            s->agg_cap = CBM_SZ_256;
-            s->aggs = calloc(s->agg_cap, sizeof(ret_agg_entry_t));
             return;
         }
         s->kind = RET_SINK_SIMPLE;
@@ -5860,17 +6070,25 @@ static void ret_sink_init(ret_sink_t *s, cbm_query_t *q, int max_rows, result_bu
             s->cap = ret->limit; /* DISTINCT: the cap counts distinct rows (#1364) */
             s->cap_is_engine_budget = false;
         }
-        rb_distinct_init(&s->seen, ret->distinct);
+        rb_distinct_init(rb, &s->seen, ret->distinct);
+    }
+    if (rb->oom || ret->order_key_count == 0) {
+        return;
     }
     s->visible = rb->col_count;
+    const char *columns[CBM_SZ_128 + CBM_CYPHER_ORDER_KEYS_MAX];
+    memcpy(columns, rb->columns, (size_t)s->visible * sizeof(*columns));
     for (int k = 0; k < ret->order_key_count && s->hidden_count < CBM_CYPHER_ORDER_KEYS_MAX; k++) {
         const char *key = ret->order_keys[k];
         if (!strchr(key, '(') && rb_find_order_column(rb, ret, key) < 0) {
+            columns[s->visible + s->hidden_count] = key;
             s->hidden_keys[s->hidden_count++] = key;
-            rb->columns =
-                safe_realloc(rb->columns, (size_t)(rb->col_count + SKIP_ONE) * sizeof(char *));
-            rb->columns[rb->col_count++] = heap_strdup(key);
         }
+    }
+    if (s->hidden_count) {
+        const char **visible = rb->columns;
+        rb_set_columns(rb, columns, s->visible + s->hidden_count);
+        rb_release_row(rb->budget, visible);
     }
 }
 
@@ -5888,12 +6106,20 @@ static void ret_sink_feed(ret_sink_t *s, binding_t *bindings, int bind_count) {
 /* Release the sink's own state; the projected rows stay in the builder. */
 static void ret_sink_free(ret_sink_t *s) {
     if (s->kind == RET_SINK_AGG) {
-        key_index_free(&s->groups);
-        ret_agg_free(s->aggs, s->agg_count, s->ret->count);
+        result_budget_t *budget = s->rb->budget;
+        if (s->groups) {
+            cbm_ht_foreach(s->groups, rb_free_key, NULL);
+            cbm_ht_free(s->groups);
+            budget->used -= s->group_keys_charge;
+        }
+        for (int i = 0; i < s->agg_count; i++) {
+            ret_agg_free(budget, &s->aggs[i], s->ret->count);
+        }
+        rb_release(budget, s->aggs, s->aggs_charge);
         s->aggs = NULL;
         s->agg_count = 0;
     }
-    rb_distinct_free(&s->seen);
+    rb_distinct_free(s->rb->budget, &s->seen);
 }
 
 /* Emit the aggregation groups, then DISTINCT / ORDER BY / SKIP / LIMIT. */
@@ -5907,34 +6133,36 @@ static void ret_sink_finish(ret_sink_t *s) {
         return;
     }
     if (s->kind == RET_SINK_AGG) {
-        for (int a = 0; a < s->agg_count; a++) {
+        for (int a = 0; a < s->agg_count && !rb->oom && !g_cypher_timed_out; a++) {
+            if (cypher_deadline_sample(a)) {
+                break;
+            }
             ret_agg_emit_row(ret, &s->aggs[a], rb);
         }
         /* Without grouping keys the input is a single group even when it is
          * empty; a grouped aggregation over no rows has no group to report. */
-        if (s->agg_count == 0 && cbm_cypher_aggregates_only(ret)) {
+        if (s->agg_count == 0 && !g_cypher_timed_out && cbm_cypher_aggregates_only(ret)) {
             ret_agg_emit_empty_row(ret, rb);
         }
     }
     ret_sink_free(s);
+    if (rb->oom || g_cypher_timed_out) {
+        return;
+    }
 
     /* The simple and star projections de-duplicate while projecting (#1364);
      * only aggregate rows still need the post-pass. */
     if (ret->distinct && s->has_agg && !ret->star) {
         rb_apply_distinct(rb);
     }
+    if (rb->oom || g_cypher_timed_out) {
+        return;
+    }
     rb_apply_order_by(rb, ret);
     bool limit_is_engine_budget = ret->limit < 0;
     rb_apply_skip_limit(rb, ret->skip, limit_is_engine_budget ? s->max_rows : ret->limit,
                         limit_is_engine_budget);
-    for (int r = 0; s->hidden_count > 0 && r < rb->row_count; r++) {
-        for (int c = s->visible; c < rb->col_count; c++) {
-            safe_str_free(&rb->rows[r][c]);
-        }
-    }
-    for (int c = s->visible; s->hidden_count > 0 && c < rb->col_count; c++) {
-        safe_str_free(&rb->columns[c]);
-    }
+    /* Hidden cells share their row allocation and are released with it. */
     rb->col_count = s->hidden_count > 0 ? s->visible : rb->col_count;
 }
 
@@ -6600,8 +6828,8 @@ static int execute_chunk(cbm_store_t *store, cbm_query_t *q, const char *project
             filter_bindings_where(q->where, bindings, &bind_count);
         }
         sink_feed(sink, bindings, bind_count);
-        if (sink->with.oom) {
-            rc = CBM_NOT_FOUND; /* a WITH row buffer could not grow */
+        if (sink->with.oom || sink->ret.rb->oom) {
+            rc = CBM_NOT_FOUND; /* a WITH or RETURN row could not be stored */
         }
     }
 
@@ -6625,6 +6853,11 @@ static int execute_single(cbm_store_t *store, cbm_query_t *q, const char *projec
     with_sink_init(&sink.with,
                    q->earlier_with_count > 0 ? q->earlier_with[0].clause : q->with_clause);
     ret_sink_init(&sink.ret, q, max_rows, rb);
+    if (rb->oom) {
+        start_source_close(&src);
+        sink_free(&sink);
+        return CBM_NOT_FOUND;
+    }
 
     /* Steps 2-4 per chunk: expand, late WHERE, WITH / RETURN. The pipeline
      * runs at least once, so an empty scan still reaches the additional
@@ -6637,12 +6870,12 @@ static int execute_single(cbm_store_t *store, cbm_query_t *q, const char *projec
     } while (rc == 0 && !src.done && !g_cypher_timed_out);
     start_source_close(&src);
 
-    if (rc == 0) {
+    if (rc == 0 && !g_cypher_timed_out) {
         rc = sink_finish(&sink, q);
     } else {
         sink_free(&sink);
     }
-    return rc;
+    return rb->oom || g_cypher_timed_out ? CBM_NOT_FOUND : rc;
 }
 
 /* ── Main entry point ─────────────────────────────────────────── */
@@ -6917,8 +7150,8 @@ static char *check_projection_scope(const cbm_query_t *q) {
         return NULL;
     }
 
-    result_builder_t columns;
-    rb_init(&columns);
+    result_budget_t budget = {.limit = CYPHER_RESULT_BUDGET};
+    result_builder_t columns = {.budget = &budget};
     if (q->ret->star && q->with_clause) {
         rb_set_columns(&columns, after_with, scope_n);
     } else if (q->ret->star) {
@@ -6975,7 +7208,16 @@ static char *check_projection_scope(const cbm_query_t *q) {
 
 /* The error of an execution execute_single aborted: a failed start-node scan
  * names the store's error, anything else was an allocation. */
-static char *cypher_abort_error(void) {
+static char *cypher_abort_error(bool budget_exhausted) {
+    if (g_cypher_timed_out) {
+        return heap_strdup("query exceeded the execution time limit — narrow the pattern with a "
+                           "WHERE filter, use a directed MATCH instead of an unbounded OPTIONAL "
+                           "MATCH, or add LIMIT");
+    }
+    if (budget_exhausted) {
+        return heap_strdup("query exceeded the result memory budget — use narrower filters or "
+                           "project fewer columns");
+    }
     if (g_cypher_scan_error[0]) {
         char buf[CBM_SZ_1K];
         snprintf(buf, sizeof(buf), "query aborted: reading the graph failed (%s)",
@@ -6983,6 +7225,75 @@ static char *cypher_abort_error(void) {
         return heap_strdup(buf);
     }
     return heap_strdup("query aborted: out of memory or an allocation limit was reached");
+}
+
+static char *cypher_query_warning(void) {
+    char wbuf[CBM_SZ_1K] = "";
+    if (g_cypher_depth_clamped > 0 || g_cypher_trail_truncated) {
+        if (g_cypher_depth_clamped > 0 && g_cypher_trail_truncated) {
+            (void)snprintf(wbuf, sizeof(wbuf),
+                           "variable-length hop range clamped to the engine ceiling (%d) and "
+                           "traversal budget was exhausted — results may be partial",
+                           g_cypher_depth_clamped);
+        } else if (g_cypher_depth_clamped > 0) {
+            (void)snprintf(
+                wbuf, sizeof(wbuf),
+                "variable-length hop range clamped to the engine ceiling (%d) — an empty "
+                "result may mean \"clamped\", not \"no such path\"",
+                g_cypher_depth_clamped);
+        } else {
+            (void)snprintf(
+                wbuf, sizeof(wbuf),
+                "variable-length traversal budget was exhausted — results may be partial");
+        }
+    }
+    /* A refused `=~` or property pattern matched nothing: say so, once per
+     * query, next to any traversal warning. */
+    if (g_cypher_regex_refused) {
+        size_t used = strlen(wbuf);
+        (void)snprintf(wbuf + used, sizeof(wbuf) - used,
+                       "%sa =~ or property " CBM_REG_ETOOBIG_REASON
+                       " — the comparison matched nothing",
+                       used ? "; " : "");
+    }
+    /* A literal `=~` pattern that did not compile: the rows answer a comparison
+     * that was false everywhere, so name the pattern (#3022). */
+    if (g_cypher_regex_invalid) {
+        size_t used = strlen(wbuf);
+        (void)snprintf(wbuf + used, sizeof(wbuf) - used,
+                       "%s=~ pattern '%s' is not a valid POSIX extended regular expression — the "
+                       "comparison evaluated to false on every row",
+                       used ? "; " : "", g_cypher_regex_invalid_pattern);
+    }
+    /* The same failure for a pattern read from the row: no value is echoed, and
+     * only the rows that held such a value compared false. */
+    if (g_cypher_regex_invalid_row_value) {
+        size_t used = strlen(wbuf);
+        (void)snprintf(wbuf + used, sizeof(wbuf) - used,
+                       "%s=~ pattern read from a property or alias is not a valid POSIX extended "
+                       "regular expression on at least one row — the comparison evaluated to false "
+                       "on those rows",
+                       used ? "; " : "");
+    }
+    return wbuf[0] ? heap_strdup(wbuf) : NULL;
+}
+
+static bool cypher_append_union(cbm_store_t *store, cbm_query_t *q, const char *project,
+                                int max_rows, result_builder_t *rb, bool *too_few_columns) {
+    for (cbm_query_t *uq = q->union_next; uq; uq = uq->union_next) {
+        result_builder_t branch = {.budget = rb->budget};
+        int rc = execute_single(store, uq, project, max_rows, &branch);
+        *too_few_columns = rc == 0 && branch.row_count > 0 && branch.col_count < rb->col_count;
+        bool merged = rc == 0 && !*too_few_columns && rb_append_rows(rb, &branch);
+        rb_free(&branch);
+        if (!merged) {
+            return false;
+        }
+    }
+    if (q->union_next && !q->union_all) {
+        rb_apply_distinct(rb);
+    }
+    return true;
 }
 
 int cbm_cypher_execute(cbm_store_t *store, const char *query, const char *project, int max_rows,
@@ -6997,11 +7308,17 @@ int cbm_cypher_execute(cbm_store_t *store, const char *query, const char *projec
     g_cypher_regex_invalid_row_value = false;
     g_cypher_scan_error[0] = '\0';
     cypher_deadline_arm(); /* #601: start the wall-clock budget for this query */
-    /* max_rows sizes the initial binding array: non-positive means the
-     * ceiling, and nothing above the ceiling is ever materialized anyway. */
-    if (max_rows <= 0 || max_rows > CYPHER_RESULT_CEILING) {
-        max_rows = CYPHER_RESULT_CEILING;
+    bool legacy_row_limit = max_rows > 0;
+    if (!legacy_row_limit) {
+        max_rows = INT_MAX;
+    } else if (max_rows > CYPHER_LEGACY_RESULT_CEILING) {
+        max_rows = CYPHER_LEGACY_RESULT_CEILING;
     }
+    size_t process_budget = cbm_mem_budget();
+    size_t result_limit = process_budget && process_budget < CYPHER_RESULT_BUDGET
+                              ? process_budget
+                              : CYPHER_RESULT_BUDGET;
+    result_budget_t budget = {.limit = result_limit};
 
     cbm_query_t *q = NULL;
     char *err = NULL;
@@ -7019,56 +7336,21 @@ int cbm_cypher_execute(cbm_store_t *store, const char *query, const char *projec
         }
     }
 
-    result_builder_t rb = {0};
-    if (execute_single(store, q, project, max_rows, &rb) < 0) {
+    result_builder_t rb = {.budget = &budget};
+    bool too_few_columns = false;
+    if (execute_single(store, q, project, max_rows, &rb) < 0 ||
+        !cypher_append_union(store, q, project, max_rows, &rb, &too_few_columns) ||
+        cypher_deadline_exceeded() || rb.oom) {
         rb_free(&rb);
         cbm_query_free(q);
-        out->truncated = g_cypher_truncated;
-        out->error = cypher_abort_error();
+        out->truncated = !budget.exhausted && g_cypher_truncated;
+        out->error = too_few_columns
+                         ? heap_strdup("UNION branch returns fewer columns than the first")
+                         : cypher_abort_error(budget.exhausted);
         return CBM_NOT_FOUND;
     }
 
-    /* UNION chain */
-    cbm_query_t *uq = q->union_next;
-    while (uq) {
-        result_builder_t rb2 = {0};
-        if (execute_single(store, uq, project, max_rows, &rb2) < 0) {
-            rb_free(&rb);
-            rb_free(&rb2);
-            cbm_query_free(q);
-            out->truncated = g_cypher_truncated;
-            out->error = cypher_abort_error();
-            return CBM_NOT_FOUND;
-        }
-        /* Concatenate rows from rb2 into rb */
-        for (int i = 0; i < rb2.row_count; i++) {
-            rb_add_row(&rb, rb2.rows[i]);
-        }
-        rb_free(&rb2);
-
-        uq = uq->union_next;
-    }
-
-    /* UNION (not ALL) deduplication */
-    if (q->union_next && !q->union_all) {
-        rb_apply_distinct(&rb);
-    }
-
-    /* #601: abort a runaway query that blew the wall-clock budget before it can
-     * return a misleading partial result. Checked before the row ceiling. */
-    if (g_cypher_timed_out) {
-        rb_free(&rb);
-        cbm_query_free(q);
-        out->truncated = g_cypher_truncated;
-        out->error =
-            heap_strdup("query exceeded the execution time limit — narrow the pattern with a WHERE "
-                        "filter, use a directed MATCH instead of an unbounded OPTIONAL MATCH, or "
-                        "add LIMIT");
-        return CBM_NOT_FOUND;
-    }
-
-    /* Check ceiling */
-    if (rb.row_count >= CYPHER_RESULT_CEILING) {
+    if (legacy_row_limit && rb.row_count >= CYPHER_LEGACY_RESULT_CEILING) {
         g_cypher_truncated = true;
         rb_free(&rb);
         cbm_query_free(q);
@@ -7084,53 +7366,7 @@ int cbm_cypher_execute(cbm_store_t *store, const char *query, const char *projec
     /* Any internal ceiling that prevented exhaustive evaluation: a candidate or
      * traversal budget, or a variable-length range clamped to the engine cap. */
     out->truncated = g_cypher_truncated || g_cypher_trail_truncated != 0;
-    char wbuf[CBM_SZ_1K] = "";
-    if (g_cypher_depth_clamped > 0 || g_cypher_trail_truncated) {
-        if (g_cypher_depth_clamped > 0 && g_cypher_trail_truncated) {
-            snprintf(wbuf, sizeof(wbuf),
-                     "variable-length hop range clamped to the engine ceiling (%d) and "
-                     "traversal budget was exhausted — results may be partial",
-                     g_cypher_depth_clamped);
-        } else if (g_cypher_depth_clamped > 0) {
-            snprintf(wbuf, sizeof(wbuf),
-                     "variable-length hop range clamped to the engine ceiling (%d) — an empty "
-                     "result may mean \"clamped\", not \"no such path\"",
-                     g_cypher_depth_clamped);
-        } else {
-            snprintf(wbuf, sizeof(wbuf),
-                     "variable-length traversal budget was exhausted — results may be partial");
-        }
-    }
-    /* A refused `=~` or property pattern matched nothing: say so, once per
-     * query, next to any traversal warning. */
-    if (g_cypher_regex_refused) {
-        size_t used = strlen(wbuf);
-        snprintf(wbuf + used, sizeof(wbuf) - used,
-                 "%sa =~ or property " CBM_REG_ETOOBIG_REASON " — the comparison matched nothing",
-                 used ? "; " : "");
-    }
-    /* A literal `=~` pattern that did not compile: the rows answer a comparison
-     * that was false everywhere, so name the pattern (#3022). */
-    if (g_cypher_regex_invalid) {
-        size_t used = strlen(wbuf);
-        snprintf(wbuf + used, sizeof(wbuf) - used,
-                 "%s=~ pattern '%s' is not a valid POSIX extended regular expression — the "
-                 "comparison evaluated to false on every row",
-                 used ? "; " : "", g_cypher_regex_invalid_pattern);
-    }
-    /* The same failure for a pattern read from the row: no value is echoed, and
-     * only the rows that held such a value compared false. */
-    if (g_cypher_regex_invalid_row_value) {
-        size_t used = strlen(wbuf);
-        snprintf(wbuf + used, sizeof(wbuf) - used,
-                 "%s=~ pattern read from a property or alias is not a valid POSIX extended "
-                 "regular expression on at least one row — the comparison evaluated to false "
-                 "on those rows",
-                 used ? "; " : "");
-    }
-    if (wbuf[0]) {
-        out->warning = heap_strdup(wbuf);
-    }
+    out->warning = cypher_query_warning();
 
     cbm_query_free(q);
     return 0;
@@ -7142,17 +7378,11 @@ void cbm_cypher_result_free(cbm_cypher_result_t *r) {
     }
     free(r->warning);
     r->warning = NULL;
-    for (int i = 0; i < r->col_count; i++) {
-        safe_str_free(&r->columns[i]);
-    }
-    free(r->columns);
+    rb_release_row(NULL, r->columns);
     for (int i = 0; i < r->row_count; i++) {
-        for (int j = 0; j < r->col_count; j++) {
-            safe_str_free(&r->rows[i][j]);
-        }
-        free(r->rows[i]);
+        rb_release_row(NULL, r->rows[i]);
     }
-    free(r->rows);
+    cbm_free(CBM_MEM_CLASS_OTHER, r->rows);
     free(r->error);
     memset(r, 0, sizeof(*r));
 }

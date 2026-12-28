@@ -98,8 +98,8 @@ typedef struct {
 /* Create a new LSH index. */
 cbm_lsh_index_t *cbm_lsh_new(void);
 
-/* Insert an entry into the LSH index. */
-void cbm_lsh_insert(cbm_lsh_index_t *idx, const cbm_lsh_entry_t *entry);
+/* Insert an entry into the LSH index. False leaves the candidate set unchanged. */
+bool cbm_lsh_insert(cbm_lsh_index_t *idx, const cbm_lsh_entry_t *entry);
 
 /* Query candidates similar to the given fingerprint.
  * Returns candidate entries via `out` (caller does NOT free the array

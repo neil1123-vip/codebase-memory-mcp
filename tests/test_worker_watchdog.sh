@@ -15,10 +15,10 @@
 # rel_path it is about to process before touching it. After kill -9 of the
 # wrapper, the worker-mode watchdog must notice the changed ppid and kill its
 # isolated process group within a few seconds. A test-only worker descendant is
-# kept alive in that group to prove teardown is tree-wide rather than merely a
-# root-process exit. The recovery knobs are passed as the supervisor's hidden
-# worker argv, never by mutating the supervisor environment. Skipped on
-# Windows-like shells (the watchdog is POSIX-only).
+# kept alive in the worker's session. Where setsid is available it runs in a
+# separate group, as a supervised helper would. The recovery knobs are passed
+# as the supervisor's hidden worker argv, never by mutating the supervisor
+# environment. Skipped on Windows-like shells (the watchdog is POSIX-only).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -65,6 +65,15 @@ if [[ ! "${BUILD_FINGERPRINT}" =~ ^[0-9a-f]{64}$ ]]; then
   exit 2
 fi
 
+nested=0
+if [[ "${1:-}" != --same-group ]] && command -v setsid >/dev/null 2>&1; then
+  # Keep the process-group fallback covered on hosts that also have setsid.
+  if [[ $# == 0 ]]; then
+    bash "$0" --same-group
+  fi
+  nested=1
+fi
+
 # shellcheck source=../scripts/test-runtime.sh
 source "${ROOT}/scripts/test-runtime.sh"
 cbm_test_runtime_init
@@ -96,7 +105,11 @@ printf 'def slow():\n    return 2\n' > "${tmpdir}/repo/hang_me.py"
 cat >"${tmpdir}/wrapper.sh" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
-"${CBM_BINARY}" cli --index-worker \
+set -- "${CBM_BINARY}"
+if [[ "${CBM_TEST_WORKER_NESTED_GROUP}" == 1 ]]; then
+  set -- setsid "$@"
+fi
+"$@" cli --index-worker \
   --index-worker-build "${BUILD_FINGERPRINT}" \
   index_repository "${ARGS_JSON}" \
   --response-out "${TMPDIR_PATH}/resp" \
@@ -111,6 +124,7 @@ chmod +x "${tmpdir}/wrapper.sh"
 CBM_BINARY="${BINARY}" BUILD_FINGERPRINT="${BUILD_FINGERPRINT}" TMPDIR_PATH="${tmpdir}" \
   ARGS_JSON="{\"repo_path\":\"${tmpdir}/repo\",$(cbm_test_index_worker_policy_json)}" \
   CBM_TEST_HANG_ON=hang_me \
+  CBM_TEST_WORKER_NESTED_GROUP="${nested}" \
   CBM_TEST_WORKER_DESCENDANT_PID_FILE="${tmpdir}/descendant.pid" \
   "${tmpdir}/wrapper.sh" &
 wrapper_pid=$!
@@ -127,9 +141,8 @@ if [[ ! -s "${tmpdir}/child.pid" ]]; then
 fi
 child_pid="$(cat "${tmpdir}/child.pid")"
 
-# The validated worker creates its own process group before starting this
-# deliberate long-lived descendant. Both must be alive and in that group before
-# the wrapper is killed, otherwise the tree assertion would be vacuous.
+# Check both groups before killing the wrapper. Otherwise a group-only kill
+# could pass the nested-helper check without exercising session cleanup.
 for _ in {1..150}; do
   [[ -s "${tmpdir}/descendant.pid" ]] && break
   sleep 0.1
@@ -146,8 +159,12 @@ if ! kill -0 "${descendant_pid}" 2>/dev/null; then
 fi
 child_pgid="$(ps -p "${child_pid}" -o pgid= 2>/dev/null | tr -d '[:space:]')"
 descendant_pgid="$(ps -p "${descendant_pid}" -o pgid= 2>/dev/null | tr -d '[:space:]')"
+expected_pgid="${child_pid}"
+if [[ "${nested}" == 1 ]]; then
+  expected_pgid="${descendant_pid}"
+fi
 if [[ -z "${child_pgid}" || "${child_pgid}" != "${child_pid}" ||
-      "${descendant_pgid}" != "${child_pgid}" ]]; then
+      "${descendant_pgid}" != "${expected_pgid}" ]]; then
   echo "worker tree is not in its expected isolated process group" >&2
   exit 3
 fi
@@ -177,6 +194,7 @@ fi
 # Kill the wrapper parent: the orphaned worker must now self-exit.
 kill -9 "${wrapper_pid}"
 wait "${wrapper_pid}" 2>/dev/null || true
+wrapper_pid=""
 
 process_gone_or_zombie() {
   local pid="$1"
@@ -191,6 +209,8 @@ process_gone_or_zombie() {
 deadline=$((SECONDS + 15))
 while (( SECONDS < deadline )); do
   if process_gone_or_zombie "${child_pid}" && process_gone_or_zombie "${descendant_pid}"; then
+    # The trap must not signal a reused PID after the tree has exited.
+    rm -f "${tmpdir}/child.pid" "${tmpdir}/descendant.pid"
     echo "ok: worker ${child_pid} and descendant ${descendant_pid} exited after supervisor death"
     exit 0
   fi

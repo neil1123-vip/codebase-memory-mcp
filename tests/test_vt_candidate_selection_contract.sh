@@ -243,21 +243,58 @@ expect_stage_failure("surplus", lambda path: shutil.copytree(
     provenance_paths(path)[0].parent, path / "ninth" / "nested" / "extra"))
 
 
-def replace_candidate_with_symlink(path: pathlib.Path) -> None:
-    provenances = provenance_paths(path)
-    binary = next(provenances[0].parent.glob("unstripped/*"))
-    # Windows maps the fixture's read-only mode to FILE_ATTRIBUTE_READONLY,
-    # which must be cleared before unlink; Unix only needs a writable parent.
-    binary.chmod(0o700)
-    binary.unlink()
-    target = provenances[1].parent / "unstripped" / (
-        "codebase-memory-mcp.exe" if "windows" in str(provenances[1])
-        else "codebase-memory-mcp"
-    )
-    binary.symlink_to(target)
+def expect_link_rejected() -> None:
+    case = fix / "bad-stage-link"
+    shutil.copytree(artifacts, case)
+    binary = next(provenance_paths(case)[0].parent.glob("unstripped/*"))
+    target = fix / "link-target"
+    # Keep the candidate bytes intact so only the link changes.
+    binary.rename(target)
+    junction_path = None
+    diagnostic = "symlinked file in candidate source"
+    try:
+        binary.symlink_to(target.resolve())
+    except OSError as error:
+        if os.name != "nt" or getattr(error, "winerror", None) != 1314:
+            raise
+        target.rename(binary)
+        link = binary.parent.resolve()
+        fixture = fix.resolve()
+        require(link.is_relative_to(case.resolve()) and case.resolve().parent == fixture,
+                "junction fixture paths must stay in the temporary directory")
+        target_dir = fixture / "junction-target"
+        link.rename(target_dir)
+        junction = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+             "New-Item -ItemType Junction -Path $env:CBM_FIXTURE_LINK "
+             "-Target $env:CBM_FIXTURE_TARGET -ErrorAction Stop"],
+            env={**os.environ, "CBM_FIXTURE_LINK": str(link),
+                 "CBM_FIXTURE_TARGET": str(target_dir)},
+            capture_output=True, text=True, errors="replace",
+        )
+        require(junction.returncode == 0, f"cannot create the junction fixture: {junction.stderr}")
+        require(link.lstat().st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT,
+                "fixture must create a real NTFS junction")
+        junction_path = link
+        diagnostic = "linked directory in candidate source"
+    try:
+        out = fix / "bad-stage-out-link"
+        result = invoke_stage(case, out)
+        require(result.returncode != 0 and diagnostic in result.stderr,
+                f"stager did not reject the candidate link: {result.stdout}{result.stderr}")
+        require(not out.exists(), "failed link stage published a partial output")
+        if junction_path is not None:
+            result = invoke_stage(junction_path, out)
+            require(result.returncode != 0 and "candidate source is not a regular directory" in result.stderr,
+                    f"stager did not reject the junction as the source root: {result.stdout}{result.stderr}")
+            require(not out.exists(), "failed source-root stage published a partial output")
+            print("PASS: candidate staging rejects a real NTFS junction")
+    finally:
+        if junction_path is not None:
+            junction_path.rmdir()
 
 
-expect_stage_failure("symlink", replace_candidate_with_symlink)
+expect_link_rejected()
 
 
 def tamper_candidate(path: pathlib.Path) -> None:

@@ -19,6 +19,7 @@
  */
 
 #include "cbm.h"
+#include "preprocessor.h"
 #include "foundation/arena.h"
 #include "foundation/compat.h" /* CBM_TLS */
 #include "foundation/constants.h"
@@ -266,6 +267,7 @@ static void cr_walk_def(cr_ctx_t *c, CBMDefinition *d) {
     cr_list(c, &d->param_types);
     cr_counted_list(c, &d->signature_param_types, d->signature_param_count);
     cr_str(c, &d->signature_param_marks);
+    cr_str(c, &d->cpp_external_signature);
     cr_list(c, &d->return_types);
     cr_str(c, &d->route_path);
     cr_str(c, &d->route_method);
@@ -300,6 +302,8 @@ static void cr_walk_def(cr_ctx_t *c, CBMDefinition *d) {
         cr_str(c, &facts->mixin_kinds);
         cr_str(c, &facts->member_rules);
     }
+    cr_str(c, &d->go_underlying_type);
+    cr_str(c, &d->go_generic_declaration);
 }
 
 static void cr_walk_call(cr_ctx_t *c, CBMCall *call) {
@@ -329,7 +333,10 @@ static void cr_walk_call(cr_ctx_t *c, CBMCall *call) {
     if (labels > CBM_MAX_TRAILING_CLOSURES) {
         labels = CBM_MAX_TRAILING_CLOSURES;
     }
-    cr_counted_list(c, &call->trailing_closure_labels, labels);
+    if (labels > 0)
+        cr_counted_list(c, &call->trailing_closure_labels, labels);
+    else
+        cr_str(c, &call->compiler_route_handler_qn);
 }
 
 /* Facts have counted lists, not sentinel arrays. Bail before touching a failed
@@ -380,7 +387,7 @@ static void cr_walk_py_namespace(cr_ctx_t *c, CBMPyNamespaceFacts *facts) {
     }
 }
 
-static void cr_walk(cr_ctx_t *c, CBMFileResult *r) {
+static void cr_walk_symbols(cr_ctx_t *c, CBMFileResult *r) {
     cr_array(c, (void **)&r->defs.items, r->defs.count, sizeof(CBMDefinition));
     for (int i = 0; i < r->defs.count && r->defs.items; i++) {
         cr_walk_def(c, &r->defs.items[i]);
@@ -430,7 +437,9 @@ static void cr_walk(cr_ctx_t *c, CBMFileResult *r) {
     cr_array(c, (void **)&r->usages.items, r->usages.count, sizeof(CBMUsage));
     for (int i = 0; i < r->usages.count && r->usages.items; i++) {
         cr_str(c, &r->usages.items[i].ref_name);
-        cr_str(c, &r->usages.items[i].enclosing_func_qn);
+        CBMUsage *usage = &r->usages.items[i];
+        cr_str(c, usage->kind == CBM_USAGE_SQL_INDEX_DECLARATION ? &usage->sql_index_properties
+                                                                 : &usage->enclosing_func_qn);
     }
     cr_array(c, (void **)&r->throws.items, r->throws.count, sizeof(CBMThrow));
     for (int i = 0; i < r->throws.count && r->throws.items; i++) {
@@ -452,6 +461,10 @@ static void cr_walk(cr_ctx_t *c, CBMFileResult *r) {
         cr_str(c, &r->env_accesses.items[i].env_key);
         cr_str(c, &r->env_accesses.items[i].enclosing_func_qn);
     }
+}
+
+static void cr_walk(cr_ctx_t *c, CBMFileResult *r) {
+    cr_walk_symbols(c, r);
     cr_array(c, (void **)&r->type_assigns.items, r->type_assigns.count, sizeof(CBMTypeAssign));
     for (int i = 0; i < r->type_assigns.count && r->type_assigns.items; i++) {
         cr_str(c, &r->type_assigns.items[i].var_name);
@@ -514,6 +527,13 @@ static void cr_walk(cr_ctx_t *c, CBMFileResult *r) {
     cr_list(c, &r->macros);
     cr_list(c, &r->included_files);
     cr_str(c, &r->cpp_namespaces);
+    cr_array(c, (void **)&r->c_callees, (int)r->c_callee_count, sizeof(*r->c_callees));
+    for (size_t i = 0; r->c_callees && i < r->c_callee_count; i++) {
+        cr_str(c, &r->c_callees[i].name);
+    }
+    cr_blob(c, (const void **)&r->cpp_signatures, r->cpp_signatures_size);
+    cr_blob(c, (const void **)&r->test_owner_joins,
+            r->test_owner_join_count * sizeof(*r->test_owner_joins));
     cr_str(c, &r->error_msg);
     cr_str(c, &r->error_ranges);
     cr_str(c, &r->module_doc);

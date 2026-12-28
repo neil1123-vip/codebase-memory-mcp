@@ -89,6 +89,7 @@
 #include <store/store.h>
 #include <pipeline/pipeline.h>
 #include <foundation/log.h>
+#include "sqlite3.h"
 
 #include <string.h>
 #include <stdlib.h>
@@ -1454,15 +1455,29 @@ TEST(lrp_ts_barrel_value_binds_defining_module) {
         {"src/lib/impl.ts", "export class Service {\n"
                             "  run(): number { return 1; }\n"
                             "}\n"
-                            "export const svc = new Service();\n"},
+                            "export const svc = new Service();\n"
+                            "export class Factory {\n"
+                            "  constructor() { return { run() { return 3; } }; }\n"
+                            "  run(): number { return 2; }\n"
+                            "}\n"
+                            "export const made = new Factory();\n"
+                            "export class Derived extends Factory {\n"
+                            "  run(): number { return 4; }\n"
+                            "}\n"
+                            "export const inherited = new Derived();\n"
+                            "export class StaticOnly { static run() { return 5; } }\n"
+                            "export const instance = new StaticOnly();\n"},
         {"src/api/index.ts", "export * from '../lib/impl';\n"},
         {"src/app/other.ts", "export class Other {\n"
                              "  run(): number { return 2; }\n"
                              "}\n"},
-        {"src/app/main.ts", "import { svc } from '../api';\n"
+        {"src/app/main.ts", "import { svc, made, inherited, instance } from '../api';\n"
                             "export function go(): number {\n"
                             "  return svc.run();\n"
-                            "}\n"},
+                            "}\n"
+                            "export function fromFactory(): number { return made.run(); }\n"
+                            "export function fromDerived(): number { return inherited.run(); }\n"
+                            "export function fromInstance() { return instance.run(); }\n"},
     };
     LRP_Proj lp;
     cbm_store_t *store = lrp_index(&lp, f, (int)(sizeof(f) / sizeof(f[0])));
@@ -1471,10 +1486,19 @@ TEST(lrp_ts_barrel_value_binds_defining_module) {
         lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "main.go", "impl.Service.run");
     int decoy =
         lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "main.go", "other.Other.run");
+    int fabricated = lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "main.fromFactory",
+                                                 "impl.Factory.run");
+    int inherited = lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "main.fromDerived",
+                                                "impl.Derived.run");
+    int static_only = lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "main.fromInstance",
+                                                  "impl.StaticOnly.run");
     printf("  [ts/barrel-value] def=%d decoy=%d\n", def, decoy);
     lrp_cleanup(&lp, store);
     ASSERT_EQ(def, 1);
     ASSERT_EQ(decoy, 0);
+    ASSERT_EQ(fabricated, 0);
+    ASSERT_EQ(inherited, 0);
+    ASSERT_EQ(static_only, 0);
     PASS();
 }
 
@@ -1501,12 +1525,26 @@ TEST(lrp_ts_barrel_renamed_value_is_not_the_modules_member) {
     PASS();
 }
 
+static bool lrp_unresolved_callee(cbm_store_t *store, const char *project, const char *path,
+                                  const char *callee) {
+    static const char sql[] =
+        "SELECT count(*) FROM call_sites WHERE project=?1 AND rel_path=?2 AND leaf=?3 "
+        "AND is_reference=0 AND end_byte>start_byte AND target_qn=''";
+    sqlite3_stmt *stmt = NULL;
+    bool found = sqlite3_prepare_v2(cbm_store_get_db(store), sql, -1, &stmt, NULL) == SQLITE_OK &&
+                 sqlite3_bind_text(stmt, 1, project, -1, SQLITE_STATIC) == SQLITE_OK &&
+                 sqlite3_bind_text(stmt, 2, path, -1, SQLITE_STATIC) == SQLITE_OK &&
+                 sqlite3_bind_text(stmt, 3, callee, -1, SQLITE_STATIC) == SQLITE_OK &&
+                 sqlite3_step(stmt) == SQLITE_ROW && sqlite3_column_int(stmt, 0) == 1;
+    sqlite3_finalize(stmt);
+    return found;
+}
+
 /* What a barrel gives for one name when more than one line could: its own
  * definition wins over `export *`, and a name two `export *` lines both bring,
  * from two definitions, is exported by neither (an error in TypeScript): the
- * import binds none of them. A decoy beside the importers takes the name guess
- * that is left, so a guess cannot pass for an answer; `twice` gets that guess
- * today, and the count shows when it no longer does. `own` is asked through a
+ * import binds none of them. A decoy beside the importers verifies that the
+ * unresolved import suppresses a same-name guess. `own` is asked through a
  * second barrel, where only the search can tell the two apart. The barrels are
  * index.js files, a folder's index as index.ts is. */
 TEST(lrp_ts_barrel_own_name_wins_and_two_stars_bind_nothing) {
@@ -1541,6 +1579,7 @@ TEST(lrp_ts_barrel_own_name_wins_and_two_stars_bind_nothing) {
         lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "second.useTwice", "two.twice");
     int twice_guess =
         lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "second.useTwice", "decoy.twice");
+    bool twice_unresolved = lrp_unresolved_callee(store, lp.project, "src/app/second.js", "twice");
     int once = lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "main.useOnce", "one.once");
     printf("  [ts/barrel-rules] own=%d/%d twice=%d/%d guess=%d once=%d\n", own, own_star, twice_one,
            twice_two, twice_guess, once);
@@ -1549,7 +1588,8 @@ TEST(lrp_ts_barrel_own_name_wins_and_two_stars_bind_nothing) {
     ASSERT_EQ(own_star, 0);
     ASSERT_EQ(twice_one, 0);
     ASSERT_EQ(twice_two, 0);
-    ASSERT_EQ(twice_guess, 1);
+    ASSERT_EQ(twice_guess, 0);
+    ASSERT_TRUE(twice_unresolved);
     ASSERT_EQ(once, 1);
     PASS();
 }
@@ -1664,7 +1704,7 @@ TEST(lrp_ts_barrel_explicit_export_wins_over_star) {
         {"export const safe = (): number => 5;\n", "lib.safe"},
         {"function safe(): number { return 5; }\nexport { safe };\n", "lib.safe"},
         {"function mine(): number { return 5; }\nexport { mine as safe };\n", "lib.mine"},
-        {"declare const o: any;\nexport const { safe } = o;\n", "lib.safe"},
+        {"declare const o: any;\nexport const { safe } = o;\n", NULL},
         {"declare const o: any;\nexport const { x: { safe } } = o;\n", NULL},
         {"declare const o: any;\nexport const { x: [, safe = 1] } = o;\n", NULL},
         {"export declare const safe: any;\n", NULL},
@@ -1994,8 +2034,8 @@ TEST(lrp_ts_folder_index_own_component_keeps_jsx_edge) {
 /* `server/render.ts` and a function `render` in server/index.ts have one QN, so
  * a re-export from './server/render' lands on that function. It is not what
  * the names mean: they reach the definitions of render.ts, and a name that
- * file does not have reaches nothing: `gone` is left to the name guess, which
- * finds the decoy today. A type stands for its module, whose QN is the
+ * file does not have reaches nothing, including the decoy named `gone`.
+ * A type stands for its module, whose QN is the
  * function's here, so its use is left to its name, which is unique. */
 TEST(lrp_ts_barrel_module_sharing_a_function_qn) {
     static const LRP_File f[] = {
@@ -2022,12 +2062,13 @@ TEST(lrp_ts_barrel_module_sharing_a_function_qn) {
                                              "server.render.helper");
     int show = lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "main.usePage",
                                            "server.render.Page.show");
-    int wrong = lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "main.useHelper",
-                                            "server.render");
+    int wrong =
+        lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "main.useHelper", "server.render");
     int gone =
         lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "main.useGone", "server.render");
     int gone_guess =
         lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "main.useGone", "decoy.gone");
+    bool gone_unresolved = lrp_unresolved_callee(store, lp.project, "src/app/main.ts", "gone");
     int opts = lrp_exact_edge_by_qn_suffix(store, lp.project, "USAGE", "main.useOpts",
                                            "server.render.Opts");
     printf("  [ts/barrel-shared-qn] helper=%d show=%d wrong=%d gone=%d guess=%d opts=%d\n", helper,
@@ -2037,7 +2078,8 @@ TEST(lrp_ts_barrel_module_sharing_a_function_qn) {
     ASSERT_EQ(show, 1);
     ASSERT_EQ(wrong, 0);
     ASSERT_EQ(gone, 0);
-    ASSERT_EQ(gone_guess, 1);
+    ASSERT_EQ(gone_guess, 0);
+    ASSERT_TRUE(gone_unresolved);
     ASSERT_EQ(opts, 1);
     PASS();
 }

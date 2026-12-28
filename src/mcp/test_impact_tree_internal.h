@@ -66,7 +66,7 @@ struct cbm_pinned_tree {
     char *parent_path, *supplied_parent, *root_path, *path_scratch, *name_scratch;
     unsigned char *io_scratch, *security_scratch, *enumeration_scratch;
     char basename[42];
-    bool ready, close_uncertain;
+    bool ready, object_handles_initialized, close_uncertain;
 #if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS
     cbm_pinned_tree_read_fault_t read_fault;
 #endif
@@ -138,7 +138,7 @@ bool tpt_native_finish(tpt_context *c, tpt_object *object);
 bool tpt_native_close(tpt_context *c, tpt_handle *handle);
 bool tpt_native_enumerate(tpt_context *c, size_t directory);
 bool tpt_native_remove(tpt_context *c, tpt_object *object);
-bool tpt_native_release(tpt_context *c);
+bool tpt_native_release_auxiliary(tpt_context *c);
 bool tpt_native_acl(tpt_context *c, tpt_object *object, unsigned mode, bool changed);
 bool tpt_native_id_equal(tpt_identity a, tpt_identity b);
 bool tpt_record_identity(tpt_context *c, tpt_object *object, tpt_identity identity);
@@ -148,6 +148,7 @@ bool tpt_read_stream(tpt_context *c, tpt_object *object, const tpt_stream_option
 bool tpt_audit(tpt_context *c);
 bool tpt_entry(tpt_context *c, size_t directory, const char *name, size_t length);
 bool tpt_cleanup(tpt_context *c);
+bool tpt_release_handles(tpt_context *c, bool final);
 bool tpt_absent_disposable(tpt_context *c, const tpt_object *object);
 bool tpt_build(tpt_context *c, const cbm_git_blob_batch_t *batch);
 void tpt_dispose_memory(cbm_pinned_tree_t *tree);

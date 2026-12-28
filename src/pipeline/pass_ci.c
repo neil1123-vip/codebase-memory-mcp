@@ -1250,12 +1250,15 @@ static int ci_compose_files(const ci_t *c, TSNode svc, const char *dir, const ci
         int row = 0;
         const char *raw = ci_scalar(c, env_file, &row);
         ci_files_add(c, &l, dir, raw ? ci_interp(c->a, raw, env) : NULL, "env_file", row, false);
-    }
-    for (int i = 0; i < ne; i++) {
-        int row = 0;
-        const char *raw = ci_is_mapping(envs[i]) ? ci_scalar(c, ci_get(c, envs[i], "path"), &row)
-                                                 : ci_scalar(c, envs[i], &row);
-        ci_files_add(c, &l, dir, raw ? ci_interp(c->a, raw, env) : NULL, "env_file", row, false);
+    } else {
+        for (int i = 0; i < ne; i++) {
+            int row = 0;
+            const char *raw = ci_is_mapping(envs[i])
+                                  ? ci_scalar(c, ci_get(c, envs[i], "path"), &row)
+                                  : ci_scalar(c, envs[i], &row);
+            ci_files_add(c, &l, dir, raw ? ci_interp(c->a, raw, env) : NULL, "env_file", row,
+                         false);
+        }
     }
     for (int k = 0; k < PAIR_LEN; k++) {
         for (int i = 0; i < nn[k]; i++) {

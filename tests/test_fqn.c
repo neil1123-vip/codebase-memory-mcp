@@ -6,6 +6,7 @@
  */
 #include "test_framework.h"
 #include "../src/pipeline/pipeline.h"
+#include "../src/discover/userconfig.h"
 #include "../src/foundation/str_util.h"
 #include "../src/foundation/arena.h"
 #include "helpers.h"
@@ -102,6 +103,8 @@ TEST(fqn_module_qn_still_strips_extension) {
     /* The MODULE/symbol QN keeps stripping — unchanged by the File-QN fix. */
     ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "core.c", "init"), "proj.core.init");
     ASSERT_FQN(cbm_pipeline_fqn_module("proj", "NodeController.cpp"), "proj.NodeController");
+    ASSERT_FQN(cbm_pipeline_fqn_module("p", "a:.py"), "p.a:");
+    ASSERT_FQN(cbm_pipeline_fqn_module("p", "a:/pkg/file.py"), "p.A:.pkg.file");
     PASS();
 }
 
@@ -117,6 +120,31 @@ TEST(fqn_relative_js_import_preserves_dotted_basename_issue1682) {
     ASSERT_FQN(cbm_pipeline_resolve_relative_import(
                    "packages/api/src/modules/moduleA/moduleA.service.ts", "./create-thing.dto"),
                "packages/api/src/modules/moduleA/create-thing.dto");
+    PASS();
+}
+
+TEST(fqn_repo_modules_use_native_backslash_semantics) {
+#ifdef _WIN32
+    ASSERT_FQN(cbm_pipeline_fqn_repo_module("p", "a\\b/value.ts", false), "p.a.b.value");
+    ASSERT_FQN(cbm_pipeline_resolve_relative_import("a\\b/user.ts", "./value.ts"), "a/b/value");
+#else
+    ASSERT_FQN(cbm_pipeline_fqn_repo_module("p", "a\\b/value.part.ts", false), "p.a\\b.value.part");
+    ASSERT_FQN(cbm_pipeline_fqn_repo_module("p", ".hidden\\dir/.tool.ts", false),
+               "p.hidden\\dir.tool");
+    ASSERT_FQN(cbm_pipeline_fqn_repo_module("p", ".hidden\\dir/.inner/tool.go", true),
+               "p..hidden\\dir..inner");
+    ASSERT_FQN(cbm_pipeline_fqn_repo_module("p", "hidden\\dir/inner/tool.go", true),
+               "p.hidden\\dir.inner");
+    ASSERT_FQN(cbm_pipeline_fqn_repo_module_stem("p", "a\\b/value.part"), "p.a\\b.value.part");
+    ASSERT_FQN(cbm_pipeline_resolve_relative_import("a\\b/user.ts", "./value.ts"), "a\\b/value");
+    ASSERT_FQN(cbm_pipeline_resolve_relative_import("a\\b/sub/user.ts", "../value.ts"),
+               "a\\b/value");
+    ASSERT_FQN(cbm_pipeline_resolve_relative_import("a\\b/user.ts", "../value.ts"), "value");
+    ASSERT_FQN(cbm_pipeline_resolve_relative_import("a\\b.ts", "./value.ts"), "value");
+    ASSERT_FQN(cbm_pipeline_resolve_relative_import("a\\b/user.py", ".sub.target"),
+               "a\\b/sub/target");
+    ASSERT_FQN(cbm_pipeline_resolve_relative_import("a\\b.py", ".sub.target"), "sub/target");
+#endif
     PASS();
 }
 
@@ -174,6 +202,25 @@ TEST(fqn_compute_file_multi_extension) {
     PASS();
 }
 
+TEST(fqn_go_file_qn_distinguishes_dots_from_separators) {
+    ASSERT_FQN(cbm_pipeline_fqn_compute("p", "a.b.c.go", "__file__"), "p./a.b.c.go.__file__");
+    ASSERT_FQN(cbm_pipeline_fqn_compute("p", "a/b.c.go", "__file__"), "p./a/b.c.go.__file__");
+    ASSERT_FQN(cbm_pipeline_fqn_compute("p", "a/b/c.go", "__file__"), "p.a.b.c.go.__file__");
+    ASSERT_FQN(cbm_pipeline_fqn_compute("p", "a.b\\c.go", "__file__"), "p./a.b/c.go.__file__");
+    ASSERT_FQN(cbm_pipeline_fqn_compute("p", "a%2eb/c.go", "__file__"), "p.a%2eb.c.go.__file__");
+    ASSERT_FQN(cbm_pipeline_fqn_compute("p", "a.go", "__file__"), "p.a.go.__file__");
+    ASSERT_FQN(cbm_pipeline_fqn_compute("p", "a/go", "__file__"), "p./a/go.__file__");
+    ASSERT_FQN(cbm_pipeline_fqn_compute("p", "a/b.c.go", "Sym"), "p.a.b.c.Sym");
+    ASSERT_FQN(cbm_pipeline_fqn_module_dir("p", "a\\b.go", true), "p.a");
+#ifndef _WIN32
+    ASSERT_FQN(cbm_pipeline_fqn_repo_module("p", "a\\b.go", true), "p");
+    ASSERT_FQN(cbm_pipeline_fqn_repo_module("p", "x/a\\b/c.go", true), "p.x.a\\b");
+    ASSERT_FQN(cbm_pipeline_fqn_repo_folder("p", "a\\b"), "p./a\\b/");
+    ASSERT_FQN(cbm_pipeline_fqn_file("p", "a\\b/c.go"), "p./a\\b/c.go.__file__");
+#endif
+    PASS();
+}
+
 TEST(fqn_compute_file_no_extension) {
     ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "Makefile", "__file__"),
                "proj.Makefile.__file__");
@@ -211,6 +258,85 @@ TEST(fqn_compute_nested_three_levels) {
 
 TEST(fqn_compute_nested_deep) {
     ASSERT_FQN(cbm_pipeline_fqn_compute("proj", "a/b/c/d/e/f/g.ts", "fn"), "proj.a.b.c.d.e.f.g.fn");
+    PASS();
+}
+
+static bool fqn_matches(char *value, const char *expected) {
+    bool matches = value && expected && strcmp(value, expected) == 0;
+    free(value);
+    return matches;
+}
+
+TEST(fqn_custom_go_extension_keeps_plain_files_and_separates_compounds) {
+    cbm_userext_t entries[] = {{".cbmgo", CBM_LANG_GO},
+                               {".b.cbmgo", CBM_LANG_PYTHON},
+                               {".m", CBM_LANG_GO},
+                               {".env", CBM_LANG_GO},
+                               {".b.env", CBM_LANG_PYTHON}};
+    cbm_userconfig_t config = {.entries = entries, .count = sizeof(entries) / sizeof(entries[0])};
+    const cbm_userconfig_t *previous = cbm_get_user_lang_config();
+    cbm_set_user_lang_config(&config);
+    bool ok = fqn_matches(cbm_pipeline_fqn_file("p", "a/b.cbmgo"), "p.a.b.cbmgo.__file__") &&
+              fqn_matches(cbm_pipeline_fqn_file("p", "a.b.cbmgo"), "p./a.b.cbmgo.__file__") &&
+              fqn_matches(cbm_pipeline_fqn_file("p", "a/b/cbmgo"), "p./a/b/cbmgo.__file__") &&
+              fqn_matches(cbm_pipeline_fqn_file("p", "a/b.env"), "p.a.b.env.__file__") &&
+              fqn_matches(cbm_pipeline_fqn_file("p", "a.b.env"), "p./a.b.env.__file__") &&
+              fqn_matches(cbm_pipeline_fqn_file("p", "dir/m"), "p.dir.m.__file__") &&
+              fqn_matches(cbm_pipeline_fqn_file("p", "a.b.m"), "p.a.b.m.__file__");
+    cbm_set_user_lang_config(previous);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+TEST(fqn_deep_paths_preserve_distinct_leaves) {
+    char path[560], expected[560] = "p.";
+    const size_t prefix = 254 * 2;
+    for (size_t i = 0; i < prefix; i += 2) {
+        memcpy(path + i, "d/", 2);
+        memcpy(expected + 2 + i, "d.", 2);
+    }
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    bool exact = true;
+    const char *leaves[] = {"first", "second"};
+    for (size_t i = 0; i < 2; i++) {
+        snprintf(path + prefix, sizeof(path) - prefix, "%s.py", leaves[i]);
+        snprintf(expected + prefix + 2, sizeof(expected) - prefix - 2, "%s.py.__file__", leaves[i]);
+        exact &= fqn_matches(cbm_pipeline_fqn_compute("p", path, "__file__"), expected);
+        exact &= fqn_matches(cbm_pipeline_fqn_module("p", path), cbm_fqn_module(&arena, "p", path));
+        const char *symbol = cbm_fqn_compute(&arena, "p", path, "sym");
+        exact &= fqn_matches(cbm_pipeline_fqn_compute("p", path, "sym"), symbol);
+        exact &= symbol && cbm_pipeline_fqn_symbol_prefix_len("p", path) == strlen(symbol) - 4;
+        snprintf(path + prefix, sizeof(path) - prefix, "%s", leaves[i]);
+        exact &= fqn_matches(cbm_pipeline_fqn_folder("p", path), cbm_fqn_folder(&arena, "p", path));
+        snprintf(path + prefix, sizeof(path) - prefix, "%s/main.go", leaves[i]);
+        exact &= fqn_matches(cbm_pipeline_fqn_module_dir("p", path, true),
+                             cbm_fqn_module_source_lang(&arena, "p", path, CBM_LANG_GO));
+    }
+    cbm_arena_destroy(&arena);
+    ASSERT_TRUE(exact);
+    PASS();
+}
+
+TEST(fqn_long_symbol_prefix_and_relative_imports) {
+    char dir[1201], source[1280], expected[1280];
+    for (size_t i = 0; i < sizeof(dir) - 1; i += 6)
+        memcpy(dir + i, "level/", 6);
+    dir[sizeof(dir) - 1] = '\0';
+    snprintf(source, sizeof(source), "%sapp\\__init__.py", dir);
+    ASSERT_EQ(cbm_pipeline_fqn_symbol_prefix_len("p", source), strlen("p.app") + strlen(dir));
+    snprintf(source, sizeof(source), "%sapp/__init__.py", dir);
+    snprintf(expected, sizeof(expected), "%sapp/sub/target", dir);
+    ASSERT_TRUE(fqn_matches(cbm_pipeline_resolve_relative_import(source, ".sub.target"), expected));
+    snprintf(expected, sizeof(expected), "%slib/dep.part", dir);
+    ASSERT_TRUE(
+        fqn_matches(cbm_pipeline_resolve_relative_import(source, "../lib/dep.part.ts"), expected));
+    snprintf(source, sizeof(source), "./%slib/dep.part.ts", dir);
+    ASSERT_TRUE(fqn_matches(cbm_pipeline_resolve_relative_import("main.ts", source), expected));
+    ASSERT_NULL(cbm_pipeline_resolve_relative_import("main.ts", "../outside.ts"));
+    snprintf(source, sizeof(source), "%sapp/dep.part.go", dir);
+    snprintf(expected, sizeof(expected), "p./%sapp/dep.part.go.__file__", dir);
+    ASSERT_FQN(cbm_pipeline_fqn_compute("p", source, "__file__"), expected);
     PASS();
 }
 
@@ -720,12 +846,15 @@ SUITE(fqn) {
     RUN_TEST(fqn_file_qn_distinguishes_same_stem_header_source_issue964);
     RUN_TEST(fqn_module_qn_still_strips_extension);
     RUN_TEST(fqn_relative_js_import_preserves_dotted_basename_issue1682);
+    RUN_TEST(fqn_repo_modules_use_native_backslash_semantics);
     RUN_TEST(fqn_compute_basic_rs);
     RUN_TEST(fqn_compute_file_sibling_distinct);
     RUN_TEST(fqn_compute_symbol_still_strips);
     RUN_TEST(fqn_module_siblings_still_share);
     RUN_TEST(fqn_compute_file_sibling_exact);
     RUN_TEST(fqn_compute_file_multi_extension);
+    RUN_TEST(fqn_go_file_qn_distinguishes_dots_from_separators);
+    RUN_TEST(fqn_custom_go_extension_keeps_plain_files_and_separates_compounds);
     RUN_TEST(fqn_compute_file_no_extension);
     RUN_TEST(fqn_compute_file_dotfile);
     RUN_TEST(fqn_compute_file_index_ts);
@@ -734,6 +863,8 @@ SUITE(fqn) {
     RUN_TEST(fqn_compute_nested_two_levels);
     RUN_TEST(fqn_compute_nested_three_levels);
     RUN_TEST(fqn_compute_nested_deep);
+    RUN_TEST(fqn_deep_paths_preserve_distinct_leaves);
+    RUN_TEST(fqn_long_symbol_prefix_and_relative_imports);
 
     /* fqn_compute: Python __init__.py */
     RUN_TEST(fqn_compute_init_py_with_name);

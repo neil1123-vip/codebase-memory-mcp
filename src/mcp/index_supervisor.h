@@ -53,6 +53,15 @@ bool cbm_index_worker_active(void);
 const char *cbm_index_worker_response_out(void);
 size_t cbm_index_worker_memory_budget_bytes(void);
 
+enum { CBM_INDEX_WORKER_EXIT_RESPONSE_IO = 74 };
+/* Return the worker exit status for writing a complete response to the parent. */
+int cbm_index_worker_write_response(const char *path, const char *response);
+
+#ifdef _WIN32
+/* Exit the worker after a required allocation failed with no result to return. */
+_Noreturn void cbm_index_worker_exit_memory_exhausted(void);
+#endif
+
 /* Publication fence. A worker resource limit (index_max_rss_mb,
  * index_max_duration_seconds) is enforced by the supervisor, while only the
  * worker replaces the serving database. When such a limit is enabled, every
@@ -179,17 +188,20 @@ typedef struct {
     bool forced;
     bool tree_quiesced;
     bool supervision_failed;
-    /* #1300: the worker exited CLEAN but wrote no response (an empty or
-     * unreadable response file). A contained failure, never a success: the
-     * response stays NULL, the worker log is retained and named, and
-     * last_phase is the last structured event that log recorded ("unknown"
-     * when it holds none), so the report says where the run stopped. */
+    /* The worker reported a response write failure, or exited cleanly and
+     * the parent could not read a response. The response stays NULL and the
+     * worker log retains the last structured event ("unknown" if absent). */
     bool response_missing;
     char last_phase[128];
     char worker_log[4096];
     bool response_rejected; /* clean worker exceeded the bounded response protocol */
     cbm_index_resource_violation_t resource_violation;
     bool resource_probe_failed;
+    /* Configured Windows cap on a failed worker with a tree-wide denial
+     * notification. The event may have originated in a nested job. */
+    size_t denied_job_memory_limit_bytes;
+    /* The Windows root exited with an explicit memory exhaustion status. */
+    bool memory_exhausted;
     /* The worker claimed the publication fence: it committed to replacing the
      * serving database (whether or not it got that far). Also true when the
      * fence state could not be read, because a report may only claim the
@@ -262,6 +274,9 @@ int cbm_index_worker_start_with_log(const char *args_json, size_t memory_budget_
  * terminal; repeated terminal polls return the same result until destroy. */
 cbm_index_worker_poll_t cbm_index_worker_poll(cbm_index_worker_handle_t *handle,
                                               const cbm_index_worker_result_t **result_out);
+
+/* Owner-thread pause between synchronous polls. Never waits on buffered logs. */
+void cbm_index_worker_wait_for_poll(cbm_index_worker_handle_t *handle);
 
 /* Nonblocking and idempotent. Poll drives graceful-to-forced process-tree
  * termination; terminal is reported only after containment is quiescent (or a

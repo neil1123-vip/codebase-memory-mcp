@@ -5,6 +5,7 @@
  * lookup, dedup, delete, and dump to SQLite.
  */
 #include "test_framework.h"
+#include "test_helpers.h"
 #include "graph_buffer/graph_buffer.h"
 #include "foundation/mem_core.h"
 #include <stdatomic.h>
@@ -213,6 +214,108 @@ TEST(gbuf_partial_class_merge_stress) {
         ASSERT_NOT_NULL(strstr(n->properties_json, "\"base_classes\""));
     }
     cbm_gbuf_free(gb);
+    PASS();
+}
+
+TEST(gbuf_declaration_identity_conflicts_survive_merge_and_export) {
+    const char *first =
+        "{\"name_start_byte\":10,\"name_end_byte\":11,\"name_source_origin\":0,"
+        "\"source_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}";
+    const char *second =
+        "{\"name_start_byte\":20,\"name_end_byte\":21,\"name_source_origin\":0,"
+        "\"typed_only\":\"true\","
+        "\"source_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}";
+    for (int merged = 0; merged < 2; merged++) {
+        for (int reverse = 0; reverse < 2; reverse++) {
+            cbm_gbuf_t *gb = cbm_gbuf_new("identity", "/tmp");
+            ASSERT_NOT_NULL(gb);
+            const char *initial = reverse ? second : first;
+            const char *arrival = reverse ? first : second;
+            cbm_gbuf_upsert_node(gb, "Function", "f", "identity.f", "f.ts", 1, 1, initial);
+            cbm_gbuf_upsert_node(gb, "Function", "f", "identity.f", "f.ts", 1, 1, initial);
+            const cbm_gbuf_node_t *node = cbm_gbuf_find_by_qn(gb, "identity.f");
+            ASSERT_NOT_NULL(node);
+            ASSERT_NULL(strstr(node->properties_json, "\"decl_ambiguous\":true"));
+            if (merged) {
+                _Atomic int64_t ids;
+                atomic_init(&ids, cbm_gbuf_next_id(gb));
+                cbm_gbuf_t *worker = cbm_gbuf_new_worker("identity", "/tmp", &ids);
+                ASSERT_NOT_NULL(worker);
+                cbm_gbuf_upsert_node(worker, "Function", "f", "identity.f", "f.ts", 1, 1, arrival);
+                ASSERT_EQ(cbm_gbuf_merge(gb, worker), 0);
+                cbm_gbuf_free(worker);
+            } else {
+                cbm_gbuf_upsert_node(gb, "Function", "f", "identity.f", "f.ts", 1, 1, arrival);
+            }
+            ASSERT_NOT_NULL(strstr(node->properties_json, "\"decl_ambiguous\":true"));
+            const cbm_gbuf_node_t **by_name = NULL;
+            int name_count = -1;
+            ASSERT_EQ(cbm_gbuf_find_by_name(gb, "f", &by_name, &name_count), 0);
+            ASSERT_EQ(name_count, reverse);
+            /* Refreshing the winner cannot erase an earlier declaration collision. */
+            cbm_gbuf_upsert_node(gb, "Function", "f", "identity.f", "f.ts", 1, 1, arrival);
+            cbm_gbuf_settle_variants(gb);
+            ASSERT_NOT_NULL(strstr(node->properties_json, "\"decl_ambiguous\":true"));
+            ASSERT_NULL(strstr(node->properties_json, "\"variants\""));
+            ASSERT_EQ(cbm_gbuf_find_by_name(gb, "f", &by_name, &name_count), 0);
+            ASSERT_EQ(name_count, reverse);
+            cbm_store_t *store = cbm_store_open_memory();
+            ASSERT_NOT_NULL(store);
+            ASSERT_EQ(cbm_gbuf_flush_to_store(gb, store), 0);
+            cbm_node_t stored = {0};
+            ASSERT_EQ(cbm_store_find_node_by_qn(store, "identity", "identity.f", &stored), 0);
+            ASSERT_NOT_NULL(strstr(stored.properties_json, "\"decl_ambiguous\":true"));
+            ASSERT_EQ(strstr(stored.properties_json, "\"typed_only\":\"true\"") != NULL,
+                      !reverse);
+            cbm_node_free_fields(&stored);
+            cbm_store_close(store);
+            cbm_gbuf_free(gb);
+        }
+    }
+    PASS();
+}
+
+static bool folder_keeps_properties_after_worker_merges(bool split, bool reverse,
+                                                        bool settle_worker) {
+    const char *qn = "test.runtime.debug";
+    const char *path = "runtime/debug";
+    const char *props = "{\"description\":\"package directory\"}";
+    const char *decl_props = "{\"name_start_byte\":10,\"name_end_byte\":15}";
+    const char *expected =
+        "{\"description\":\"package directory\",\"variants\":["
+        "{\"file_path\":\"runtime/runtime1.go\",\"start_line\":1,\"end_line\":1}]}";
+    cbm_gbuf_t *main_gb = cbm_gbuf_new("test", "/tmp");
+    int64_t folder_id = cbm_gbuf_upsert_node(main_gb, "Folder", "debug", qn, path, 0, 0, props);
+    _Atomic int64_t ids;
+    atomic_init(&ids, cbm_gbuf_next_id(main_gb));
+    cbm_gbuf_t *first = cbm_gbuf_new_worker("test", "/tmp", &ids);
+    cbm_gbuf_t *second = cbm_gbuf_new_worker("test", "/tmp", &ids);
+    bool ok = folder_id > 0 && first && second;
+    for (int i = 0; ok && i < 2; i++) {
+        cbm_gbuf_t *worker = split && i ? second : first;
+        bool module = (i == 0) == reverse;
+        ok = cbm_gbuf_upsert_node(worker, module ? "Module" : "Function", "debug", qn,
+                                  module ? "runtime/debug/garbage.go" : "runtime/runtime1.go", 1, 1,
+                                  module ? "{}" : decl_props) > 0;
+    }
+    ok = ok && (!settle_worker || cbm_gbuf_settle_variants(first));
+    ok = ok && cbm_gbuf_merge(main_gb, first) == 0 && cbm_gbuf_merge(main_gb, second) == 0 &&
+         cbm_gbuf_settle_variants(main_gb);
+    const cbm_gbuf_node_t *folder = cbm_gbuf_find_by_qn(main_gb, qn);
+    ok = ok && folder && folder->id == folder_id && strcmp(folder->label, "Folder") == 0 &&
+         strcmp(folder->file_path, path) == 0 && strcmp(folder->properties_json, expected) == 0;
+    cbm_gbuf_free(second);
+    cbm_gbuf_free(first);
+    cbm_gbuf_free(main_gb);
+    return ok;
+}
+
+TEST(gbuf_package_folder_collision_keeps_structural_properties) {
+    ASSERT_TRUE(folder_keeps_properties_after_worker_merges(false, false, false));
+    ASSERT_TRUE(folder_keeps_properties_after_worker_merges(false, true, false));
+    ASSERT_TRUE(folder_keeps_properties_after_worker_merges(true, false, false));
+    ASSERT_TRUE(folder_keeps_properties_after_worker_merges(true, true, false));
+    ASSERT_TRUE(folder_keeps_properties_after_worker_merges(false, false, true));
     PASS();
 }
 
@@ -469,6 +572,250 @@ TEST(gbuf_insert_edge) {
 }
 
 #if defined(CBM_MEM_TEST_API) && CBM_MEM_TEST_API
+TEST(gbuf_collision_read_oom_keeps_original_properties) {
+    const char *props = "{\"name_start_byte\":1,\"docstring\":\"original\"}";
+    /* Read each identity, then re-read the winning properties to mark ambiguity. */
+    for (size_t skip = 0; skip < 6; skip++) {
+        cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
+        ASSERT_GT(cbm_gbuf_upsert_node(gb, "Function", "A", "test.A", "a.go", 1, 1, props), 0);
+        cbm_mem_test_fail_alloc_after(CBM_MEM_CLASS_GBUF_STRING, skip);
+        int64_t id = cbm_gbuf_upsert_node(gb, "Function", "A", "test.A", "b.go", 2, 2, "{}");
+        bool fired = cbm_mem_test_reset_alloc_failure();
+        const cbm_gbuf_node_t *node = cbm_gbuf_find_by_qn(gb, "test.A");
+        ASSERT(fired && !id && node && !cbm_gbuf_settle_variants(gb));
+        ASSERT_STR_EQ(node->properties_json, props);
+        cbm_gbuf_free(gb);
+    }
+    PASS();
+}
+
+TEST(gbuf_swift_second_read_failure_keeps_merged_type) {
+    const char *both = "{\"swift_type_path\":\"Service\",\"swift_extension\":\"Service\"}";
+    const char *extension = "{\"swift_extension\":\"Service\"}";
+    cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
+    ASSERT_GT(cbm_gbuf_upsert_node(gb, "Class", "S", "p.S", "a.swift", 1, 1, both), 0);
+    cbm_mem_test_fail_alloc_after(CBM_MEM_CLASS_GBUF_STRING, 2);
+    int64_t id = cbm_gbuf_upsert_node(gb, "Class", "S", "p.S", "b.swift", 2, 2, extension);
+    bool fired = cbm_mem_test_reset_alloc_failure();
+    ASSERT(fired && !id && !cbm_gbuf_settle_variants(gb));
+    ASSERT_STR_EQ(cbm_gbuf_find_by_qn(gb, "p.S")->properties_json, both);
+    cbm_gbuf_free(gb);
+    PASS();
+}
+
+TEST(gbuf_property_oom_blocks_publication) {
+    const char *props = "{\"typed_only\":\"true\"}";
+    cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
+    ASSERT_GT(cbm_gbuf_upsert_node(gb, "Function", "A", "test.A", "a.go", 1, 1, props), 0);
+    cbm_gbuf_node_t *node = (cbm_gbuf_node_t *)cbm_gbuf_find_by_qn(gb, "test.A");
+    cbm_mem_test_fail_next_realloc(CBM_MEM_CLASS_DYN_ARRAY);
+    int rc = cbm_gbuf_node_set_properties_json(gb, node, "{}");
+    bool fired = cbm_mem_test_reset_realloc_failure();
+    ASSERT(fired && rc != 0 && !cbm_gbuf_settle_variants(gb));
+    ASSERT_STR_EQ(node->properties_json, props);
+    ASSERT_FALSE(cbm_gbuf_node_name_lookup(node));
+    cbm_gbuf_free(gb);
+    PASS();
+}
+
+TEST(gbuf_dump_oom_preserves_committed_graph) {
+    char *dir = th_mktempdir("cbm_dump_oom");
+    ASSERT_NOT_NULL(dir);
+    const char *path = TH_PATH(dir, "graph.db");
+    cbm_gbuf_t *old = cbm_gbuf_new("test", dir);
+    ASSERT_GT(cbm_gbuf_upsert_node(old, "Function", "old", "p.old", "a.go", 1, 2, "{}"), 0);
+    ASSERT_EQ(cbm_gbuf_dump_to_sqlite(old, path), 0);
+    cbm_gbuf_free(old);
+
+    /* Nodes, edges, both keys, node/edge/metadata leaves, then the optional release list. */
+    const size_t faults[] = {0, 2, 3, 4, 5, 6, 7, 1};
+    for (size_t i = 0; i < sizeof(faults) / sizeof(faults[0]); i++) {
+        cbm_gbuf_t *gb = cbm_gbuf_new("test", dir);
+        int64_t a = cbm_gbuf_upsert_node(gb, "File", "a", "p.a", "a.go", 1, 1, "{}");
+        int64_t b = cbm_gbuf_upsert_node(gb, "Module", "b", "p.b", "b.go", 2, 2, "{}");
+        const char *props = "{\"url_path\":\"/path\",\"local_name\":\"alias\"}";
+        ASSERT_GT(cbm_gbuf_insert_edge(gb, a, b, "IMPORTS", props), 0);
+        cbm_mem_test_fail_alloc_after(CBM_MEM_CLASS_DUMP, faults[i]);
+        int rc = cbm_gbuf_dump_to_sqlite(gb, path);
+        bool fired = cbm_mem_test_reset_alloc_failure();
+        bool optional = faults[i] == 1;
+        ASSERT(fired && (rc == 0) == optional);
+        if (!optional && faults[i] > 1)
+            ASSERT_NEQ(cbm_gbuf_dump_to_sqlite(gb, path), 0);
+        cbm_gbuf_free(gb);
+
+        cbm_gbuf_t *copy = cbm_gbuf_new("test", dir);
+        ASSERT_EQ(cbm_gbuf_load_from_db(copy, path, "test"), 0);
+        ASSERT_NOT_NULL(cbm_gbuf_find_by_qn(copy, optional ? "p.a" : "p.old"));
+        ASSERT_EQ(cbm_gbuf_edge_count(copy), optional ? 1 : 0);
+        cbm_gbuf_free(copy);
+    }
+    ASSERT_EQ(th_rmtree(dir), 0);
+    PASS();
+}
+
+TEST(gbuf_vector_failure_preserves_committed_graph) {
+    char *dir = th_mktempdir("cbm_vector_oom");
+    ASSERT_NOT_NULL(dir);
+    const char *path = TH_PATH(dir, "graph.db");
+    const uint8_t data[] = {1, 2};
+    size_t baseline = cbm_mem_class_live_blocks(CBM_MEM_CLASS_SEMANTIC);
+    cbm_gbuf_t *old = cbm_gbuf_new("test", dir);
+    int64_t id = cbm_gbuf_upsert_node(old, "Function", "old", "p.old", "a.go", 1, 2, "{}");
+    ASSERT_GT(id, 0);
+    // A duplicate and a stale node vector are released during ID remapping.
+    ASSERT_EQ(cbm_gbuf_store_vector(old, id, data, sizeof(data)), 0);
+    ASSERT_EQ(cbm_gbuf_store_vector(old, id, data, sizeof(data)), 0);
+    ASSERT_EQ(cbm_gbuf_store_vector(old, id + 1, data, sizeof(data)), 0);
+    ASSERT_EQ(cbm_gbuf_store_token_vector(old, "old", data, sizeof(data), 1.0f), 0);
+    ASSERT_EQ(cbm_gbuf_dump_to_sqlite(old, path), 0);
+    cbm_gbuf_free(old);
+    ASSERT_EQ(cbm_mem_class_live_blocks(CBM_MEM_CLASS_SEMANTIC), baseline);
+
+    // Array growth, vector bytes and (for tokens) the token copy.
+    for (size_t i = 0; i < 5; i++) {
+        cbm_gbuf_t *gb = cbm_gbuf_new("test", dir);
+        id = cbm_gbuf_upsert_node(gb, "Function", "new", "p.new", "a.go", 1, 2, "{}");
+        cbm_mem_test_fail_alloc_after(CBM_MEM_CLASS_SEMANTIC, i < 2 ? i : i - 2);
+        int rc = i < 2 ? cbm_gbuf_store_vector(gb, id, data, sizeof(data))
+                       : cbm_gbuf_store_token_vector(gb, "new", data, sizeof(data), 1.0f);
+        ASSERT_TRUE(cbm_mem_test_reset_alloc_failure());
+        ASSERT_NEQ(rc, 0);
+        ASSERT_NEQ(cbm_gbuf_dump_to_sqlite(gb, path), 0);
+        cbm_gbuf_free(gb);
+        ASSERT_EQ(cbm_mem_class_live_blocks(CBM_MEM_CLASS_SEMANTIC), baseline);
+    }
+    cbm_gbuf_t *copy = cbm_gbuf_new("test", dir);
+    ASSERT_EQ(cbm_gbuf_load_from_db(copy, path, "test"), 0);
+    ASSERT_NOT_NULL(cbm_gbuf_find_by_qn(copy, "p.old"));
+    cbm_gbuf_free(copy);
+    ASSERT_EQ(th_rmtree(dir), 0);
+    PASS();
+}
+
+TEST(gbuf_load_index_failure_rejects_partial_graph) {
+    char *dir = th_mktempdir("cbm_load_oom");
+    ASSERT_NOT_NULL(dir);
+    const char *path = TH_PATH(dir, "graph.db");
+    cbm_gbuf_t *source = cbm_gbuf_new("test", dir);
+    ASSERT_NOT_NULL(source);
+    int64_t a = cbm_gbuf_upsert_node(source, "Function", "A", "test.A", "x.go", 1, 1, "{}");
+    int64_t b = cbm_gbuf_upsert_node(source, "Function", "B", "test.B", "x.go", 2, 2, "{}");
+    ASSERT_GT(cbm_gbuf_insert_edge(source, a, b, "CALLS", "{}"), 0);
+    ASSERT_EQ(cbm_gbuf_dump_to_sqlite(source, path), 0);
+    cbm_gbuf_free(source);
+
+    cbm_gbuf_t *copy = cbm_gbuf_new("test", dir);
+    ASSERT_NOT_NULL(copy);
+    cbm_mem_test_fail_next_realloc(CBM_MEM_CLASS_GBUF_INDEX);
+    int rc = cbm_gbuf_load_from_db(copy, path, "test");
+    bool fired = cbm_mem_test_reset_realloc_failure();
+    /* Even a caller ignoring the load error cannot publish the partial buffer. */
+    int dump_rc = cbm_gbuf_dump_to_sqlite(copy, path);
+    cbm_gbuf_free(copy);
+
+    copy = cbm_gbuf_new("test", dir);
+    ASSERT_NOT_NULL(copy);
+    ASSERT_EQ(cbm_gbuf_load_from_db(copy, path, "test"), 0);
+    ASSERT_EQ(cbm_gbuf_node_count(copy), 2);
+    ASSERT_EQ(cbm_gbuf_edge_count(copy), 1);
+    cbm_gbuf_free(copy);
+    ASSERT_EQ(th_rmtree(dir), 0);
+    ASSERT_TRUE(fired);
+    ASSERT_TRUE(rc != 0);
+    ASSERT_TRUE(dump_rc != 0);
+    PASS();
+}
+
+TEST(gbuf_failed_edge_rebuild_prevents_publish) {
+    cbm_gbuf_t *gb = cbm_gbuf_new("rebuild", "/tmp");
+    ASSERT_NOT_NULL(gb);
+    int64_t a = cbm_gbuf_upsert_node(gb, "Function", "a", "p.a", "a.go", 1, 3, "{}");
+    int64_t b = cbm_gbuf_upsert_node(gb, "Function", "b", "p.b", "b.go", 1, 3, "{}");
+    ASSERT_GT(cbm_gbuf_insert_edge(gb, a, b, "CALLS", "{}"), 0);
+    ASSERT_GT(cbm_gbuf_insert_edge(gb, b, a, "USAGE", "{}"), 0);
+    cbm_mem_test_fail_next_realloc(CBM_MEM_CLASS_DYN_ARRAY);
+    int rc = cbm_gbuf_delete_edges_by_type(gb, "USAGE");
+    bool fired = cbm_mem_test_reset_realloc_failure();
+    bool ready = cbm_gbuf_settle_variants(gb);
+    cbm_gbuf_free(gb);
+    ASSERT_TRUE(fired && rc != 0 && !ready);
+    PASS();
+}
+
+TEST(gbuf_lost_variant_prevents_store_writes) {
+    cbm_gbuf_t *gb = cbm_gbuf_new("variants", "/tmp");
+    cbm_store_t *store = cbm_store_open_memory();
+    ASSERT(gb && store);
+    ASSERT_GT(cbm_gbuf_upsert_node(gb, "Function", "x", "p.x", "a.go", 1, 3, "{}"), 0);
+    cbm_mem_test_fail_next_realloc(CBM_MEM_CLASS_GBUF_INDEX);
+    int64_t failed = cbm_gbuf_upsert_node(gb, "Function", "x", "p.x", "b.go", 4, 5, "{}");
+    bool fired = cbm_mem_test_reset_realloc_failure();
+    int flush = cbm_gbuf_flush_to_store(gb, store);
+    int merge = cbm_gbuf_merge_into_store(gb, store);
+    cbm_store_close(store);
+    cbm_gbuf_free(gb);
+    ASSERT(fired && failed == 0 && flush != 0 && merge != 0);
+    PASS();
+}
+
+TEST(gbuf_merge_lost_spans_preserves_previous_graph) {
+    char *dir = th_mktempdir("cbm_span_oom");
+    ASSERT_NOT_NULL(dir);
+    const char *path = TH_PATH(dir, "graph.db");
+    cbm_gbuf_t *old = cbm_gbuf_new("test", dir);
+    ASSERT_GT(cbm_gbuf_upsert_node(old, "Function", "old", "p.old", "old.go", 1, 2, "{}"), 0);
+    ASSERT_EQ(cbm_gbuf_dump_to_sqlite(old, path), 0);
+    cbm_gbuf_free(old);
+
+    for (int collide = 0; collide < 2; collide++) {
+        _Atomic int64_t ids = 1;
+        cbm_gbuf_t *dst = cbm_gbuf_new_shared_ids("test", dir, &ids);
+        cbm_gbuf_t *src = cbm_gbuf_new_worker("test", dir, &ids);
+        ASSERT(dst && src);
+        /* Warm the ID index so the next index growth is the span vector. */
+        const char *qn = collide ? "p.x" : "p.seed";
+        ASSERT_GT(cbm_gbuf_upsert_node(dst, "Function", "x", qn, "a.go", 1, 2, "{}"), 0);
+        int64_t x = cbm_gbuf_upsert_node(src, "Function", "x", "p.x", "b.go", 3, 4, "{}");
+        ASSERT_GT(x, 0);
+        ASSERT_EQ(cbm_gbuf_upsert_node(src, "Function", "x", "p.x", "c.go", 5, 6, "{}"), x);
+        ASSERT_GT(cbm_gbuf_insert_edge(src, x, x, "CALLS", "{}"), 0);
+        cbm_mem_test_fail_next_realloc(CBM_MEM_CLASS_GBUF_INDEX);
+        int rc = cbm_gbuf_merge(dst, src);
+        bool fired = cbm_mem_test_reset_realloc_failure();
+        ASSERT(fired && rc != 0 && cbm_gbuf_edge_count(dst) == 0);
+        ASSERT_NEQ(cbm_gbuf_dump_to_sqlite(dst, path), 0);
+        cbm_gbuf_free(src);
+        cbm_gbuf_free(dst);
+    }
+    old = cbm_gbuf_new("test", dir);
+    ASSERT_EQ(cbm_gbuf_load_from_db(old, path, "test"), 0);
+    ASSERT_NOT_NULL(cbm_gbuf_find_by_qn(old, "p.old"));
+    cbm_gbuf_free(old);
+    ASSERT_EQ(th_rmtree(dir), 0);
+    PASS();
+}
+
+TEST(gbuf_node_index_oom_rolls_back) {
+    cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
+    ASSERT_NOT_NULL(gb);
+    cbm_mem_test_fail_next_realloc(CBM_MEM_CLASS_GBUF_INDEX);
+    int64_t failed = cbm_gbuf_upsert_node(gb, "Function", "a", "pkg.a", "f.go", 1, 5, "{}");
+    bool injected = cbm_mem_test_reset_realloc_failure();
+    bool absent = cbm_gbuf_node_count(gb) == 0 && !cbm_gbuf_find_by_qn(gb, "pkg.a");
+
+    int64_t retry = cbm_gbuf_upsert_node(gb, "Function", "a", "pkg.a", "f.go", 1, 5, "{}");
+    const cbm_gbuf_node_t *node = cbm_gbuf_find_by_id(gb, retry);
+    bool found = node && node == cbm_gbuf_find_by_qn(gb, "pkg.a") && cbm_gbuf_node_count(gb) == 1;
+    cbm_gbuf_free(gb);
+
+    ASSERT(injected);
+    ASSERT_EQ(failed, 0);
+    ASSERT(absent);
+    ASSERT(found);
+    PASS();
+}
+
 TEST(gbuf_edge_append_oom_is_not_success) {
     cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
     ASSERT_NOT_NULL(gb);
@@ -496,6 +843,133 @@ TEST(gbuf_edge_append_oom_is_not_success) {
     ASSERT_EQ(after_failure, 0);
     ASSERT_GT(retry, 0);
     ASSERT_EQ(after_retry, 1);
+    PASS();
+}
+
+TEST(gbuf_edge_index_oom_rolls_back) {
+    cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
+    ASSERT_NOT_NULL(gb);
+    int64_t a = cbm_gbuf_upsert_node(gb, "Function", "a", "pkg.a", "f.go", 1, 5, "{}");
+    int64_t b = cbm_gbuf_upsert_node(gb, "Function", "b", "pkg.b", "f.go", 6, 10, "{}");
+    ASSERT(a > 0 && b > 0 && cbm_gbuf_insert_edge(gb, a, b, "CALLS", "{}") > 0);
+
+    /* The source bucket has room. Insertion fails when creating the target's first bucket. */
+    cbm_mem_test_fail_next_realloc(CBM_MEM_CLASS_DYN_ARRAY);
+    int64_t failed = cbm_gbuf_insert_edge(gb, a, a, "CALLS", "{}");
+    bool injected = cbm_mem_test_reset_realloc_failure();
+    bool absent = cbm_gbuf_edge_count(gb) == 1 && cbm_gbuf_edge_count_by_type(gb, "CALLS") == 1;
+    const cbm_gbuf_edge_t **rows = NULL;
+    int count = 0;
+    cbm_gbuf_find_edges_by_source_type(gb, a, "CALLS", &rows, &count);
+    absent = absent && count == 1 && rows[0]->target_id == b;
+    cbm_gbuf_find_edges_by_target_type(gb, a, "CALLS", &rows, &count);
+    absent = absent && count == 0;
+
+    int64_t retry = cbm_gbuf_insert_edge(gb, a, a, "CALLS", "{}");
+    cbm_gbuf_find_edges_by_target_type(gb, a, "CALLS", &rows, &count);
+    bool found = retry > 0 && count == 1 && rows[0]->id == retry && cbm_gbuf_edge_count(gb) == 2 &&
+                 cbm_gbuf_edge_count_by_type(gb, "CALLS") == 2;
+    cbm_gbuf_find_edges_by_source_type(gb, a, "CALLS", &rows, &count);
+    found = found && count == 2;
+    cbm_gbuf_free(gb);
+
+    ASSERT(injected);
+    ASSERT_EQ(failed, 0);
+    ASSERT(absent);
+    ASSERT(found);
+    PASS();
+}
+
+TEST(gbuf_merge_node_index_oom_can_retry) {
+    _Atomic int64_t ids = 1;
+    cbm_gbuf_t *dst = cbm_gbuf_new_shared_ids("test", "/tmp", &ids);
+    cbm_gbuf_t *worker = cbm_gbuf_new_worker("test", "/tmp", &ids);
+    ASSERT(dst && worker);
+    int64_t a = cbm_gbuf_upsert_node(dst, "Function", "a", "pkg.a", "f.go", 1, 5, "{}");
+    int64_t b = cbm_gbuf_upsert_node(worker, "Function", "b", "pkg.b", "f.go", 6, 10, "{}");
+    ASSERT(a > 0 && b > 0 && cbm_gbuf_insert_edge(worker, a, b, "CALLS", "{}") > 0);
+
+    /* The Function bucket has room; indexing the new name must allocate. */
+    cbm_mem_test_fail_next_realloc(CBM_MEM_CLASS_DYN_ARRAY);
+    int failed = cbm_gbuf_merge(dst, worker);
+    bool injected = cbm_mem_test_reset_realloc_failure();
+    const cbm_gbuf_node_t **rows = NULL;
+    int count = 0;
+    cbm_gbuf_find_by_label(dst, "Function", &rows, &count);
+    bool absent = count == 1 && rows[0]->id == a && !cbm_gbuf_find_by_id(dst, b) &&
+                  !cbm_gbuf_find_by_qn(dst, "pkg.b") && cbm_gbuf_edge_count(dst) == 0;
+
+    int retry = cbm_gbuf_merge(dst, worker);
+    cbm_gbuf_find_by_name(dst, "b", &rows, &count);
+    bool found = count == 1 && rows[0] == cbm_gbuf_find_by_id(dst, b) &&
+                 rows[0] == cbm_gbuf_find_by_qn(dst, "pkg.b") && cbm_gbuf_node_count(dst) == 2 &&
+                 cbm_gbuf_edge_count(dst) == 1;
+    cbm_gbuf_free(worker);
+    cbm_gbuf_free(dst);
+
+    ASSERT(injected);
+    ASSERT_NEQ(failed, 0);
+    ASSERT(absent);
+    ASSERT_EQ(retry, 0);
+    ASSERT(found);
+    PASS();
+}
+
+TEST(gbuf_merge_refuses_worker_after_insert_oom) {
+    _Atomic int64_t ids = 1;
+    cbm_gbuf_t *dst = cbm_gbuf_new("test", "/tmp");
+    cbm_gbuf_t *worker = cbm_gbuf_new_worker("test", "/tmp", &ids);
+    ASSERT(dst && worker);
+    int64_t a = cbm_gbuf_upsert_node(worker, "Function", "a", "pkg.a", "f.go", 1, 5, "{}");
+    ASSERT_GT(a, 0);
+    cbm_mem_test_fail_next_realloc(CBM_MEM_CLASS_DYN_ARRAY);
+    int64_t failed = cbm_gbuf_insert_edge(worker, a, a, "CALLS", "{}");
+    bool injected = cbm_mem_test_reset_realloc_failure();
+    int merged = cbm_gbuf_merge(dst, worker);
+    bool empty = cbm_gbuf_node_count(dst) == 0 && cbm_gbuf_edge_count(dst) == 0;
+    cbm_gbuf_free(worker);
+    cbm_gbuf_free(dst);
+
+    ASSERT(injected);
+    ASSERT_EQ(failed, 0);
+    ASSERT_NEQ(merged, 0);
+    ASSERT(empty);
+    PASS();
+}
+
+TEST(gbuf_merge_collision_oom_keeps_node_and_indexes) {
+    _Atomic int64_t ids = 1;
+    cbm_gbuf_t *dst = cbm_gbuf_new_shared_ids("test", "/tmp", &ids);
+    cbm_gbuf_t *src = cbm_gbuf_new_worker("test", "/tmp", &ids);
+    ASSERT(dst && src);
+    int64_t a = cbm_gbuf_upsert_node(dst, "Function", "a", "pkg.a", "f.go", 1, 2, "{}");
+    int64_t seed = cbm_gbuf_upsert_node(dst, "Method", "seed", "pkg.seed", "f.go", 3, 4, "{}");
+    int64_t b = cbm_gbuf_upsert_node(src, "Method", "b", "pkg.a", "f.go", 5, 6, "{\"new\":1}");
+    ASSERT(a > 0 && b > 0 && seed > 0 && cbm_gbuf_insert_edge(src, b, seed, "CALLS", "{}") > 0);
+
+    /* Method's bucket has capacity. Insertion into the new name bucket must grow. */
+    cbm_mem_test_fail_next_realloc(CBM_MEM_CLASS_DYN_ARRAY);
+    int failed = cbm_gbuf_merge(dst, src);
+    bool injected = cbm_mem_test_reset_realloc_failure();
+    const cbm_gbuf_node_t **nodes = NULL;
+    int count = 0;
+    cbm_gbuf_find_by_name(dst, "a", &nodes, &count);
+    bool intact = count == 1 && nodes[0]->id == a && nodes[0]->start_line == 1;
+    cbm_gbuf_find_by_label(dst, "Method", &nodes, &count);
+    intact = intact && count == 1 && nodes[0]->id == seed && cbm_gbuf_edge_count(dst) == 0;
+
+    int retry = cbm_gbuf_merge(dst, src);
+    cbm_gbuf_find_by_name(dst, "b", &nodes, &count);
+    bool updated = count == 1 && nodes[0]->id == a && nodes[0]->start_line == 5;
+    const cbm_gbuf_edge_t **edges = NULL;
+    cbm_gbuf_find_edges_by_source_type(dst, a, "CALLS", &edges, &count);
+    updated = updated && count == 1 && edges[0]->target_id == seed;
+    cbm_gbuf_free(src);
+    cbm_gbuf_free(dst);
+
+    ASSERT(injected && failed != 0 && retry == 0);
+    ASSERT(intact);
+    ASSERT(updated);
     PASS();
 }
 #endif
@@ -2459,6 +2933,8 @@ SUITE(graph_buffer) {
     RUN_TEST(gbuf_partial_class_keeps_losing_partial_base_classes);
     RUN_TEST(gbuf_non_partial_collision_keeps_one_base);
     RUN_TEST(gbuf_partial_class_merge_stress);
+    RUN_TEST(gbuf_declaration_identity_conflicts_survive_merge_and_export);
+    RUN_TEST(gbuf_package_folder_collision_keeps_structural_properties);
     RUN_TEST(gbuf_find_by_id);
     RUN_TEST(gbuf_find_by_label);
     RUN_TEST(gbuf_find_by_name);
@@ -2468,7 +2944,21 @@ SUITE(graph_buffer) {
     RUN_TEST(gbuf_delete_by_label);
     RUN_TEST(gbuf_insert_edge);
 #if defined(CBM_MEM_TEST_API) && CBM_MEM_TEST_API
+    RUN_TEST(gbuf_node_index_oom_rolls_back);
+    RUN_TEST(gbuf_load_index_failure_rejects_partial_graph);
+    RUN_TEST(gbuf_collision_read_oom_keeps_original_properties);
+    RUN_TEST(gbuf_swift_second_read_failure_keeps_merged_type);
+    RUN_TEST(gbuf_property_oom_blocks_publication);
+    RUN_TEST(gbuf_dump_oom_preserves_committed_graph);
+    RUN_TEST(gbuf_vector_failure_preserves_committed_graph);
+    RUN_TEST(gbuf_lost_variant_prevents_store_writes);
+    RUN_TEST(gbuf_merge_lost_spans_preserves_previous_graph);
+    RUN_TEST(gbuf_failed_edge_rebuild_prevents_publish);
     RUN_TEST(gbuf_edge_append_oom_is_not_success);
+    RUN_TEST(gbuf_edge_index_oom_rolls_back);
+    RUN_TEST(gbuf_merge_node_index_oom_can_retry);
+    RUN_TEST(gbuf_merge_refuses_worker_after_insert_oom);
+    RUN_TEST(gbuf_merge_collision_oom_keeps_node_and_indexes);
 #endif
     RUN_TEST(gbuf_edge_dedup);
     RUN_TEST(gbuf_imports_multi_symbol_dedup);

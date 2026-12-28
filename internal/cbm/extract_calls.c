@@ -1,7 +1,10 @@
 #include "cbm.h"
 #include "arena.h" // CBMArena, cbm_arena_sprintf
+#include "cpp_ast.h"
 #include "helpers.h"
+#include "rust_ast.h"
 #include "lang_specs.h"
+#include "lsp/ts_lsp.h"
 #include "macro_table.h"
 #include "extract_unified.h"
 #include "extract_url_fold.h" // URL constant folding (#706, #1147)
@@ -269,7 +272,10 @@ static char *extract_constructor_callee(CBMArena *a, TSNode node, const char *so
 }
 
 // Try common field-based callee resolution (function, name, method fields).
-static TSNode unwrap_await_callee(TSNode node) {
+static TSNode unwrap_callee(TSNode node, CBMLanguage lang) {
+    if (lang == CBM_LANG_C || lang == CBM_LANG_CPP || lang == CBM_LANG_CUDA) {
+        return cbm_c_unwrap_callee(node);
+    }
     if (ts_node_is_null(node) || strcmp(ts_node_type(node), "await_expression") != 0 ||
         ts_node_named_child_count(node) == 0) {
         return node;
@@ -281,7 +287,7 @@ static char *extract_callee_from_fields(CBMArena *a, TSNode node, const char *so
                                         CBMLanguage lang) {
     // Try "function" field
     TSNode func_node = ts_node_child_by_field_name(node, TS_FIELD("function"));
-    func_node = unwrap_await_callee(func_node);
+    func_node = unwrap_callee(func_node, lang);
     if (!ts_node_is_null(func_node)) {
         const char *fk = ts_node_type(func_node);
         /* Rust turbofish calls wrap the ordinary callee in a
@@ -1284,7 +1290,7 @@ static char *extract_scss_callee(CBMArena *a, TSNode node, const char *source, c
 // SQL: an `invocation` node's callee is nested object_reference > `name` field
 // (the same shape as a create_function's name).
 static char *extract_sql_callee(CBMArena *a, TSNode node, const char *source, const char *nk) {
-    if (strcmp(nk, "invocation") != 0) {
+    if (strcmp(nk, "invocation") != 0 || cbm_sql_like_escape_call_error(node, source)) {
         return NULL;
     }
     TSNode oref = cbm_find_child_by_kind(node, "object_reference");
@@ -2554,9 +2560,37 @@ static TSNode objectscript_routine_callee_container(TSNode node) {
     return (TSNode){0};
 }
 
+static TSNode go_conversion_callee(TSNode node) {
+    if (strcmp(ts_node_type(node), "type_conversion_expression") != 0)
+        return (TSNode){0};
+    TSNode type = ts_node_child_by_field_name(node, TS_FIELD("type"));
+    TSNode base = type;
+    while (!ts_node_is_null(base) && strcmp(ts_node_type(base), "parenthesized_type") == 0 &&
+           ts_node_named_child_count(base) == 1)
+        base = ts_node_named_child(base, 0);
+    /* Generic functions join their semantic target by the uninstantiated name. */
+    return !ts_node_is_null(base) && strcmp(ts_node_type(base), "generic_type") == 0
+               ? ts_node_child_by_field_name(base, TS_FIELD("type"))
+               : type;
+}
+
 static char *extract_callee_lang_specific(CBMArena *a, TSNode node, const char *source,
                                           CBMLanguage lang) {
     const char *nk = ts_node_type(node);
+
+    if (lang == CBM_LANG_GO) {
+        TSNode head = go_conversion_callee(node);
+        if (!ts_node_is_null(head))
+            return cbm_node_text(a, head, source);
+    }
+
+    if (lang == CBM_LANG_GO && strcmp(nk, "call_expression") == 0) {
+        TSNode function = ts_node_child_by_field_name(node, TS_FIELD("function"));
+        if (!ts_node_is_null(function)) {
+            /* Preserve function-value invocations without borrowing an inner callee's name. */
+            return cbm_node_text(a, function, source);
+        }
+    }
 
     if (lang == CBM_LANG_FORTRAN && strcmp(nk, "subroutine_call") == 0) {
         TSNode subroutine = ts_node_child_by_field_name(node, TS_FIELD("subroutine"));
@@ -4129,6 +4163,14 @@ static bool is_nested_verilog_call_wrapper(CBMLanguage lang, TSNode node) {
 }
 
 static char *extract_callee_name(CBMArena *a, TSNode node, const char *source, CBMLanguage lang) {
+    if ((lang == CBM_LANG_CPP || lang == CBM_LANG_CUDA) &&
+        strcmp(ts_node_type(node), "call_expression") == 0) {
+        TSNode callee = ts_node_child_by_field_name(node, TS_FIELD("function"));
+        if (cbm_cpp_is_conversion_callee(callee, source))
+            return NULL;
+        if (cbm_cpp_contextual_type_name(callee, source))
+            return cbm_node_text(a, callee, source);
+    }
     if (call_node_is_definition_container(lang, node, source)) {
         return NULL;
     }
@@ -5300,7 +5342,7 @@ static bool is_comment_arg_kind(const char *kind) {
                     strcmp(kind, "block_comment") == 0);
 }
 
-static const char *extract_handler_arg(CBMExtractCtx *ctx, TSNode args) {
+static const char *extract_handler_arg(CBMExtractCtx *ctx, TSNode args, const char *callee) {
     /* The LAST eligible argument wins, and every argument is examined.
      * Express, Fastify, gin and Laravel all put middleware between the route
      * path and the handler, so the first function-shaped argument is usually a
@@ -5309,6 +5351,9 @@ static const char *extract_handler_arg(CBMExtractCtx *ctx, TSNode args) {
      * middleware was written inline, because an arrow function matches none of
      * the kinds below. Nothing that follows a handler matches them either — an
      * options argument is an object node — so the last match is the handler. */
+    const char *leaf = ctx->language == CBM_LANG_GO ? strrchr(callee, '.') : NULL;
+    bool go_handle_func =
+        ctx->language == CBM_LANG_GO && strcmp(leaf ? leaf + 1 : callee, "HandleFunc") == 0;
     uint32_t nc = ts_node_named_child_count(args);
     uint32_t non_comment_args = 0;
     TSNode first_arg = {0};
@@ -5356,6 +5401,19 @@ static const char *extract_handler_arg(CBMExtractCtx *ctx, TSNode args) {
             strcmp(ak2, "selector_expression") == 0 || strcmp(ak2, "attribute") == 0 ||
             strcmp(ak2, "field_expression") == 0 || strcmp(ak2, "name") == 0) {
             handler = cbm_node_text(ctx->arena, arg2, ctx->source);
+            if (go_handle_func && handler && strcmp(ak2, "identifier") == 0) {
+                /* shortcut: block-local closure RHS only; other values need Go LSP evidence. */
+                TSNode bound = {0};
+                if (go_find_binding(ctx, arg2, handler, &bound)) {
+                    while (!ts_node_is_null(bound) &&
+                           strcmp(ts_node_type(bound), "parenthesized_expression") == 0 &&
+                           ts_node_named_child_count(bound) == 1) {
+                        bound = ts_node_named_child(bound, 0);
+                    }
+                    if (!ts_node_is_null(bound) && strcmp(ts_node_type(bound), "func_literal") == 0)
+                        handler = NULL;
+                }
+            }
             continue;
         }
         if (is_string_like(ak2)) {
@@ -5921,10 +5979,9 @@ static char *resolve_objectscript_instance_call(CBMArena *a, TSNode node, const 
 }
 
 /* True when a Python attribute-call receiver is EXEMPT from the weak-member
- * guard (#1276). Three exemptions, each because the receiver is in fact known:
+ * guard (#1276). Two receiver shapes can use the ordinary name lookup:
  *   - `self.x()` / `cls.x()`  — a direct self/cls receiver keeps class-local
  *     semantics; the enclosing class is the right namespace for a weak match.
- *   - `super().x()`           — same, via the base class.
  *   - `helper.compute()`      — an identifier bound by one of THIS file's
  *     imports, including the root of an attribute chain (`pkg.sub.fn()`).
  *     module.function() is Python's canonical cross-file call shape and the
@@ -5955,21 +6012,22 @@ static bool python_receiver_rooted_at_self(CBMExtractCtx *ctx, TSNode receiver) 
     return name && (strcmp(name, "self") == 0 || strcmp(name, "cls") == 0);
 }
 
+static bool python_receiver_calls_super(CBMExtractCtx *ctx, TSNode receiver) {
+    if (ts_node_is_null(receiver) || strcmp(ts_node_type(receiver), "call") != 0) {
+        return false;
+    }
+    TSNode fn = ts_node_child_by_field_name(receiver, TS_FIELD("function"));
+    if (ts_node_is_null(fn) || strcmp(ts_node_type(fn), "identifier") != 0) {
+        return false;
+    }
+    const char *name = cbm_node_text(ctx->arena, fn, ctx->source);
+    return name && strcmp(name, "super") == 0;
+}
+
 static bool python_receiver_is_exempt(CBMExtractCtx *ctx, TSNode receiver) {
     if (ts_node_is_null(receiver)) {
         return false;
     }
-
-    /* super().m() — the receiver is a call node whose function is `super`. */
-    if (strcmp(ts_node_type(receiver), "call") == 0) {
-        TSNode fn = ts_node_child_by_field_name(receiver, TS_FIELD("function"));
-        if (!ts_node_is_null(fn) && strcmp(ts_node_type(fn), "identifier") == 0) {
-            char *name = cbm_node_text(ctx->arena, fn, ctx->source);
-            return name && strcmp(name, "super") == 0;
-        }
-        return false;
-    }
-
     /* Walk an attribute chain down to its root identifier: for `pkg.sub.fn()`
      * the receiver is `pkg.sub`, whose root is `pkg` — the name an import binds. */
     bool direct_identifier = strcmp(ts_node_type(receiver), "identifier") == 0;
@@ -6241,6 +6299,11 @@ static bool is_dynamic_callee_expr(const CBMExtractCtx *ctx, TSNode expr) {
         return false;
     }
     const char *kind = ts_node_type(expr);
+    if (ctx->language == CBM_LANG_GO &&
+        (strcmp(kind, "call_expression") == 0 || strcmp(kind, "type_conversion_expression") == 0 ||
+         strcmp(kind, "func_literal") == 0)) {
+        return true;
+    }
     if (strstr(kind, "subscript") || strstr(kind, "element_access") ||
         strstr(kind, "index_expression") || strstr(kind, "computed")) {
         return true;
@@ -6335,6 +6398,8 @@ typedef struct {
     const char *name;
     TSNode expr;
     TSNode leaf;
+    bool rust_self;
+    bool js_literal_subscript;
 } CBMPrimaryCalleeSelection;
 
 static bool node_kind_is_one_of(TSNode node, const char *const *kinds) {
@@ -6640,6 +6705,24 @@ static const char *resolve_swift_delegating_init(CBMExtractCtx *ctx, const WalkS
     return callee;
 }
 
+static const char *js_literal_subscript_call_name(CBMExtractCtx *ctx, TSNode node) {
+    if (ctx->language != CBM_LANG_JAVASCRIPT) {
+        return NULL;
+    }
+    TSNode expr = ts_node_child_by_field_name(node, TS_FIELD("function"));
+    if (ts_node_is_null(expr) || strcmp(ts_node_type(expr), "subscript_expression") != 0) {
+        return NULL;
+    }
+    TSNode key = cbm_ts_js_object_call_key(node, expr, ctx->source);
+    if (ts_node_is_null(key)) {
+        return NULL;
+    }
+    TSNode receiver = ts_node_child_by_field_name(expr, TS_FIELD("object"));
+    const char *base = cbm_node_text(ctx->arena, receiver, ctx->source);
+    const char *property = cbm_node_text(ctx->arena, key, ctx->source);
+    return base && property ? cbm_arena_sprintf(ctx->arena, "%s.%s", base, property) : NULL;
+}
+
 // Produce the textual callee and the AST occurrence from one operation. The
 // generic fallback retains the former field/terminal behavior, while grammars
 // whose extractor uses a sibling, a special field, or a synthetic literal are
@@ -6648,6 +6731,23 @@ static const char *resolve_swift_delegating_init(CBMExtractCtx *ctx, const WalkS
 static CBMPrimaryCalleeSelection select_primary_callee(CBMExtractCtx *ctx, TSNode node,
                                                        WalkState *state) {
     CBMPrimaryCalleeSelection selection = {0};
+    if (ctx->language == CBM_LANG_RUST) {
+        TSNode expr = ts_node_child_by_field_name(node, TS_FIELD("function"));
+        TSNode item = cbm_rust_self_item(expr, ctx->source);
+        if (!ts_node_is_null(item)) {
+            selection.expr = expr;
+            selection.leaf = item;
+            selection.rust_self = true;
+            selection.name = cbm_arena_sprintf(ctx->arena, "Self::%s",
+                                               cbm_node_text(ctx->arena, item, ctx->source));
+            return selection;
+        }
+    }
+    selection.name = js_literal_subscript_call_name(ctx, node);
+    if (selection.name) {
+        selection.js_literal_subscript = true;
+        return selection;
+    }
     selection.name = extract_callee_name(ctx->arena, node, ctx->source, ctx->language);
     selection.name = resolve_objectscript_callee(ctx, node, state, selection.name);
     selection.name = resolve_swift_delegating_init(ctx, state, selection.name);
@@ -6664,7 +6764,7 @@ static CBMPrimaryCalleeSelection select_primary_callee(CBMExtractCtx *ctx, TSNod
 
     TSNode callee_node = ctx->language == CBM_LANG_SWIFT ? swift_call_base(node) : node;
     selection.expr = language_specific_callee_expr(ctx->language, callee_node, ctx->source);
-    selection.expr = unwrap_await_callee(selection.expr);
+    selection.expr = unwrap_callee(selection.expr, ctx->language);
     if (is_dynamic_callee_expr(ctx, selection.expr)) {
         selection.expr = (TSNode){0};
         return selection;
@@ -6804,6 +6904,306 @@ const char *cbm_ns_alias_expand(const WalkState *state, CBMArena *arena, const c
     return name;
 }
 
+static void mark_python_receiver(CBMExtractCtx *ctx, TSNode node, WalkState *state, CBMCall *call) {
+    TSNode fn = ts_node_child_by_field_name(node, TS_FIELD("function"));
+    if (!ts_node_is_null(fn) && strcmp(ts_node_type(fn), "attribute") == 0) {
+        TSNode obj = ts_node_child_by_field_name(fn, TS_FIELD("object"));
+        bool super_receiver = python_receiver_calls_super(ctx, obj);
+        call->is_method = !super_receiver && !python_receiver_is_exempt(ctx, obj);
+        call->receiver_is_self_attribute = python_receiver_rooted_at_self(ctx, obj);
+        // Explicit arguments and lexical shadowing require the type-aware resolver.
+        call->requires_lsp_resolution |= super_receiver;
+    } else if (!ts_node_is_null(fn) && strcmp(ts_node_type(fn), "identifier") == 0) {
+        call->callee_is_locally_bound = python_callee_is_bound_parameter(ctx, state, fn);
+    }
+}
+
+// Unresolved member calls must not bind unrelated methods by short name.
+static void mark_call_receiver(CBMExtractCtx *ctx, TSNode node, WalkState *state, bool ts_family,
+                               CBMCall *call) {
+    const char *kind = ts_node_type(node);
+    if (ctx->language == CBM_LANG_PYTHON && strcmp(kind, "call") == 0) {
+        mark_python_receiver(ctx, node, state, call);
+    } else if (ctx->language == CBM_LANG_PERL) {
+        call->is_method = strcmp(kind, "method_call_expression") == 0;
+    } else if (ctx->language == CBM_LANG_SWIFT) {
+        call->is_method = swift_callee_is_initializer(call->callee_name);
+    } else if ((ts_family || ctx->language == CBM_LANG_GO) &&
+               strcmp(kind, "call_expression") == 0) {
+        TSNode fn = ts_node_child_by_field_name(node, TS_FIELD("function"));
+        if (ts_node_is_null(fn)) {
+            return;
+        }
+        if (ctx->language == CBM_LANG_GO) {
+            call->is_method = strcmp(ts_node_type(fn), "selector_expression") == 0;
+            if (!call->is_method && strcmp(ts_node_type(fn), "identifier") != 0) {
+                call->requires_lsp_resolution = true;
+            }
+        } else if (strcmp(ts_node_type(fn), "member_expression") == 0 ||
+                   call->js_literal_subscript) {
+            TSNode obj = ts_node_child_by_field_name(fn, TS_FIELD("object"));
+            if (!ts_node_is_null(obj) && strcmp(ts_node_type(obj), "this") != 0 &&
+                strcmp(ts_node_type(obj), "super") != 0) {
+                call->is_method = true;
+                call->receiver_is_amd_dependency =
+                    cbm_walk_amd_dependency_binds(ctx, state, js_receiver_root(obj));
+            }
+        }
+    }
+}
+
+static TSNode primary_call_arguments(CBMExtractCtx *ctx, TSNode node, CBMCall *call) {
+    TSNode args = ts_node_child_by_field_name(node, TS_FIELD("arguments"));
+    // Elixir's unlabelled second child holds arguments only on `call` nodes.
+    if (ts_node_is_null(args) && ctx->language == CBM_LANG_ELIXIR &&
+        strcmp(ts_node_type(node), "call") == 0) {
+        args = elixir_call_arguments_fallback(node);
+    }
+    // ObjectScript stores args under oref_method/method_args, not the
+    // generic "arguments" field; macro arguments add one wrapper.
+    if (ts_node_is_null(args) && is_objectscript_language(ctx->language)) {
+        args = objectscript_call_args(node);
+    }
+    // Swift has no "arguments" field either; its args hang off call_suffix.
+    if (ts_node_is_null(args) && ctx->language == CBM_LANG_SWIFT) {
+        args = swift_call_args(node);
+    }
+    if (ctx->language == CBM_LANG_SWIFT) {
+        TSNode suffix = cbm_find_child_by_kind(node, "call_suffix");
+        if (!ts_node_is_null(suffix)) {
+            swift_capture_trailing_closures(ctx, node, suffix, call);
+        }
+        uint32_t value_arg_count = 0;
+        if (!ts_node_is_null(args)) {
+            uint32_t named_count = ts_node_named_child_count(args);
+            for (uint32_t ai = 0; ai < named_count; ai++) {
+                TSNode arg = ts_node_named_child(args, ai);
+                value_arg_count += strcmp(ts_node_type(arg), "value_argument") == 0;
+            }
+        }
+        if (value_arg_count > CBM_MAX_CALL_ARGS) {
+            call->args_truncated = true;
+        }
+    }
+    return args;
+}
+
+static void capture_route_arguments(CBMExtractCtx *ctx, TSNode node, TSNode args, CBMCall *call) {
+    call->first_string_arg = go_consumer_group_id_call(ctx, call->callee_name)
+                                 ? NULL
+                                 : extract_url_or_topic_arg(ctx, args, call->callee_name);
+    if (call->first_string_arg) {
+        call->http_method = js_config_object_method(ctx, args, call->callee_name);
+    }
+    /* #1146: a Laravel registration's slashless URI ('users', '')
+     * becomes '/users' / '/' so it mints and composes below. */
+    const char *laravel_uri = NULL;
+    if (ctx->language == CBM_LANG_PHP && call->callee_name &&
+        cbm_service_pattern_route_method(call->callee_name) != NULL) {
+        laravel_uri = php_laravel_route_uri(ctx->arena, node, ctx->source);
+        if (laravel_uri) {
+            call->first_string_arg = laravel_uri;
+        }
+    }
+    /* Laravel prefix()->group() (#952) and Go x.Group("/p") (#686). */
+    call->first_string_arg =
+        route_path_with_group_prefix(ctx, node, call->callee_name, call->first_string_arg);
+    /* A slashless registration's string action would only be
+     * guessed at (#1146): mint its Route without a handler. A Go
+     * ServeMux pattern names its method or host before the slash
+     * ("POST /v1/x", #2537) and keeps its handler. */
+    if (call->first_string_arg &&
+        (call->first_string_arg[0] == '/' ||
+         (ctx->language == CBM_LANG_GO &&
+          cbm_service_pattern_mux_route_path(call->callee_name, call->first_string_arg) != NULL)) &&
+        !(laravel_uri && php_route_action_is_string(node))) {
+        call->second_arg_name = extract_handler_arg(ctx, args, call->callee_name);
+    }
+}
+
+static void capture_objectscript_args(CBMExtractCtx *ctx, TSNode args, CBMCall *call) {
+    for (uint32_t ai = 0;
+         ai < ts_node_named_child_count(args) && call->arg_count < CBM_MAX_CALL_ARGS; ai++) {
+        TSNode achild = ts_node_named_child(args, ai);
+        const char *ack = ts_node_type(achild);
+        if (strcmp(ack, "method_arg") != 0) {
+            continue;
+        }
+        if (!call->args) {
+            call->args = cbm_arena_calloc(ctx->arena, CBM_MAX_CALL_ARGS * sizeof(CBMCallArg));
+            if (!call->args) {
+                break;
+            }
+        }
+        CBMCallArg *ca = &call->args[call->arg_count];
+        memset(ca, 0, sizeof(*ca));
+        ca->index = call->arg_count;
+        ca->expr = cbm_node_text(ctx->arena, achild, ctx->source);
+        if (ca->expr && ca->expr[0]) {
+            call->arg_count++;
+        }
+    }
+}
+
+static void capture_string_dispatch(CBMExtractCtx *ctx, TSNode args, const CBMCall *call) {
+    const char **dispatch_suffixes = cbm_string_dispatch_suffixes(ctx->language);
+    if (dispatch_suffixes && !ts_node_is_null(args)) {
+        const char *cn = call->callee_name;
+        size_t len = cn ? strlen(cn) : 0;
+        for (const char **nm = dispatch_suffixes; *nm; nm++) {
+            size_t nlen = strlen(*nm);
+            if (len >= nlen && strcmp(cn + len - nlen, *nm) == 0) {
+                const char *cls = extract_nth_string_arg(ctx, args, 0);
+                const char *mth = extract_nth_string_arg(ctx, args, SKIP_ONE);
+                if (cls && mth) {
+                    CBMCall xcall = {0};
+                    xcall.callee_name = cbm_arena_sprintf(ctx->arena, "%s.%s", cls, mth);
+                    xcall.enclosing_func_qn = call->enclosing_func_qn;
+                    xcall.start_line = call->start_line;
+                    xcall.site_start_byte = call->site_start_byte;
+                    xcall.site_end_byte = call->site_end_byte;
+                    xcall.source_origin = call->source_origin;
+                    xcall.callee_has_string_identity = true;
+                    cbm_calls_push(&ctx->result->calls, ctx->arena, xcall);
+                }
+                break;
+            }
+        }
+    }
+}
+
+static bool primary_needs_lsp(CBMExtractCtx *ctx, TSNode node,
+                              const CBMPrimaryCalleeSelection *callee) {
+    return callee->rust_self || callee->js_literal_subscript ||
+           ((ctx->language == CBM_LANG_C || ctx->language == CBM_LANG_CPP ||
+             ctx->language == CBM_LANG_CUDA) &&
+            !ts_node_is_null(callee->expr) &&
+            ts_node_start_byte(callee->expr) > ts_node_start_byte(node) &&
+            ctx->source[ts_node_start_byte(node)] == '(') ||
+           ((ctx->language == CBM_LANG_CPP || ctx->language == CBM_LANG_CUDA) &&
+            strcmp(callee->name, "char8_t") == 0);
+}
+
+static CBMInvocationDescriptor emit_primary_call(CBMExtractCtx *ctx, TSNode node,
+                                                 WalkState *state) {
+    bool go_conversion = ctx->language == CBM_LANG_GO &&
+                         strcmp(ts_node_type(node), "type_conversion_expression") == 0;
+    CBMPrimaryCalleeSelection callee = select_primary_callee(ctx, node, state);
+    bool go_builtin =
+        ctx->language == CBM_LANG_GO && callee.name && cbm_go_is_builtin_func(callee.name);
+    // Keyword-filter callees, but keep builtins we mint a node for (len, str,
+    // ...) so the LSP-resolved builtin call still forms a CALLS edge.
+    bool ts_family = ctx->language == CBM_LANG_JAVASCRIPT || ctx->language == CBM_LANG_TYPESCRIPT ||
+                     ctx->language == CBM_LANG_TSX || ctx->language == CBM_LANG_ARKTS;
+    bool contextual_identifier =
+        ts_family && !ts_node_is_null(callee.expr) &&
+        strcmp(ts_node_type(callee.expr), "identifier") == 0 &&
+        /* TS LSP distinguishes await operators from real await bindings. */
+        strcmp(callee.name, "await") != 0 && cbm_is_keyword(callee.name, ctx->language) &&
+        !cbm_is_resolvable_builtin(callee.name, ctx->language);
+    if (!contextual_identifier && !go_builtin && !primary_callee_name_is_allowed(ctx, &callee)) {
+        return (CBMInvocationDescriptor){0};
+    }
+    CBMCall call = {0};
+    call.callee_name =
+        cbm_ns_alias_expand(state, ctx->arena, callee.name, ts_node_start_byte(node));
+    if (ctx->language == CBM_LANG_VB6) {
+        vb6_callee_facts(ctx->arena, node, ctx->source, state, &call);
+    }
+    call.requires_lsp_resolution = contextual_identifier || go_conversion || go_builtin ||
+                                   primary_needs_lsp(ctx, node, &callee);
+    call.js_literal_subscript = callee.js_literal_subscript;
+    call.enclosing_func_qn = state->enclosing_func_qn;
+    call.loop_depth = state->loop_depth;     // enclosing loop nesting at this call
+    call.branch_depth = state->branch_depth; // enclosing branch nesting at this call
+    TSNode start = ts_family ? cbm_ts_call_start_node(node, ctx->source) : node;
+    call.start_line = (int)ts_node_start_point(start).row + TS_LINE_OFFSET;
+    call.site_start_byte = ts_node_start_byte(start);
+    call.site_end_byte = ts_node_end_byte(node);
+    mark_call_receiver(ctx, node, state, ts_family, &call);
+    const char *vb_receiver_type = NULL;
+    /* VB.NET member call (a dotted callee): the receiver's declared
+     * type, when the file states it. The resolve paths bind the owner
+     * that type names and refuse the weak name-only pick otherwise —
+     * same-named methods of unrelated classes and test doubles must
+     * not answer (BUG-cbm-vbnet-call-resolution). */
+    if (ctx->language == CBM_LANG_VISUALBASIC && call.callee_name &&
+        strchr(call.callee_name, '.')) {
+        vb_receiver_type = cbm_vb_access_receiver_type(ctx, vb_call_member_access(node), false);
+    }
+    /* …and a Me.X()/MyClass.X() self-call, which vb_callee reduced
+     * to the bare member name: mark the self receiver (the empty
+     * marker) so a weak short-name bind onto a Field is refused
+     * instead of becoming a USAGE of an unrelated constant (TZ
+     * member-access-resolution: Me.Add(x) -> CmHomeConstBase.ADD).
+     * A strong same-module bind keeps working (R2). */
+    if (ctx->language == CBM_LANG_VISUALBASIC && call.callee_name &&
+        !strchr(call.callee_name, '.')) {
+        TSNode fn_callee = ts_node_child_by_field_name(node, TS_FIELD("function"));
+        if (ts_node_is_null(fn_callee)) {
+            fn_callee = ts_node_child_by_field_name(node, TS_FIELD("array"));
+        }
+        if (!ts_node_is_null(fn_callee) &&
+            strcmp(ts_node_type(fn_callee), "member_access_expression") == 0) {
+            TSNode object = ts_node_child_by_field_name(fn_callee, TS_FIELD("object"));
+            const char *object_kind = ts_node_is_null(object) ? "" : ts_node_type(object);
+            if (strcmp(object_kind, "me_expression") == 0 ||
+                strcmp(object_kind, "myclass_expression") == 0) {
+                vb_receiver_type = cbm_arena_strndup(ctx->arena, "", 0);
+            }
+        }
+    }
+
+    TSNode args = primary_call_arguments(ctx, node, &call);
+    if (!ts_node_is_null(args)) {
+        capture_route_arguments(ctx, node, args, &call);
+        if (is_objectscript_language(ctx->language)) {
+            capture_objectscript_args(ctx, args, &call);
+        } else {
+            extract_call_args(ctx, args, &call);
+        }
+        if (ctx->language == CBM_LANG_GO) {
+            go_kit_grpc_mark(ctx, node, args, &call);
+            go_mux_route(ctx, node, args, &call);
+        }
+    }
+    // #1260: iris.cls("Pkg.X").M() names its class, so the qualified
+    // callee replaces the bare one. Keeping both would let the bare
+    // name weak-match an unrelated same-named method.
+    if (ctx->language == CBM_LANG_PYTHON) {
+        const char *iris_callee = python_iris_cls_callee(ctx, node);
+        if (iris_callee) {
+            call.callee_name = iris_callee;
+            call.is_method = false;
+            call.callee_has_string_identity = true;
+            call.python_iris_class_call = true;
+        }
+    }
+    int vb_calls_before = ctx->result->calls.count;
+    cbm_calls_push(&ctx->result->calls, ctx->arena, call);
+    if (vb_receiver_type && ctx->result->calls.count > vb_calls_before) {
+        cbm_vb_call_receiver_push(&ctx->result->vb_call_receivers, ctx->arena,
+                                  (uint32_t)vb_calls_before, vb_receiver_type);
+    }
+    CBMInvocationDescriptor invocation = describe_emitted_primary_call(node, &callee);
+    if (go_conversion) {
+        TSNode parent = ts_node_parent(node);
+        TSNode type = ts_node_child_by_field_name(node, TS_FIELD("type"));
+        bool legacy_generic_head =
+            !ts_node_is_null(parent) && !ts_node_is_null(type) &&
+            strcmp(ts_node_type(type), "generic_type") == 0 &&
+            strcmp(ts_node_type(parent), "call_expression") == 0 &&
+            ts_node_eq(ts_node_child_by_field_name(parent, TS_FIELD("function")), node);
+        /* New inventory carriers must preserve existing type/value references. */
+        if (!legacy_generic_head) {
+            invocation.callee_expr = (TSNode){0};
+            invocation.callee_leaf = (TSNode){0};
+        }
+    }
+    capture_string_dispatch(ctx, args, &call);
+    return invocation;
+}
+
 CBMInvocationDescriptor handle_calls(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec,
                                      WalkState *state) {
     CBMInvocationDescriptor invocation = {0};
@@ -6825,304 +7225,11 @@ CBMInvocationDescriptor handle_calls(CBMExtractCtx *ctx, TSNode node, const CBML
             state->ns_alias_count++;
         }
     }
-    bool callable_reference = is_callable_reference_value(ctx->language, node);
-    if (callable_reference) {
+    if (is_callable_reference_value(ctx->language, node)) {
         invocation = describe_callable_reference(ctx, node);
-    }
-
-    if (!callable_reference && spec->call_node_types && spec->call_node_types[0] &&
-        cbm_is_call_site(ctx->language, node, spec->call_node_types)) {
-        CBMPrimaryCalleeSelection callee = select_primary_callee(ctx, node, state);
-        // Keyword-filter callees, but keep builtins we mint a node for (len, str,
-        // ...) so the LSP-resolved builtin call still forms a CALLS edge.
-        if (primary_callee_name_is_allowed(ctx, &callee)) {
-            CBMCall call = {0};
-            /* VB.NET receiver-type evidence lives in the file result's side
-             * array (CBMVbCallReceiver), not in the record — pushed together
-             * with the call below. */
-            const char *vb_receiver_type = NULL;
-            call.callee_name = callee.name;
-            call.callee_name =
-                cbm_ns_alias_expand(state, ctx->arena, call.callee_name, ts_node_start_byte(node));
-            call.enclosing_func_qn = state->enclosing_func_qn;
-            call.loop_depth = state->loop_depth;     // enclosing loop nesting at this call
-            call.branch_depth = state->branch_depth; // enclosing branch nesting at this call
-            call.start_line = (int)ts_node_start_point(node).row + TS_LINE_OFFSET;
-            call.site_start_byte = ts_node_start_byte(node);
-            call.site_end_byte = ts_node_end_byte(node);
-            if (ctx->language == CBM_LANG_VB6) {
-                vb6_callee_facts(ctx->arena, node, ctx->source, state, &call);
-            }
-            // Perl-only: flag arrow/method calls ($obj->m / Class->m). The
-            // generic short-name resolver cannot place a method without a known
-            // receiver type, so the call-resolution pass suppresses those edges.
-            // Default false for every other language (struct is zero-init).
-            if (ctx->language == CBM_LANG_PERL &&
-                strcmp(ts_node_type(node), "method_call_expression") == 0) {
-                call.is_method = true;
-            }
-            // Python receiver-aware guard (#1276; same intent as the Perl and
-            // TS/JS flags). Flag an attribute call x.foo() whose receiver is not
-            // self/cls/super() and is not rooted in an imported name, so the
-            // call-resolution pass can suppress weak short-name matches for it
-            // (`accelerator.print()` must not bind MockAccelerator.print).
-            // Imported receivers stay unflagged: module.function() is Python's
-            // canonical cross-file call and the import map resolves it.
-            // A BARE Python call foo() whose callee is bound as a parameter of an
-            // enclosing scope cannot be the module-level foo, so short-name
-            // resolution would fabricate the edge (`def f(run): run()` must not
-            // bind SatoriLive.run). Distinct from is_method: there is no receiver
-            // here, so the weak-member guard cannot see this class at all.
-            if (ctx->language == CBM_LANG_PYTHON && strcmp(ts_node_type(node), "call") == 0) {
-                TSNode fn = ts_node_child_by_field_name(node, TS_FIELD("function"));
-                if (!ts_node_is_null(fn) && strcmp(ts_node_type(fn), "attribute") == 0) {
-                    TSNode obj = ts_node_child_by_field_name(fn, TS_FIELD("object"));
-                    call.is_method = !python_receiver_is_exempt(ctx, obj);
-                    call.receiver_is_self_attribute = python_receiver_rooted_at_self(ctx, obj);
-                } else if (!ts_node_is_null(fn) && strcmp(ts_node_type(fn), "identifier") == 0) {
-                    call.callee_is_locally_bound = python_callee_is_bound_parameter(ctx, state, fn);
-                }
-            }
-            // TS/JS/TSX receiver-aware guard (#592/#606 direction; same intent
-            // as the Perl flag above). Flag a member call x.foo() whose receiver
-            // is NOT `this`/`super`. When the TS-LSP cannot resolve the receiver
-            // type, the call-resolution pass suppresses weak short-name matches
-            // for these (so `re.test()` cannot fabricate an edge to a project
-            // `test`). this/super receivers stay unflagged — their target is the
-            // enclosing class, where a namespace-proximity weak match is usually
-            // right. Bare calls (helper()) and new_expression have no member
-            // receiver, so they keep is_method=false (struct is zero-init).
-            if ((ctx->language == CBM_LANG_JAVASCRIPT || ctx->language == CBM_LANG_TYPESCRIPT ||
-                 ctx->language == CBM_LANG_TSX || ctx->language == CBM_LANG_ARKTS) &&
-                strcmp(ts_node_type(node), "call_expression") == 0) {
-                TSNode fn = ts_node_child_by_field_name(node, TS_FIELD("function"));
-                if (!ts_node_is_null(fn) && strcmp(ts_node_type(fn), "member_expression") == 0) {
-                    TSNode obj = ts_node_child_by_field_name(fn, TS_FIELD("object"));
-                    if (!ts_node_is_null(obj)) {
-                        const char *ok = ts_node_type(obj);
-                        if (strcmp(ok, "this") != 0 && strcmp(ok, "super") != 0) {
-                            call.is_method = true;
-                            call.receiver_is_amd_dependency =
-                                cbm_walk_amd_dependency_binds(ctx, state, js_receiver_root(obj));
-                        }
-                    }
-                }
-            }
-            // Go receiver-aware guard (same direction as the TS/JS flag above).
-            // Flag a selector call x.foo(). The Go AST cannot separate a method
-            // call on a value from a package-qualified call — but every selector
-            // call the Go LSP or the import/qualified registry strategies CAN
-            // place never reaches the weak short-name guards, so the flag only
-            // bites on unresolvable receivers (`f.Close()` on an os.File,
-            // `sha256.New()` behind an unindexed import), where a project-wide
-            // short-name match fabricates an edge to an unrelated project
-            // symbol sharing the name. Bare calls (helper()) keep
-            // is_method=false and resolve same-module/import paths as before.
-            if (ctx->language == CBM_LANG_GO &&
-                strcmp(ts_node_type(node), "call_expression") == 0) {
-                TSNode gofn = ts_node_child_by_field_name(node, TS_FIELD("function"));
-                if (!ts_node_is_null(gofn) &&
-                    strcmp(ts_node_type(gofn), "selector_expression") == 0) {
-                    call.is_method = true;
-                }
-            }
-            // Swift initializer guard (#2379; same direction). Flag `T.init(...)`,
-            // as written or as a rewritten super.init. Nearly every type has an
-            // `init`, so a short-name match onto one is a guess: with a project
-            // module imported, `UIViewController.init` bound an unrelated
-            // project initializer. The registry's qualified / same-module /
-            // import strategies still place T.init when T is a project type.
-            // No other Swift call carries the flag.
-            if (ctx->language == CBM_LANG_SWIFT && swift_callee_is_initializer(call.callee_name)) {
-                call.is_method = true;
-            }
-            /* VB.NET member call (a dotted callee): the receiver's declared
-             * type, when the file states it. The resolve paths bind the owner
-             * that type names and refuse the weak name-only pick otherwise —
-             * same-named methods of unrelated classes and test doubles must
-             * not answer (BUG-cbm-vbnet-call-resolution). */
-            if (ctx->language == CBM_LANG_VISUALBASIC && call.callee_name &&
-                strchr(call.callee_name, '.')) {
-                vb_receiver_type =
-                    cbm_vb_access_receiver_type(ctx, vb_call_member_access(node), false);
-            }
-            /* …and a Me.X()/MyClass.X() self-call, which vb_callee reduced
-             * to the bare member name: mark the self receiver (the empty
-             * marker) so a weak short-name bind onto a Field is refused
-             * instead of becoming a USAGE of an unrelated constant (TZ
-             * member-access-resolution: Me.Add(x) -> CmHomeConstBase.ADD).
-             * A strong same-module bind keeps working (R2). */
-            if (ctx->language == CBM_LANG_VISUALBASIC && call.callee_name &&
-                !strchr(call.callee_name, '.')) {
-                TSNode fn_callee = ts_node_child_by_field_name(node, TS_FIELD("function"));
-                if (ts_node_is_null(fn_callee)) {
-                    fn_callee = ts_node_child_by_field_name(node, TS_FIELD("array"));
-                }
-                if (!ts_node_is_null(fn_callee) &&
-                    strcmp(ts_node_type(fn_callee), "member_access_expression") == 0) {
-                    TSNode object = ts_node_child_by_field_name(fn_callee, TS_FIELD("object"));
-                    const char *object_kind = ts_node_is_null(object) ? "" : ts_node_type(object);
-                    if (strcmp(object_kind, "me_expression") == 0 ||
-                        strcmp(object_kind, "myclass_expression") == 0) {
-                        vb_receiver_type = cbm_arena_strndup(ctx->arena, "", 0);
-                    }
-                }
-            }
-
-            TSNode args = ts_node_child_by_field_name(node, TS_FIELD("arguments"));
-            /* tree-sitter-elixir attaches NO field name to a call's arguments
-             * node — its whole field set is key, left, operand, operator,
-             * quoted_start, quoted_end, right, target, value — so the lookup
-             * above is always null for Elixir and first_string_arg was never
-             * populated for ANY Elixir call. That silently disabled every
-             * downstream signal keyed off a call's string argument: Phoenix
-             * route paths, HTTP/async service URLs, and config keys.
-             * cbm_elixir_call_args is the shared second-child fallback the
-             * definition side already uses. Restricted to `call` nodes —
-             * Elixir's other call kinds (`dot`, the `|>` binary_operator) have
-             * no arguments node in that position. */
-            if (ts_node_is_null(args) && ctx->language == CBM_LANG_ELIXIR &&
-                strcmp(ts_node_type(node), "call") == 0) {
-                args = elixir_call_arguments_fallback(node);
-            }
-            // ObjectScript stores args under oref_method/method_args, not the
-            // generic "arguments" field; macro arguments add one wrapper.
-            if (ts_node_is_null(args) && is_objectscript_language(ctx->language)) {
-                args = objectscript_call_args(node);
-            }
-            // Swift has no "arguments" field either; its args hang off call_suffix.
-            if (ts_node_is_null(args) && ctx->language == CBM_LANG_SWIFT) {
-                args = swift_call_args(node);
-            }
-            if (ctx->language == CBM_LANG_SWIFT) {
-                TSNode suffix = cbm_find_child_by_kind(node, "call_suffix");
-                if (!ts_node_is_null(suffix)) {
-                    swift_capture_trailing_closures(ctx, node, suffix, &call);
-                }
-                uint32_t value_arg_count = 0;
-                if (!ts_node_is_null(args)) {
-                    uint32_t named_count = ts_node_named_child_count(args);
-                    for (uint32_t ai = 0; ai < named_count; ai++) {
-                        TSNode arg = ts_node_named_child(args, ai);
-                        value_arg_count += strcmp(ts_node_type(arg), "value_argument") == 0;
-                    }
-                }
-                if (value_arg_count > CBM_MAX_CALL_ARGS) {
-                    call.args_truncated = true;
-                }
-            }
-            if (!ts_node_is_null(args)) {
-                call.first_string_arg = go_consumer_group_id_call(ctx, call.callee_name)
-                                            ? NULL
-                                            : extract_url_or_topic_arg(ctx, args, call.callee_name);
-                if (call.first_string_arg) {
-                    call.http_method = js_config_object_method(ctx, args, call.callee_name);
-                }
-                /* #1146: a Laravel registration's slashless URI ('users', '')
-                 * becomes '/users' / '/' so it mints and composes below. */
-                const char *laravel_uri = NULL;
-                if (ctx->language == CBM_LANG_PHP && call.callee_name &&
-                    cbm_service_pattern_route_method(call.callee_name) != NULL) {
-                    laravel_uri = php_laravel_route_uri(ctx->arena, node, ctx->source);
-                    if (laravel_uri) {
-                        call.first_string_arg = laravel_uri;
-                    }
-                }
-                /* Laravel prefix()->group() (#952) and Go x.Group("/p") (#686). */
-                call.first_string_arg = route_path_with_group_prefix(ctx, node, call.callee_name,
-                                                                     call.first_string_arg);
-                /* A slashless registration's string action would only be
-                 * guessed at (#1146): mint its Route without a handler. A Go
-                 * ServeMux pattern names its method or host before the slash
-                 * ("POST /v1/x", #2537) and keeps its handler. */
-                if (call.first_string_arg &&
-                    (call.first_string_arg[0] == '/' ||
-                     (ctx->language == CBM_LANG_GO &&
-                      cbm_service_pattern_mux_route_path(call.callee_name, call.first_string_arg) !=
-                          NULL)) &&
-                    !(laravel_uri && php_route_action_is_string(node))) {
-                    call.second_arg_name = extract_handler_arg(ctx, args);
-                }
-                if (ctx->language == CBM_LANG_OBJECTSCRIPT_UDL ||
-                    ctx->language == CBM_LANG_OBJECTSCRIPT_ROUTINE) {
-                    for (uint32_t ai = 0;
-                         ai < ts_node_named_child_count(args) && call.arg_count < CBM_MAX_CALL_ARGS;
-                         ai++) {
-                        TSNode achild = ts_node_named_child(args, ai);
-                        const char *ack = ts_node_type(achild);
-                        if (strcmp(ack, "bracket") == 0) {
-                            continue;
-                        }
-                        if (strcmp(ack, "method_arg") != 0) {
-                            continue;
-                        }
-                        if (!call.args) {
-                            call.args = cbm_arena_calloc(ctx->arena,
-                                                         CBM_MAX_CALL_ARGS * sizeof(CBMCallArg));
-                            if (!call.args) {
-                                break;
-                            }
-                        }
-                        CBMCallArg *ca = &call.args[call.arg_count];
-                        memset(ca, 0, sizeof(*ca));
-                        ca->index = call.arg_count;
-                        ca->expr = cbm_node_text(ctx->arena, achild, ctx->source);
-                        if (ca->expr && ca->expr[0]) {
-                            call.arg_count++;
-                        }
-                    }
-                } else {
-                    extract_call_args(ctx, args, &call);
-                }
-                if (ctx->language == CBM_LANG_GO) {
-                    go_kit_grpc_mark(ctx, node, args, &call);
-                    go_mux_route(ctx, node, args, &call);
-                }
-            }
-
-            // #1260: iris.cls("Pkg.X").M() names its class, so the qualified
-            // callee replaces the bare one. Keeping both would let the bare
-            // name weak-match an unrelated same-named method.
-            if (ctx->language == CBM_LANG_PYTHON) {
-                const char *iris_callee = python_iris_cls_callee(ctx, node);
-                if (iris_callee) {
-                    call.callee_name = iris_callee;
-                    call.is_method = false;
-                    call.python_iris_class_call = true;
-                }
-            }
-            /* The call first, then its side entry: a failed calls push (OOM)
-             * must not leave the receiver evidence to the NEXT call. */
-            int vb_calls_before = ctx->result->calls.count;
-            cbm_calls_push(&ctx->result->calls, ctx->arena, call);
-            if (vb_receiver_type && ctx->result->calls.count > vb_calls_before) {
-                cbm_vb_call_receiver_push(&ctx->result->vb_call_receivers, ctx->arena,
-                                          (uint32_t)vb_calls_before, vb_receiver_type);
-            }
-            invocation = describe_emitted_primary_call(node, &callee);
-
-            const char **dispatch_suffixes = cbm_string_dispatch_suffixes(ctx->language);
-            if (dispatch_suffixes && !ts_node_is_null(args)) {
-                const char *cn = call.callee_name;
-                size_t len = cn ? strlen(cn) : 0;
-                for (const char **nm = dispatch_suffixes; *nm; nm++) {
-                    size_t nlen = strlen(*nm);
-                    if (len >= nlen && strcmp(cn + len - nlen, *nm) == 0) {
-                        const char *cls = extract_nth_string_arg(ctx, args, 0);
-                        const char *mth = extract_nth_string_arg(ctx, args, 1);
-                        if (cls && mth) {
-                            CBMCall xcall = {0};
-                            xcall.callee_name = cbm_arena_sprintf(ctx->arena, "%s.%s", cls, mth);
-                            xcall.enclosing_func_qn = call.enclosing_func_qn;
-                            xcall.site_start_byte = call.site_start_byte;
-                            xcall.site_end_byte = call.site_end_byte;
-                            cbm_calls_push(&ctx->result->calls, ctx->arena, xcall);
-                        }
-                        break;
-                    }
-                }
-            }
-        }
+    } else if (spec->call_node_types && spec->call_node_types[0] &&
+               cbm_is_call_site(ctx->language, node, spec->call_node_types)) {
+        invocation = emit_primary_call(ctx, node, state);
     }
 
     if (ctx->language == CBM_LANG_TSX || ctx->language == CBM_LANG_JAVASCRIPT) {

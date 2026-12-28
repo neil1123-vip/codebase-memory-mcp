@@ -454,6 +454,9 @@ size_t cbm_pdf_test_join_steps(void);
 #endif
 /* ── Go (doclink_go.c) ─────────────────────────────────────────────── */
 
+/* Go export rule for an identifier, independent of the doc-link length limit. */
+bool cbm_go_identifier_exported(const char *name, size_t len);
+
 void cbm_doclink_go_parse_doc(CBMExtractCtx *ctx, const CBMDefinition *def, const char *doc,
                               uint32_t doc_line);
 const char *cbm_doclink_go_scan_scope(CBMExtractCtx *ctx);

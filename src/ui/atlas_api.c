@@ -7,6 +7,7 @@
 #include "foundation/json_writer.h"
 #include "ui/atlas.h"
 #include "foundation/hash_table.h"
+#include "mcp/compact_out.h"
 
 #include <sqlite3.h>
 #include <yyjson/yyjson.h>
@@ -30,15 +31,19 @@ static char *aa_strdup(const char *s) {
 }
 
 /* Normalize a folder path: "" and "." mean the root; strip trailing '/'. */
-static void aa_norm_path(const char *in, char *out, size_t cap) {
+static bool aa_norm_path(const char *in, char *out, size_t cap) {
     if (!in || !in[0] || strcmp(in, ".") == 0) {
         out[0] = '\0';
-        return;
+        return true;
     }
-    snprintf(out, cap, "%s", in);
-    size_t len = strlen(out);
-    while (len > 0 && out[len - 1] == '/')
-        out[--len] = '\0';
+    size_t len = strlen(in);
+    if (len >= cap)
+        return false;
+    while (len > 0 && in[len - 1] == '/')
+        len--;
+    memcpy(out, in, len);
+    out[len] = '\0';
+    return true;
 }
 
 /* The next path component of `full` under folder `prefix` ("" = root).
@@ -89,7 +94,7 @@ typedef struct {
 
 static aa_tree_child_t *aa_child(aa_children_t *set, const char *name, bool is_file) {
     /* Files and folders can share a name; disambiguate the map key. */
-    char key[CBM_SZ_512];
+    char key[CBM_SZ_4K + 1];
     snprintf(key, sizeof(key), "%c%s", is_file ? 'f' : 'd', name);
     void *slot = cbm_ht_get(set->by_name, key);
     if (slot)
@@ -165,14 +170,85 @@ static int aa_child_cmp(const void *a, const void *b) {
     return strcmp(ca->name, cb->name);
 }
 
+static void aa_count_region(aa_tree_child_t *child, int region) {
+    if (region < 0)
+        return;
+    /* A Boyer-Moore majority vote gives the UI an inexpensive region hint. */
+    if (child->region == region)
+        child->region_best++;
+    else if (child->region_best == 0) {
+        child->region = region;
+        child->region_best = 1;
+    } else {
+        child->region_best--;
+    }
+}
+
+bool cbm_atlas_add_identity(yyjson_mut_doc *doc, yyjson_mut_val *obj, const char *key,
+                            const char *path) {
+    if (!path)
+        return false;
+    char *encoded = NULL;
+    size_t len = strlen(path);
+    if (!cbm_output_encode_text_alloc(path, len, &encoded, &len, cbm_json_writer_malloc, NULL))
+        return false;
+    bool ok = yyjson_mut_obj_add_strncpy(doc, obj, key, encoded ? encoded : path, len);
+    cbm_free(CBM_MEM_CLASS_OTHER, encoded);
+    return ok;
+}
+
+static bool aa_append_child(yyjson_mut_doc *doc, yyjson_mut_val *arr, const aa_tree_child_t *child,
+                            const char *prefix) {
+    yyjson_mut_val *obj = yyjson_mut_obj(doc);
+    char full[CBM_SZ_4K];
+    int len = snprintf(full, sizeof(full), "%s%s%s", prefix, *prefix ? "/" : "", child->name);
+    if (len < 0 || (size_t)len >= sizeof(full) ||
+        !cbm_atlas_add_identity(doc, obj, "name", child->name) ||
+        !cbm_atlas_add_identity(doc, obj, "path", full))
+        return false;
+    yyjson_mut_obj_add_str(doc, obj, "kind", child->is_file ? "file" : "dir");
+    yyjson_mut_obj_add_int(doc, obj, "symbols", child->symbols);
+    yyjson_mut_obj_add_int(doc, obj, "files", child->files);
+    if (child->missed > 0)
+        yyjson_mut_obj_add_int(doc, obj, "missed", child->missed);
+    /* The client already holds region names from the regions payload. */
+    if (child->region >= 0)
+        yyjson_mut_obj_add_int(doc, obj, "region", child->region);
+    return yyjson_mut_arr_append(arr, obj);
+}
+
+static char *aa_tree_json(aa_children_t *set, const char *prefix, int files, long long symbols) {
+    if (set->count > 1)
+        qsort(set->items, (size_t)set->count, sizeof(aa_tree_child_t), aa_child_cmp);
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    if (!doc)
+        return NULL;
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_val *arr = yyjson_mut_arr(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    bool ok = cbm_atlas_add_identity(doc, root, "path", prefix);
+    yyjson_mut_obj_add_int(doc, root, "files", files);
+    yyjson_mut_obj_add_int(doc, root, "symbols", symbols);
+    if (set->dropped > 0)
+        yyjson_mut_obj_add_int(doc, root, "children_dropped", set->dropped);
+    for (int i = 0; ok && i < set->count; i++)
+        ok = aa_append_child(doc, arr, &set->items[i], prefix);
+    ok = ok && yyjson_mut_obj_add_val(doc, root, "children", arr);
+    char *json = ok ? yyjson_mut_write_opts(doc, 0, cbm_json_writer_allocator(), NULL, NULL) : NULL;
+    yyjson_mut_doc_free(doc);
+    return json;
+}
+
 char *cbm_atlas_tree_json(cbm_store_t *store, const char *project, const char *path) {
     if (!store || !project)
         return NULL;
     struct sqlite3 *db = cbm_store_get_db(store);
     if (!db)
         return NULL;
-    char prefix[CBM_SZ_512];
-    aa_norm_path(path, prefix, sizeof(prefix));
+    char prefix[CBM_SZ_4K];
+    if (!aa_norm_path(path, prefix, sizeof(prefix)))
+        return NULL;
+    size_t child_cap = sizeof(prefix) - strlen(prefix) - (prefix[0] != '\0');
 
     aa_children_t set;
     memset(&set, 0, sizeof(set));
@@ -196,9 +272,9 @@ char *cbm_atlas_tree_json(cbm_store_t *store, const char *project, const char *p
     while (sqlite3_step(st) == SQLITE_ROW) {
         const char *file = (const char *)sqlite3_column_text(st, 0);
         long long symbols = sqlite3_column_int64(st, 1);
-        char comp[CBM_SZ_256];
+        char comp[CBM_SZ_4K];
         bool direct = false;
-        if (!file || !aa_child_component(file, prefix, comp, sizeof(comp), &direct))
+        if (!file || !aa_child_component(file, prefix, comp, child_cap, &direct))
             continue;
         total_symbols += symbols;
         total_files++;
@@ -207,19 +283,7 @@ char *cbm_atlas_tree_json(cbm_store_t *store, const char *project, const char *p
             continue;
         child->symbols += symbols;
         child->files++;
-        int region = cbm_layout_region_for_file(store, project, file, NULL);
-        if (region >= 0) {
-            /* Majority vote, Boyer-Moore style: cheap and order-stable
-             * enough for a display hint. */
-            if (child->region == region)
-                child->region_best++;
-            else if (child->region_best == 0) {
-                child->region = region;
-                child->region_best = 1;
-            } else {
-                child->region_best--;
-            }
-        }
+        aa_count_region(child, cbm_layout_region_for_file(store, project, file, NULL));
     }
     sqlite3_finalize(st);
 
@@ -233,12 +297,12 @@ char *cbm_atlas_tree_json(cbm_store_t *store, const char *project, const char *p
         sqlite3_bind_text(st, 1, shadow, -1, SQLITE_STATIC);
         while (sqlite3_step(st) == SQLITE_ROW) {
             const char *file = (const char *)sqlite3_column_text(st, 0);
-            char comp[CBM_SZ_256];
+            char comp[CBM_SZ_4K];
             bool direct = false;
-            if (!file || !aa_child_component(file, prefix, comp, sizeof(comp), &direct))
+            if (!file || !aa_child_component(file, prefix, comp, child_cap, &direct))
                 continue;
             /* Only annotate children that exist in the code graph. */
-            char key[CBM_SZ_512];
+            char key[CBM_SZ_4K + 1];
             snprintf(key, sizeof(key), "%c%s", direct ? 'f' : 'd', comp);
             void *slot = cbm_ht_get(set.by_name, key);
             if (slot)
@@ -247,41 +311,7 @@ char *cbm_atlas_tree_json(cbm_store_t *store, const char *project, const char *p
         sqlite3_finalize(st);
     }
 
-    qsort(set.items, (size_t)set.count, sizeof(aa_tree_child_t), aa_child_cmp);
-
-    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
-    yyjson_mut_val *root = yyjson_mut_obj(doc);
-    yyjson_mut_doc_set_root(doc, root);
-    yyjson_mut_obj_add_strcpy(doc, root, "path", prefix);
-    yyjson_mut_obj_add_int(doc, root, "files", total_files);
-    yyjson_mut_obj_add_int(doc, root, "symbols", total_symbols);
-    if (set.dropped > 0)
-        yyjson_mut_obj_add_int(doc, root, "children_dropped", set.dropped);
-    yyjson_mut_val *arr = yyjson_mut_arr(doc);
-    for (int i = 0; i < set.count; i++) {
-        const aa_tree_child_t *child = &set.items[i];
-        yyjson_mut_val *obj = yyjson_mut_obj(doc);
-        yyjson_mut_obj_add_strcpy(doc, obj, "name", child->name);
-        char full[CBM_SZ_512];
-        if (prefix[0])
-            snprintf(full, sizeof(full), "%s/%s", prefix, child->name);
-        else
-            snprintf(full, sizeof(full), "%s", child->name);
-        yyjson_mut_obj_add_strcpy(doc, obj, "path", full);
-        yyjson_mut_obj_add_str(doc, obj, "kind", child->is_file ? "file" : "dir");
-        yyjson_mut_obj_add_int(doc, obj, "symbols", child->symbols);
-        yyjson_mut_obj_add_int(doc, obj, "files", child->files);
-        if (child->missed > 0)
-            yyjson_mut_obj_add_int(doc, obj, "missed", child->missed);
-        /* Region id only — the client already holds region names from the
-         * regions payload. */
-        if (child->region >= 0)
-            yyjson_mut_obj_add_int(doc, obj, "region", child->region);
-        yyjson_mut_arr_append(arr, obj);
-    }
-    yyjson_mut_obj_add_val(doc, root, "children", arr);
-    char *json = yyjson_mut_write_opts(doc, 0, cbm_json_writer_allocator(), NULL, NULL);
-    yyjson_mut_doc_free(doc);
+    char *json = aa_tree_json(&set, prefix, total_files, total_symbols);
     aa_children_free(&set);
     return json;
 }
@@ -299,16 +329,16 @@ static void aa_add_conn_rows(yyjson_mut_doc *doc, yyjson_mut_val *parent, sqlite
         yyjson_mut_obj_add_strcpy(doc, row, "type", (const char *)sqlite3_column_text(st, 0));
         yyjson_mut_obj_add_int(doc, row, "id", sqlite3_column_int64(st, 1));
         yyjson_mut_obj_add_strcpy(doc, row, "label", (const char *)sqlite3_column_text(st, 2));
-        yyjson_mut_obj_add_strcpy(doc, row, "name", (const char *)sqlite3_column_text(st, 3));
+        cbm_atlas_add_identity(doc, row, "name", (const char *)sqlite3_column_text(st, 3));
         const char *file = (const char *)sqlite3_column_text(st, 4);
         if (file)
-            yyjson_mut_obj_add_strcpy(doc, row, "file_path", file);
+            cbm_atlas_add_identity(doc, row, "file_path", file);
         int line = sqlite3_column_int(st, 5);
         if (line > 0)
             yyjson_mut_obj_add_int(doc, row, "start_line", line);
         const char *qn = (const char *)sqlite3_column_text(st, 6);
         if (qn)
-            yyjson_mut_obj_add_strcpy(doc, row, "qualified_name", qn);
+            cbm_atlas_add_identity(doc, row, "qualified_name", qn);
         if (file && store) {
             int region = cbm_layout_region_for_file(store, project, file, NULL);
             if (region >= 0)
@@ -399,7 +429,7 @@ static void aa_add_connections(yyjson_mut_doc *doc, yyjson_mut_val *root, struct
                 if (!file)
                     continue;
                 yyjson_mut_val *row = yyjson_mut_obj(doc);
-                yyjson_mut_obj_add_strcpy(doc, row, "file", file);
+                cbm_atlas_add_identity(doc, row, "file", file);
                 yyjson_mut_obj_add_int(doc, row, "count", sqlite3_column_int64(st, 1));
                 yyjson_mut_arr_append(tail, row);
             }
@@ -455,13 +485,13 @@ char *cbm_atlas_symbol_json(cbm_store_t *store, const char *project, int64_t nod
     int64_t id = sqlite3_column_int64(st, 0);
     yyjson_mut_obj_add_int(doc, node, "id", id);
     yyjson_mut_obj_add_strcpy(doc, node, "label", (const char *)sqlite3_column_text(st, 1));
-    yyjson_mut_obj_add_strcpy(doc, node, "name", (const char *)sqlite3_column_text(st, 2));
+    cbm_atlas_add_identity(doc, node, "name", (const char *)sqlite3_column_text(st, 2));
     const char *qn = (const char *)sqlite3_column_text(st, 3);
     if (qn)
-        yyjson_mut_obj_add_strcpy(doc, node, "qualified_name", qn);
+        cbm_atlas_add_identity(doc, node, "qualified_name", qn);
     const char *file = (const char *)sqlite3_column_text(st, 4);
     if (file)
-        yyjson_mut_obj_add_strcpy(doc, node, "file_path", file);
+        cbm_atlas_add_identity(doc, node, "file_path", file);
     int start_line = sqlite3_column_int(st, 5);
     int end_line = sqlite3_column_int(st, 6);
     if (start_line > 0)
@@ -526,10 +556,10 @@ char *cbm_atlas_symbol_json(cbm_store_t *store, const char *project, int64_t nod
         while (sqlite3_step(st) == SQLITE_ROW) {
             yyjson_mut_val *row = yyjson_mut_obj(doc);
             yyjson_mut_obj_add_int(doc, row, "id", sqlite3_column_int64(st, 0));
-            yyjson_mut_obj_add_strcpy(doc, row, "name", (const char *)sqlite3_column_text(st, 1));
+            cbm_atlas_add_identity(doc, row, "name", (const char *)sqlite3_column_text(st, 1));
             const char *tf = (const char *)sqlite3_column_text(st, 2);
             if (tf)
-                yyjson_mut_obj_add_strcpy(doc, row, "file_path", tf);
+                cbm_atlas_add_identity(doc, row, "file_path", tf);
             yyjson_mut_arr_append(tests, row);
         }
         sqlite3_finalize(st);
@@ -555,7 +585,7 @@ char *cbm_atlas_symbol_json(cbm_store_t *store, const char *project, int64_t nod
             if (!other)
                 continue;
             yyjson_mut_val *row = yyjson_mut_obj(doc);
-            yyjson_mut_obj_add_strcpy(doc, row, "file_path", other);
+            cbm_atlas_add_identity(doc, row, "file_path", other);
             double score = sqlite3_column_double(st, 1);
             if (score > 0)
                 yyjson_mut_obj_add_real(doc, row, "score", score);
@@ -586,10 +616,10 @@ char *cbm_atlas_symbol_json(cbm_store_t *store, const char *project, int64_t nod
             yyjson_mut_val *row = yyjson_mut_obj(doc);
             yyjson_mut_obj_add_int(doc, row, "id", sqlite3_column_int64(st, 0));
             yyjson_mut_obj_add_strcpy(doc, row, "label", (const char *)sqlite3_column_text(st, 1));
-            yyjson_mut_obj_add_strcpy(doc, row, "name", (const char *)sqlite3_column_text(st, 2));
+            cbm_atlas_add_identity(doc, row, "name", (const char *)sqlite3_column_text(st, 2));
             const char *df = (const char *)sqlite3_column_text(st, 3);
             if (df)
-                yyjson_mut_obj_add_strcpy(doc, row, "file_path", df);
+                cbm_atlas_add_identity(doc, row, "file_path", df);
             const char *props = (const char *)sqlite3_column_text(st, 4);
             if (props && props[0] && strcmp(props, "{}") != 0) {
                 yyjson_doc *pdoc = yyjson_read(props, strlen(props), 0);
@@ -637,10 +667,10 @@ char *cbm_atlas_symbol_json(cbm_store_t *store, const char *project, int64_t nod
         while (sqlite3_step(st) == SQLITE_ROW) {
             yyjson_mut_val *row = yyjson_mut_obj(doc);
             yyjson_mut_obj_add_int(doc, row, "id", sqlite3_column_int64(st, 0));
-            yyjson_mut_obj_add_strcpy(doc, row, "name", (const char *)sqlite3_column_text(st, 1));
+            cbm_atlas_add_identity(doc, row, "name", (const char *)sqlite3_column_text(st, 1));
             const char *sf = (const char *)sqlite3_column_text(st, 2);
             if (sf)
-                yyjson_mut_obj_add_strcpy(doc, row, "file_path", sf);
+                cbm_atlas_add_identity(doc, row, "file_path", sf);
             double score = sqlite3_column_double(st, 3);
             if (score > 0)
                 yyjson_mut_obj_add_real(doc, row, "score", score);
@@ -651,7 +681,7 @@ char *cbm_atlas_symbol_json(cbm_store_t *store, const char *project, int64_t nod
     }
 
     cbm_free(CBM_MEM_CLASS_OTHER, file_copy);
-    char *json = yyjson_mut_write_opts(doc, 0, cbm_json_writer_allocator(), NULL, NULL);
+    char *json = cbm_json_write_text(doc, cbm_json_writer_allocator(), NULL);
     yyjson_mut_doc_free(doc);
     return json;
 }
@@ -734,7 +764,7 @@ char *cbm_atlas_scent_json(cbm_store_t *store, const char *project, const char *
     }
     yyjson_mut_obj_add_val(doc, root, "regions", arr);
     cbm_free(CBM_MEM_CLASS_OTHER, counts);
-    char *json = yyjson_mut_write_opts(doc, 0, cbm_json_writer_allocator(), NULL, NULL);
+    char *json = cbm_json_write_text(doc, cbm_json_writer_allocator(), NULL);
     yyjson_mut_doc_free(doc);
     return json;
 }
@@ -859,14 +889,13 @@ char *cbm_atlas_bridges_json(cbm_store_t *store, const char *project) {
             if (sqlite3_step(nst) == SQLITE_ROW) {
                 yyjson_mut_val *row = yyjson_mut_obj(doc);
                 yyjson_mut_obj_add_int(doc, row, "id", node->id);
-                yyjson_mut_obj_add_strcpy(doc, row, "name",
-                                          (const char *)sqlite3_column_text(nst, 0));
+                cbm_atlas_add_identity(doc, row, "name", (const char *)sqlite3_column_text(nst, 0));
                 const char *file = (const char *)sqlite3_column_text(nst, 1);
                 if (file)
-                    yyjson_mut_obj_add_strcpy(doc, row, "file_path", file);
+                    cbm_atlas_add_identity(doc, row, "file_path", file);
                 const char *qn = (const char *)sqlite3_column_text(nst, 2);
                 if (qn)
-                    yyjson_mut_obj_add_strcpy(doc, row, "qualified_name", qn);
+                    cbm_atlas_add_identity(doc, row, "qualified_name", qn);
                 yyjson_mut_obj_add_int(doc, row, "regions", node->region_count);
                 yyjson_mut_obj_add_int(doc, row, "cross_calls", node->cross_calls);
                 yyjson_mut_arr_append(arr, row);
@@ -882,7 +911,7 @@ char *cbm_atlas_bridges_json(cbm_store_t *store, const char *project) {
         cbm_free(CBM_MEM_CLASS_OTHER, all[i]);
     cbm_free(CBM_MEM_CLASS_OTHER, all);
     cbm_ht_free(ht);
-    char *json = yyjson_mut_write_opts(doc, 0, cbm_json_writer_allocator(), NULL, NULL);
+    char *json = cbm_json_write_text(doc, cbm_json_writer_allocator(), NULL);
     yyjson_mut_doc_free(doc);
     return json;
 }
@@ -953,7 +982,7 @@ char *cbm_atlas_blast_json(cbm_store_t *store, const char *project, const char *
         yyjson_mut_val *row = yyjson_mut_obj(doc);
         yyjson_mut_obj_add_int(doc, row, "region", i);
         if (names[i])
-            yyjson_mut_obj_add_strcpy(doc, row, "name", names[i]);
+            cbm_atlas_add_identity(doc, row, "name", names[i]);
         yyjson_mut_obj_add_int(doc, row, "count", counts[i]);
         yyjson_mut_arr_append(arr, row);
         cbm_free(CBM_MEM_CLASS_OTHER, names[i]);
@@ -961,7 +990,7 @@ char *cbm_atlas_blast_json(cbm_store_t *store, const char *project, const char *
     yyjson_mut_obj_add_val(doc, root, "regions", arr);
     cbm_free(CBM_MEM_CLASS_OTHER, counts);
     cbm_free(CBM_MEM_CLASS_OTHER, names);
-    char *json = yyjson_mut_write_opts(doc, 0, cbm_json_writer_allocator(), NULL, NULL);
+    char *json = cbm_json_write_text(doc, cbm_json_writer_allocator(), NULL);
     yyjson_mut_doc_free(doc);
     return json;
 }

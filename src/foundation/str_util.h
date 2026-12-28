@@ -69,18 +69,20 @@ bool cbm_validate_shell_path_arg(const char *path);
 
 /* Validate a project name is safe for file path construction.
  * Allows: alphanumeric, dash, underscore, dot (but not leading dot or dot-dot).
- * Rejects: path separators (/ \), directory traversal (..), and control chars.
- * Returns true if safe, false if the name could escape the cache directory. */
+ * Rejects path traversal, control characters and names reserved for internal
+ * databases or ADR sidecars. */
 bool cbm_validate_project_name(const char *name);
 
 /* Internal stores that live next to the project indexes in the cache
  * directory. They are exact filenames: a project name may itself begin with
  * "_" or contain "config", so prefix/substring filters would hide real
  * projects. */
-#define CBM_CONFIG_DB_FILENAME "_config.db"
-#define CBM_CROSS_REPO_DB_FILENAME "_cross_repo.db"
-/* The daemon's activity and log store (ui/http_server.c). */
-#define CBM_ACTIVITY_DB_FILENAME "activity.db"
+#define CBM_CONFIG_DB_STEM "_config"
+#define CBM_CROSS_REPO_DB_STEM "_cross_repo"
+#define CBM_ACTIVITY_DB_STEM "activity"
+#define CBM_CONFIG_DB_FILENAME CBM_CONFIG_DB_STEM ".db"
+#define CBM_CROSS_REPO_DB_FILENAME CBM_CROSS_REPO_DB_STEM ".db"
+#define CBM_ACTIVITY_DB_FILENAME CBM_ACTIVITY_DB_STEM ".db"
 
 /* True when a cache-directory entry is one of the internal stores above. */
 bool cbm_is_internal_cache_db(const char *filename);

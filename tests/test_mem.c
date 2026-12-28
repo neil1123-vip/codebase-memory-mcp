@@ -11,6 +11,8 @@
 #include "../src/foundation/arena.h"
 #include "../src/foundation/slab_alloc.h"
 #include "../src/foundation/compat_thread.h"
+#include "../src/foundation/subprocess.h"
+#include "foundation/system_info_internal.h"
 #include "pipeline/pipeline.h"
 #include "pipeline/pipeline_internal.h"
 #include "graph_buffer/graph_buffer.h"
@@ -20,6 +22,7 @@
 #include "lsp/type_registry.h"    /* cbm_registry_finalize_into */
 #include "foundation/constants.h" /* CBM_SZ_* */
 
+#include <errno.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <sys/stat.h>
@@ -31,7 +34,6 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
-#include <errno.h>
 #endif
 
 /* ASan detection — mimalloc MI_OVERRIDE=0 under ASan, mi_process_info
@@ -1264,52 +1266,42 @@ TEST(parallel_extract_with_slab) {
     PASS();
 }
 
-/* The memory map is a diagnostic, so it must be proven non-vacuous: a map that
- * silently reported zeros would read as "no leak" and send a future
- * investigation down the wrong path. Allocate a KNOWN volume in a KNOWN size
- * class and require the map to attribute it to that class. */
-TEST(mem_map_attributes_a_known_allocation) {
+static bool mem_map_with_probe(cbm_mem_map_t *after, int blocks, size_t size) {
+    /* Plain malloc can bypass mimalloc in test builds. */
+    void **kept = malloc((size_t)blocks * sizeof(*kept));
+    if (!kept)
+        return false;
+    int i = 0;
+    for (; i < blocks; i++) {
+        kept[i] = mi_malloc(size);
+        if (!kept[i])
+            break;
+        ((char *)kept[i])[0] = (char)i; /* touch it so it is really committed */
+    }
+    bool collected = i == blocks && cbm_mem_map_collect(after);
+    while (i > 0)
+        mi_free(kept[--i]);
+    free(kept);
+    return collected;
+}
+
+int tf_role_mem_map_probe(int argc, char **argv);
+int tf_role_mem_map_probe(int argc, char **argv) {
+    (void)argc;
+    (void)argv;
     enum { PROBE_BLOCKS = 4000, PROBE_SIZE = 3000 };
     cbm_mem_map_t before;
     cbm_mem_map_t after;
-    ASSERT_TRUE(cbm_mem_map_collect(&before));
+    cbm_mem_init(0.5);
+    bool measured =
+        cbm_mem_map_collect(&before) && mem_map_with_probe(&after, PROBE_BLOCKS, PROBE_SIZE);
+    ASSERT_TRUE(measured);
 
-    /* Allocate through mi_* explicitly. The map walks the mimalloc heap, and
-     * only the PRODUCTION build routes plain malloc there (the test build is
-     * CRT+ASan) -- so a malloc-based probe would report 0 here and wrongly look
-     * like a broken instrument. Using mi_malloc exercises the walk and the
-     * bucket attribution in every build configuration. Note the corollary,
-     * which is why the residual exists: in a build where malloc does NOT reach
-     * mimalloc, live_bytes legitimately reads 0 and the residual owns
-     * everything. */
-    void **kept = malloc(PROBE_BLOCKS * sizeof(*kept));
-    ASSERT_NOT_NULL(kept);
-    for (int i = 0; i < PROBE_BLOCKS; i++) {
-        kept[i] = mi_malloc(PROBE_SIZE);
-        ASSERT_NOT_NULL(kept[i]);
-        ((char *)kept[i])[0] = (char)i; /* touch it so it is really committed */
-    }
-    ASSERT_TRUE(cbm_mem_map_collect(&after));
-
-    /* The walk must account for the bulk of the probe. Slack covers allocator
-     * rounding and blocks the aggregate walk may not reach; a map that saw
-     * ~nothing is precisely the failure this test exists to catch. */
     size_t probe_bytes = (size_t)PROBE_BLOCKS * PROBE_SIZE;
-    ASSERT_GT(after.live_bytes, before.live_bytes);
+    ASSERT_TRUE(after.live_bytes > before.live_bytes && after.os_committed_bytes > 0);
 
-    /* Assert the contract the map actually offers, which is the triple in
-     * mem.h: what the walk cannot see, the residual must carry. mimalloc v3
-     * exposes only the main heap, abandoned pages, and the CALLING thread's
-     * theap -- there is no API to enumerate every theap -- so on some builds
-     * the probe's blocks are unreachable through all three (Windows sees
-     * ~190 KB of a 12 MB probe, POSIX sees essentially all of it).
-     *
-     * Demanding >50% attribution everywhere would assert a guarantee the
-     * allocator does not give, and the honest property is stronger anyway: the
-     * memory must appear in the map SOMEWHERE. Either the walk attributes the
-     * bulk of the probe, or the committed total grew by at least as much and
-     * the residual owns it. A map that reported neither would be silently
-     * losing memory, which is exactly what this test exists to catch. */
+    /* The walk visits only the calling thread's default heap. Process commit
+     * must account for growth the walk misses on builds with partial coverage. */
     size_t attributed = after.live_bytes - before.live_bytes;
     size_t committed_growth = after.os_committed_bytes > before.os_committed_bytes
                                   ? after.os_committed_bytes - before.os_committed_bytes
@@ -1318,9 +1310,6 @@ TEST(mem_map_attributes_a_known_allocation) {
     bool residual_saw_it = committed_growth + attributed > probe_bytes / 2;
     ASSERT_TRUE(walk_saw_it || residual_saw_it);
 
-    /* Bucket attribution is only meaningful where the walk reached the probe;
-     * where it did not, there is nothing to attribute and the residual carried
-     * it above. */
     /* 3000-byte blocks belong to the <=4096 class, not to a smaller one. */
     int expected_bucket = -1;
     for (int i = 0; i < CBM_MEM_MAP_BUCKETS; i++) {
@@ -1331,20 +1320,26 @@ TEST(mem_map_attributes_a_known_allocation) {
         }
     }
     ASSERT_TRUE(expected_bucket >= 0);
-    if (walk_saw_it) {
-        ASSERT_GT(after.bucket_bytes[expected_bucket], before.bucket_bytes[expected_bucket]);
-        ASSERT_GT(after.bucket_blocks[expected_bucket] - before.bucket_blocks[expected_bucket],
-                  (size_t)(PROBE_BLOCKS / 2));
-    }
+    bool attributed_to_bucket =
+        after.bucket_bytes[expected_bucket] > before.bucket_bytes[expected_bucket] &&
+        after.bucket_blocks[expected_bucket] >
+            before.bucket_blocks[expected_bucket] + PROBE_BLOCKS / 2;
+    ASSERT_TRUE(!walk_saw_it || attributed_to_bucket);
 
-    /* OS totals must be populated independently of the walk, so the residual is
-     * meaningful rather than derived from an empty measurement. */
-    ASSERT_GT(after.os_committed_bytes, 0);
+    PASS();
+}
 
-    for (int i = 0; i < PROBE_BLOCKS; i++) {
-        mi_free(kept[i]);
-    }
-    free(kept);
+extern const char *cbm_test_program_path;
+
+TEST(mem_map_attributes_a_known_allocation) {
+    /* A warm heap can reuse committed pages while mimalloc abandons full pages
+     * outside the walk. Measure both deltas in a fresh process. */
+    const char *args[] = {cbm_test_program_path, "__cbm_mem_map_probe", NULL};
+    cbm_proc_opts_t opts = {.bin = cbm_test_program_path, .argv = args, .quiet_timeout_ms = 10000};
+    cbm_proc_result_t result = {0};
+    ASSERT_EQ(cbm_subprocess_run(&opts, &result), 0);
+    ASSERT_EQ(result.exit_code, 0);
+    ASSERT_TRUE(result.outcome == CBM_PROC_CLEAN && result.tree_quiesced);
     PASS();
 }
 
@@ -1637,6 +1632,19 @@ TEST(cursor_pool_hands_each_depth_its_own_cursor) {
  * process may allocate through the core concurrently, so a test that pinned an
  * absolute total would be measuring the rest of the suite. */
 
+TEST(mem_core_calloc_array_rejects_overflow) {
+    size_t blocks = cbm_mem_class_live_blocks(CBM_MEM_CLASS_DUMP);
+    ASSERT_NULL(cbm_calloc_array(CBM_MEM_CLASS_DUMP, SIZE_MAX / 2 + 1, 2));
+    ASSERT_EQ(errno, ENOMEM);
+    ASSERT_EQ(cbm_mem_class_live_blocks(CBM_MEM_CLASS_DUMP), blocks);
+    int *items = cbm_calloc_array(CBM_MEM_CLASS_DUMP, 3, sizeof(*items));
+    ASSERT_NOT_NULL(items);
+    ASSERT_EQ(items[2], 0);
+    cbm_free(CBM_MEM_CLASS_DUMP, items);
+    ASSERT_EQ(cbm_mem_class_live_blocks(CBM_MEM_CLASS_DUMP), blocks);
+    PASS();
+}
+
 TEST(mem_core_accounts_alloc_and_free) {
     size_t before = cbm_mem_class_live_bytes(CBM_MEM_CLASS_GBUF_NODE);
     size_t blocks_before = cbm_mem_class_live_blocks(CBM_MEM_CLASS_GBUF_NODE);
@@ -1825,6 +1833,41 @@ TEST(mem_system_available_ram_is_within_total) {
     PASS();
 }
 
+#ifdef __linux__
+TEST(mem_cgroup_v2_available_ram) {
+    char *root = th_mktempdir("cbm_mem_cgroup_v2");
+    ASSERT_NOT_NULL(root);
+    const char *usage = TH_PATH(root, "memory.current");
+    ASSERT_EQ(cbm_cgroup_available_ram(root, 1800, 0, true), (size_t)1800);
+    ASSERT_EQ(cbm_cgroup_available_ram(root, 1800, 1000, true), (size_t)1000);
+    ASSERT_EQ(th_write_file(usage, "950\n"), 0);
+    ASSERT_EQ(cbm_cgroup_available_ram(root, 1800, 1000, true), (size_t)50);
+    ASSERT_EQ(th_write_file(TH_PATH(root, "memory.stat"), "file 800\ninactive_file 700\n"), 0);
+    ASSERT_EQ(cbm_cgroup_available_ram(root, 1800, 1000, true), (size_t)750);
+    ASSERT_EQ(cbm_cgroup_available_ram(root, 300, 1000, true), (size_t)300);
+    ASSERT_EQ(th_write_file(usage, "250\n"), 0);
+    ASSERT_EQ(cbm_cgroup_available_ram(root, 1800, 1000, true), (size_t)1000);
+    ASSERT_EQ(th_write_file(usage, "1800\n"), 0);
+    ASSERT_EQ(cbm_cgroup_available_ram(root, 1800, 1000, true), (size_t)1);
+    ASSERT_EQ(th_write_file(usage, "not a count\n"), 0);
+    ASSERT_EQ(cbm_cgroup_available_ram(root, 1800, 1000, true), (size_t)1000);
+    th_cleanup(root);
+    PASS();
+}
+
+TEST(mem_cgroup_v1_available_ram) {
+    char *root = th_mktempdir("cbm_mem_cgroup_v1");
+    ASSERT_NOT_NULL(root);
+    ASSERT_EQ(th_write_file(TH_PATH(root, "memory/memory.usage_in_bytes"), "950\n"), 0);
+    ASSERT_EQ(th_write_file(TH_PATH(root, "memory/memory.stat"),
+                            "inactive_file 200\ntotal_inactive_file 600\n"),
+              0);
+    ASSERT_EQ(cbm_cgroup_available_ram(root, 1800, 1000, false), (size_t)650);
+    th_cleanup(root);
+    PASS();
+}
+#endif
+
 TEST(mem_system_under_pressure_is_a_pure_threshold) {
     size_t avail = cbm_system_available_ram();
     cbm_system_info_t info = cbm_system_info();
@@ -1955,6 +1998,7 @@ SUITE(mem) {
     RUN_TEST(registry_finalize_into_keeps_index_allocs_in_idx_arena);
     RUN_TEST(field_id_cache_answers_exactly_what_tree_sitter_answers);
     RUN_TEST(cursor_pool_hands_each_depth_its_own_cursor);
+    RUN_TEST(mem_core_calloc_array_rejects_overflow);
     RUN_TEST(mem_core_accounts_alloc_and_free);
     RUN_TEST(mem_core_classes_do_not_bleed);
     RUN_TEST(mem_core_realloc_replaces_the_old_charge);
@@ -1969,6 +2013,10 @@ SUITE(mem) {
     RUN_TEST(mem_peak_charged_is_the_high_water_of_charged);
     RUN_TEST(mem_footprint_zero_or_plausible);
     RUN_TEST(mem_system_available_ram_is_within_total);
+#ifdef __linux__
+    RUN_TEST(mem_cgroup_v2_available_ram);
+    RUN_TEST(mem_cgroup_v1_available_ram);
+#endif
     RUN_TEST(mem_system_under_pressure_is_a_pure_threshold);
     RUN_TEST(mem_over_budget_follows_the_charged_reading);
     RUN_TEST(mem_upcoming_allocation_respects_remaining_budget);

@@ -500,6 +500,14 @@ TEST(diagrams_drawio) {
     ASSERT_EQ(r->diagram_arrows.count, 1); /* the edge to a shape without text is none */
     cbm_free_result(r);
 
+    snprintf(file, sizeof(file), "<mxfile><diagram>%s</diagram></mxfile>", DG_DRAWIO_PAGE);
+    r = dg_file(file, "docs/untitled.drawio");
+    ASSERT_NOT_NULL(r);
+    d = dg_def(r, "untitled#diagram-1");
+    ASSERT_NOT_NULL(d);
+    ASSERT_STR_EQ(d->name, "untitled");
+    cbm_free_result(r);
+
     /* the compressed form, two pages */
     char *packed = dg_drawio_compress(DG_DRAWIO_PAGE);
     size_t big_cap = strlen(packed) * 2 + 256;

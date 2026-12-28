@@ -10,7 +10,8 @@
 #include "foundation/log.h"
 #include "foundation/platform.h" /* cbm_safe_getenv, path normalization */
 #include "foundation/profile.h"  /* cbm_profile_active (keep worker log under CBM_PROFILE) */
-#include "ui/http_server.h"      /* cbm_http_server_resolve_binary_path */
+#include "foundation/subprocess.h"
+#include "ui/http_server.h" /* cbm_http_server_resolve_binary_path */
 
 #include <limits.h>
 #include <errno.h>
@@ -25,6 +26,8 @@
 #include <process.h>
 #define worker_close _close
 #define worker_getpid _getpid
+#define CBM_WIN_STATUS_NO_MEMORY 0xC0000017u
+#define CBM_WIN_STATUS_COMMITMENT_LIMIT 0xC000012Du
 #else
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -49,6 +52,13 @@ static char g_worker_response_out[CBM_SZ_4K] = {0};
 static size_t g_worker_memory_budget_bytes = 0;
 static bool g_build_fingerprint_capture_attempted = false;
 static char g_build_fingerprint[CBM_INDEX_WORKER_BUILD_FINGERPRINT_SIZE] = {0};
+
+#ifdef _WIN32
+_Noreturn void cbm_index_worker_exit_memory_exhausted(void) {
+    (void)TerminateProcess(GetCurrentProcess(), CBM_WIN_STATUS_NO_MEMORY);
+    abort();
+}
+#endif
 
 void cbm_index_set_worker_role(bool is_worker, const char *response_out) {
     g_worker_active = is_worker;
@@ -87,6 +97,20 @@ bool cbm_index_worker_active(void) {
 
 const char *cbm_index_worker_response_out(void) {
     return g_worker_response_out[0] ? g_worker_response_out : NULL;
+}
+
+int cbm_index_worker_write_response(const char *path, const char *response) {
+    const char *operation = "open";
+    FILE *file = path ? cbm_fopen(path, "wb") : NULL;
+    if (file) {
+        int write_rc = fputs(response, file);
+        int close_rc = fclose(file);
+        if (write_rc >= 0 && close_rc == 0)
+            return 0;
+        operation = write_rc < 0 ? "write" : "close";
+    }
+    cbm_log_error("index.worker.response_io_failed", "operation", operation);
+    return CBM_INDEX_WORKER_EXIT_RESPONSE_IO;
 }
 
 size_t cbm_index_worker_memory_budget_bytes(void) {
@@ -565,7 +589,7 @@ static void worker_log_last_phase(const char *log_path, char *out, size_t out_si
 enum {
     INDEX_WORKER_PATH_CAP = CBM_SZ_4K,
     INDEX_WORKER_ARGV_CAP = 21,
-    INDEX_WORKER_SYNC_POLL_NS = 10000000,
+    INDEX_WORKER_SYNC_POLL_MS = 10,
     INDEX_WORKER_RELAY_LINES_PER_POLL = 64,
     INDEX_WORKER_RELAY_BYTES_PER_POLL = 64 * 1024,
     INDEX_WORKER_RSS_PROBE_FAILURE_LIMIT = 3,
@@ -848,10 +872,14 @@ static bool worker_unique_file(char *out, size_t out_size, const char *kind) {
     return true;
 }
 
-static bool worker_result_succeeded(const cbm_index_worker_result_t *result) {
-    return result && result->outcome == CBM_PROC_CLEAN && !result->cancellation_requested &&
+static bool worker_result_can_report_response(const cbm_index_worker_result_t *result) {
+    return !result->cancellation_requested &&
            result->resource_violation.resource == CBM_INDEX_RESOURCE_NONE &&
            !result->resource_probe_failed && result->tree_quiesced && !result->supervision_failed;
+}
+
+static bool worker_result_succeeded(const cbm_index_worker_result_t *result) {
+    return result->outcome == CBM_PROC_CLEAN && worker_result_can_report_response(result);
 }
 
 static void worker_terminal_log(cbm_index_worker_handle_t *handle) {
@@ -869,12 +897,12 @@ static void worker_terminal_log(cbm_index_worker_handle_t *handle) {
                        handle->process_result.job_memory_limit_bytes);
         (void)snprintf(peak_text, sizeof(peak_text), "%zu",
                        handle->process_result.peak_job_memory_bytes);
-        /* Peak accounting may include a denied allocation and exceed the cap,
-         * or remain below it. Report evidence, not an inferred OOM classification
-         * or a file to quarantine. */
+        /* Peak accounting alone cannot establish a denied allocation. */
         cbm_log_warn("index.supervisor.worker_memory", "job_limit_bytes", limit_text,
                      "peak_job_memory_bytes",
-                     handle->process_result.job_memory_available ? peak_text : "unavailable");
+                     handle->process_result.job_memory_available ? peak_text : "unavailable",
+                     "job_memory_limit_hit",
+                     handle->process_result.job_memory_limit_hit ? "true" : "unknown");
     }
     if (handle->result.response_rejected) {
         cbm_log_error("index.supervisor.response_rejected", "reason", "payload_too_large", "log",
@@ -1284,6 +1312,9 @@ static int worker_start_internal(const char *args_json, size_t memory_budget_byt
     options.quiet_timeout_ms = worker_quiet_timeout_ms();
     options.memory_limit_bytes = cbm_index_worker_job_memory_limit(memory_budget_bytes);
     options.delete_log_on_exit = false;
+#if defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__)
+    options.posix_session = true;
+#endif
     if (cbm_subprocess_spawn(&options, &handle->process) != 0) {
         (void)cbm_unlink(handle->response_path);
         (void)cbm_unlink(handle->log_path);
@@ -1356,6 +1387,52 @@ int cbm_index_worker_start_with_storage_policy(const char *args_json, size_t mem
                                  log_context, duration_origin_ms, handle_out);
 }
 
+void cbm_index_worker_wait_for_poll(cbm_index_worker_handle_t *handle) {
+    if (handle && !handle->process_terminal) {
+        cbm_subprocess_wait_for_poll(handle->process, INDEX_WORKER_SYNC_POLL_MS);
+    }
+}
+
+static void worker_record_memory_failure(cbm_index_worker_result_t *result,
+                                         const cbm_proc_result_t *process) {
+    if (process->outcome != CBM_PROC_CLEAN && process->job_memory_limit_hit)
+        result->denied_job_memory_limit_bytes = process->job_memory_limit_bytes;
+#ifdef _WIN32
+    /* These root exit codes do not identify which memory limit was reached. */
+    unsigned status = (unsigned)process->exit_code;
+    result->memory_exhausted =
+        process->outcome == CBM_PROC_CRASH &&
+        (status == CBM_WIN_STATUS_NO_MEMORY || status == CBM_WIN_STATUS_COMMITMENT_LIMIT);
+#endif
+}
+
+static void worker_read_terminal_response(cbm_index_worker_handle_t *handle) {
+    cbm_index_worker_result_t *result = &handle->result;
+    if (worker_result_succeeded(result)) {
+        worker_response_read_status_t status;
+        result->response = slurp_worker_response(handle->response_path, &status);
+        if (status == WORKER_RESPONSE_READ_TOO_LARGE) {
+            /* An out-of-contract response remains a contained worker failure. */
+            result->response_rejected = true;
+            result->outcome = CBM_PROC_EXIT_NONZERO;
+            result->exit_code = -1;
+            return;
+        }
+        if (result->response)
+            return;
+    } else if (result->outcome != CBM_PROC_EXIT_NONZERO ||
+               result->exit_code != CBM_INDEX_WORKER_EXIT_RESPONSE_IO ||
+               !worker_result_can_report_response(result) ||
+               result->denied_job_memory_limit_bytes || result->memory_exhausted) {
+        return;
+    }
+
+    /* A failed write can leave a partial file. Read only the log for diagnostics. */
+    result->response_missing = true;
+    worker_log_last_phase(handle->log_path, result->last_phase, sizeof(result->last_phase));
+    (void)snprintf(result->worker_log, sizeof(result->worker_log), "%s", handle->log_path);
+}
+
 cbm_index_worker_poll_t cbm_index_worker_poll(cbm_index_worker_handle_t *handle,
                                               const cbm_index_worker_result_t **result_out) {
     if (result_out) {
@@ -1410,33 +1487,14 @@ cbm_index_worker_poll_t cbm_index_worker_poll(cbm_index_worker_handle_t *handle,
     handle->result.forced = process_result->forced;
     handle->result.tree_quiesced = process_result->tree_quiesced;
     handle->result.supervision_failed = process_result->supervision_failed;
+    worker_record_memory_failure(&handle->result, process_result);
     handle->result.publication_committed = worker_publication_committed_at_terminal(handle);
     if (handle->result.tree_quiesced) {
         /* An unquiesced tree keeps the fence as it is: removing a claim the
          * supervisor holds would let a surviving member publish later. */
         worker_publish_fence_remove(handle);
     }
-    if (worker_result_succeeded(&handle->result)) {
-        worker_response_read_status_t response_status;
-        handle->result.response = slurp_worker_response(handle->response_path, &response_status);
-        if (response_status == WORKER_RESPONSE_READ_TOO_LARGE) {
-            /* A clean exit with an out-of-contract response is a contained
-             * worker failure, not a fallback to in-process indexing. */
-            handle->result.response_rejected = true;
-            handle->result.outcome = CBM_PROC_EXIT_NONZERO;
-            handle->result.exit_code = -1;
-        } else if (!handle->result.response) {
-            /* #1300: a clean exit that wrote no response. The outcome stays
-             * CLEAN (the disposition is FALLBACK: an explicit error, no
-             * in-process fallback and no recovery re-run of a worker that did
-             * not crash); the log and the last phase it reached are kept. */
-            handle->result.response_missing = true;
-            worker_log_last_phase(handle->log_path, handle->result.last_phase,
-                                  sizeof(handle->result.last_phase));
-            (void)snprintf(handle->result.worker_log, sizeof(handle->result.worker_log), "%s",
-                           handle->log_path);
-        }
-    }
+    worker_read_terminal_response(handle);
     if (termination_reason == INDEX_WORKER_TERMINATION_RESOURCE &&
         handle->result.resource_violation.resource == CBM_INDEX_RESOURCE_TASK_TEMP_BYTES) {
         if (!handle->result.tree_quiesced || handle->result.supervision_failed) {
@@ -1538,8 +1596,7 @@ static int worker_spawn_internal(const char *args_json,
         if (state == CBM_INDEX_WORKER_POLL_ERROR) {
             (void)cbm_index_worker_request_cancel(handle);
         }
-        const struct timespec pause = {0, INDEX_WORKER_SYNC_POLL_NS};
-        (void)cbm_nanosleep(&pause, NULL);
+        cbm_index_worker_wait_for_poll(handle);
     }
     *result = *cached;
     result->response = cached->response ? cbm_strdup(cached->response) : NULL;

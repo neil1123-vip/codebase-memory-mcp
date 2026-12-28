@@ -47,9 +47,11 @@ def generate_wrappers(langs):
             f"#include \"vendored/grammars/{lang['name']}/parser.c\"",
         ]
         if lang["has_scanner"]:
-            lines.append(
-                f"#include \"vendored/grammars/{lang['name']}/scanner.c\""
-            )
+            lines.extend([
+                "// Some parsers redefine extern for Windows exports. Keep it out of scanner headers.",
+                "#undef extern",
+                f"#include \"vendored/grammars/{lang['name']}/scanner.c\"",
+            ])
         with open(path, "w") as f:
             f.write("\n".join(lines) + "\n")
         created += 1

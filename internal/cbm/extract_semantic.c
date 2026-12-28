@@ -146,10 +146,8 @@ static void walk_throws(CBMExtractCtx *ctx, TSNode root, const CBMLangSpec *spec
 //   - field/member/selector access (`self.total = ...`, `obj.Field = ...` →
 //     write the trailing field name `total`/`Field`)
 // Returns NULL if no simple write target can be determined.
-// Sets *is_member_out when the written name is the field half of a
-// member/selector LHS — the receiver is stripped from the returned name, so
-// this out-param is the only surviving record of the selector shape (#1962).
-static char *resolve_lhs_write_name(CBMExtractCtx *ctx, TSNode left, bool *is_member_out) {
+// Retain the selector shape (#1962) and the Go field's exact write position.
+static char *resolve_lhs_write_name(CBMExtractCtx *ctx, TSNode left, CBMReadWrite *write) {
     // Unwrap a single-element expression_list (Go).
     if (strcmp(ts_node_type(left), "expression_list") == 0) {
         if (ts_node_named_child_count(left) != 1) {
@@ -192,9 +190,9 @@ static char *resolve_lhs_write_name(CBMExtractCtx *ctx, TSNode left, bool *is_me
             fld = ts_node_child_by_field_name(left, TS_FIELD("member"));
         }
         if (!ts_node_is_null(fld)) {
-            if (is_member_out) {
-                *is_member_out = true;
-            }
+            write->is_member_access = true;
+            if (ctx->language == CBM_LANG_GO)
+                write->site_start_byte = ts_node_start_byte(fld);
             return cbm_node_text(ctx->arena, fld, ctx->source);
         }
         return NULL;
@@ -264,30 +262,35 @@ static TSNode resolve_write_lhs_node(TSNode node) {
 
 // Try to emit a write for an assignment node.
 static void try_emit_assignment_write(CBMExtractCtx *ctx, TSNode node, const char *func_qn) {
+    /* Go := only writes block-local variables, even when redeclaring one. */
+    if (ctx->language == CBM_LANG_GO && strcmp(ts_node_type(node), "short_var_declaration") == 0) {
+        return;
+    }
     TSNode left = resolve_write_lhs_node(node);
     if (ts_node_is_null(left)) {
         return;
     }
-    bool is_member = false;
-    char *name = resolve_lhs_write_name(ctx, left, &is_member);
+    CBMReadWrite rw = {.enclosing_func_qn = func_qn,
+                       .site_start_byte = ts_node_start_byte(left),
+                       .is_write = true};
+    char *name = resolve_lhs_write_name(ctx, left, &rw);
+    /* The Go blank identifier discards its value, even if a package defines func _(). */
+    if (ctx->language == CBM_LANG_GO && name && strcmp(name, "_") == 0) {
+        return;
+    }
     if (name && ctx->language == CBM_LANG_VB6) {
-        cbm_vb6_strip_type_suffix(name); /* `gPath$ = "x"` writes gPath */
+        cbm_vb6_strip_type_suffix(name);
     }
     if (name && name[0] && !cbm_is_keyword(name, ctx->language)) {
-        CBMReadWrite rw = {0};
         rw.var_name = name;
-        rw.is_write = true;
-        rw.enclosing_func_qn = func_qn;
-        rw.is_member_access = is_member;
-        rw.of_other_type = is_member && writes_other_type(ctx, left, func_qn);
-        rw.site_start_byte = ts_node_start_byte(left);
+        rw.of_other_type = rw.is_member_access && writes_other_type(ctx, left, func_qn);
         /* VB.NET member-access LHS: keep the receiver text for the Field
          * guard (see CBMVbMemberRef.receiver), and its declared type when the file
          * states it (review #3402). The pair lands in the vb_rw_members side
          * array, so CBMReadWrite keeps main's packing. */
         const char *vb_receiver = NULL;
         const char *vb_receiver_type = NULL;
-        if (is_member && ctx->language == CBM_LANG_VISUALBASIC) {
+        if (rw.is_member_access && ctx->language == CBM_LANG_VISUALBASIC) {
             TSNode object = ts_node_child_by_field_name(left, TS_FIELD("object"));
             if (!ts_node_is_null(object)) {
                 char *recv = cbm_node_text(ctx->arena, object, ctx->source);
@@ -372,47 +375,6 @@ void handle_readwrites(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec,
     }
 
     if (cbm_kind_in_set(node, spec->assignment_node_types)) {
-        TSNode left = resolve_write_lhs_node(node);
-
-        if (!ts_node_is_null(left)) {
-            bool is_member = false;
-            char *name = resolve_lhs_write_name(ctx, left, &is_member);
-            if (name && ctx->language == CBM_LANG_VB6) {
-                cbm_vb6_strip_type_suffix(name); /* `gPath$ = "x"` writes gPath */
-            }
-            if (name && name[0] && !cbm_is_keyword(name, ctx->language)) {
-                CBMReadWrite rw = {0};
-                rw.var_name = name;
-                rw.is_write = true;
-                rw.enclosing_func_qn = state->enclosing_func_qn;
-                rw.is_member_access = is_member;
-                rw.of_other_type =
-                    is_member && writes_other_type(ctx, left, state->enclosing_func_qn);
-                rw.site_start_byte = ts_node_start_byte(left);
-                /* VB.NET member-access LHS: keep the receiver text for the
-                 * Field guard (see CBMVbMemberRef.receiver), and its declared type
-                 * when the file states it (review #3402). The pair lands in the
-                 * vb_rw_members side array, so CBMReadWrite keeps main's packing. */
-                const char *vb_receiver = NULL;
-                const char *vb_receiver_type = NULL;
-                if (is_member && ctx->language == CBM_LANG_VISUALBASIC) {
-                    TSNode object = ts_node_child_by_field_name(left, TS_FIELD("object"));
-                    if (!ts_node_is_null(object)) {
-                        char *recv = cbm_node_text(ctx->arena, object, ctx->source);
-                        cbm_vb_strip_escape_brackets(recv);
-                        vb_receiver = recv;
-                    }
-                    vb_receiver_type = cbm_vb_access_receiver_type(ctx, left, true);
-                }
-                /* The record first, then its side entry: a failed rw push
-                 * (OOM) must not leave the member evidence to the NEXT record. */
-                int vb_rw_before = ctx->result->rw.count;
-                cbm_rw_push(&ctx->result->rw, ctx->arena, rw);
-                if (ctx->result->rw.count > vb_rw_before) {
-                    cbm_vb_rw_member_push(&ctx->result->vb_rw_members, ctx->arena,
-                                          (uint32_t)vb_rw_before, vb_receiver, vb_receiver_type);
-                }
-            }
-        }
+        try_emit_assignment_write(ctx, node, state->enclosing_func_qn);
     }
 }

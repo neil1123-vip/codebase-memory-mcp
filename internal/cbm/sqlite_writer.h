@@ -81,6 +81,13 @@ cbm_db_writer_t *cbm_writer_open(const char *path);
 // contiguous across the whole sequence of append calls. Returns 0 on success.
 int cbm_writer_append_nodes(cbm_db_writer_t *w, const CBMDumpNode *nodes, int count);
 
+// Discard a partially streamed file without publishing it. Consumes w.
+void cbm_writer_abort(cbm_db_writer_t *w);
+
+#ifdef CBM_ENABLE_TEST_SEAMS
+int cbm_writer_test_fail_overflow(int nth_page);
+#endif
+
 // Finalize: build the nodes-table interior, write edges/vectors/token_vectors,
 // metadata, all indexes, and sqlite_master + header. The node/edge/vector arrays
 // supply the (light) columns the index builders sort on; node `properties` are

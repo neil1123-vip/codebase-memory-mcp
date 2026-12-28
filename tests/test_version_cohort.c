@@ -581,6 +581,78 @@ TEST(version_cohort_mutation_intent_fails_new_admission_and_spans_lease) {
     PASS();
 }
 
+#ifdef _WIN32
+static bool version_cohort_event_fixture_start(version_cohort_fixture_t *fixture, const char *tag) {
+    if (!th_secure_runtime_parent_new(fixture->parent, sizeof(fixture->parent), tag)) {
+        return false;
+    }
+    fixture->endpoint = cbm_daemon_ipc_endpoint_new("0123456789abcdef", fixture->parent);
+    return fixture->endpoint != NULL;
+}
+
+TEST(version_cohort_windows_maintenance_notifies_only_its_observers) {
+    version_cohort_fixture_t fixture = {0};
+    version_cohort_fixture_t other = {0};
+    ASSERT_TRUE(version_cohort_event_fixture_start(&fixture, "maintenance-event"));
+    ASSERT_TRUE(version_cohort_event_fixture_start(&other, "maintenance-other"));
+    cbm_version_cohort_manager_t *observer = cbm_version_cohort_manager_new(fixture.endpoint);
+    cbm_version_cohort_manager_t *mutator = cbm_version_cohort_manager_new(fixture.endpoint);
+    cbm_version_cohort_manager_t *unrelated = cbm_version_cohort_manager_new(other.endpoint);
+    ASSERT_NOT_NULL(observer);
+    ASSERT_NOT_NULL(mutator);
+    ASSERT_NOT_NULL(unrelated);
+    HANDLE first = cbm_version_cohort_maintenance_event_open(observer);
+    HANDLE second = cbm_version_cohort_maintenance_event_open(mutator);
+    HANDLE foreign = cbm_version_cohort_maintenance_event_open(unrelated);
+    ASSERT_NOT_NULL(first);
+    ASSERT_NOT_NULL(second);
+    ASSERT_NOT_NULL(foreign);
+    ASSERT_EQ(WaitForSingleObject(first, 0), WAIT_TIMEOUT);
+
+    cbm_version_cohort_lease_t *participant = NULL;
+    cbm_daemon_build_identity_t build = version_cohort_identity("2.4.0", VERSION_COHORT_BUILD_A);
+    cbm_daemon_conflict_t conflict = {0};
+    ASSERT_EQ(cbm_version_cohort_acquire(observer, &build, UINT64_MAX, &participant, &conflict),
+              CBM_VERSION_COHORT_OK);
+    version_cohort_mutation_wait_t wait;
+    version_cohort_mutation_wait_init(&wait, mutator, cbm_now_ms() + 10000U);
+    cbm_thread_t thread;
+    bool started = cbm_thread_create(&thread, 0, version_cohort_mutation_wait_thread, &wait) == 0;
+    DWORD first_ready = started ? WaitForSingleObject(first, 3000U) : WAIT_FAILED;
+    DWORD second_ready = WaitForSingleObject(second, 0);
+    DWORD foreign_ready = WaitForSingleObject(foreign, 0);
+    cbm_version_cohort_maintenance_presence_t during =
+        cbm_version_cohort_maintenance_presence_terminal(observer, first);
+    DWORD while_held = WaitForSingleObject(first, 0);
+    version_cohort_release(&participant);
+    bool joined = started && cbm_thread_join(&thread) == 0;
+    version_cohort_release(&wait.lease);
+    cbm_version_cohort_maintenance_presence_t after =
+        cbm_version_cohort_maintenance_presence_terminal(observer, first);
+    DWORD after_release = WaitForSingleObject(second, 0);
+
+    CloseHandle(foreign);
+    CloseHandle(second);
+    CloseHandle(first);
+    version_cohort_manager_close(&unrelated);
+    version_cohort_manager_close(&mutator);
+    version_cohort_manager_close(&observer);
+    version_cohort_fixture_finish(&other);
+    version_cohort_fixture_finish(&fixture);
+
+    ASSERT_TRUE(joined);
+    ASSERT_EQ(wait.status, CBM_VERSION_COHORT_OK);
+    ASSERT_EQ(first_ready, WAIT_OBJECT_0);
+    ASSERT_EQ(second_ready, WAIT_OBJECT_0);
+    ASSERT_EQ(foreign_ready, WAIT_TIMEOUT);
+    ASSERT_EQ(during, CBM_VERSION_COHORT_MAINTENANCE_REQUESTED);
+    ASSERT_EQ(while_held, WAIT_OBJECT_0);
+    ASSERT_EQ(after, CBM_VERSION_COHORT_MAINTENANCE_ABSENT);
+    ASSERT_EQ(after_release, WAIT_TIMEOUT);
+    PASS();
+}
+#endif
+
 TEST(version_cohort_mutation_waits_for_every_lifetime_participant) {
     version_cohort_fixture_t fixture;
     ASSERT_TRUE(version_cohort_fixture_start(&fixture, "mutation-drain"));
@@ -1149,6 +1221,9 @@ SUITE(version_cohort) {
     RUN_TEST(version_cohort_conflict_waiter_is_admitted_when_the_holder_leaves);
     RUN_TEST(version_cohort_exclusive_activation_blocks_and_is_blocked_by_participants);
     RUN_TEST(version_cohort_mutation_intent_fails_new_admission_and_spans_lease);
+#ifdef _WIN32
+    RUN_TEST(version_cohort_windows_maintenance_notifies_only_its_observers);
+#endif
     RUN_TEST(version_cohort_mutation_waits_for_every_lifetime_participant);
     RUN_TEST(version_cohort_mutation_timeout_releases_all_guards);
     RUN_TEST(version_cohort_does_not_repurpose_daemon_startup_lock_for_lifetime);

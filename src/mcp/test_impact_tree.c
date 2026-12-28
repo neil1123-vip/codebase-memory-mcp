@@ -179,3 +179,32 @@ cbm_pinned_tree_status_t cbm_pinned_tree_close(cbm_pinned_tree_t **owner,
         *error = c.error;
     return c.error.status;
 }
+
+cbm_pinned_tree_status_t cbm_pinned_tree_release(cbm_pinned_tree_t **owner,
+                                                 cbm_pinned_tree_error_t *error) {
+    tpt_context c = {0};
+    tpt_error_init(&c.error);
+    if (!owner || (*owner && (*owner)->ready)) {
+        tpt_fail(&c, CBM_PINNED_TREE_INVALID, "expected disposal-only owner");
+    } else if (*owner) {
+        c.tree = *owner;
+        bool released = tpt_release_handles(&c, true);
+        if (!released) {
+            cbm_pinned_tree_error_t primary;
+            tpt_error_init(&primary);
+            tpt_cleanup_error(&c, &primary);
+        }
+#ifndef _WIN32
+        /* POSIX close failures invalidate the tracked descriptor. Preserve the
+         * diagnostic, but only keep ownership if an ACL remains retryable. */
+        released = c.tree->pending_acl == NULL;
+#endif
+        if (released) {
+            tpt_dispose_memory(c.tree);
+            *owner = NULL;
+        }
+    }
+    if (error)
+        *error = c.error;
+    return c.error.status;
+}

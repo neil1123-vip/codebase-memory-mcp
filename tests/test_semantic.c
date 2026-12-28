@@ -7,6 +7,7 @@
 #include "test_framework.h"
 #include "../src/foundation/compat.h"
 #include "../src/foundation/compat_thread.h"
+#include "../src/foundation/mem_core.h"
 #include <semantic/rotsq.h>
 #include <semantic/semantic.h>
 
@@ -58,6 +59,23 @@ TEST(sem_tokenize_null) {
     ASSERT_EQ(n, 0);
     PASS();
 }
+
+#if defined(CBM_MEM_TEST_API) && CBM_MEM_TEST_API
+TEST(sem_tokenize_releases_partial_results) {
+    size_t live = cbm_mem_class_live_bytes(CBM_MEM_CLASS_SEMANTIC);
+    const size_t failures[] = {1, 4}; /* A raw token and a later abbreviation. */
+    for (size_t i = 0; i < sizeof(failures) / sizeof(failures[0]); i++) {
+        char *tokens[8] = {0};
+        cbm_mem_test_fail_alloc_after(CBM_MEM_CLASS_SEMANTIC, failures[i]);
+        int count = cbm_sem_tokenize("parseCtxErr", tokens, 8);
+        ASSERT_TRUE(cbm_mem_test_reset_alloc_failure());
+        ASSERT_EQ(count, -1);
+        ASSERT_NULL(tokens[0]);
+        ASSERT_EQ(cbm_mem_class_live_bytes(CBM_MEM_CLASS_SEMANTIC), live);
+    }
+    PASS();
+}
+#endif
 
 TEST(sem_tokenize_max_out) {
     char *tokens[3];
@@ -300,11 +318,102 @@ TEST(sem_corpus_new_free) {
     PASS();
 }
 
+TEST(sem_corpus_batch_keeps_empty_docs) {
+    cbm_sem_corpus_t *c = cbm_sem_corpus_new();
+    ASSERT_NOT_NULL(c);
+    const size_t offsets[] = {0, 0};
+    const int empty_counts[] = {0, 0};
+    char *tokens[] = {"parse", "parse"};
+    const int counts[] = {0, 2};
+    ASSERT_TRUE(cbm_sem_corpus_add_docs_batch(c, NULL, offsets, empty_counts, 2));
+    ASSERT_TRUE(cbm_sem_corpus_add_docs_batch(c, tokens, offsets, counts, 2));
+    ASSERT_TRUE(cbm_sem_corpus_finalize(c));
+    ASSERT_EQ(cbm_sem_corpus_doc_count(c), 4);
+    ASSERT_EQ(cbm_sem_corpus_token_count(c), 1);
+    ASSERT_FLOAT_EQ(cbm_sem_corpus_idf(c, "parse"), logf(4.0F), 1e-6);
+    cbm_sem_corpus_free(c);
+    PASS();
+}
+
+#if defined(CBM_MEM_TEST_API) && CBM_MEM_TEST_API
+TEST(sem_corpus_releases_failed_allocation) {
+    size_t live = cbm_mem_class_live_bytes(CBM_MEM_CLASS_SEMANTIC);
+    cbm_mem_test_fail_alloc_after(CBM_MEM_CLASS_HASH_TABLE, 0);
+    cbm_sem_corpus_t *c = cbm_sem_corpus_new();
+    ASSERT_TRUE(cbm_mem_test_reset_alloc_failure());
+    ASSERT_NULL(c);
+    ASSERT_EQ(cbm_mem_class_live_bytes(CBM_MEM_CLASS_SEMANTIC), live);
+
+    char *tokens[] = {"parse", "input"};
+    const size_t offsets[] = {0, 1};
+    const int counts[] = {1, 1};
+    /* The second document array and the second token index value. */
+    const size_t failures[] = {1, 6};
+    for (size_t i = 0; i < sizeof(failures) / sizeof(failures[0]); i++) {
+        c = cbm_sem_corpus_new();
+        ASSERT_NOT_NULL(c);
+        cbm_mem_test_fail_alloc_after(CBM_MEM_CLASS_SEMANTIC, failures[i]);
+        bool ok = cbm_sem_corpus_add_docs_batch(c, tokens, offsets, counts, 2);
+        ASSERT_TRUE(cbm_mem_test_reset_alloc_failure());
+        cbm_sem_corpus_free(c);
+        ASSERT_FALSE(ok);
+        ASSERT_EQ(cbm_mem_class_live_bytes(CBM_MEM_CLASS_SEMANTIC), live);
+    }
+    PASS();
+}
+
+TEST(sem_corpus_batch_releases_failed_worker_doc) {
+    size_t live = cbm_mem_class_live_bytes(CBM_MEM_CLASS_SEMANTIC);
+    cbm_sem_corpus_t *c = cbm_sem_corpus_new();
+    ASSERT_NOT_NULL(c);
+    const char *seed[] = {"parse"};
+    ASSERT_TRUE(cbm_sem_corpus_add_doc(c, seed, 1));
+    char *tokens[] = {"parse", "parse"};
+    const size_t offsets[] = {0, 1, 1};
+    const int counts[] = {1, 0, 1};
+    const char *old = getenv("CBM_WORKERS");
+    char *saved = old ? cbm_strdup(old) : NULL;
+    ASSERT_TRUE(!old || saved);
+    ASSERT_EQ(cbm_setenv("CBM_WORKERS", "1", 1), 0);
+    /* The current-thread hook reaches this worker after its first document. */
+    cbm_mem_test_fail_alloc_after(CBM_MEM_CLASS_SEMANTIC, 2);
+    bool ok = cbm_sem_corpus_add_docs_batch(c, tokens, offsets, counts, 3);
+    bool fault = cbm_mem_test_reset_alloc_failure();
+    int restored = saved ? cbm_setenv("CBM_WORKERS", saved, 1) : cbm_unsetenv("CBM_WORKERS");
+    free(saved);
+    cbm_sem_corpus_free(c);
+    ASSERT_EQ(restored, 0);
+    ASSERT_TRUE(fault);
+    ASSERT_FALSE(ok);
+    ASSERT_EQ(cbm_mem_class_live_bytes(CBM_MEM_CLASS_SEMANTIC), live);
+    PASS();
+}
+
+TEST(sem_corpus_finalize_rejects_incomplete_vectors) {
+    ASSERT_TRUE(cbm_sem_ensure_ready());
+    size_t live = cbm_mem_class_live_bytes(CBM_MEM_CLASS_SEMANTIC);
+    const size_t failures[] = {0, 2}; /* Reverse index offsets and pass-two quantization. */
+    for (size_t i = 0; i < sizeof(failures) / sizeof(failures[0]); i++) {
+        cbm_sem_corpus_t *c = cbm_sem_corpus_new();
+        ASSERT_NOT_NULL(c);
+        const char *tokens[] = {"parse", "input"};
+        ASSERT_TRUE(cbm_sem_corpus_add_doc(c, tokens, 2));
+        cbm_mem_test_fail_alloc_after(CBM_MEM_CLASS_SEMANTIC, failures[i]);
+        bool ok = cbm_sem_corpus_finalize(c);
+        ASSERT_TRUE(cbm_mem_test_reset_alloc_failure());
+        cbm_sem_corpus_free(c);
+        ASSERT_FALSE(ok);
+        ASSERT_EQ(cbm_mem_class_live_bytes(CBM_MEM_CLASS_SEMANTIC), live);
+    }
+    PASS();
+}
+#endif
+
 TEST(sem_corpus_add_one_doc) {
     cbm_sem_corpus_t *c = cbm_sem_corpus_new();
     ASSERT_NOT_NULL(c);
     const char *tokens[] = {"parse", "user", "input"};
-    cbm_sem_corpus_add_doc(c, tokens, 3);
+    ASSERT_TRUE(cbm_sem_corpus_add_doc(c, tokens, 3));
     ASSERT_EQ(cbm_sem_corpus_doc_count(c), 1);
     ASSERT_TRUE(cbm_sem_corpus_token_count(c) > 0);
     cbm_sem_corpus_free(c);
@@ -316,8 +425,8 @@ TEST(sem_corpus_idf) {
     ASSERT_NOT_NULL(c);
     const char *doc1[] = {"a", "b", "c"};
     const char *doc2[] = {"a", "d", "e"};
-    cbm_sem_corpus_add_doc(c, doc1, 3);
-    cbm_sem_corpus_add_doc(c, doc2, 3);
+    ASSERT_TRUE(cbm_sem_corpus_add_doc(c, doc1, 3));
+    ASSERT_TRUE(cbm_sem_corpus_add_doc(c, doc2, 3));
     /* IDF for "a" (appears in 2 docs): log(2/2) = log(1) = 0 */
     float idf_a = cbm_sem_corpus_idf(c, "a");
     ASSERT_TRUE(idf_a < 0.01f);
@@ -337,9 +446,9 @@ TEST(sem_corpus_index_accessors_match_name_lookups) {
     const char *doc1[] = {"alpha", "beta", "gamma"};
     const char *doc2[] = {"alpha", "delta", "beta"};
     const char *doc3[] = {"epsilon", "alpha"};
-    cbm_sem_corpus_add_doc(c, doc1, 3);
-    cbm_sem_corpus_add_doc(c, doc2, 3);
-    cbm_sem_corpus_add_doc(c, doc3, 2);
+    ASSERT_TRUE(cbm_sem_corpus_add_doc(c, doc1, 3));
+    ASSERT_TRUE(cbm_sem_corpus_add_doc(c, doc2, 3));
+    ASSERT_TRUE(cbm_sem_corpus_add_doc(c, doc3, 2));
     static const char *const probe[] = {"alpha", "beta", "gamma", "delta", "epsilon", "absent"};
     for (int round = 0; round < 2; round++) {
         for (size_t i = 0; i < sizeof(probe) / sizeof(probe[0]); i++) {
@@ -349,7 +458,7 @@ TEST(sem_corpus_index_accessors_match_name_lookups) {
         }
         ASSERT_EQ(cbm_sem_corpus_token_index(c, "absent"), -1);
         ASSERT_NULL(cbm_sem_corpus_ri_vec_at(c, -1));
-        cbm_sem_corpus_finalize(c); /* second round: the finalized corpus */
+        ASSERT_TRUE(cbm_sem_corpus_finalize(c)); /* second round: the finalized corpus */
     }
     cbm_sem_corpus_free(c);
     PASS();
@@ -377,11 +486,11 @@ TEST(sem_tfidf_terms_compare_vocabulary_not_positions) {
     static char *render[] = {"render", "widget", "frame"};
     static char *reparse[] = {"value", "parse", "header", "parse", "absent"};
     static char *other[] = {"queue", "drain"};
-    cbm_sem_corpus_add_doc(c, (const char **)parse, 3);
-    cbm_sem_corpus_add_doc(c, (const char **)render, 3);
-    cbm_sem_corpus_add_doc(c, (const char **)reparse, 4); /* "absent" stays out */
-    cbm_sem_corpus_add_doc(c, (const char **)other, 2);
-    cbm_sem_corpus_finalize(c);
+    ASSERT_TRUE(cbm_sem_corpus_add_doc(c, (const char **)parse, 3));
+    ASSERT_TRUE(cbm_sem_corpus_add_doc(c, (const char **)render, 3));
+    ASSERT_TRUE(cbm_sem_corpus_add_doc(c, (const char **)reparse, 4)); /* "absent" stays out */
+    ASSERT_TRUE(cbm_sem_corpus_add_doc(c, (const char **)other, 2));
+    ASSERT_TRUE(cbm_sem_corpus_finalize(c));
 
     cbm_sem_func_t fa;
     cbm_sem_func_t fb;
@@ -440,9 +549,9 @@ TEST(sem_combine_weighs_signals) {
     ASSERT_NOT_NULL(c);
     static char *one[] = {"open", "socket", "port"};
     static char *two[] = {"open", "socket", "host", "retry"};
-    cbm_sem_corpus_add_doc(c, (const char **)one, 3);
-    cbm_sem_corpus_add_doc(c, (const char **)two, 4);
-    cbm_sem_corpus_finalize(c);
+    ASSERT_TRUE(cbm_sem_corpus_add_doc(c, (const char **)one, 3));
+    ASSERT_TRUE(cbm_sem_corpus_add_doc(c, (const char **)two, 4));
+    ASSERT_TRUE(cbm_sem_corpus_finalize(c));
     cbm_sem_func_t fa;
     cbm_sem_func_t fb;
     int ia[3];
@@ -743,8 +852,8 @@ TEST(sem_json_str_honours_escapes) {
 TEST(sem_corpus_add_null_doc) {
     cbm_sem_corpus_t *c = cbm_sem_corpus_new();
     ASSERT_NOT_NULL(c);
-    cbm_sem_corpus_add_doc(c, NULL, 0);
-    cbm_sem_corpus_add_doc(c, NULL, -1);
+    ASSERT_TRUE(cbm_sem_corpus_add_doc(c, NULL, 0));
+    ASSERT_TRUE(cbm_sem_corpus_add_doc(c, NULL, -1));
     ASSERT_EQ(cbm_sem_corpus_doc_count(c), 0);
     cbm_sem_corpus_free(c);
     PASS();
@@ -890,6 +999,9 @@ SUITE(semantic) {
     RUN_TEST(sem_tokenize_snake);
     RUN_TEST(sem_tokenize_dot);
     RUN_TEST(sem_tokenize_null);
+#if defined(CBM_MEM_TEST_API) && CBM_MEM_TEST_API
+    RUN_TEST(sem_tokenize_releases_partial_results);
+#endif
     RUN_TEST(sem_tokenize_max_out);
     RUN_TEST(sem_tokenize_abbrev_expansion);
     RUN_TEST(sem_cosine_identical);
@@ -913,6 +1025,12 @@ SUITE(semantic) {
     RUN_TEST(sem_diffuse_zero_neighbors);
     RUN_TEST(sem_diffuse_single_neighbor);
     RUN_TEST(sem_corpus_new_free);
+    RUN_TEST(sem_corpus_batch_keeps_empty_docs);
+#if defined(CBM_MEM_TEST_API) && CBM_MEM_TEST_API
+    RUN_TEST(sem_corpus_releases_failed_allocation);
+    RUN_TEST(sem_corpus_batch_releases_failed_worker_doc);
+    RUN_TEST(sem_corpus_finalize_rejects_incomplete_vectors);
+#endif
     RUN_TEST(sem_corpus_add_one_doc);
     RUN_TEST(sem_corpus_idf);
     RUN_TEST(sem_corpus_index_accessors_match_name_lookups);

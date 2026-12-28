@@ -3433,7 +3433,7 @@ static void dg_file_drawio(CBMExtractCtx *ctx, const char *text, size_t len) {
     int ordinal = 0;
     for (const char *p = text; p < end;) {
         const char *tag = NULL;
-        for (const char *q = p; q + CBM_SZ_8 <= end && !tag; q++) {
+        for (const char *q = p; end - q > CBM_SZ_8 && !tag; q++) {
             tag = memcmp(q, "<diagram", CBM_SZ_8) == 0 && (q[CBM_SZ_8] == ' ' || q[CBM_SZ_8] == '>')
                       ? q
                       : NULL;
@@ -3450,9 +3450,10 @@ static void dg_file_drawio(CBMExtractCtx *ctx, const char *text, size_t len) {
             close = memcmp(q, "</diagram>", DG_DIAGRAM_CLOSE_LEN) == 0 ? q : NULL;
         }
         close = close ? close : end;
-        char name[DG_LABEL_MAX];
-        dg_xml_attr(tag, gt, "name", name, sizeof(name));
-        const char *title = dg_drawio_page_title(ctx, name);
+        char name[DG_LABEL_MAX] = {0};
+        const char *title = dg_xml_attr(tag, gt, "name", name, sizeof(name))
+                                ? dg_drawio_page_title(ctx, name)
+                                : NULL;
         dg_str_t inner = dg_trim(dg_s(gt + SKIP_ONE, (size_t)(close - gt) - SKIP_ONE));
         uint32_t line = dg_line_of(ctx, tag);
         if (inner.n && inner.p[0] == '<') {

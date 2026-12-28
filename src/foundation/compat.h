@@ -131,6 +131,8 @@ char *cbm_mkdtemp(char *tmpl);
 /* ── mkstemp (Windows lacks it) ──────────────────────────────── */
 #ifdef _WIN32
 int cbm_mkstemp(char *tmpl);
+/* Non-inheritable descriptor. Windows deletes the file on the last close. */
+int cbm_mkstemp_delete_on_close(char *tmpl);
 
 #else
 #define cbm_mkstemp mkstemp

@@ -22,47 +22,120 @@
 #include "foundation/compat.h"
 #include "foundation/compat_fs.h"
 #include "foundation/constants.h"
+#include "foundation/dyn_array.h"
 #include "foundation/hash_table.h"
+#include "foundation/limits.h"
 #include "foundation/log.h"
+#include "foundation/mem.h"
 #include "foundation/mem_core.h"
 #include "foundation/platform.h"
+#include "foundation/sha256.h"
 #include "foundation/str_util.h"
-#include "foundation/win_utf8.h"
 #include "foundation/yaml.h"
 
 #include <yyjson/yyjson.h>
 
 #include <ctype.h>
+#include <limits.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
 
-/* Read an entire file into a core-owned buffer (class extract; release with
- * cbm_free(CBM_MEM_CLASS_EXTRACT, ...)). Returns NULL on failure. */
-static char *pkgmap_read_file(const char *path, int *out_len) {
-    FILE *f = cbm_fopen(path, "rb");
-    if (!f) {
+static bool pkgmap_read_bytes(const char *root, const char *path, char *bytes, size_t size) {
+    FILE *file = root ? cbm_fopen_indexed_source(root, path) : cbm_fopen(path, "rb");
+    if (!file)
+        return false;
+    bool read_ok = fread(bytes, 1, size, file) == size && fgetc(file) == EOF && !ferror(file);
+    return fclose(file) == 0 && read_ok;
+}
+
+static bool js_package_has_headroom(size_t bytes) {
+    size_t budget = cbm_mem_budget();
+    if (budget == 0)
+        return true;
+    size_t charged = cbm_mem_charged();
+    return charged <= budget && bytes <= budget - charged;
+}
+
+static void *js_package_alloc(void *ctx, size_t size) {
+    (void)ctx;
+    return js_package_has_headroom(size) ? cbm_alloc(CBM_MEM_CLASS_EXTRACT, size) : NULL;
+}
+
+static void *js_package_realloc(void *ctx, void *ptr, size_t old_size, size_t size) {
+    (void)ctx;
+    if (size > old_size && !js_package_has_headroom(size))
         return NULL;
+    return cbm_realloc(CBM_MEM_CLASS_EXTRACT, ptr, size);
+}
+
+static void js_package_free(void *ctx, void *ptr) {
+    (void)ctx;
+    cbm_free(CBM_MEM_CLASS_EXTRACT, ptr);
+}
+
+static int js_package_parse(char *source, size_t size, yyjson_read_flag flags, yyjson_doc **doc) {
+    yyjson_alc allocator = {js_package_alloc, js_package_realloc, js_package_free, NULL};
+    yyjson_read_err error;
+    *doc = yyjson_read_opts(source, size, flags | YYJSON_READ_ALLOW_BOM, &allocator, &error);
+    return !*doc && error.code == YYJSON_READ_ERROR_MEMORY_ALLOCATION
+               ? CBM_PIPELINE_ABORT_PRESERVE_DB
+               : 0;
+}
+
+/* A successful read can still yield no document, for example for invalid JSON.
+ * Keep the padded source alive until after the in-place document is freed. */
+static int js_package_read(const char *root, const char *path, int64_t file_size,
+                           const char *expected_sha, char **source, yyjson_doc **doc) {
+    *source = NULL;
+    *doc = NULL;
+    if (file_size < 0 || file_size > cbm_max_file_bytes() ||
+        (uint64_t)file_size > SIZE_MAX - YYJSON_PADDING_SIZE)
+        return CBM_PIPELINE_ABORT_PRESERVE_DB;
+    size_t size = (size_t)file_size;
+    char *bytes = js_package_alloc(NULL, size + YYJSON_PADDING_SIZE);
+    if (!bytes)
+        return CBM_PIPELINE_ABORT_PRESERVE_DB;
+    bool read_ok = pkgmap_read_bytes(root, path, bytes, size);
+    if (read_ok && expected_sha) {
+        char sha[CBM_SHA256_HEX_LEN + 1];
+        cbm_sha256_hex(bytes, size, sha);
+        read_ok = strcmp(sha, expected_sha) == 0;
     }
-    (void)fseek(f, 0, SEEK_END);
-    long size = ftell(f);
-    (void)fseek(f, 0, SEEK_SET);
-    if (size <= 0 || size > (long)CBM_SZ_1K * CBM_SZ_1K) { /* 1MB cap for manifests */
-        (void)fclose(f);
-        return NULL;
+    int rc = CBM_PIPELINE_ABORT_PRESERVE_DB;
+    if (read_ok) {
+        memset(bytes + size, 0, YYJSON_PADDING_SIZE);
+        rc = js_package_parse(bytes, size, YYJSON_READ_INSITU, doc);
     }
-    char *buf = (char *)cbm_alloc(CBM_MEM_CLASS_EXTRACT, (size_t)size + SKIP_ONE);
-    if (!buf) {
-        (void)fclose(f);
-        return NULL;
+    if (rc || !*doc)
+        cbm_free(CBM_MEM_CLASS_EXTRACT, bytes);
+    else
+        *source = bytes;
+    return rc;
+}
+
+static CBMJSMode js_package_mode(yyjson_doc *doc) {
+    yyjson_val *object = yyjson_doc_get_root(doc);
+    if (!yyjson_is_obj(object))
+        return CBM_JS_INVALID;
+    CBMJSMode mode = CBM_JS_UNKNOWN;
+    yyjson_obj_iter iter = yyjson_obj_iter_with(object);
+    yyjson_val *key;
+    while ((key = yyjson_obj_iter_next(&iter)) != NULL) {
+        if (!yyjson_equals_str(key, "type"))
+            continue;
+        yyjson_val *type = yyjson_obj_iter_get_val(key);
+        if (!yyjson_is_str(type))
+            return CBM_JS_INVALID;
+        /* Unknown strings leave the last recognized package type in effect. */
+        if (yyjson_equals_str(type, "commonjs"))
+            mode = CBM_JS_COMMONJS;
+        else if (yyjson_equals_str(type, "module"))
+            mode = CBM_JS_MODULE;
     }
-    size_t nread = fread(buf, SKIP_ONE, (size_t)size, f);
-    (void)fclose(f);
-    buf[nread] = '\0';
-    *out_len = (int)nread;
-    return buf;
+    return mode;
 }
 
 /* ── Constants ─────────────────────────────────────────────────── */
@@ -70,16 +143,10 @@ static char *pkgmap_read_file(const char *path, int *out_len) {
 enum {
     PKGMAP_INIT_CAP = 16,
     PKGMAP_PATH_BUF = 1024,
+    PKGMAP_QN_BUF = CBM_SZ_4K + CBM_SZ_256,
     PKGMAP_LINE_BUF = 512,
     PKGMAP_HT_INIT = 64,
     PKGMAP_ITOA_BUF = 16,
-    /* Hard ceiling on recursive directory descent. This is the
-     * non-negotiable termination guarantee for the manifest walk: even
-     * if the filesystem contains directory junctions / symlink cycles
-     * (the documented reason the walk was once disabled on Windows),
-     * descent stops at this depth so the walk can never hang. 64 is far
-     * deeper than any real source tree. */
-    PKGMAP_WALK_MAX_DEPTH = 64,
     /* String lengths for manifest parsing (avoid magic numbers in memcmp) */
     TOML_NAME_LEN = 4,      /* strlen("name") */
     TOML_NAME_SP = 5,       /* strlen("name ") */
@@ -90,10 +157,13 @@ enum {
     XML_ARTIFACT_OPEN = 12, /* strlen("<artifactId>") */
 };
 
-/* Thread-local int→string for log key-value pairs */
+/* pkgmap.scan formats four counters in one call. */
 static const char *pkgmap_itoa(int val) {
-    static _Thread_local char buf[PKGMAP_ITOA_BUF];
-    snprintf(buf, sizeof(buf), "%d", val);
+    enum { COUNTERS = 4 };
+    static _Thread_local char bufs[COUNTERS][PKGMAP_ITOA_BUF];
+    static _Thread_local unsigned next;
+    char *buf = bufs[next++ % COUNTERS];
+    snprintf(buf, PKGMAP_ITOA_BUF, "%d", val);
     return buf;
 }
 
@@ -105,22 +175,27 @@ static bool at_prefix(const char *p, const char *end, const char *prefix, int pr
 /* ── Per-worker collection ─────────────────────────────────────── */
 
 void cbm_pkg_entries_init(cbm_pkg_entries_t *e) {
-    e->items = NULL;
-    e->count = 0;
-    e->cap = 0;
+    *e = (cbm_pkg_entries_t){0};
 }
 
-static void pkg_entries_push(cbm_pkg_entries_t *e, char *pkg_name, char *entry_rel) {
-    if (e->count >= e->cap) {
-        int new_cap = e->cap == 0 ? PKGMAP_INIT_CAP : e->cap * SKIP_ONE * PAIR_LEN;
-        cbm_pkg_entry_t *tmp = realloc(e->items, new_cap * sizeof(cbm_pkg_entry_t));
-        if (!tmp) {
-            free(pkg_name);
-            free(entry_rel);
-            return;
-        }
-        e->items = tmp;
-        e->cap = new_cap;
+static bool pkg_entries_grow(cbm_pkg_entries_t *e) {
+    size_t cap = e->cap == 0 ? PKGMAP_INIT_CAP : (size_t)e->cap * PAIR_LEN;
+    if (cap > INT_MAX || cap > SIZE_MAX / sizeof(*e->items))
+        return false;
+    cbm_pkg_entry_t *items = cbm_realloc(CBM_MEM_CLASS_DYN_ARRAY, e->items, cap * sizeof(*items));
+    if (!items)
+        return false;
+    e->items = items;
+    e->cap = (int)cap;
+    return true;
+}
+
+static bool pkg_entries_push(cbm_pkg_entries_t *e, char *pkg_name, char *entry_rel) {
+    if (e->failed || (e->count >= e->cap && !pkg_entries_grow(e))) {
+        e->failed = true;
+        cbm_free(CBM_MEM_CLASS_OTHER, pkg_name);
+        cbm_free(CBM_MEM_CLASS_OTHER, entry_rel);
+        return false;
     }
     e->items[e->count].pkg_name = pkg_name;
     e->items[e->count].entry_rel = entry_rel;
@@ -129,38 +204,45 @@ static void pkg_entries_push(cbm_pkg_entries_t *e, char *pkg_name, char *entry_r
     e->items[e->count].source_seq = 0;
     e->items[e->count].npm_dependency = false;
     e->count++;
+    return true;
+}
+
+static bool pkg_entries_push_mapping(cbm_pkg_entries_t *e, char *pkg_name, char *entry_rel) {
+    if (!pkg_name || !entry_rel)
+        e->failed = true;
+    return pkg_entries_push(e, pkg_name, entry_rel);
 }
 
 /* A registry dependency a package.json declares, recorded by name only:
- * entry_rel stays NULL, so it never becomes an import target. Its name is
- * owned by the memory core (cbm_pkg_entries_free knows by npm_dependency). */
-static void pkg_entries_push_npm_dependency(cbm_pkg_entries_t *e, const char *name) {
-    int before = e->count;
-    pkg_entries_push(e, NULL, NULL);
-    if (e->count > before) {
-        e->items[before].pkg_name = cbm_mem_strdup(CBM_MEM_CLASS_OTHER, name);
-        e->items[before].npm_dependency = true;
-    }
+ * entry_rel stays NULL, so it never becomes an import target. */
+static bool pkg_entries_push_npm_dependency(cbm_pkg_entries_t *e, const char *name) {
+    char *owned_name = cbm_mem_strdup(CBM_MEM_CLASS_OTHER, name);
+    if (!owned_name || !pkg_entries_push(e, owned_name, NULL))
+        return false;
+    e->items[e->count - SKIP_ONE].npm_dependency = true;
+    return true;
 }
 
-void cbm_pkg_entries_free(cbm_pkg_entries_t *e) {
-    for (int i = 0; i < e->count; i++) {
-        if (e->items[i].npm_dependency) {
-            cbm_free(CBM_MEM_CLASS_OTHER, e->items[i].pkg_name);
-        } else {
-            free(e->items[i].pkg_name);
-        }
-        free(e->items[i].entry_rel);
+static void pkg_entries_remove_since(cbm_pkg_entries_t *e, int before) {
+    for (int i = before; i < e->count; i++) {
+        cbm_free(CBM_MEM_CLASS_OTHER, e->items[i].pkg_name);
+        cbm_free(CBM_MEM_CLASS_OTHER, e->items[i].entry_rel);
         cbm_free(CBM_MEM_CLASS_OTHER, e->items[i].manifest_rel);
         cbm_free(CBM_MEM_CLASS_OTHER, e->items[i].source_rel);
     }
-    free(e->items);
-    e->items = NULL;
-    e->count = 0;
-    e->cap = 0;
+    e->count = before;
+}
+
+void cbm_pkg_entries_free(cbm_pkg_entries_t *e) {
+    pkg_entries_remove_since(e, 0);
+    cbm_free(CBM_MEM_CLASS_DYN_ARRAY, e->items);
+    cbm_pkg_entries_init(e);
 }
 
 /* ── Helpers ───────────────────────────────────────────────────── */
+
+static char *format_import_key(char *local, size_t capacity, const char *fmt, ...)
+    __attribute__((format(printf, 3, 4)));
 
 /* Get the basename from a relative path. Returns pointer into rel_path. */
 static const char *path_basename(const char *rel_path) {
@@ -168,14 +250,23 @@ static const char *path_basename(const char *rel_path) {
     return last ? last + SKIP_ONE : rel_path;
 }
 
+static char *pkgmap_strndup(const char *start, size_t len) {
+    const char *nul = memchr(start, '\0', len);
+    if (nul)
+        len = (size_t)(nul - start);
+    char *copy = cbm_alloc(CBM_MEM_CLASS_OTHER, len + SKIP_ONE);
+    if (copy) {
+        memcpy(copy, start, len);
+        copy[len] = '\0';
+    }
+    return copy;
+}
+
 /* Get the directory part of a relative path (without trailing slash).
  * Returns heap-allocated string. For "foo.json" returns "". */
 static char *path_dirname(const char *rel_path) {
     const char *last = strrchr(rel_path, '/');
-    if (!last) {
-        return strdup("");
-    }
-    return cbm_strndup(rel_path, (size_t)(last - rel_path));
+    return pkgmap_strndup(rel_path, last ? (size_t)(last - rel_path) : 0);
 }
 
 /* Strip file extension from a path. Returns heap-allocated string.
@@ -184,32 +275,13 @@ static char *strip_extension(const char *path) {
     size_t len = strlen(path);
     for (size_t i = len; i > 0; i--) {
         if (path[i - SKIP_ONE] == '.') {
-            return cbm_strndup(path, i - SKIP_ONE);
+            return pkgmap_strndup(path, i - SKIP_ONE);
         }
         if (path[i - SKIP_ONE] == '/') {
             break;
         }
     }
-    return strdup(path);
-}
-
-/* Join directory + relative entry path, normalize.
- * "packages/foo" + "src/index.ts" → "packages/foo/src/index" (stripped ext) */
-static char *join_and_strip(const char *dir, const char *entry) {
-    if (!entry || entry[0] == '\0') {
-        return NULL;
-    }
-    /* Skip leading ./ from entry */
-    if (entry[0] == '.' && entry[SKIP_ONE] == '/') {
-        entry += PAIR_LEN;
-    }
-    char buf[PKGMAP_PATH_BUF];
-    if (dir[0] == '\0') {
-        snprintf(buf, sizeof(buf), "%s", entry);
-    } else {
-        snprintf(buf, sizeof(buf), "%s/%s", dir, entry);
-    }
-    return strip_extension(buf);
+    return cbm_mem_strdup(CBM_MEM_CLASS_OTHER, path);
 }
 
 /* Check if a string ends with a suffix. */
@@ -247,9 +319,8 @@ static const char *find_line_value(const char *src, int src_len, const char *pre
     return NULL;
 }
 
-/* Extract a quoted string value from position. Handles both "..." and '...'
- * Returns heap-allocated string, or NULL. */
-static char *extract_quoted(const char *p, const char *end) {
+/* Extract a quoted string value, distinguishing absent fields from failures. */
+static char *extract_quoted(const char *p, const char *end, cbm_pkg_entries_t *entries) {
     /* Skip whitespace and = sign */
     while (p < end && (*p == ' ' || *p == '\t' || *p == '=')) {
         p++;
@@ -269,7 +340,10 @@ static char *extract_quoted(const char *p, const char *end) {
     if (p >= end || *p != quote) {
         return NULL;
     }
-    return cbm_strndup(start, (size_t)(p - start));
+    char *value = pkgmap_strndup(start, (size_t)(p - start));
+    if (!value)
+        entries->failed = true;
+    return value;
 }
 
 /* ── Language-specific manifest parsers ────────────────────────── */
@@ -325,7 +399,7 @@ static bool npm_version_is_local(const char *version) {
 
 /* The registry dependencies of one package.json: every section a module
  * import can resolve from. */
-static void push_npm_dependencies(yyjson_val *root, cbm_pkg_entries_t *entries) {
+static bool push_npm_dependencies(yyjson_val *root, cbm_pkg_entries_t *entries) {
     static const char *const sections[] = {"dependencies", "devDependencies", "peerDependencies",
                                            "optionalDependencies"};
     for (size_t s = 0; s < sizeof(sections) / sizeof(sections[0]); s++) {
@@ -340,41 +414,48 @@ static void push_npm_dependencies(yyjson_val *root, cbm_pkg_entries_t *entries) 
         yyjson_obj_foreach(deps, idx, max, key, val) {
             const char *name = yyjson_get_str(key);
             const char *version = yyjson_get_str(val);
-            if (name && name[0] && version && !npm_version_is_local(version)) {
-                pkg_entries_push_npm_dependency(entries, name);
+            if (name && name[0] && version && !npm_version_is_local(version) &&
+                !pkg_entries_push_npm_dependency(entries, name)) {
+                return false;
             }
         }
     }
+    return true;
+}
+
+static bool push_js_package_entry(const char *rel_path, const char *name, const char *entry,
+                                  cbm_pkg_entries_t *entries) {
+    if (entry[0] == '.' && entry[SKIP_ONE] == '/')
+        entry += PAIR_LEN;
+    const char *basename = path_basename(rel_path);
+    size_t dir_len = (size_t)(basename - rel_path);
+    size_t entry_len = strlen(entry);
+    char path[CBM_SZ_4K];
+    /* No discovered source can have an entry path beyond this limit. */
+    if (dir_len >= sizeof(path) || entry_len >= sizeof(path) - dir_len)
+        return true;
+    memcpy(path, rel_path, dir_len);
+    memcpy(path + dir_len, entry, entry_len + 1);
+    char *resolved = strip_extension(path);
+    if (!resolved)
+        return false;
+    char *owned_name = cbm_mem_strdup(CBM_MEM_CLASS_OTHER, name);
+    return pkg_entries_push_mapping(entries, owned_name, resolved);
 }
 
 /* JS/TS: package.json — name + entry point resolution, and the names of its
  * registry dependencies (a manifest without a name still declares those). */
-static void parse_package_json(const char *source, int source_len, const char *rel_path,
-                               cbm_pkg_entries_t *entries) {
-    yyjson_doc *doc = yyjson_read(source, (size_t)source_len, 0);
-    if (!doc) {
-        return;
-    }
-    yyjson_val *root = yyjson_doc_get_root(doc);
+static bool parse_package_json(yyjson_val *root, const char *rel_path, cbm_pkg_entries_t *entries) {
     if (!yyjson_is_obj(root)) {
-        yyjson_doc_free(doc);
-        return;
+        return true;
     }
 
     yyjson_val *name_val = yyjson_obj_get(root, "name");
     const char *name = yyjson_is_str(name_val) ? yyjson_get_str(name_val) : NULL;
     const char *entry = name && name[0] ? resolve_pkg_entry(root) : NULL;
-    if (entry) {
-        char *dir = path_dirname(rel_path);
-        char *resolved = join_and_strip(dir, entry);
-        if (resolved) {
-            pkg_entries_push(entries, strdup(name), resolved);
-        }
-        free(dir);
-    }
-    push_npm_dependencies(root, entries);
-
-    yyjson_doc_free(doc);
+    if (entry && entry[0] && !push_js_package_entry(rel_path, name, entry, entries))
+        return false;
+    return push_npm_dependencies(root, entries);
 }
 
 /* Go: go.mod — module directive */
@@ -396,18 +477,18 @@ static void parse_go_mod(const char *source, int source_len, const char *rel_pat
     if (val <= start) {
         return;
     }
-    char *module_path = cbm_strndup(start, (size_t)(val - start));
+    char *module_path = pkgmap_strndup(start, (size_t)(val - start));
     char *dir = path_dirname(rel_path);
 
     /* The module path maps to the directory containing go.mod.
      * For "." dir, use empty string. */
-    pkg_entries_push(entries, module_path, strdup(dir));
-    free(dir);
+    pkg_entries_push_mapping(entries, module_path, dir);
 }
 
 /* Extract "name" value from a TOML section. Scans from section_start until
  * the next [...] header or EOF. Returns heap string or NULL. */
-static char *toml_extract_name(const char *section_start, const char *end) {
+static char *toml_extract_name(const char *section_start, const char *end,
+                               cbm_pkg_entries_t *entries) {
     const char *p = section_start;
     while (p < end) {
         while (p < end && (*p == ' ' || *p == '\t')) {
@@ -417,10 +498,10 @@ static char *toml_extract_name(const char *section_start, const char *end) {
             break;
         }
         if (at_prefix(p, end, "name ", TOML_NAME_SP)) {
-            return extract_quoted(p + TOML_NAME_SP, end);
+            return extract_quoted(p + TOML_NAME_SP, end, entries);
         }
         if (at_prefix(p, end, "name=", TOML_NAME_EQ)) {
-            return extract_quoted(p + TOML_NAME_EQ, end);
+            return extract_quoted(p + TOML_NAME_EQ, end, entries);
         }
         while (p < end && *p != '\n') {
             p++;
@@ -434,11 +515,18 @@ static char *toml_extract_name(const char *section_start, const char *end) {
 
 /* Build entry path: dir/suffix or just suffix if dir is empty. */
 static char *build_entry_path(const char *rel_path, const char *suffix) {
-    char *dir = path_dirname(rel_path);
-    char buf[PKGMAP_PATH_BUF];
-    snprintf(buf, sizeof(buf), "%s%s%s", dir[0] ? dir : "", dir[0] ? "/" : "", suffix);
-    free(dir);
-    return strdup(buf);
+    const char *slash = strrchr(rel_path, '/');
+    size_t prefix = slash && slash > rel_path ? (size_t)(slash - rel_path) + SKIP_ONE : 0;
+    size_t bytes = strlen(suffix) + SKIP_ONE;
+    if (prefix > SIZE_MAX - bytes) {
+        return NULL;
+    }
+    char *path = cbm_alloc(CBM_MEM_CLASS_OTHER, prefix + bytes);
+    if (path) {
+        memcpy(path, rel_path, prefix);
+        memcpy(path + prefix, suffix, bytes);
+    }
+    return path;
 }
 
 /* Rust: Cargo.toml — [package] name */
@@ -448,12 +536,12 @@ static void parse_cargo_toml(const char *source, int source_len, const char *rel
     if (!section) {
         return;
     }
-    char *name = toml_extract_name(section, source + source_len);
+    char *name = toml_extract_name(section, source + source_len, entries);
     if (!name) {
         return;
     }
     char *entry = build_entry_path(rel_path, "src/lib");
-    pkg_entries_push(entries, name, entry);
+    pkg_entries_push_mapping(entries, name, entry);
 }
 
 /* Python: pyproject.toml — [project] name */
@@ -472,38 +560,34 @@ static void parse_pyproject_toml(const char *source, int source_len, const char 
     if (!section) {
         return;
     }
-    char *name = toml_extract_name(section, source + source_len);
+    char *name = toml_extract_name(section, source + source_len, entries);
     if (!name) {
         return;
     }
     py_normalize_name(name);
 
     /* Register src/<name>/__init__ as primary entry */
-    char suffix[PKGMAP_PATH_BUF];
-    snprintf(suffix, sizeof(suffix), "src/%s/__init__", name);
-    char *entry = build_entry_path(rel_path, suffix);
-    char *name_copy = strdup(name);
-    pkg_entries_push(entries, name, entry);
-
-    /* Also register <name>/__init__ as alternative (no src/ prefix) */
-    char *alt_entry = NULL;
-    if (name_copy) {
-        snprintf(suffix, sizeof(suffix), "%s/__init__", name_copy);
-        alt_entry = build_entry_path(rel_path, suffix);
+    char local[PKGMAP_PATH_BUF];
+    char *suffix = format_import_key(local, sizeof(local), "src/%s/__init__", name);
+    if (!suffix) {
+        entries->failed = true;
+        cbm_free(CBM_MEM_CLASS_OTHER, name);
+        return;
+    }
+    if (pkg_entries_push_mapping(entries, name, build_entry_path(rel_path, suffix))) {
+        /* Also register <name>/__init__ as alternative (no src/ prefix). */
+        char *name_copy = cbm_mem_strdup(CBM_MEM_CLASS_OTHER, name);
+        char *entry = build_entry_path(rel_path, suffix + strlen("src/"));
+        pkg_entries_push_mapping(entries, name_copy, entry);
     }
 
-    if (name_copy && alt_entry) {
-        pkg_entries_push(entries, name_copy, alt_entry);
-    } else {
-        free(name_copy);
-        free(alt_entry);
-    }
+    cbm_free(CBM_MEM_CLASS_OTHER, suffix == local ? NULL : suffix);
 }
 
 /* Extract PSR-4 entries from one composer.json autoload section ("autoload"
  * or "autoload-dev": composer registers both, so test namespaces such as
  * Tests\ map to their directory as well). */
-static void extract_psr4(yyjson_val *root, const char *section, const char *dir,
+static void extract_psr4(yyjson_val *root, const char *section, const char *rel_path,
                          cbm_pkg_entries_t *entries) {
     yyjson_val *autoload = yyjson_obj_get(root, section);
     if (!yyjson_is_obj(autoload)) {
@@ -515,7 +599,7 @@ static void extract_psr4(yyjson_val *root, const char *section, const char *dir,
     }
     yyjson_val *key = NULL;
     yyjson_obj_iter iter = yyjson_obj_iter_with(psr4);
-    while ((key = yyjson_obj_iter_next(&iter)) != NULL) {
+    while (!entries->failed && (key = yyjson_obj_iter_next(&iter)) != NULL) {
         yyjson_val *val = yyjson_obj_iter_get_val(key);
         if (!yyjson_is_str(key) || !yyjson_is_str(val)) {
             continue;
@@ -528,25 +612,28 @@ static void extract_psr4(yyjson_val *root, const char *section, const char *dir,
         if (strcmp(ns_dir, ".") == 0) {
             ns_dir = ""; /* "." names the manifest's own directory */
         }
-        char ns_entry[PKGMAP_PATH_BUF];
-        if (dir[0]) {
-            snprintf(ns_entry, sizeof(ns_entry), "%s/%s", dir, ns_dir);
-        } else {
-            snprintf(ns_entry, sizeof(ns_entry), "%s", ns_dir);
+        char *ns_entry = build_entry_path(rel_path, ns_dir);
+        if (!ns_entry) {
+            entries->failed = true;
+            return;
         }
         size_t nelen = strlen(ns_entry);
         if (nelen > 0 && ns_entry[nelen - SKIP_ONE] == '/') {
             ns_entry[nelen - SKIP_ONE] = '\0';
         }
-        pkg_entries_push(entries, strdup(ns_prefix), strdup(ns_entry));
+        char *owned_prefix = cbm_mem_strdup(CBM_MEM_CLASS_OTHER, ns_prefix);
+        pkg_entries_push_mapping(entries, owned_prefix, ns_entry);
     }
 }
 
 /* PHP: composer.json — name + PSR-4 autoload */
 static void parse_composer_json(const char *source, int source_len, const char *rel_path,
                                 cbm_pkg_entries_t *entries) {
-    yyjson_doc *doc = yyjson_read(source, (size_t)source_len, 0);
+    yyjson_read_err error;
+    yyjson_doc *doc = yyjson_read_opts((char *)source, (size_t)source_len, 0, NULL, &error);
     if (!doc) {
+        if (error.code == YYJSON_READ_ERROR_MEMORY_ALLOCATION)
+            entries->failed = true;
         return;
     }
     yyjson_val *root = yyjson_doc_get_root(doc);
@@ -555,21 +642,19 @@ static void parse_composer_json(const char *source, int source_len, const char *
         return;
     }
 
-    char *dir = path_dirname(rel_path);
-
     /* Register package name → directory */
     yyjson_val *name_val = yyjson_obj_get(root, "name");
     if (yyjson_is_str(name_val)) {
         const char *name = yyjson_get_str(name_val);
         if (name && name[0] != '\0') {
-            pkg_entries_push(entries, strdup(name), strdup(dir));
+            char *owned_name = cbm_mem_strdup(CBM_MEM_CLASS_OTHER, name);
+            pkg_entries_push_mapping(entries, owned_name, path_dirname(rel_path));
         }
     }
 
-    extract_psr4(root, "autoload", dir, entries);
-    extract_psr4(root, "autoload-dev", dir, entries);
+    extract_psr4(root, "autoload", rel_path, entries);
+    extract_psr4(root, "autoload-dev", rel_path, entries);
 
-    free(dir);
     yyjson_doc_free(doc);
 }
 
@@ -578,22 +663,20 @@ static void parse_pubspec_yaml(const char *source, int source_len, const char *r
                                cbm_pkg_entries_t *entries) {
     cbm_yaml_node_t *root = cbm_yaml_parse(source, source_len);
     if (!root) {
+        entries->failed = true;
         return;
     }
     const char *name = cbm_yaml_get_str(root, "name");
     if (name && name[0] != '\0') {
-        char *dir = path_dirname(rel_path);
-        char entry[PKGMAP_PATH_BUF];
-        snprintf(entry, sizeof(entry), "%s%slib", dir[0] ? dir : "", dir[0] ? "/" : "");
-        pkg_entries_push(entries, strdup(name), strdup(entry));
-        free(dir);
+        char *owned_name = cbm_mem_strdup(CBM_MEM_CLASS_OTHER, name);
+        pkg_entries_push_mapping(entries, owned_name, build_entry_path(rel_path, "lib"));
     }
     cbm_yaml_free(root);
 }
 
 /* Extract text content of an XML tag at position p. Returns heap string or NULL.
  * p must point to the char after the opening tag's '>'. */
-static char *xml_tag_content(const char *p, const char *end) {
+static char *xml_tag_content(const char *p, const char *end, cbm_pkg_entries_t *entries) {
     const char *s = p;
     while (p < end && *p != '<') {
         p++;
@@ -601,12 +684,16 @@ static char *xml_tag_content(const char *p, const char *end) {
     if (p <= s) {
         return NULL;
     }
-    return cbm_strndup(s, (size_t)(p - s));
+    char *value = pkgmap_strndup(s, (size_t)(p - s));
+    if (!value)
+        entries->failed = true;
+    return value;
 }
 
 /* Java: pom.xml — <groupId> + <artifactId> */
 /* Scan pom.xml for a top-level XML tag (outside <parent>). Returns heap string or NULL. */
-static char *pom_find_tag(const char *source, const char *end, const char *tag, int tag_len) {
+static char *pom_find_tag(const char *source, const char *end, const char *tag, int tag_len,
+                          cbm_pkg_entries_t *entries) {
     const char *p = source;
     bool in_parent = false;
     while (p < end) {
@@ -617,7 +704,7 @@ static char *pom_find_tag(const char *source, const char *end, const char *tag, 
             in_parent = false;
         }
         if (!in_parent && at_prefix(p, end, tag, tag_len)) {
-            return xml_tag_content(p + tag_len, end);
+            return xml_tag_content(p + tag_len, end, entries);
         }
         p++;
     }
@@ -627,28 +714,24 @@ static char *pom_find_tag(const char *source, const char *end, const char *tag, 
 static void parse_pom_xml(const char *source, int source_len, const char *rel_path,
                           cbm_pkg_entries_t *entries) {
     const char *end = source + source_len;
-    char *group_id = pom_find_tag(source, end, "<groupId>", XML_GROUP_OPEN);
-    char *artifact_id = pom_find_tag(source, end, "<artifactId>", XML_ARTIFACT_OPEN);
+    char *group_id = pom_find_tag(source, end, "<groupId>", XML_GROUP_OPEN, entries);
+    char *artifact_id = pom_find_tag(source, end, "<artifactId>", XML_ARTIFACT_OPEN, entries);
 
     if (group_id && artifact_id) {
         /* Map: "com.myorg.myapp" → src/main/java directory */
-        char pkg_name[PKGMAP_PATH_BUF];
-        snprintf(pkg_name, sizeof(pkg_name), "%s.%s", group_id, artifact_id);
-        char *dir = path_dirname(rel_path);
-        char entry[PKGMAP_PATH_BUF];
-        snprintf(entry, sizeof(entry), "%s%ssrc/main/java", dir[0] ? dir : "", dir[0] ? "/" : "");
-        pkg_entries_push(entries, strdup(pkg_name), strdup(entry));
-
-        /* Also register just the groupId for package-level imports */
-        char grp_entry[PKGMAP_PATH_BUF];
-        snprintf(grp_entry, sizeof(grp_entry), "%s%ssrc/main/java", dir[0] ? dir : "",
-                 dir[0] ? "/" : "");
-        pkg_entries_push(entries, strdup(group_id), strdup(grp_entry));
-        free(dir);
+        char local[PKGMAP_PATH_BUF];
+        char *pkg_name = format_import_key(local, sizeof(local), "%s.%s", group_id, artifact_id);
+        char *name = pkg_name ? cbm_mem_strdup(CBM_MEM_CLASS_OTHER, pkg_name) : NULL;
+        cbm_free(CBM_MEM_CLASS_OTHER, pkg_name == local ? NULL : pkg_name);
+        if (pkg_entries_push_mapping(entries, name, build_entry_path(rel_path, "src/main/java"))) {
+            /* Also register just the groupId for package-level imports. */
+            char *group = cbm_mem_strdup(CBM_MEM_CLASS_OTHER, group_id);
+            pkg_entries_push_mapping(entries, group, build_entry_path(rel_path, "src/main/java"));
+        }
     }
 
-    free(group_id);
-    free(artifact_id);
+    cbm_free(CBM_MEM_CLASS_OTHER, group_id);
+    cbm_free(CBM_MEM_CLASS_OTHER, artifact_id);
 }
 
 /* Gradle: build.gradle / build.gradle.kts — group = '...' */
@@ -660,16 +743,27 @@ static void parse_build_gradle(const char *source, int source_len, const char *r
     if (!val) {
         return;
     }
-    char *group = extract_quoted(val, end);
+    char *group = extract_quoted(val, end, entries);
     if (!group) {
         return;
     }
-    char *dir = path_dirname(rel_path);
-    /* Check for src/main/java or src/main/kotlin */
-    char entry[PKGMAP_PATH_BUF];
-    snprintf(entry, sizeof(entry), "%s%ssrc/main/java", dir[0] ? dir : "", dir[0] ? "/" : "");
-    pkg_entries_push(entries, group, strdup(entry));
-    free(dir);
+    pkg_entries_push_mapping(entries, group, build_entry_path(rel_path, "src/main/java"));
+}
+
+static void push_lib_entry(cbm_pkg_entries_t *entries, const char *rel_path, char *name) {
+    if (!name) {
+        entries->failed = true;
+        return;
+    }
+    char local[PKGMAP_PATH_BUF];
+    char *suffix = format_import_key(local, sizeof(local), "lib/%s", name);
+    if (!suffix) {
+        entries->failed = true;
+        cbm_free(CBM_MEM_CLASS_OTHER, name);
+        return;
+    }
+    pkg_entries_push_mapping(entries, name, build_entry_path(rel_path, suffix));
+    cbm_free(CBM_MEM_CLASS_OTHER, suffix == local ? NULL : suffix);
 }
 
 /* Elixir: mix.exs — app: :name */
@@ -695,16 +789,7 @@ static void parse_mix_exs(const char *source, int source_len, const char *rel_pa
     if (val <= start) {
         return;
     }
-    char *app_name = cbm_strndup(start, (size_t)(val - start));
-    char *dir = path_dirname(rel_path);
-    char entry[PKGMAP_PATH_BUF];
-    snprintf(entry, sizeof(entry), "%s%slib/%s", dir[0] ? dir : "", dir[0] ? "/" : "", app_name);
-    /* Register with colon prefix as Elixir uses :atom syntax */
-    char atom_name[PKGMAP_PATH_BUF];
-    snprintf(atom_name, sizeof(atom_name), "%s", app_name);
-    pkg_entries_push(entries, strdup(atom_name), strdup(entry));
-    free(app_name);
-    free(dir);
+    push_lib_entry(entries, rel_path, pkgmap_strndup(start, (size_t)(val - start)));
 }
 
 /* Ruby: *.gemspec — spec.name = '...' */
@@ -720,16 +805,13 @@ static void parse_gemspec(const char *source, int source_len, const char *rel_pa
             if (!found || found >= end) {
                 break;
             }
-            char *name = extract_quoted(found + strlen(patterns[i]), end);
+            char *name = extract_quoted(found + strlen(patterns[i]), end, entries);
             if (name) {
-                char *dir = path_dirname(rel_path);
-                char entry[PKGMAP_PATH_BUF];
-                snprintf(entry, sizeof(entry), "%s%slib/%s", dir[0] ? dir : "", dir[0] ? "/" : "",
-                         name);
-                pkg_entries_push(entries, name, strdup(entry));
-                free(dir);
+                push_lib_entry(entries, rel_path, name);
                 return;
             }
+            if (entries->failed)
+                return;
             p = found + SKIP_ONE;
         }
     }
@@ -872,8 +954,8 @@ static const char *swift_match_paren(const char *open, const char *end) {
  * passes the enclosing call's own closing ')' position as `end`, so landing
  * exactly on it after the closing quote correctly means "immediately
  * followed by the close-paren", not just "ran off the end of the buffer".
- * Returns heap string, or NULL (fail-closed). */
-static char *swift_quoted_literal(const char *p, const char *end) {
+ * Returns a core-owned string, or NULL. */
+static char *swift_quoted_literal(const char *p, const char *end, cbm_pkg_entries_t *entries) {
     while (p < end && (*p == ' ' || *p == '\t')) {
         p++;
     }
@@ -892,16 +974,21 @@ static char *swift_quoted_literal(const char *p, const char *end) {
     if (p >= end || *p != '"') {
         return NULL;
     }
-    char *value = cbm_strndup(start, (size_t)(p - start));
+    size_t size = (size_t)(p - start);
     p++; /* past closing quote */
     while (p < end && (*p == ' ' || *p == '\t')) {
         p++;
     }
-    if (p >= end || *p == ',') {
-        return value;
+    if (p < end && *p != ',')
+        return NULL;
+    char *value = cbm_alloc(CBM_MEM_CLASS_OTHER, size + SKIP_ONE);
+    if (!value) {
+        entries->failed = true;
+        return NULL;
     }
-    free(value);
-    return NULL;
+    memcpy(value, start, size);
+    value[size] = '\0';
+    return value;
 }
 
 /* Search [start, end) for `needle` via swift_find_code_token (skipping
@@ -912,9 +999,9 @@ static char *swift_quoted_literal(const char *p, const char *end) {
  * whether `needle` was located at all — independent of whether its value
  * parsed as a bare literal — so callers can tell "argument absent" (fine,
  * apply a default) apart from "argument present but not a literal"
- * (unknowable, fail closed). Returns heap string or NULL. */
+ * (unknowable, fail closed). Returns a core-owned string or NULL. */
 static char *swift_extract_after(const char *start, const char *end, const char *needle,
-                                 bool *out_found) {
+                                 bool *out_found, cbm_pkg_entries_t *entries) {
     if (out_found) {
         *out_found = false;
     }
@@ -925,7 +1012,7 @@ static char *swift_extract_after(const char *start, const char *end, const char 
     if (out_found) {
         *out_found = true;
     }
-    return swift_quoted_literal(hit + strlen(needle), end);
+    return swift_quoted_literal(hit + strlen(needle), end, entries);
 }
 
 static bool swift_normalize_target_path(const char *suffix, char normalized[PKGMAP_PATH_BUF]) {
@@ -967,6 +1054,19 @@ static bool swift_normalize_target_path(const char *suffix, char normalized[PKGM
     return true;
 }
 
+static void swift_push_entry(cbm_pkg_entries_t *entries, const char *rel_path,
+                             const char *target_name, char *entry) {
+    char *name = target_name ? cbm_mem_strdup(CBM_MEM_CLASS_OTHER, target_name) : NULL;
+    if (!entry || (target_name && !name))
+        entries->failed = true;
+    if (!pkg_entries_push(entries, name, entry))
+        return;
+    cbm_pkg_entry_t *item = &entries->items[entries->count - SKIP_ONE];
+    item->manifest_rel = cbm_mem_strdup(CBM_MEM_CLASS_OTHER, rel_path);
+    if (!item->manifest_rel)
+        entries->failed = true;
+}
+
 /* Register `target_name` → its resolved source directory: the literal
  * `path:` argument the target declared, if any, else the conventional
  * `Sources/<target_name>` (fixed-convention, same approach parse_cargo_toml
@@ -994,13 +1094,7 @@ static void swift_register_target(const char *rel_path, const char *target_name,
         return;
     }
     char *entry = normalized[0] ? build_entry_path(rel_path, normalized) : path_dirname(rel_path);
-    if (entry) {
-        int before = entries->count;
-        pkg_entries_push(entries, strdup(target_name), entry);
-        if (entries->count > before) {
-            entries->items[before].manifest_rel = cbm_mem_strdup(CBM_MEM_CLASS_OTHER, rel_path);
-        }
-    }
+    swift_push_entry(entries, rel_path, target_name, entry);
 }
 
 /* Scan for `.target(name: "Foo", ...)` declarations, skipping any
@@ -1024,7 +1118,7 @@ static void swift_scan_targets(const char *source, const char *end, const char *
         {".macro(", "Sources"},  {".plugin(", "Plugins"},
     };
     const char *cursor = source;
-    while (cursor < end) {
+    while (cursor < end && !entries->failed) {
         const char *hit = NULL;
         size_t selected = 0;
         for (size_t i = 0; i < sizeof(targets) / sizeof(targets[0]); i++) {
@@ -1042,16 +1136,16 @@ static void swift_scan_targets(const char *source, const char *end, const char *
         if (!close) {
             return; /* unbalanced — nothing further here is trustworthy */
         }
-        char *name = swift_extract_after(open, close, "name:", NULL);
+        char *name = swift_extract_after(open, close, "name:", NULL, entries);
         if (name) {
             bool path_present = false;
-            char *literal_path = swift_extract_after(open, close, "path:", &path_present);
+            char *literal_path = swift_extract_after(open, close, "path:", &path_present, entries);
             if (literal_path || !path_present) {
                 swift_register_target(rel_path, name, literal_path, targets[selected].root,
                                       entries);
             }
-            free(literal_path);
-            free(name);
+            cbm_free(CBM_MEM_CLASS_OTHER, literal_path);
+            cbm_free(CBM_MEM_CLASS_OTHER, name);
         }
         cursor = close + SKIP_ONE;
     }
@@ -1070,14 +1164,6 @@ static void parse_package_swift(const char *source, int source_len, const char *
 
 static bool pkgmap_parse_by_basename(const char *basename, const char *rel_path, const char *source,
                                      int source_len, cbm_pkg_entries_t *entries) {
-    if (!basename || !source || source_len <= 0) {
-        return false;
-    }
-
-    if (strcmp(basename, "package.json") == 0) {
-        parse_package_json(source, source_len, rel_path, entries);
-        return true;
-    }
     if (strcmp(basename, "go.mod") == 0) {
         parse_go_mod(source, source_len, rel_path, entries);
         return true;
@@ -1121,20 +1207,87 @@ static bool pkgmap_parse_by_basename(const char *basename, const char *rel_path,
     return false;
 }
 
-/* Parse one manifest and stamp what it yielded with where it came from. The
- * merge orders manifests by that, and keeps one manifest's entries in the order
- * its parser pushed them (a pyproject.toml pushes src/<name> before <name>). */
-bool cbm_pkgmap_try_parse(const char *basename, const char *rel_path, const char *source,
-                          int source_len, cbm_pkg_entries_t *entries) {
-    int before = entries ? entries->count : 0;
-    if (!pkgmap_parse_by_basename(basename, rel_path, source, source_len, entries)) {
-        return false;
-    }
+/* Give the merge paths and positions for deterministic manifest ordering. */
+static bool pkgmap_stamp_entries(cbm_pkg_entries_t *entries, int before, const char *rel_path) {
+    bool complete = true;
     for (int i = before; rel_path && i < entries->count; i++) {
         entries->items[i].source_rel = cbm_mem_strdup(CBM_MEM_CLASS_OTHER, rel_path);
         entries->items[i].source_seq = i - before;
+        complete = complete && entries->items[i].source_rel;
+    }
+    return complete;
+}
+
+static bool pkgmap_parse_js_document(yyjson_doc *doc, const char *rel_path,
+                                     cbm_pkg_entries_t *entries) {
+    int before = entries->count;
+    bool complete = parse_package_json(yyjson_doc_get_root(doc), rel_path, entries) &&
+                    pkgmap_stamp_entries(entries, before, rel_path);
+    if (!complete)
+        pkg_entries_remove_since(entries, before);
+    return complete;
+}
+
+int cbm_js_package_read_snapshot(const char *root, const cbm_file_hash_t *row, CBMJSMode *mode,
+                                 cbm_pkg_entries_t *entries) {
+    char *source;
+    yyjson_doc *doc;
+    int rc = js_package_read(root, row->rel_path, row->size, row->sha256, &source, &doc);
+    if (rc != 0) {
+        cbm_log_warn("pkgmap.js_package_read_failed", "path", row->rel_path);
+        return rc;
+    }
+    if (mode)
+        *mode = js_package_mode(doc);
+    if (entries && !pkgmap_parse_js_document(doc, row->rel_path, entries)) {
+        cbm_log_warn("pkgmap.js_package_parse_failed", "path", row->rel_path);
+        rc = CBM_PIPELINE_ABORT_PRESERVE_DB;
+    }
+    yyjson_doc_free(doc);
+    cbm_free(CBM_MEM_CLASS_EXTRACT, source);
+    return rc;
+}
+
+bool cbm_pkgmap_try_parse(const char *basename, const char *rel_path, const char *source,
+                          int source_len, cbm_pkg_entries_t *entries) {
+    if (!basename || !source || source_len <= 0 || !entries)
+        return false;
+    if (strcmp(basename, "package.json") == 0) {
+        yyjson_doc *doc;
+        int rc = js_package_parse((char *)source, (size_t)source_len, 0, &doc);
+        bool complete = rc == 0 && pkgmap_parse_js_document(doc, rel_path, entries);
+        yyjson_doc_free(doc);
+        return complete;
+    }
+    int before = entries->count;
+    if (!pkgmap_parse_by_basename(basename, rel_path, source, source_len, entries)) {
+        return false;
+    }
+    if (entries->failed || !pkgmap_stamp_entries(entries, before, rel_path)) {
+        entries->failed = true;
+        pkg_entries_remove_since(entries, before);
+        return false;
     }
     return true;
+}
+
+static int pkgmap_parse_js_file(const char *root, const char *path, const char *rel_path,
+                                int64_t size, cbm_pkg_entries_t *entries) {
+    char *source;
+    yyjson_doc *doc;
+    int rc = js_package_read(root, path, size, NULL, &source, &doc);
+    if (rc != 0) {
+        cbm_log_warn("pkgmap.js_package_read_failed", "path", rel_path);
+        return rc;
+    }
+    bool complete = pkgmap_parse_js_document(doc, rel_path, entries);
+    yyjson_doc_free(doc);
+    cbm_free(CBM_MEM_CLASS_EXTRACT, source);
+    if (!complete) {
+        cbm_log_warn("pkgmap.js_package_parse_failed", "path", rel_path);
+        return CBM_PIPELINE_ABORT_PRESERVE_DB;
+    }
+    return size > 0;
 }
 
 /* ── Merge: per-worker entries → hash table ────────────────────── */
@@ -1195,15 +1348,9 @@ static int pkgmap_candidate_cmp(const void *lhs, const void *rhs) {
  * package.json files declare, each under this prefix. No module specifier or
  * package name starts with a control byte, so such a key never answers a
  * module lookup; only pkgmap_declares_npm_dependency reads them. The key is
- * owned by the memory core and every such entry shares one static value
- * (pkgmap_free_entry tells them apart by the prefix). */
+ * owned by the memory core and every such entry shares one static value. */
 static const char PKGMAP_NPM_DEPENDENCY_KEY[] = "\x01npm-dependency:";
 static char pkgmap_npm_dependency_value[] = "";
-
-static bool pkgmap_is_npm_dependency_key(const char *key) {
-    return strncmp(key, PKGMAP_NPM_DEPENDENCY_KEY, sizeof(PKGMAP_NPM_DEPENDENCY_KEY) - SKIP_ONE) ==
-           0;
-}
 
 /* Record every declared registry dependency once. Returns how many. */
 static int pkgmap_add_npm_dependencies(CBMHashTable *map, const cbm_pkg_entries_t *worker_entries,
@@ -1219,7 +1366,7 @@ static int pkgmap_add_npm_dependencies(CBMHashTable *map, const cbm_pkg_entries_
             size_t len = sizeof(PKGMAP_NPM_DEPENDENCY_KEY) + strlen(entry->pkg_name);
             char *key = cbm_alloc(CBM_MEM_CLASS_OTHER, len);
             if (!key) {
-                continue;
+                return CBM_PIPELINE_ABORT_PRESERVE_DB;
             }
             snprintf(key, len, "%s%s", PKGMAP_NPM_DEPENDENCY_KEY, entry->pkg_name);
             if (cbm_ht_has(map, key)) {
@@ -1227,6 +1374,10 @@ static int pkgmap_add_npm_dependencies(CBMHashTable *map, const cbm_pkg_entries_
                 continue;
             }
             cbm_ht_set(map, key, pkgmap_npm_dependency_value);
+            if (cbm_ht_get(map, key) != pkgmap_npm_dependency_value) {
+                cbm_free(CBM_MEM_CLASS_OTHER, key);
+                return CBM_PIPELINE_ABORT_PRESERVE_DB;
+            }
             added++;
         }
     }
@@ -1241,22 +1392,8 @@ static bool pkgmap_declares_npm_dependency(const CBMHashTable *pkgmap, const cha
     return pkgmap && n > 0 && (size_t)n < sizeof(key) && cbm_ht_has(pkgmap, key);
 }
 
-CBMHashTable *cbm_pkgmap_build(cbm_pkg_entries_t *worker_entries, int worker_count,
-                               const char *project_name) {
-    /* Count total entries */
-    int total = 0;
-    for (int w = 0; w < worker_count; w++) {
-        total += worker_entries[w].count;
-    }
-    if (total == 0) {
-        return NULL;
-    }
-
-    const cbm_pkg_entry_t **candidates =
-        cbm_calloc(CBM_MEM_CLASS_OTHER, (size_t)total * sizeof(*candidates));
-    if (!candidates) {
-        return NULL;
-    }
+static int pkgmap_collect_candidates(const cbm_pkg_entries_t *worker_entries, int worker_count,
+                                     const cbm_pkg_entry_t **candidates) {
     int candidate_count = 0;
     for (int w = 0; w < worker_count; w++) {
         const cbm_pkg_entries_t *we = &worker_entries[w];
@@ -1268,8 +1405,11 @@ CBMHashTable *cbm_pkgmap_build(cbm_pkg_entries_t *worker_entries, int worker_cou
         }
     }
     qsort(candidates, (size_t)candidate_count, sizeof(*candidates), pkgmap_candidate_cmp);
+    return candidate_count;
+}
 
-    CBMHashTable *map = cbm_ht_create(PKGMAP_HT_INIT);
+static int pkgmap_add_candidates(CBMHashTable *map, const cbm_pkg_entry_t **candidates,
+                                 int candidate_count, const char *project_name) {
     int merged = 0;
 
     for (int i = 0; i < candidate_count; i++) {
@@ -1285,27 +1425,63 @@ CBMHashTable *cbm_pkgmap_build(cbm_pkg_entries_t *worker_entries, int worker_cou
         const char *entry_rel = entry->entry_rel;
         char *qn = pkgmap_is_psr4_prefix(entry->pkg_name)
                        ? cbm_strndup(entry_rel, strlen(entry_rel))
-                       : cbm_pipeline_fqn_module(project_name, entry_rel);
-        if (!qn) {
-            continue;
-        }
-
-        /* Transfer ownership: key = strdup'd pkg_name, value = qn */
-        char *key = strdup(entry->pkg_name);
+                       : cbm_pipeline_fqn_repo_module(project_name, entry_rel, false);
+        char *key = qn ? cbm_mem_strdup(CBM_MEM_CLASS_OTHER, entry->pkg_name) : NULL;
         cbm_ht_set(map, key, qn);
+        if (!key || cbm_ht_get(map, key) != qn) {
+            cbm_free(CBM_MEM_CLASS_OTHER, key);
+            free(qn);
+            return CBM_PIPELINE_ABORT_PRESERVE_DB;
+        }
         merged++;
     }
-    cbm_free(CBM_MEM_CLASS_OTHER, candidates);
-    int declared = pkgmap_add_npm_dependencies(map, worker_entries, worker_count);
+    return merged;
+}
 
+int cbm_pkgmap_build_checked(cbm_pkg_entries_t *worker_entries, int worker_count,
+                             const char *project_name, CBMHashTable **out) {
+    *out = NULL;
+    size_t total = 0;
+    for (int w = 0; w < worker_count; w++) {
+        total += (size_t)worker_entries[w].count;
+        if (worker_entries[w].failed || total > INT_MAX)
+            return CBM_PIPELINE_ABORT_PRESERVE_DB;
+    }
+    if (total == 0)
+        return 0;
+
+    const cbm_pkg_entry_t **candidates =
+        cbm_calloc_array(CBM_MEM_CLASS_OTHER, total, sizeof(*candidates));
+    if (!candidates)
+        return CBM_PIPELINE_ABORT_PRESERVE_DB;
+    int candidate_count = pkgmap_collect_candidates(worker_entries, worker_count, candidates);
+    CBMHashTable *map = cbm_ht_create(PKGMAP_HT_INIT);
+    int merged = map ? pkgmap_add_candidates(map, candidates, candidate_count, project_name)
+                     : CBM_PIPELINE_ABORT_PRESERVE_DB;
+    cbm_free(CBM_MEM_CLASS_OTHER, candidates);
+
+    int declared =
+        merged < 0 ? merged : pkgmap_add_npm_dependencies(map, worker_entries, worker_count);
+    if (declared < 0) {
+        cbm_pkgmap_free(map);
+        return declared;
+    }
     if (merged == 0 && declared == 0) {
         cbm_ht_free(map);
-        return NULL;
+        return 0;
     }
     cbm_log_info("pkgmap.build", "entries", pkgmap_itoa(merged));
     if (declared > 0) {
         cbm_log_info("pkgmap.build", "npm_dependencies", pkgmap_itoa(declared));
     }
+    *out = map;
+    return 0;
+}
+
+CBMHashTable *cbm_pkgmap_build(cbm_pkg_entries_t *worker_entries, int worker_count,
+                               const char *project_name) {
+    CBMHashTable *map;
+    (void)cbm_pkgmap_build_checked(worker_entries, worker_count, project_name, &map);
     return map;
 }
 
@@ -1316,81 +1492,20 @@ static bool is_pkgmap_manifest_basename(const char *basename) {
     return cbm_discover_is_package_manifest(basename); /* one list, shared with discovery */
 }
 
-/* Stat a path, skipping symlinks. Returns 0 on success, -1 to skip.
- * On POSIX, lstat + S_ISLNK avoids following symlink cycles. On Windows
- * we use the UTF-8-safe wide stat (mirroring discover.c's wide_stat);
- * reparse points (junctions/symlinks) are detected separately by
- * pkgmap_is_reparse_point below before we descend. Mirrors discover.c's
- * safe_stat. */
-static int pkgmap_safe_stat(const char *abs_path, struct stat *st) {
-#ifdef _WIN32
-    wchar_t *wpath = cbm_path_to_wide(abs_path);
-    if (!wpath) {
-        return CBM_NOT_FOUND;
-    }
-    struct _stat64 wst;
-    int ret = _wstat64(wpath, &wst);
-    free(wpath);
-    if (ret != 0) {
-        return CBM_NOT_FOUND;
-    }
-    st->st_mode = wst.st_mode;
-    st->st_size = wst.st_size;
-    st->st_mtime = wst.st_mtime;
-    return 0;
-#else
-    if (lstat(abs_path, st) != 0) {
-        return CBM_NOT_FOUND;
-    }
-    if (S_ISLNK(st->st_mode)) {
-        return CBM_NOT_FOUND;
-    }
-    return 0;
-#endif
+typedef enum {
+    PKGMAP_WALK_ALL,
+    PKGMAP_WALK_NON_JS,
+    PKGMAP_WALK_SWIFT,
+} pkgmap_walk_kind_t;
+
+static bool pkgmap_wants_manifest(const char *name, pkgmap_walk_kind_t kind) {
+    if (kind == PKGMAP_WALK_SWIFT)
+        return strcmp(name, "Package.swift") == 0;
+    return (kind != PKGMAP_WALK_NON_JS || strcmp(name, "package.json") != 0) &&
+           is_pkgmap_manifest_basename(name);
 }
 
-/* True if abs_path is a Windows reparse point (directory junction or
- * symlink). Following these is the documented cause of the historic CI
- * hang, so we skip them before recursing. On POSIX this is a no-op
- * (symlinks are already filtered by pkgmap_safe_stat's S_ISLNK check).
- * Note: the PKGMAP_WALK_MAX_DEPTH bound below is the hard termination
- * guarantee; this check is a best-effort early skip on top of it. */
-#ifdef _WIN32
-static bool pkgmap_is_reparse_point(const char *abs_path) {
-    wchar_t *wpath = cbm_path_to_wide(abs_path);
-    if (!wpath) {
-        return false;
-    }
-    DWORD attrs = GetFileAttributesW(wpath);
-    free(wpath);
-    if (attrs == INVALID_FILE_ATTRIBUTES) {
-        return false;
-    }
-    return (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
-}
-#endif
-
-static bool pkgmap_wants_manifest(const char *name, bool swift_only) {
-    return swift_only ? strcmp(name, "Package.swift") == 0 : is_pkgmap_manifest_basename(name);
-}
-
-static bool pkgmap_parse_walk_manifest(const char *name, const char *rel_path, const char *source,
-                                       int source_len, cbm_pkg_entries_t *entries,
-                                       bool swift_only) {
-    if (!cbm_pkgmap_try_parse(name, rel_path, source, source_len, entries)) {
-        return false;
-    }
-    if (swift_only) {
-        int before = entries->count;
-        pkg_entries_push(entries, NULL, path_dirname(rel_path));
-        if (entries->count > before) {
-            entries->items[before].manifest_rel = cbm_mem_strdup(CBM_MEM_CLASS_OTHER, rel_path);
-        }
-    }
-    return true;
-}
-
-/* Recursive filesystem walker that finds and parses package manifest
+/* Filesystem walker that finds and parses package manifest
  * files independently of the main discovery filter. The main discovery
  * filter intentionally hides package.json / composer.json etc. from
  * code indexing (they're config, not source), but pass_pkgmap still
@@ -1400,33 +1515,88 @@ static bool pkgmap_parse_walk_manifest(const char *name, const char *rel_path, c
  * parsed, accumulated across the whole walk.
  *
  * Cross-platform: uses the portable cbm_opendir/cbm_readdir/cbm_closedir
- * API (same as src/discover/discover.c) and the symlink-skipping
- * pkgmap_safe_stat. Termination is guaranteed by the PKGMAP_WALK_MAX_DEPTH
- * recursion bound — even directory junctions / symlink cycles cannot make
- * it hang. On Windows we additionally skip reparse points before
- * descending as a best-effort early-out. */
+ * API and cbm_path_info_utf8 to skip file and directory aliases alike. */
 static bool pkgmap_dot_entry(const char *name) {
     return strcmp(name, ".") == 0 || strcmp(name, "..") == 0;
 }
 
-static bool pkgmap_walk_paths(const char *abs_dir, const char *rel_dir, const char *name,
-                              char abs_path[PKGMAP_PATH_BUF], char rel_path[PKGMAP_PATH_BUF]) {
-    int abs_len = snprintf(abs_path, PKGMAP_PATH_BUF, "%s/%s", abs_dir, name);
-    int rel_len = rel_dir && rel_dir[0]
-                      ? snprintf(rel_path, PKGMAP_PATH_BUF, "%s/%s", rel_dir, name)
-                      : snprintf(rel_path, PKGMAP_PATH_BUF, "%s", name);
-    return abs_len >= 0 && abs_len < PKGMAP_PATH_BUF && rel_len >= 0 && rel_len < PKGMAP_PATH_BUF;
+static bool pkgmap_walk_skip_dir(const char *name, const char *rel_path, char **excluded_dirs,
+                                 int excluded_count) {
+    return cbm_should_skip_dir(name, CBM_MODE_FULL) || cbm_discover_config_only_dir(name) ||
+           cbm_pipeline_relpath_is_excluded(rel_path, excluded_dirs, excluded_count);
 }
 
-static int pkgmap_walk_dir(const char *abs_dir, const char *rel_dir, cbm_pkg_entries_t *entries,
-                           int depth, char **excluded_dirs, int excluded_count, bool swift_only) {
-    if (depth >= PKGMAP_WALK_MAX_DEPTH) {
-        cbm_log_info("pkgmap.walk", "depth_cap", rel_dir[0] ? rel_dir : ".");
+static int pkgmap_parse_file(const char *root, const char *path, const char *rel_path, int64_t size,
+                             cbm_pkg_entries_t *entries, pkgmap_walk_kind_t kind) {
+    const char *name = path_basename(rel_path);
+    if (!pkgmap_wants_manifest(name, kind))
         return 0;
+    if (cbm_pipeline_is_js_package(rel_path))
+        return pkgmap_parse_js_file(root, path, rel_path, size, entries);
+
+    if (size > (int64_t)CBM_SZ_1K * CBM_SZ_1K)
+        return 0;
+    if (size < 0)
+        return CBM_PIPELINE_ABORT_PRESERVE_DB;
+    char *source = cbm_alloc(CBM_MEM_CLASS_EXTRACT, (size_t)size + SKIP_ONE);
+    bool read_ok = source && pkgmap_read_bytes(root, path, source, (size_t)size);
+    bool parsed = false;
+    if (read_ok) {
+        source[size] = '\0';
+        parsed = cbm_pkgmap_try_parse(name, rel_path, source, (int)size, entries);
+    } else {
+        cbm_log_warn("pkgmap.manifest_read_failed", "path", rel_path);
     }
+    cbm_free(CBM_MEM_CLASS_EXTRACT, source);
+    if (parsed && kind == PKGMAP_WALK_SWIFT)
+        swift_push_entry(entries, rel_path, NULL, path_dirname(rel_path));
+    return !read_ok || entries->failed ? CBM_PIPELINE_ABORT_PRESERVE_DB : (int)parsed;
+}
+
+typedef CBM_DYN_ARRAY(char *) pkgmap_dirs_t;
+
+static bool pkgmap_queue_dir(pkgmap_dirs_t *dirs, const char *path) {
+    int before = dirs->count;
+    if (before >= INT_MAX / 2)
+        return false;
+    char *copy = cbm_mem_strdup(CBM_MEM_CLASS_OTHER, path);
+    if (!copy)
+        return false;
+    cbm_da_push(dirs, copy);
+    if (dirs->count == before) {
+        cbm_free(CBM_MEM_CLASS_OTHER, copy);
+        return false;
+    }
+    return true;
+}
+
+#if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS
+static _Thread_local void (*pkgmap_before_child_open)(const char *, void *);
+static _Thread_local void *pkgmap_before_child_open_ctx;
+
+void cbm_pkgmap_test_before_child_open_once(void (*hook)(const char *, void *), void *ctx) {
+    pkgmap_before_child_open = hook;
+    pkgmap_before_child_open_ctx = ctx;
+}
+#endif
+
+static int pkgmap_walk_dir(const char *root, const char *abs_dir, cbm_pkg_entries_t *entries,
+                           pkgmap_dirs_t *dirs, char **excluded_dirs, int excluded_count,
+                           pkgmap_walk_kind_t kind) {
+    /* Every child starts with the exact root string followed by '/'. */
+    size_t rel_offset = strlen(root) + SKIP_ONE;
+#if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS
+    if (abs_dir != root && pkgmap_before_child_open) {
+        void (*hook)(const char *, void *) = pkgmap_before_child_open;
+        void *ctx = pkgmap_before_child_open_ctx;
+        cbm_pkgmap_test_before_child_open_once(NULL, NULL);
+        hook(abs_dir, ctx);
+    }
+#endif
     cbm_dir_t *dir = cbm_opendir(abs_dir);
     if (!dir) {
-        return 0;
+        cbm_log_warn("pkgmap.directory_open_failed", "path", abs_dir);
+        return CBM_PIPELINE_ABORT_PRESERVE_DB;
     }
     int parsed = 0;
     cbm_dirent_t *entry;
@@ -1435,52 +1605,42 @@ static int pkgmap_walk_dir(const char *abs_dir, const char *rel_dir, cbm_pkg_ent
         if (pkgmap_dot_entry(name)) {
             continue;
         }
-        char abs_path[PKGMAP_PATH_BUF];
-        char rel_path[PKGMAP_PATH_BUF];
-        if (!pkgmap_walk_paths(abs_dir, rel_dir, name, abs_path, rel_path)) {
-            continue;
+        char local[PKGMAP_PATH_BUF];
+        char *abs_path = format_import_key(local, sizeof(local), "%s/%s", abs_dir, name);
+        if (!abs_path) {
+            parsed = CBM_PIPELINE_ABORT_PRESERVE_DB;
+            break;
         }
-        struct stat st;
-        if (pkgmap_safe_stat(abs_path, &st) != 0) {
-            continue;
-        }
-        if (S_ISDIR(st.st_mode)) {
-            /* deploy/ and deployed/ hold no indexed program source (their
-             * configuration files only), so a package manifest there names
-             * no package of the graph: skipped, as before. */
-            if (cbm_should_skip_dir(name, CBM_MODE_FULL) || cbm_discover_config_only_dir(name) ||
-                cbm_pipeline_relpath_is_excluded(rel_path, excluded_dirs, excluded_count)) {
-                continue;
+        const char *rel_path = abs_path + rel_offset;
+        cbm_path_info_t info;
+        int rc = 0;
+        int status = cbm_path_info_utf8(abs_path, &info);
+        if (status != CBM_PATH_INFO_OK) {
+            bool required =
+                entry->is_dir ? !pkgmap_walk_skip_dir(name, rel_path, excluded_dirs, excluded_count)
+                              : pkgmap_wants_manifest(name, kind);
+            if (required) {
+                cbm_log_warn("pkgmap.entry_stat_failed", "path", rel_path);
+                rc = CBM_PIPELINE_ABORT_PRESERVE_DB;
             }
-#ifdef _WIN32
-            /* Don't follow Windows directory junctions — they can form
-             * cycles. The depth bound is the hard guarantee; this just
-             * avoids wasted descent. (POSIX symlinks are already skipped by
-             * pkgmap_safe_stat's S_ISLNK check.) */
-            if (pkgmap_is_reparse_point(abs_path)) {
-                continue;
+        } else if (!info.is_symlink) {
+            if (info.is_regular) {
+                rc = pkgmap_parse_file(root, rel_path, rel_path, info.size, entries, kind);
+            } else if (info.is_directory &&
+                       !pkgmap_walk_skip_dir(name, rel_path, excluded_dirs, excluded_count) &&
+                       !pkgmap_queue_dir(dirs, abs_path)) {
+                rc = CBM_PIPELINE_ABORT_PRESERVE_DB;
             }
-#endif
-            parsed += pkgmap_walk_dir(abs_path, rel_path, entries, depth + 1, excluded_dirs,
-                                      excluded_count, swift_only);
-            continue;
         }
-        if (!S_ISREG(st.st_mode)) {
-            continue;
+        cbm_free(CBM_MEM_CLASS_OTHER, abs_path == local ? NULL : abs_path);
+        if (rc < 0) {
+            parsed = rc;
+            break;
         }
-        if (!pkgmap_wants_manifest(name, swift_only)) {
-            continue;
-        }
-        int source_len = 0;
-        char *source = pkgmap_read_file(abs_path, &source_len);
-        if (!source) {
-            continue;
-        }
-        if (pkgmap_parse_walk_manifest(name, rel_path, source, source_len, entries, swift_only)) {
-            parsed++;
-        }
-        cbm_free(CBM_MEM_CLASS_EXTRACT, source);
+        parsed += rc;
     }
+    if (cbm_dir_failed(dir))
+        parsed = CBM_PIPELINE_ABORT_PRESERVE_DB;
     cbm_closedir(dir);
     return parsed;
 }
@@ -1491,52 +1651,96 @@ static int pkgmap_walk_dir(const char *abs_dir, const char *rel_dir, cbm_pkg_ent
  * the discoverer produces and therefore misses ignored manifests like
  * package.json. NULL-safe; returns 0 entries when repo_path is unset.
  *
- * Cross-platform: the walk runs on every platform via pkgmap_walk_dir,
- * which is depth-bounded (PKGMAP_WALK_MAX_DEPTH) and skips symlinks /
- * Windows reparse points, so it cannot hang on directory junctions.
- * This is what lets bare workspace imports (e.g. "@org/pkg" declared in
- * an ignored package.json) resolve on Windows as well as POSIX. */
-int cbm_pkgmap_scan_repo(const char *repo_path, cbm_pkg_entries_t *entries, char **excluded_dirs,
-                         int excluded_count) {
+ * Keep only one directory open. Recheck queued directories before opening
+ * them so a symlink or Windows junction cannot redirect pending work. */
+static int pkgmap_walk_repo(const char *repo_path, cbm_pkg_entries_t *entries, char **excluded_dirs,
+                            int excluded_count, pkgmap_walk_kind_t kind) {
     if (!repo_path || !entries) {
         return 0;
     }
-    int parsed = pkgmap_walk_dir(repo_path, "", entries, 0, excluded_dirs, excluded_count, false);
+    pkgmap_dirs_t dirs = {0};
+    int parsed =
+        pkgmap_walk_dir(repo_path, repo_path, entries, &dirs, excluded_dirs, excluded_count, kind);
+    while (dirs.count) {
+        char *path = cbm_da_pop(&dirs);
+        if (parsed >= 0) {
+            cbm_path_info_t info;
+            if (cbm_path_info_utf8(path, &info) != CBM_PATH_INFO_OK || !info.is_directory ||
+                info.is_symlink) {
+                cbm_log_warn("pkgmap.directory_stat_failed", "path", path);
+                parsed = CBM_PIPELINE_ABORT_PRESERVE_DB;
+            } else {
+                int n = pkgmap_walk_dir(repo_path, path, entries, &dirs, excluded_dirs,
+                                        excluded_count, kind);
+                parsed =
+                    n < 0 || n > INT_MAX - parsed ? CBM_PIPELINE_ABORT_PRESERVE_DB : parsed + n;
+            }
+        }
+        cbm_free(CBM_MEM_CLASS_OTHER, path);
+    }
+    cbm_da_free(&dirs);
     cbm_log_info("pkgmap.scan_repo", "manifests", pkgmap_itoa(parsed));
     return parsed;
 }
 
-int cbm_pkgmap_scan_swift_targets(const char *repo_path, cbm_pkg_entries_t *entries,
-                                  char **excluded_dirs, int excluded_count) {
-    return repo_path && entries
-               ? pkgmap_walk_dir(repo_path, "", entries, 0, excluded_dirs, excluded_count, true)
-               : 0;
+/* POSIX opens every component without following links. Resolve only the
+ * caller's chosen root before inspecting any of its descendants. */
+static const char *pkgmap_resolve_root(const char *root, char resolved[CBM_SZ_4K]) {
+#ifdef _WIN32
+    (void)resolved;
+    return root;
+#else
+    return cbm_canonical_path(root, resolved, CBM_SZ_4K) ? resolved : NULL;
+#endif
 }
 
-/* Build pkgmap for sequential path (reads manifest files directly) */
-CBMHashTable *cbm_pkgmap_build_from_files(const cbm_file_info_t *files, int file_count,
-                                          const char *project_name) {
-    cbm_pkg_entries_t entries;
-    cbm_pkg_entries_init(&entries);
+static int pkgmap_scan_repo(const char *root, cbm_pkg_entries_t *entries, char **excluded_dirs,
+                            int excluded_count, pkgmap_walk_kind_t kind) {
+    if (!root || !entries)
+        return 0;
+    char resolved[CBM_SZ_4K];
+    root = pkgmap_resolve_root(root, resolved);
+    return root ? pkgmap_walk_repo(root, entries, excluded_dirs, excluded_count, kind)
+                : CBM_PIPELINE_ABORT_PRESERVE_DB;
+}
 
+int cbm_pkgmap_scan_repo(const char *repo_path, cbm_pkg_entries_t *entries, char **excluded_dirs,
+                         int excluded_count) {
+    return pkgmap_scan_repo(repo_path, entries, excluded_dirs, excluded_count, PKGMAP_WALK_ALL);
+}
+
+int cbm_pkgmap_scan_for_inputs(const cbm_pipeline_ctx_t *ctx, cbm_pkg_entries_t *entries) {
+    pkgmap_walk_kind_t kind = ctx->js_package_entries ? PKGMAP_WALK_NON_JS : PKGMAP_WALK_ALL;
+    return pkgmap_scan_repo(ctx->repo_path, entries, ctx->excluded_dirs, ctx->excluded_count, kind);
+}
+
+int cbm_pkgmap_scan_swift_targets(const char *repo_path, cbm_pkg_entries_t *entries,
+                                  char **excluded_dirs, int excluded_count) {
+    return pkgmap_scan_repo(repo_path, entries, excluded_dirs, excluded_count, PKGMAP_WALK_SWIFT);
+}
+
+static int pkgmap_collect_files(const char *repo_path, const cbm_file_info_t *files, int file_count,
+                                cbm_pkg_entries_t *entries, pkgmap_walk_kind_t kind) {
+    int from_files = 0;
     for (int i = 0; i < file_count; i++) {
         const char *basename = path_basename(files[i].rel_path);
-        if (!is_pkgmap_manifest_basename(basename)) {
+        if (!pkgmap_wants_manifest(basename, kind)) {
             continue;
         }
-
-        /* Read file */
-        int source_len = 0;
-        char *source = pkgmap_read_file(files[i].path, &source_len);
-        if (!source) {
-            continue;
-        }
-        cbm_pkgmap_try_parse(basename, files[i].rel_path, source, source_len, &entries);
-        cbm_free(CBM_MEM_CLASS_EXTRACT, source);
+        from_files++;
+        const char *path = repo_path ? files[i].rel_path : files[i].path;
+        int rc =
+            pkgmap_parse_file(repo_path, path, files[i].rel_path, files[i].size, entries, kind);
+        if (rc < 0)
+            return rc;
     }
+    return from_files;
+}
 
-    CBMHashTable *map = cbm_pkgmap_build(&entries, SKIP_ONE, project_name);
-    cbm_pkg_entries_free(&entries);
+CBMHashTable *cbm_pkgmap_build_from_files(const cbm_file_info_t *files, int file_count,
+                                          const char *project_name) {
+    CBMHashTable *map;
+    (void)cbm_pkgmap_build_from_repo(NULL, files, file_count, project_name, NULL, 0, &map);
     return map;
 }
 
@@ -1544,49 +1748,54 @@ CBMHashTable *cbm_pkgmap_build_from_files(const cbm_file_info_t *files, int file
  * filesystem to pick up manifests filtered out by the main discoverer
  * (the canonical case: package.json, which is in IGNORED_JSON_FILES).
  * Falls back to the files[]-only behaviour if repo_path is NULL. */
-CBMHashTable *cbm_pkgmap_build_from_repo(const char *repo_path, const cbm_file_info_t *files,
-                                         int file_count, const char *project_name,
-                                         char **excluded_dirs, int excluded_count) {
-    cbm_pkg_entries_t entries;
-    cbm_pkg_entries_init(&entries);
+int cbm_pkgmap_build_from_repo(const char *repo_path, const cbm_file_info_t *files, int file_count,
+                               const char *project_name, char **excluded_dirs, int excluded_count,
+                               CBMHashTable **out) {
+    cbm_pipeline_ctx_t ctx = {
+        .repo_path = repo_path,
+        .project_name = project_name,
+        .excluded_dirs = excluded_dirs,
+        .excluded_count = excluded_count,
+    };
+    return cbm_pkgmap_build_from_inputs(&ctx, files, file_count, out);
+}
 
-    /* Manifests already visible through discovery (Cargo.toml, go.mod,
-     * pyproject.toml, ...). package.json typically isn't, but we still
-     * harvest whatever the discovery filter exposed in case downstream
-     * filters change. */
-    int from_files = 0;
-    for (int i = 0; i < file_count; i++) {
-        const char *basename = path_basename(files[i].rel_path);
-        if (!is_pkgmap_manifest_basename(basename)) {
-            continue;
-        }
-        from_files++;
-        int source_len = 0;
-        char *source = pkgmap_read_file(files[i].path, &source_len);
-        if (!source) {
-            continue;
-        }
-        cbm_pkgmap_try_parse(basename, files[i].rel_path, source, source_len, &entries);
-        cbm_free(CBM_MEM_CLASS_EXTRACT, source);
+int cbm_pkgmap_build_from_inputs(const cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files,
+                                 int file_count, CBMHashTable **out) {
+    *out = NULL;
+    char resolved[CBM_SZ_4K];
+    const char *root = pkgmap_resolve_root(ctx->repo_path, resolved);
+    if (ctx->repo_path && !root)
+        return CBM_PIPELINE_ABORT_PRESERVE_DB;
+    cbm_pkg_entries_t entries[2] = {0};
+    int entry_lists = 1;
+    pkgmap_walk_kind_t kind = PKGMAP_WALK_ALL;
+    if (ctx->js_package_entries) {
+        entries[entry_lists++] = *ctx->js_package_entries;
+        kind = PKGMAP_WALK_NON_JS;
     }
 
-    int from_walk = cbm_pkgmap_scan_repo(repo_path, &entries, excluded_dirs, excluded_count);
-    cbm_log_info("pkgmap.scan", "manifests_from_files", pkgmap_itoa(from_files),
-                 "manifests_from_walk", pkgmap_itoa(from_walk), "entries",
-                 pkgmap_itoa(entries.count));
-    CBMHashTable *map = cbm_pkgmap_build(&entries, SKIP_ONE, project_name);
-    cbm_pkg_entries_free(&entries);
-    return map;
+    int from_files = pkgmap_collect_files(root, files, file_count, &entries[0], kind);
+    int from_walk = from_files < 0 ? from_files
+                                   : pkgmap_walk_repo(root, &entries[0], ctx->excluded_dirs,
+                                                      ctx->excluded_count, kind);
+    int rc = from_walk;
+    if (rc >= 0) {
+        cbm_log_info("pkgmap.scan", "manifests_from_files", pkgmap_itoa(from_files),
+                     "manifests_from_walk", pkgmap_itoa(from_walk), "entries",
+                     pkgmap_itoa(entries[0].count), "snapshot_entries",
+                     pkgmap_itoa(entries[1].count));
+        rc = cbm_pkgmap_build_checked(entries, entry_lists, ctx->project_name, out);
+    }
+    cbm_pkg_entries_free(&entries[0]);
+    return rc;
 }
 
 static void pkgmap_free_entry(const char *key, void *value, void *userdata) {
     (void)userdata;
-    if (pkgmap_is_npm_dependency_key(key)) {
-        cbm_free(CBM_MEM_CLASS_OTHER, (void *)key); /* the value is the shared static one */
-        return;
-    }
-    free((void *)key);
-    free(value);
+    cbm_free(CBM_MEM_CLASS_OTHER, (void *)key);
+    if (value != pkgmap_npm_dependency_value)
+        free(value);
 }
 
 void cbm_pkgmap_free(CBMHashTable *pkgmap) {
@@ -1616,15 +1825,17 @@ static char *resolve_slash_prefix(CBMHashTable *map, const char *module_path) {
             continue;
         }
         const char *subpath = module_path + (size_t)(slash - buf) + SKIP_ONE;
-        char result[PKGMAP_PATH_BUF];
-        snprintf(result, sizeof(result), "%s.%s", base_qn, subpath);
+        char result[PKGMAP_QN_BUF];
+        int length = snprintf(result, sizeof(result), "%s.%s", base_qn, subpath);
+        free(buf);
+        if (length < 0 || (size_t)length >= sizeof(result))
+            return NULL;
         /* Replace / with . in the appended part */
         for (char *c = result + strlen(base_qn) + SKIP_ONE; *c; c++) {
             if (*c == '/') {
                 *c = '.';
             }
         }
-        free(buf);
         return strdup(result);
     }
     free(buf);
@@ -1649,16 +1860,16 @@ static char *resolve_dot_prefix(CBMHashTable *map, const char *module_path,
             continue;
         }
         const char *subpath = module_path + (size_t)(dot - buf) + SKIP_ONE;
-        char subpath_slashed[PKGMAP_PATH_BUF];
-        snprintf(subpath_slashed, sizeof(subpath_slashed), "%s", subpath);
-        for (char *c = subpath_slashed; *c; c++) {
+        char result[PKGMAP_QN_BUF];
+        int length = snprintf(result, sizeof(result), "%s/%s", base_qn, subpath);
+        free(buf);
+        if (length < 0 || (size_t)length >= sizeof(result))
+            return NULL;
+        for (char *c = result + strlen(base_qn) + SKIP_ONE; *c; c++) {
             if (*c == '.') {
                 *c = '/';
             }
         }
-        char result[PKGMAP_PATH_BUF];
-        snprintf(result, sizeof(result), "%s/%s", base_qn, subpath_slashed);
-        free(buf);
         return cbm_pipeline_fqn_module(project_name, result);
     }
     free(buf);
@@ -1678,24 +1889,26 @@ static char *resolve_backslash_prefix(CBMHashTable *map, const char *module_path
         if (*bs != '\\') {
             continue;
         }
-        *bs = '\0';
-        char prefix[PKGMAP_PATH_BUF];
-        snprintf(prefix, sizeof(prefix), "%s\\", buf);
-        const char *base_dir = (const char *)cbm_ht_get(map, prefix);
+        bs[SKIP_ONE] = '\0'; /* PSR-4 prefixes include the trailing backslash. */
+        const char *base_dir = (const char *)cbm_ht_get(map, buf);
         if (!base_dir) {
             continue;
         }
         const char *subpath = module_path + (size_t)(bs - buf) + SKIP_ONE;
-        char path_result[PKGMAP_PATH_BUF];
-        snprintf(path_result, sizeof(path_result), "%s%s%s", base_dir, base_dir[0] ? "/" : "",
-                 subpath);
+        free(buf);
+        char local[PKGMAP_PATH_BUF];
+        char *path_result = format_import_key(local, sizeof(local), "%s%s%s", base_dir,
+                                              base_dir[0] ? "/" : "", subpath);
+        if (!path_result)
+            return NULL;
         for (char *c = path_result; *c; c++) {
             if (*c == '\\') {
                 *c = '/';
             }
         }
-        free(buf);
-        return cbm_pipeline_fqn_module(project_name, path_result);
+        char *qn = cbm_pipeline_fqn_module(project_name, path_result);
+        cbm_free(CBM_MEM_CLASS_OTHER, path_result == local ? NULL : path_result);
+        return qn;
     }
     free(buf);
     return NULL;
@@ -1763,11 +1976,11 @@ static char *alias_module_qn(const cbm_pipeline_ctx_t *ctx, const char *module_p
         const char *spelled = strrchr(module_path, '.');
         if (spelled != module_path && alias_module_extension(spelled) &&
             (!ext || ext == aliased || strcmp(ext, spelled) != 0)) {
-            return cbm_pipeline_fqn_folder(ctx->project_name, aliased);
+            return cbm_pipeline_fqn_repo_module_stem(ctx->project_name, aliased);
         }
     }
     if (alias_module_extension(ext)) {
-        return cbm_pipeline_fqn_module(ctx->project_name, aliased);
+        return cbm_pipeline_fqn_repo_module(ctx->project_name, aliased, false);
     }
     bool stylesheet = cbm_stem_is_style(cbm_language_for_filename(base));
     if (stylesheet) {
@@ -1776,14 +1989,15 @@ static char *alias_module_qn(const cbm_pipeline_ctx_t *ctx, const char *module_p
             return cbm_strdup(style->qualified_name);
         }
     }
-    char *kept = cbm_pipeline_fqn_folder(ctx->project_name, aliased);
+    char *kept = cbm_pipeline_fqn_repo_module_stem(ctx->project_name, aliased);
     if (!kept || (!stylesheet &&
                   (!ext || ext == base || cbm_language_for_extension(ext) == CBM_LANG_COUNT))) {
         return kept;
     }
     /* A missing stylesheet may have a dotted script beside it (theme.css.ts),
      * but stripping .css would let the other script (theme.ts) steal it. */
-    char *stripped = stylesheet ? NULL : cbm_pipeline_fqn_module(ctx->project_name, aliased);
+    char *stripped =
+        stylesheet ? NULL : cbm_pipeline_fqn_repo_module(ctx->project_name, aliased, false);
     const char *exact_path = file_module_path(cbm_gbuf_find_by_qn(ctx->gbuf, stripped));
     if (exact_path && strcmp(exact_path, aliased) == 0) {
         safe_free(kept);
@@ -1818,12 +2032,12 @@ static char *relative_module_qn(const cbm_pipeline_ctx_t *ctx, const char *modul
     *end = saved;
     /* Keep dots in the resolved stem, and leave non-style decorations as-is. */
     return style ? cbm_strdup(style->qualified_name)
-                 : cbm_pipeline_fqn_folder(ctx->project_name, resolved);
+                 : cbm_pipeline_fqn_repo_module_stem(ctx->project_name, resolved);
 }
 
 char *cbm_pipeline_resolve_module(const cbm_pipeline_ctx_t *ctx, const char *source_rel,
                                   const char *module_path) {
-    if (!ctx || !module_path) {
+    if (!ctx || !module_path || !module_path[0]) {
         return cbm_pipeline_fqn_module(ctx ? ctx->project_name : NULL, module_path);
     }
 
@@ -1893,67 +2107,63 @@ static const char *import_last_segment(const char *path) {
     return seg;
 }
 
+static char *import_text_copy(const char *text, size_t len, char *local, size_t capacity) {
+    char *out = len < capacity ? local : cbm_alloc(CBM_MEM_CLASS_OTHER, len + SKIP_ONE);
+    if (out) {
+        memcpy(out, text, len);
+        out[len] = '\0';
+    }
+    return out;
+}
+
+static const char *import_path_body_end(const char *path) {
+    const char *brace = strchr(path, '{');
+    const char *alias = strstr(path, " as ");
+    if (alias && (!brace || alias < brace)) {
+        return alias;
+    }
+    return brace ? brace : path + strlen(path);
+}
+
 /* Derive a representative imported symbol name from a raw module/use path,
  * stripping language decorations so it can be matched against an in-graph node:
  *   - trailing alias " as X"      (Rust/Kotlin)
  *   - trailing glob "::*" / ".*"  (Rust/Kotlin/Java wildcard)
  *   - brace groups "{a, b, ...}"  (Rust grouped use) → first member
- * Writes the result into `out` (size `outsz`) and returns it, or NULL if none.
+ * Returns its span in the original path, or NULL if there is no symbol.
  * For grouped/braced forms the first listed symbol is used as the representative
  * (the tests only require at least one resolved IMPORTS edge per statement). */
-static const char *import_candidate_symbol(const char *module_path, char *out, size_t outsz) {
-    if (!module_path || !module_path[0]) {
+static const char *import_candidate_symbol(const char *module_path, size_t *length) {
+    if (!module_path) {
         return NULL;
     }
-    char buf[1024];
-    snprintf(buf, sizeof(buf), "%s", module_path);
 
     /* Brace group: `prefix::{a, b}` → take first member `a`. */
-    char *brace = strchr(buf, '{');
+    const char *brace = strchr(module_path, '{');
     if (brace) {
-        char *first = brace + 1;
-        char *end = first;
-        while (*end && *end != ',' && *end != '}') {
-            end++;
+        const char *first = brace + SKIP_ONE;
+        first += strspn(first, " \t");
+        size_t len = strcspn(first, ",}");
+        while (len && (first[len - 1] == ' ' || first[len - 1] == '\t')) {
+            len--;
         }
-        *end = '\0';
-        /* Trim whitespace. */
-        while (*first == ' ' || *first == '\t') {
-            first++;
+        if (len && (len != sizeof("self") - 1 || memcmp(first, "self", len) != 0)) {
+            *length = len;
+            return first;
         }
-        char *t = first + strlen(first);
-        while (t > first && (t[-1] == ' ' || t[-1] == '\t')) {
-            *--t = '\0';
-        }
-        if (first[0] && strcmp(first, "self") != 0) {
-            snprintf(out, outsz, "%s", first);
-            return out;
-        }
-        /* `{self, ...}` → fall back to the path before the brace group. */
-        *brace = '\0';
     }
 
-    /* Strip trailing " as <alias>". */
-    char *as = strstr(buf, " as ");
-    if (as) {
-        *as = '\0';
+    /* `{self, ...}` and decorated paths use the last segment of the base. */
+    const char *end = import_path_body_end(module_path);
+    while (end > module_path && strchr("*:./\\ ", end[-1])) {
+        end--;
     }
-
-    /* Strip trailing glob and separator noise. */
-    size_t len = strlen(buf);
-    while (len > 0 && (buf[len - 1] == '*' || buf[len - 1] == ':' || buf[len - 1] == '.' ||
-                       buf[len - 1] == '/' || buf[len - 1] == '\\' || buf[len - 1] == ' ')) {
-        buf[--len] = '\0';
+    const char *seg = end;
+    while (seg > module_path && !strchr(".:/\\", seg[-1])) {
+        seg--;
     }
-    if (!buf[0]) {
-        return NULL;
-    }
-    const char *seg = import_last_segment(buf);
-    if (!seg || !seg[0] || strcmp(seg, "*") == 0) {
-        return NULL;
-    }
-    snprintf(out, outsz, "%s", seg);
-    return out;
+    *length = (size_t)(end - seg);
+    return seg < end ? seg : NULL;
 }
 
 /* True for node labels that represent an importable definition (so a symbol-name
@@ -2011,59 +2221,50 @@ static bool import_hit_before(CBMLanguage language, const char *source_rel,
  * proj.tests.template_tests.utils.setup) still qualifies. Relative prefixes
  * (leading dots) carry no segment and are skipped. Imports of project modules
  * are never judged by it (they may re-export from anywhere). Python only. */
-enum { PY_IMPORT_MAX_SEGS = 64 };
+static const char *python_leaf_start(const char *path, const char *end) {
+    while (end > path && end[-1] != '.')
+        end--;
+    return end;
+}
+
+/* Match the ordered module segments before the leaf, skipping sys.path prefixes. */
+static bool python_chain_matches(const char *path, const char *leaf, const char *hit_qn) {
+    while (path < leaf && *path == '.')
+        path++;
+    const char *q = hit_qn;
+    while (path < leaf) {
+        const char *dot = strchr(path, '.');
+        size_t len = (size_t)(dot - path);
+        for (;;) {
+            const char *sep = strchr(q, '.');
+            if (!sep)
+                return false;
+            bool matched = (size_t)(sep - q) == len && !memcmp(q, path, len);
+            q = sep + SKIP_ONE;
+            if (matched)
+                break;
+        }
+        path = dot + SKIP_ONE;
+    }
+    return true;
+}
+
 bool cbm_python_import_path_matches_qn(const char *module_path, const char *name,
                                        const char *hit_qn) {
-    if (!module_path || !name || !hit_qn) {
+    if (!module_path || !name || !hit_qn)
         return true;
-    }
-    char path[1024];
-    snprintf(path, sizeof(path), "%s", module_path);
-    char *as = strstr(path, " as ");
-    if (as) {
-        *as = '\0';
-    }
-    const char *p = path;
-    while (*p == '.') {
-        p++;
-    }
-    /* Segments of the import path; name_at = index of the LAST `name`. */
-    const char *segs[PY_IMPORT_MAX_SEGS];
-    size_t lens[PY_IMPORT_MAX_SEGS];
-    int nseg = 0;
-    int name_at = -1;
-    size_t name_len = strlen(name);
-    while (*p && nseg < PY_IMPORT_MAX_SEGS) {
-        const char *dot = strchr(p, '.');
-        size_t len = dot ? (size_t)(dot - p) : strlen(p);
-        if (len == name_len && strncmp(p, name, len) == 0) {
-            name_at = nseg;
-        }
-        segs[nseg] = p;
-        lens[nseg] = len;
-        nseg++;
-        if (!dot) {
+    size_t len = strlen(name);
+    const char *end = import_path_body_end(module_path);
+    /* An enclosing candidate may precede the leaf. Use its last occurrence. */
+    while (end > module_path) {
+        const char *start = python_leaf_start(module_path, end);
+        if ((size_t)(end - start) == len && !memcmp(start, name, len))
+            return python_chain_matches(module_path, start, hit_qn);
+        if (start == module_path)
             break;
-        }
-        p = dot + SKIP_ONE;
+        end = start - SKIP_ONE;
     }
-    if (name_at <= 0) {
-        return true; /* no module chain before the name: nothing to check */
-    }
-    /* Ordered-subsequence match against the hit's enclosing segments (every
-     * segment before the hit's own leaf). */
-    const char *leaf = strrchr(hit_qn, '.');
-    const char *q = hit_qn;
-    int want = 0;
-    while (want < name_at && leaf && q < leaf) {
-        const char *dot = strchr(q, '.');
-        size_t len = (size_t)(dot - q);
-        if (len == lens[want] && strncmp(q, segs[want], len) == 0) {
-            want++;
-        }
-        q = dot + SKIP_ONE;
-    }
-    return want == name_at;
+    return true;
 }
 
 /* #2127, call side: an imported name binds the file's identifier to that
@@ -2084,7 +2285,7 @@ static bool python_import_local_materialized(const cbm_gbuf_t *gbuf, const char 
     if (!gbuf || !rel_path) {
         return false;
     }
-    char *file_qn = cbm_pipeline_fqn_compute(project_name, rel_path, "__file__");
+    char *file_qn = cbm_pipeline_fqn_file(project_name, rel_path);
     const cbm_gbuf_node_t *file_node = file_qn ? cbm_gbuf_find_by_qn(gbuf, file_qn) : NULL;
     safe_free(file_qn);
     const cbm_gbuf_edge_t **edges = NULL;
@@ -2093,14 +2294,43 @@ static bool python_import_local_materialized(const cbm_gbuf_t *gbuf, const char 
                                                          &edge_count) != 0) {
         return false;
     }
-    char needle[CBM_SZ_256];
-    snprintf(needle, sizeof(needle), "\"local_name\":\"%s\"", local_name);
+    char local[CBM_SZ_256];
+    char *needle = format_import_key(local, sizeof(local), "\"local_name\":\"%s\"", local_name);
+    if (!needle)
+        return false;
+    bool found = false;
     for (int i = 0; i < edge_count; i++) {
         if (edges[i]->properties_json && strstr(edges[i]->properties_json, needle)) {
-            return true;
+            found = true;
+            break;
         }
     }
-    return false;
+    cbm_free(CBM_MEM_CLASS_OTHER, needle == local ? NULL : needle);
+    return found;
+}
+
+static bool python_binding_matches(const CBMImport *imp, const char *callee, size_t root_len,
+                                   const char *resolved_qn) {
+    const char *path = imp->module_path;
+    const char *end = import_path_body_end(path);
+    const char *leaf = python_leaf_start(path, end);
+    if (!*end && !(leaf != path && strcmp(leaf, imp->local_name) == 0)) {
+        if (!strncmp(path, callee, root_len) && (!path[root_len] || path[root_len] == '.')) {
+            /* A plain import binds the root. The callee spells its full module chain. */
+            path = callee;
+            leaf = python_leaf_start(path, path + strlen(path));
+        } else if (leaf == path && *path != '.') {
+            /* import m as y: y.T names m.T. */
+            char local[PKGMAP_PATH_BUF];
+            char *full = format_import_key(local, sizeof(local), "%s%s", path, callee + root_len);
+            bool ok = full && python_chain_matches(
+                                  full, python_leaf_start(full, full + strlen(full)), resolved_qn);
+            cbm_free(CBM_MEM_CLASS_OTHER, full == local ? NULL : full);
+            return ok;
+        }
+    }
+    /* Members accessed through a from-import need not share its module. */
+    return python_chain_matches(path, leaf, resolved_qn);
 }
 
 bool cbm_python_import_binding_contradicts(const CBMImportArray *imports, const char *callee_name,
@@ -2119,31 +2349,7 @@ bool cbm_python_import_binding_contradicts(const CBMImportArray *imports, const 
             strncmp(imp->local_name, callee_name, root_len) != 0) {
             continue;
         }
-        char full[1024];
-        snprintf(full, sizeof(full), "%s", imp->module_path);
-        char *as = strstr(full, " as ");
-        if (as) {
-            *as = '\0';
-        }
-        const char *path_leaf_seg = strrchr(full, '.');
-        bool from_import = path_leaf_seg && strcmp(path_leaf_seg + SKIP_ONE, imp->local_name) == 0;
-        if (!as && !from_import && strncmp(full, callee_name, root_len) == 0 &&
-            (full[root_len] == '.' || full[root_len] == '\0')) {
-            /* `import a.b` binds the ROOT package `a`: the callee already
-             * spells its own full dotted path (`a.b.f()`). */
-            snprintf(full, sizeof(full), "%s", callee_name);
-        } else if (!as && !path_leaf_seg && full[0] != '.' && strcmp(full, imp->local_name) != 0) {
-            /* `import m as y` (the extractor stores module_path `m`, local
-             * `y`; a from-import always spells a dotted path): `y` IS module
-             * `m`, so `y.T` spells `m.T`. */
-            snprintf(full, sizeof(full), "%s%s", imp->module_path, callee_name + root_len);
-        }
-        /* Otherwise (`from m import x [as y]`) only the import's own module
-         * chain is evidence: members reached THROUGH x (`x.objects.create`)
-         * may live on any type, so they are not compared. */
-        const char *leaf = strrchr(full, '.');
-        leaf = leaf ? leaf + SKIP_ONE : full;
-        if (cbm_python_import_path_matches_qn(full, leaf, resolved_qn) ||
+        if (python_binding_matches(imp, callee_name, root_len, resolved_qn) ||
             python_import_local_materialized(gbuf, project_name, rel_path, imp->local_name)) {
             return false; /* consistent with the target, or a project import */
         }
@@ -2177,25 +2383,27 @@ bool cbm_python_external_base_contradicts(CBMLanguage lang, const CBMImportArray
  * imports always do; otherwise the module part (the path minus the imported
  * name) must resolve to a graph node. Strategy 1 has already failed on the
  * full path when this is asked. */
-static bool python_import_module_in_project(const cbm_pipeline_ctx_t *ctx, const char *source_rel,
+static bool python_import_module_in_project(const cbm_pipeline_ctx_t *ctx,
                                             const char *module_path) {
-    if (!module_path || module_path[0] == '.') {
+    if (!module_path || module_path[0] == '.')
         return true;
-    }
-    char part[1024];
-    snprintf(part, sizeof(part), "%s", module_path);
-    char *as = strstr(part, " as ");
-    if (as) {
-        *as = '\0';
-    }
-    char *dot = strrchr(part, '.');
-    if (!dot) {
-        return false; /* `import x`: Strategy 1 already missed x itself */
-    }
-    *dot = '\0';
-    char *qn = cbm_pipeline_resolve_module(ctx, source_rel, part);
-    bool found = qn && cbm_gbuf_find_named_by_qn(ctx->gbuf, qn) != NULL;
+    const char *leaf = python_leaf_start(module_path, import_path_body_end(module_path));
+    if (leaf == module_path)
+        return false;
+    char local[PKGMAP_PATH_BUF];
+    char *part =
+        import_text_copy(module_path, (size_t)(leaf - module_path) - 1, local, sizeof(local));
+    if (!part)
+        return false;
+    /* A dotted Python module has no file extension to strip. */
+    CBMHashTable *map = cbm_pipeline_get_pkgmap();
+    const char *mapped = cbm_ht_get(map, part);
+    char *qn = !mapped && map ? resolve_dot_prefix(map, part, ctx->project_name) : NULL;
+    if (!mapped && !qn)
+        qn = cbm_pipeline_fqn_folder(ctx->project_name, part);
+    bool found = cbm_gbuf_find_named_by_qn(ctx->gbuf, mapped ? mapped : qn) != NULL;
     safe_free(qn);
+    cbm_free(CBM_MEM_CLASS_OTHER, part == local ? NULL : part);
     return found;
 }
 
@@ -2413,6 +2621,27 @@ char *cbm_pipeline_python_import_qn(const cbm_python_packages_t *packages, const
     return cbm_pipeline_fqn_folder(project, path);
 }
 
+static char *format_import_key(char *local, size_t capacity, const char *fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    int len = vsnprintf(local, capacity, fmt, args);
+    va_end(args);
+    if (len < 0) {
+        return NULL;
+    }
+    if ((size_t)len < capacity) {
+        return local;
+    }
+    size_t bytes = (size_t)len + SKIP_ONE;
+    char *out = cbm_alloc(CBM_MEM_CLASS_OTHER, bytes);
+    if (out) {
+        va_start(args, fmt);
+        vsnprintf(out, bytes, fmt, args);
+        va_end(args);
+    }
+    return out;
+}
+
 /* A Python def or class declared inside a function body -- a closure, a
  * decorator's `wrapper`, a test's local class -- is a local of that function:
  * no import can name it. Its QN extends a Function/Method node's
@@ -2430,13 +2659,17 @@ char *cbm_pipeline_python_import_qn(const cbm_python_packages_t *packages, const
 static bool import_candidate_is_python_local(const cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *cand) {
     const char *qn = cand->qualified_name;
     const char *slash = cand->file_path ? strrchr(cand->file_path, '/') : NULL;
-    char scope[CBM_SZ_512];
+    char local[CBM_SZ_512];
     size_t len = qn ? strlen(qn) : 0;
-    if (!cand->file_path || len == 0 || len >= sizeof(scope) ||
+    if (!cand->file_path || len == 0 ||
         cbm_language_for_filename(slash ? slash + SKIP_ONE : cand->file_path) != CBM_LANG_PYTHON) {
         return false;
     }
-    memcpy(scope, qn, len + SKIP_ONE);
+    char *scope = import_text_copy(qn, len, local, sizeof(local));
+    if (!scope) {
+        return true; /* Cannot prove the candidate is importable. */
+    }
+    bool is_local = false;
     for (char *dot = strrchr(scope, '.'); dot; dot = strrchr(scope, '.')) {
         *dot = '\0';
         const cbm_gbuf_node_t *outer = cbm_gbuf_find_by_qn(gbuf, scope);
@@ -2444,10 +2677,12 @@ static bool import_candidate_is_python_local(const cbm_gbuf_t *gbuf, const cbm_g
             strcmp(outer->file_path, cand->file_path) == 0 &&
             (strcmp(outer->label, "Function") == 0 || strcmp(outer->label, "Method") == 0 ||
              strcmp(outer->label, "Class") == 0)) {
-            return true;
+            is_local = true;
+            break;
         }
     }
-    return false;
+    cbm_free(CBM_MEM_CLASS_OTHER, scope == local ? NULL : scope);
+    return is_local;
 }
 
 static const char *path_leaf(const char *path) {
@@ -2601,24 +2836,13 @@ static const cbm_gbuf_node_t *resolve_header_include(const cbm_pipeline_ctx_t *c
         return exact;
     }
 
-    if (source_rel && source_rel[0]) {
-        char *dir = path_dirname(source_rel);
-        if (dir) {
-            char candidate[PKGMAP_PATH_BUF];
-            if (dir[0]) {
-                snprintf(candidate, sizeof(candidate), "%s/%s", dir, base);
-            } else {
-                snprintf(candidate, sizeof(candidate), "%s", base);
-            }
-            free(dir);
-            exact = resolve_exact_file_node(ctx, candidate, source_file_qn);
-            if (exact) {
-                return exact;
-            }
-        }
+    if (strrchr(source_rel, '/')) {
+        char *candidate = build_entry_path(source_rel, base);
+        exact = resolve_exact_file_node(ctx, candidate, source_file_qn);
+        cbm_free(CBM_MEM_CLASS_OTHER, candidate);
     }
 
-    return NULL;
+    return exact;
 }
 
 static bool explicit_relative_path(const char *p) {
@@ -2629,8 +2853,8 @@ enum { SIBLING_MAX_CANDS = 4 };
 
 /* The paths resolve_sibling_file tries for module_path, relative to the
  * importer's directory `dir`, in priority order. Returns how many it wrote. */
-static int sibling_file_candidates(const char *dir, const char *module_path,
-                                   char cands[SIBLING_MAX_CANDS][PKGMAP_PATH_BUF]) {
+static int sibling_file_candidates(const char *dir, const char *module_path, char *cands,
+                                   size_t stride) {
     int ncand = 0;
     const char *sep = dir[0] ? "/" : "";
     const char *base = module_path;
@@ -2640,26 +2864,28 @@ static int sibling_file_candidates(const char *dir, const char *module_path,
     }
     const char *slash = strrchr(base, '/');
     /* 1. Direct sibling: dir/<module_path>. */
-    snprintf(cands[ncand++], PKGMAP_PATH_BUF, "%s%s%s", dir, sep, base);
+    snprintf(cands + (size_t)ncand++ * stride, stride, "%s%s%s", dir, sep, base);
     /* 2. SCSS partial: dir/[subdir/]_<basename>.scss (underscore-prefixed). */
     {
         const char *bn = slash ? slash + SKIP_ONE : base;
-        char *dpart = slash ? cbm_strndup(base, (size_t)(slash - base)) : strdup("");
-        if (dpart && bn[0] != '_') {
-            snprintf(cands[ncand++], PKGMAP_PATH_BUF, "%s%s%s%s_%s.scss", dir, sep, dpart,
-                     dpart[0] ? "/" : "", bn);
+        if (bn[0] != '_') {
+            size_t dir_len = strlen(dir) + strlen(sep);
+            size_t subdir_len = slash && slash > base ? (size_t)(bn - base) : 0;
+            char *partial = cands + (size_t)ncand++ * stride;
+            memcpy(partial, cands, dir_len + subdir_len);
+            size_t prefix = dir_len + subdir_len;
+            snprintf(partial + prefix, stride - prefix, "_%s.scss", bn);
         }
-        free(dpart);
     }
     /* 3. Meson subdir: dir/<module_path>/meson.build. */
-    snprintf(cands[ncand++], PKGMAP_PATH_BUF, "%s%s%s/meson.build", dir, sep, base);
+    snprintf(cands + (size_t)ncand++ * stride, stride, "%s%s%s/meson.build", dir, sep, base);
     /* 4. Basename sibling: dir/<basename(module_path)>.  Covers include paths
      *    that carry a non-relative prefix (Hyprlang `source = ~/.config/.../x.conf`,
      *    absolute include paths) but reference a file sitting beside the importer.
      *    An explicit `./` or `../` path names one location, which Strategy 1c
      *    resolves exactly; its basename beside the importer is another file (#2797). */
     if (slash && slash[SKIP_ONE] && !explicit_relative_path(module_path)) {
-        snprintf(cands[ncand++], PKGMAP_PATH_BUF, "%s%s%s", dir, sep, slash + SKIP_ONE);
+        snprintf(cands + (size_t)ncand++ * stride, stride, "%s%s%s", dir, sep, slash + SKIP_ONE);
     }
     return ncand;
 }
@@ -2690,12 +2916,28 @@ static const cbm_gbuf_node_t *resolve_sibling_file(const cbm_pipeline_ctx_t *ctx
         return NULL;
     }
 
-    char cands[SIBLING_MAX_CANDS][PKGMAP_PATH_BUF];
-    int ncand = sibling_file_candidates(dir, module_path, cands);
+    size_t dir_len = strlen(dir);
+    size_t spec_bytes = strlen(module_path) + sizeof("//meson.build");
+    if (dir_len > SIZE_MAX - spec_bytes) {
+        cbm_free(CBM_MEM_CLASS_OTHER, dir);
+        return NULL;
+    }
+    size_t stride = dir_len + spec_bytes;
+    char local[SIBLING_MAX_CANDS * PKGMAP_PATH_BUF];
+    char *cands = stride <= PKGMAP_PATH_BUF
+                      ? local
+                      : cbm_calloc_array(CBM_MEM_CLASS_OTHER, SIBLING_MAX_CANDS, stride);
+    if (!cands) {
+        cbm_free(CBM_MEM_CLASS_OTHER, dir);
+        return NULL;
+    }
+    int ncand = sibling_file_candidates(dir, module_path, cands, stride);
+    cbm_free(CBM_MEM_CLASS_OTHER, dir);
 
     const cbm_gbuf_node_t *found = NULL;
     for (int i = 0; i < ncand; i++) {
-        char *qn = cbm_pipeline_fqn_module(ctx->project_name, cands[i]);
+        char *qn =
+            cbm_pipeline_fqn_repo_module(ctx->project_name, cands + (size_t)i * stride, false);
         if (!qn) {
             continue;
         }
@@ -2708,7 +2950,7 @@ static const cbm_gbuf_node_t *resolve_sibling_file(const cbm_pipeline_ctx_t *ctx
             break;
         }
     }
-    free(dir);
+    cbm_free(CBM_MEM_CLASS_OTHER, cands == local ? NULL : cands);
     return found;
 }
 
@@ -2725,11 +2967,9 @@ static bool join_source_dir(const char *source_rel, const char *path, char *out,
     return cbm_repo_rel_join(dir, path, out, cap);
 }
 
-/* Explicit relative imports (`./x`, `../x`) require the source path to fit. */
 static bool relative_import_path(const char *source_rel, const char *module_path, char *out,
                                  size_t cap) {
     return source_rel && module_path && explicit_relative_path(module_path) &&
-           strlen(source_rel) < PKGMAP_PATH_BUF &&
            join_source_dir(source_rel, module_path, out, cap);
 }
 
@@ -2739,7 +2979,7 @@ static bool relative_import_path(const char *source_rel, const char *module_path
 static const cbm_gbuf_node_t *resolve_relative_file(const cbm_pipeline_ctx_t *ctx,
                                                     const char *source_rel, const char *module_path,
                                                     bool php_only) {
-    char path[PKGMAP_PATH_BUF];
+    char path[CBM_PATH_ALIAS_RESULT_MAX];
     if (!relative_import_path(source_rel, module_path, path, sizeof(path))) {
         return NULL;
     }
@@ -2759,18 +2999,19 @@ static const cbm_gbuf_node_t *prefer_import_member(const cbm_pipeline_ctx_t *ctx
         return target;
     }
     char symbuf[256];
-    const char *sym = import_candidate_symbol(imp->module_path, symbuf, sizeof(symbuf));
-    if (!sym || !sym[0] || strcmp(sym, "*") == 0) {
-        return target;
-    }
+    size_t len;
+    const char *spelled = import_candidate_symbol(imp->module_path, &len);
+    char *sym = spelled ? import_text_copy(spelled, len, symbuf, sizeof(symbuf)) : NULL;
     const char *mod_tail =
         import_last_segment(target->qualified_name ? target->qualified_name : "");
-    if (mod_tail && strcmp(mod_tail, sym) == 0) {
-        return target;
+    const cbm_gbuf_node_t *member = NULL;
+    if (sym && strcmp(sym, "*") != 0 && strcmp(mod_tail, sym) != 0) {
+        char key[PKGMAP_QN_BUF + sizeof(symbuf)];
+        char *qn = format_import_key(key, sizeof(key), "%s.%s", target->qualified_name, sym);
+        member = qn ? cbm_gbuf_find_named_by_qn(ctx->gbuf, qn) : NULL;
+        cbm_free(CBM_MEM_CLASS_OTHER, qn == key ? NULL : qn);
     }
-    char member_qn[CBM_SZ_512];
-    snprintf(member_qn, sizeof(member_qn), "%s.%s", target->qualified_name, sym);
-    const cbm_gbuf_node_t *member = cbm_gbuf_find_named_by_qn(ctx->gbuf, member_qn);
+    cbm_free(CBM_MEM_CLASS_OTHER, sym == symbuf ? NULL : sym);
     if (member && (!php_only || node_in_php_file(member)) &&
         import_targetable_label(member->label) && strcmp(member->label, "Module") != 0 &&
         strcmp(member->label, "File") != 0) {
@@ -2801,7 +3042,7 @@ static bool es_module_importer(CBMLanguage lang) {
 
 /* Node's built-in modules and their documented sub-paths, which a bare
  * specifier names without the `node:` scheme. */
-static bool node_builtin_module(const char *spec) {
+bool cbm_pipeline_node_builtin_module(const char *spec) {
     static const char builtins[] =
         "|assert|assert/strict|async_hooks|buffer|child_process|cluster|console|constants|crypto"
         "|dgram|diagnostics_channel|dns|dns/promises|domain|events|fs|fs/promises|http|http2"
@@ -2904,10 +3145,16 @@ static es_specifier_t es_specifier_kind(const cbm_pipeline_ctx_t *ctx, const cha
     if (pkgmap && cbm_ht_has(pkgmap, package)) {
         return ES_SPECIFIER_OTHER; /* a package of the tree */
     }
-    if (node_builtin_module(spec) || pkgmap_declares_npm_dependency(pkgmap, package)) {
+    if (cbm_pipeline_node_builtin_module(spec) || pkgmap_declares_npm_dependency(pkgmap, package)) {
         return ES_SPECIFIER_EXTERNAL;
     }
     return ES_SPECIFIER_OTHER;
+}
+
+bool cbm_pipeline_es_tree_path(const cbm_pipeline_ctx_t *ctx, const char *source_rel,
+                               const char *specifier, char *path, size_t cap) {
+    return es_specifier_kind(ctx, source_rel, specifier, path, cap) == ES_SPECIFIER_TREE_PATH &&
+           path[0] != '\0';
 }
 
 /* The Module a module loader finds for `path`: path plus a script
@@ -2918,7 +3165,7 @@ static es_specifier_t es_specifier_kind(const cbm_pipeline_ctx_t *ctx, const cha
 static const cbm_gbuf_node_t *es_module_for_path(const cbm_pipeline_ctx_t *ctx, const char *path) {
     static const char suffixes[] = ".ts|.tsx|.mts|.cts|.js|.jsx|.mjs|.cjs|/index.ts|/index.tsx|/"
                                    "index.js|/index.jsx|/index.mjs";
-    char candidate[PKGMAP_PATH_BUF];
+    char candidate[CBM_PATH_ALIAS_RESULT_MAX];
     for (const char *s = suffixes; *s;) {
         const char *bar = strchr(s, '|');
         int slen = bar ? (int)(bar - s) : (int)strlen(s);
@@ -2999,6 +3246,27 @@ static const cbm_gbuf_node_t *psr4_file_node(const cbm_gbuf_t *gbuf, const char 
     return NULL;
 }
 
+static const cbm_gbuf_node_t *psr4_class_file(const cbm_gbuf_t *gbuf, const char *dir,
+                                              const char *suffix, const char *source_file_qn) {
+    char local[PKGMAP_PATH_BUF];
+    char *rel =
+        format_import_key(local, sizeof(local), "%s%s%s.php", dir, dir[0] ? "/" : "", suffix);
+    if (!rel) {
+        return NULL;
+    }
+    for (char *p = rel; *p; p++) {
+        if (*p == '\\') {
+            *p = '/';
+        }
+    }
+    const cbm_gbuf_node_t *file = psr4_file_node(gbuf, rel);
+    cbm_free(CBM_MEM_CLASS_OTHER, rel == local ? NULL : rel);
+    return file && (!source_file_qn || !file->qualified_name ||
+                    strcmp(file->qualified_name, source_file_qn) != 0)
+               ? file
+               : NULL;
+}
+
 /* Resolve a PHP class import `use A\B\C;` the way composer's PSR-4 autoloader
  * does: for every autoload.psr-4 prefix covering the name, longest first, the
  * class lives in exactly <prefix-dir>/<rest>.php with sub-namespaces as
@@ -3018,10 +3286,14 @@ static psr4_outcome_t resolve_php_psr4_class(const cbm_gbuf_t *gbuf, const char 
     if (name[0] == '\\') {
         name++; /* fully qualified `use \App\X;` */
     }
-    char key[PKGMAP_PATH_BUF];
-    size_t name_len = strlen(name);
-    if (name_len == 0 || name_len >= sizeof(key) || !strchr(name, '\\')) {
+    if (!strchr(name, '\\')) {
         return PSR4_NOT_APPLICABLE;
+    }
+    char local[PKGMAP_PATH_BUF];
+    size_t name_len = strlen(name);
+    char *key = import_text_copy(name, name_len, local, sizeof(local));
+    if (!key) {
+        return PSR4_UNRESOLVED;
     }
     bool covered = false;
     /* Right to left: each '\' ends a candidate prefix, longest first. */
@@ -3029,29 +3301,21 @@ static psr4_outcome_t resolve_php_psr4_class(const cbm_gbuf_t *gbuf, const char 
         if (name[cut - SKIP_ONE] != '\\') {
             continue;
         }
-        memcpy(key, name, cut);
         key[cut] = '\0';
         const char *dir = (const char *)cbm_ht_get(pkgmap, key);
+        key[cut] = name[cut];
         if (!dir) {
             continue;
         }
         covered = true;
-        char rel[PKGMAP_PATH_BUF];
-        int w = snprintf(rel, sizeof(rel), "%s%s%s.php", dir, dir[0] ? "/" : "", name + cut);
-        if (w <= 0 || (size_t)w >= sizeof(rel)) {
-            continue;
+        *out = psr4_class_file(gbuf, dir, name + cut, source_file_qn);
+        if (*out) {
+            break;
         }
-        for (char *c = rel; *c; c++) {
-            if (*c == '\\') {
-                *c = '/';
-            }
-        }
-        const cbm_gbuf_node_t *file = psr4_file_node(gbuf, rel);
-        if (file && (!source_file_qn || !file->qualified_name ||
-                     strcmp(file->qualified_name, source_file_qn) != 0)) {
-            *out = file;
-            return PSR4_RESOLVED;
-        }
+    }
+    cbm_free(CBM_MEM_CLASS_OTHER, key == local ? NULL : key);
+    if (*out) {
+        return PSR4_RESOLVED;
     }
     return covered ? PSR4_UNRESOLVED : PSR4_NOT_APPLICABLE;
 }
@@ -3089,16 +3353,18 @@ struct cbm_scala_index {
  * that name is ambiguous and must not bind. */
 static const cbm_gbuf_node_t scala_toplevel_ambiguous;
 
-static const cbm_gbuf_node_t *scala_toplevel_lookup(const cbm_scala_index_t *scala_index,
-                                                    const char *package, const char *name) {
-    if (!scala_index || !scala_index->symbols || !package || !name || !name[0]) {
+static const cbm_gbuf_node_t *scala_toplevel_lookup(const cbm_scala_index_t *scala_index, char *key,
+                                                    char *member_dot) {
+    if (!scala_index || !scala_index->symbols) {
         return NULL;
     }
-    char key[PKGMAP_PATH_BUF];
-    if (snprintf(key, sizeof(key), "%s.%s", package, name) >= (int)sizeof(key)) {
-        return NULL;
+    if (member_dot) {
+        *member_dot = '\0';
     }
-    const cbm_gbuf_node_t *node = (const cbm_gbuf_node_t *)cbm_ht_get(scala_index->symbols, key);
+    const cbm_gbuf_node_t *node = cbm_ht_get(scala_index->symbols, key);
+    if (member_dot) {
+        *member_dot = '.';
+    }
     return node == &scala_toplevel_ambiguous ? NULL : node;
 }
 
@@ -3127,6 +3393,62 @@ static const cbm_gbuf_node_t *scala_package_file(const cbm_scala_index_t *scala_
  * JVM FQNs because common names such as api/get/app occur throughout a
  * monorepo, and a member import that binds the owner instead would turn
  * `member()` into a CALLS edge to the owner class via resolve_import_map. */
+static const cbm_gbuf_node_t *scala_import_member(const cbm_gbuf_t *gbuf, const char *owner_qn,
+                                                  const char *member) {
+    static const char *const scopes[] = {CBM_SCALA_OBJECT_QN_SUFFIX, ""};
+    for (size_t i = 0; i < sizeof(scopes) / sizeof(scopes[0]); i++) {
+        char local[CBM_SZ_512];
+        char *qn = format_import_key(local, sizeof(local), "%s%s.%s", owner_qn, scopes[i], member);
+        const cbm_gbuf_node_t *node = qn ? cbm_gbuf_find_named_by_qn(gbuf, qn) : NULL;
+        cbm_free(CBM_MEM_CLASS_OTHER, qn == local ? NULL : qn);
+        if (node && node->label && import_targetable_label(node->label)) {
+            return node;
+        }
+    }
+    return NULL;
+}
+
+/* Probe each package prefix as written, restoring the separator for the
+ * subsequent top-level symbol lookup. */
+static char *scala_import_package_end(char *full, size_t len, const CBMHashTable *namespaces) {
+    for (char *end = full + len; end > full;) {
+        if (*--end != '.') {
+            continue;
+        }
+        *end = '\0';
+        bool declared = cbm_ht_has(namespaces, full);
+        *end = '.';
+        if (declared) {
+            return end;
+        }
+    }
+    return NULL;
+}
+
+static const cbm_gbuf_node_t *resolve_scala_import_key(const cbm_gbuf_t *gbuf, char *full,
+                                                       size_t len, bool wildcard,
+                                                       const char *source_file_qn,
+                                                       const CBMHashTable *namespace_map,
+                                                       const cbm_scala_index_t *scala_index) {
+    if (wildcard && cbm_ht_has(namespace_map, full)) {
+        return scala_package_file(scala_index, full, source_file_qn);
+    }
+    char *package_end = scala_import_package_end(full, len, namespace_map);
+    if (!package_end || package_end[1] == '.') {
+        return NULL;
+    }
+    char *member_dot = strchr(package_end + 1, '.');
+    const cbm_gbuf_node_t *owner = scala_toplevel_lookup(scala_index, full, member_dot);
+    if (!owner || !owner->qualified_name) {
+        return NULL;
+    }
+    if (wildcard || !member_dot) {
+        return owner;
+    }
+    /* The qualified member can live on a companion object. */
+    return scala_import_member(gbuf, owner->qualified_name, member_dot + 1);
+}
+
 static const cbm_gbuf_node_t *resolve_scala_namespace_import(const cbm_pipeline_ctx_t *ctx,
                                                              const char *source_file_qn,
                                                              const CBMImport *imp,
@@ -3135,76 +3457,25 @@ static const cbm_gbuf_node_t *resolve_scala_namespace_import(const cbm_pipeline_
     if (!namespace_map || !imp || !imp->module_path || !imp->module_path[0]) {
         return NULL;
     }
-    char full[PKGMAP_PATH_BUF];
-    snprintf(full, sizeof(full), "%s", imp->module_path);
+    char local[PKGMAP_PATH_BUF];
+    size_t len = strlen(imp->module_path);
+    char *full = import_text_copy(imp->module_path, len, local, sizeof(local));
+    if (!full) {
+        return NULL;
+    }
     for (char *p = full; *p; p++) {
         if (*p == '\\' || *p == ':' || *p == '/') {
             *p = '.';
         }
     }
-    size_t full_len = strlen(full);
-    while (full_len > 0 && (full[full_len - 1] == '*' || full[full_len - 1] == '.')) {
-        full[--full_len] = '\0';
+    while (len > 0 && (full[len - 1] == '*' || full[len - 1] == '.')) {
+        full[--len] = '\0';
     }
-
     bool wildcard = imp->local_name && strcmp(imp->local_name, "*") == 0;
-    if (wildcard && cbm_ht_has(namespace_map, full)) {
-        return scala_package_file(scala_index, full, source_file_qn);
-    }
-
-    char package[PKGMAP_PATH_BUF];
-    snprintf(package, sizeof(package), "%s", full);
-    for (;;) {
-        char *dot = strrchr(package, '.');
-        if (!dot) {
-            break;
-        }
-        *dot = '\0';
-        if (!cbm_ht_has(namespace_map, package)) {
-            continue;
-        }
-        const char *remainder = full + strlen(package) + 1;
-        char top_level[CBM_SZ_256];
-        size_t top_len = strcspn(remainder, ".");
-        if (top_len == 0 || top_len >= sizeof(top_level)) {
-            return NULL;
-        }
-        memcpy(top_level, remainder, top_len);
-        top_level[top_len] = '\0';
-        /* Only a top-level symbol of a file declaring this package qualifies;
-         * a nested class or method of the same name is not importable by
-         * `pkg.Name` and an ambiguous split-package name yields no edge. */
-        const cbm_gbuf_node_t *owner = scala_toplevel_lookup(scala_index, package, top_level);
-        if (!owner || !owner->qualified_name) {
-            return NULL;
-        }
-        if (wildcard || !strchr(remainder, '.')) {
-            return owner;
-        }
-        /* `import pkg.Owner.member`: the member must exist under the owner's
-         * QN. Binding the owner instead would mislabel the edge. Only object
-         * members are importable, so when Owner has a companion object its
-         * scope (Owner#object, CBM_SCALA_OBJECT_QN_SUFFIX) is tried before the
-         * class's. A name too long for the fenced probe still gets the plain one. */
-        static const char *const scopes[] = {CBM_SCALA_OBJECT_QN_SUFFIX, ""};
-        for (size_t si = 0; si < sizeof(scopes) / sizeof(scopes[0]); si++) {
-            char member_qn[CBM_SZ_512];
-            int n = snprintf(member_qn, sizeof(member_qn), "%s%s.%s", owner->qualified_name,
-                             scopes[si], remainder + top_len + 1);
-            if (n < 0 || n >= (int)sizeof(member_qn)) {
-                if (scopes[si][0]) {
-                    continue;
-                }
-                return NULL;
-            }
-            const cbm_gbuf_node_t *scoped = cbm_gbuf_find_named_by_qn(ctx->gbuf, member_qn);
-            if (scoped && scoped->label && import_targetable_label(scoped->label)) {
-                return scoped;
-            }
-        }
-        return NULL;
-    }
-    return NULL;
+    const cbm_gbuf_node_t *hit = resolve_scala_import_key(
+        ctx->gbuf, full, len, wildcard, source_file_qn, namespace_map, scala_index);
+    cbm_free(CBM_MEM_CLASS_OTHER, full == local ? NULL : full);
+    return hit;
 }
 
 /* Scala `package` clauses are resolved only by the fail-closed resolver above.
@@ -3301,13 +3572,13 @@ static bool kustomize_file_label(const char *label) {
 /* The Folder of a directory entry: plain, or `proj.pkg.base/` when a file
  * beside it shares the stem (cbm_stem_marks_t). */
 static const cbm_gbuf_node_t *kustomize_folder(const cbm_pipeline_ctx_t *ctx, const char *path) {
-    char *fqn = cbm_pipeline_fqn_folder(ctx->project_name, path);
+    char *fqn = cbm_pipeline_fqn_repo_folder(ctx->project_name, path);
     if (!fqn) {
         return NULL;
     }
     const cbm_gbuf_node_t *n = cbm_gbuf_find_by_qn(ctx->gbuf, fqn);
     if (!n || !n->label || strcmp(n->label, "Folder") != 0) {
-        char marked[PKGMAP_PATH_BUF];
+        char marked[PKGMAP_QN_BUF];
         int len = snprintf(marked, sizeof(marked), "%s/", fqn);
         n = len > 0 && (size_t)len < sizeof(marked) ? cbm_gbuf_find_by_qn(ctx->gbuf, marked) : NULL;
     }
@@ -3328,14 +3599,16 @@ static const cbm_gbuf_node_t *resolve_kustomize_entry(const cbm_pipeline_ctx_t *
     }
     /* "x.yaml" and "./x.yaml" name the same file; make every entry relative. */
     bool dotted = entry[0] == '.' && (entry[1] == '/' || (entry[1] == '.' && entry[2] == '/'));
-    char rel[PKGMAP_PATH_BUF];
-    snprintf(rel, sizeof(rel), "%s%s", dotted ? "" : "./", entry);
+    char rel[CBM_SZ_4K + PAIR_LEN];
+    int len = snprintf(rel, sizeof(rel), "%s%s", dotted ? "" : "./", entry);
+    if (len < 0 || (size_t)len >= sizeof(rel))
+        return NULL;
     char *path = cbm_pipeline_resolve_relative_import(source_rel, rel);
     if (!path) {
         return NULL;
     }
     const cbm_gbuf_node_t *found = NULL;
-    char *qn = cbm_pipeline_fqn_module(ctx->project_name, path);
+    char *qn = cbm_pipeline_fqn_repo_module(ctx->project_name, path, false);
     const cbm_gbuf_node_t *n = qn ? cbm_gbuf_find_by_qn(ctx->gbuf, qn) : NULL;
     free(qn);
     /* The Module must be the entry's own file: a directory entry `base`
@@ -3497,24 +3770,33 @@ static bool rust_path_text(const char *module_path, char *out, size_t outsz) {
     return true;
 }
 
-/* Split a Rust use path into its segments. False when the text is no plain
- * path (an unparsed form keeps the generic strategies). */
-static bool rust_path_split(const char *module_path, rust_path_t *out) {
+typedef enum {
+    RUST_PATH_UNPARSED,
+    RUST_PATH_OVERFLOW,
+    RUST_PATH_PARSED,
+} rust_path_status_t;
+
+static size_t rust_trim_path_tail(char *p, size_t len) {
+    while (len && (isspace((unsigned char)p[len - 1]) || p[len - 1] == ':'))
+        p[--len] = '\0';
+    return len;
+}
+
+/* Distinguish unsupported syntax from a path that exceeds the parser's capacity. */
+static rust_path_status_t rust_path_split(const char *module_path, rust_path_t *out) {
     memset(out, 0, sizeof(*out));
-    if (!module_path || !rust_path_text(module_path, out->buf, sizeof(out->buf))) {
-        return false;
+    if (!module_path) {
+        return RUST_PATH_UNPARSED;
+    }
+    if (!rust_path_text(module_path, out->buf, sizeof(out->buf))) {
+        return RUST_PATH_OVERFLOW;
     }
     char *p = (char *)rust_skip_ws(out->buf);
-    size_t len = strlen(p);
-    while (len > 0 && (isspace((unsigned char)p[len - SKIP_ONE]) || p[len - SKIP_ONE] == ':')) {
-        p[--len] = '\0';
-    }
+    size_t len = rust_trim_path_tail(p, strlen(p));
     if (len > 0 && p[len - SKIP_ONE] == '*') {
         out->glob = true;
         p[--len] = '\0';
-        while (len > 0 && (isspace((unsigned char)p[len - SKIP_ONE]) || p[len - SKIP_ONE] == ':')) {
-            p[--len] = '\0';
-        }
+        rust_trim_path_tail(p, len);
     }
     if (p[0] == ':' && p[SKIP_ONE] == ':') {
         out->global = true;
@@ -3531,45 +3813,51 @@ static bool rust_path_split(const char *module_path, rust_path_t *out) {
         }
         char *end = p;
         p = (char *)rust_skip_ws(p);
-        if (end == start || out->n >= RUST_USE_MAX_SEGS) {
-            return false;
+        if (end == start) {
+            return RUST_PATH_UNPARSED;
         }
         if (*p == ':' && p[SKIP_ONE] == ':') {
             p += PAIR_LEN;
         } else if (*p) {
-            return false;
+            return RUST_PATH_UNPARSED;
+        }
+        if (out->n >= RUST_USE_MAX_SEGS) {
+            return RUST_PATH_OVERFLOW;
         }
         *end = '\0';
         out->seg[out->n++] = start;
     }
-    return out->n > 0;
+    return out->n > 0 ? RUST_PATH_PARSED : RUST_PATH_UNPARSED;
 }
 
-/* The directory of the nearest Cargo.toml above source_rel ("" = the
- * repository root). False when no manifest is indexed above the file. */
-static bool rust_crate_dir(const cbm_pipeline_ctx_t *ctx, const char *source_rel, char *out,
-                           size_t outsz) {
-    int n = snprintf(out, outsz, "%s", source_rel);
-    if (n < 0 || (size_t)n >= outsz) {
-        return false;
-    }
+/* Lookup must reach the root even if the importing file exceeds the parser buffer. */
+static rust_path_status_t rust_crate_dir(const cbm_pipeline_ctx_t *ctx, const char *source_rel,
+                                         char *out, size_t outsz) {
+    char local[PKGMAP_PATH_BUF];
+    char *path = format_import_key(local, sizeof(local), "%s/Cargo.toml", source_rel);
+    if (!path)
+        return RUST_PATH_OVERFLOW;
+    size_t len = strlen(source_rel);
+    rust_path_status_t status = RUST_PATH_UNPARSED;
     for (;;) {
-        char *slash = strrchr(out, '/');
-        if (slash) {
-            *slash = '\0';
-        } else {
-            out[0] = '\0';
+        while (len && path[len - 1] != '/')
+            len--;
+        memcpy(path + len, "Cargo.toml", sizeof("Cargo.toml"));
+        if (cbm_pipeline_file_node(ctx->gbuf, ctx->project_name, path)) {
+            size_t dir_len = len ? len - 1 : 0;
+            status = dir_len < outsz ? RUST_PATH_PARSED : RUST_PATH_OVERFLOW;
+            if (status == RUST_PATH_PARSED) {
+                memcpy(out, path, dir_len);
+                out[dir_len] = '\0';
+            }
+            break;
         }
-        char manifest[PKGMAP_PATH_BUF];
-        n = snprintf(manifest, sizeof(manifest), "%s%sCargo.toml", out, out[0] ? "/" : "");
-        if (n > 0 && (size_t)n < sizeof(manifest) &&
-            cbm_pipeline_file_node(ctx->gbuf, ctx->project_name, manifest)) {
-            return true;
-        }
-        if (!slash) {
-            return false;
-        }
+        if (!len)
+            break;
+        len--;
     }
+    cbm_free(CBM_MEM_CLASS_OTHER, path == local ? NULL : path);
+    return status;
 }
 
 /* The module root of the crate target holding source_rel in the package at
@@ -3699,18 +3987,8 @@ static bool rust_use_finish(rust_use_t *u, int from) {
     return true;
 }
 
-/* Classify one Rust import of source_rel and, for SCOPED, fill *u. */
-static rust_use_kind_t rust_use_scope(const cbm_pipeline_ctx_t *ctx, const char *source_rel,
-                                      const char *module_path, rust_use_t *u) {
-    char crate_dir[PKGMAP_PATH_BUF];
-    char own[PKGMAP_PATH_BUF] = "";
-    bool is_root = false;
-    if (!source_rel || !rust_path_split(module_path, &u->p) ||
-        !rust_crate_dir(ctx, source_rel, crate_dir, sizeof(crate_dir)) ||
-        !rust_module_root(source_rel, crate_dir, u->root, sizeof(u->root), &is_root) ||
-        (!is_root && !rust_file_module(source_rel, u->root, own, sizeof(own)))) {
-        return RUST_USE_UNSCOPED;
-    }
+static rust_use_kind_t rust_scoped_path(const cbm_pipeline_ctx_t *ctx, const char *own,
+                                        rust_use_t *u) {
     u->path[0] = '\0';
     u->ncands = 0;
     const char *head = u->p.seg[0];
@@ -3735,6 +4013,25 @@ static rust_use_kind_t rust_use_scope(const cbm_pipeline_ctx_t *ctx, const char 
         return RUST_USE_NO_TARGET; /* std, core, a dependency */
     }
     return rust_use_finish(u, from) ? RUST_USE_SCOPED : RUST_USE_NO_TARGET;
+}
+
+/* Only a missing crate or unsupported syntax permits generic name lookup. */
+static rust_use_kind_t rust_use_scope(const cbm_pipeline_ctx_t *ctx, const char *source_rel,
+                                      const char *module_path, rust_use_t *u) {
+    rust_path_status_t path = rust_path_split(module_path, &u->p);
+    if (!source_rel || path == RUST_PATH_UNPARSED)
+        return RUST_USE_UNSCOPED;
+    char crate_dir[PKGMAP_PATH_BUF];
+    rust_path_status_t crate = rust_crate_dir(ctx, source_rel, crate_dir, sizeof(crate_dir));
+    if (crate == RUST_PATH_UNPARSED)
+        return RUST_USE_UNSCOPED;
+    char own[PKGMAP_PATH_BUF] = "";
+    bool is_root = false;
+    if (crate == RUST_PATH_OVERFLOW || path == RUST_PATH_OVERFLOW ||
+        !rust_module_root(source_rel, crate_dir, u->root, sizeof(u->root), &is_root) ||
+        (!is_root && !rust_file_module(source_rel, u->root, own, sizeof(own))))
+        return RUST_USE_NO_TARGET;
+    return rust_scoped_path(ctx, own, u);
 }
 
 int cbm_pipeline_rust_project_import_names(const cbm_pipeline_ctx_t *ctx, const char *source_rel,
@@ -4010,26 +4307,141 @@ static const cbm_gbuf_node_t *resolve_import_strategies(
     return cbm_include_path_accepts(ctx, source_rel, src_lang, imp, t) ? t : NULL;
 }
 
-/* The first file of a namespace, by path, that is not the importing one: what
- * an import of the whole package stands for. `list` is the namespace map's
- * value, a '\n'-delimited list of __file__ QNs. */
-static const cbm_gbuf_node_t *first_namespace_file(const cbm_gbuf_t *gbuf, const char *list,
-                                                   const char *source_file_qn, bool php_only) {
-    for (const char *seg = list; seg && *seg;) {
-        const char *eol = strchr(seg, '\n');
-        size_t len = eol ? (size_t)(eol - seg) : strlen(seg);
-        char qbuf[1024];
-        if (len > 0 && len < sizeof(qbuf)) {
-            memcpy(qbuf, seg, len);
-            qbuf[len] = '\0';
-            const cbm_gbuf_node_t *n = cbm_gbuf_find_by_qn(gbuf, qbuf);
-            if (n && (!php_only || node_in_php_file(n)) &&
-                (!source_file_qn || strcmp(n->qualified_name, source_file_qn) != 0) &&
-                !declaring_file_is_scala(n)) {
-                return n;
+/* A namespace bucket is a newline-delimited list of declaring file QNs. */
+static const cbm_gbuf_node_t *namespace_bucket_node(const cbm_gbuf_t *gbuf, const char **cursor) {
+    const char *entry = *cursor;
+    const char *eol = strchr(entry, '\n');
+    *cursor = eol ? eol + SKIP_ONE : NULL;
+    if (!eol) {
+        return cbm_gbuf_find_by_qn(gbuf, entry);
+    }
+    char local[PKGMAP_PATH_BUF];
+    char *qn = import_text_copy(entry, (size_t)(eol - entry), local, sizeof(local));
+    const cbm_gbuf_node_t *node = qn ? cbm_gbuf_find_by_qn(gbuf, qn) : NULL;
+    cbm_free(CBM_MEM_CLASS_OTHER, qn == local ? NULL : qn);
+    return node;
+}
+
+/* Remove import decorations and collapse separators to match namespace keys. */
+static void normalize_import_namespace(char *name) {
+    char *brace = strchr(name, '{');
+    if (brace) {
+        *brace = '\0';
+    }
+    char *as = strstr(name, " as ");
+    if (as) {
+        *as = '\0';
+    }
+    char *end = name;
+    for (const char *p = name; *p; p++) {
+        char c = *p == '\\' || *p == ':' || *p == '/' ? '.' : *p;
+        if (c != '.' || end == name || end[-1] != '.') {
+            *end++ = c;
+        }
+    }
+    while (end > name && (end[-1] == '*' || end[-1] == '.' || end[-1] == ' ')) {
+        end--;
+    }
+    *end = '\0';
+}
+
+/* Try the full namespace and shorter prefixes, picking the first eligible
+ * declaring file in each bucket. */
+static const cbm_gbuf_node_t *resolve_declared_namespace(const cbm_gbuf_t *gbuf,
+                                                         const CBMHashTable *map,
+                                                         const char *module_path,
+                                                         const char *source_file_qn,
+                                                         bool php_only) {
+    char local[PKGMAP_PATH_BUF];
+    char *norm = import_text_copy(module_path, strlen(module_path), local, sizeof(local));
+    if (!norm) {
+        return NULL;
+    }
+    normalize_import_namespace(norm);
+    const cbm_gbuf_node_t *hit = NULL;
+    for (;;) {
+        const char *cursor = cbm_ht_get(map, norm);
+        while (cursor && *cursor) {
+            const cbm_gbuf_node_t *node = namespace_bucket_node(gbuf, &cursor);
+            if (node && (!source_file_qn || strcmp(node->qualified_name, source_file_qn) != 0) &&
+                (!php_only || node_in_php_file(node)) && !declaring_file_is_scala(node)) {
+                hit = node;
+                goto done;
             }
         }
-        seg = eol ? eol + 1 : NULL;
+        char *dot = strrchr(norm, '.');
+        if (!dot) {
+            break;
+        }
+        *dot = '\0';
+    }
+done:
+    cbm_free(CBM_MEM_CLASS_OTHER, norm == local ? NULL : norm);
+    return hit;
+}
+
+/* Resolve one name with a stable winner under parallel node registration. */
+static const cbm_gbuf_node_t *find_import_symbol(const cbm_pipeline_ctx_t *ctx,
+                                                 const char *source_rel, const char *source_file_qn,
+                                                 const CBMImport *imp, const char *name,
+                                                 bool enclosing, bool php_only, bool py_external,
+                                                 CBMLanguage language) {
+    const cbm_gbuf_node_t **hits = NULL;
+    int n = 0;
+    if (cbm_gbuf_find_by_name(ctx->gbuf, name, &hits, &n) != 0 || !hits) {
+        return NULL;
+    }
+    const cbm_gbuf_node_t *best = NULL;
+    /* Deterministic winner: hits[] is in node-registration order,
+     * which under parallel extraction varies run to run — taking
+     * the FIRST targetable hit made the same import resolve to
+     * different same-named nodes across runs (xfs: 360 flickering
+     * IMPORTS diff lines between two MT runs). Pick the candidate
+     * with the lexicographically smallest qualified name instead:
+     * stable, content-derived, identical for ST and MT. */
+    for (int i = 0; i < n; i++) {
+        const cbm_gbuf_node_t *cand = hits[i];
+        if (!cand || (php_only && !node_in_php_file(cand)) ||
+            !import_targetable_label(cand->label)) {
+            continue;
+        }
+        /* A Python def-local (#1548) is no importable name. */
+        if ((language == CBM_LANG_VB6 && !cbm_label_is_type_like(cand->label)) ||
+            import_candidate_is_python_local(ctx->gbuf, cand)) {
+            continue;
+        }
+        /* Nor is a generated member (a Java record's implicit
+         * accessor, an instance method no import can name). It is
+         * registered by qualified name only, and a package segment
+         * that merely spells it (`javax.crypto.spec` -> spec())
+         * must not bind the import -- or every use of the
+         * imported name -- to it. */
+        if (cbm_node_props_generated(cand->properties_json)) {
+            continue;
+        }
+        if (source_file_qn && cand->qualified_name &&
+            strcmp(cand->qualified_name, source_file_qn) == 0) {
+            continue; /* self */
+        }
+        if (py_external && python_external_hit_rejected(imp, name, enclosing, cand)) {
+            continue; /* #2127: not the external module's symbol */
+        }
+        if (!best || import_hit_before(language, source_rel, cand, best)) {
+            best = cand;
+        }
+    }
+    return best;
+}
+
+/* A whole-package import targets the first eligible declaring file. */
+static const cbm_gbuf_node_t *first_namespace_file(const cbm_gbuf_t *gbuf, const char *list,
+                                                   const char *source_file_qn, bool php_only) {
+    while (list && *list) {
+        const cbm_gbuf_node_t *node = namespace_bucket_node(gbuf, &list);
+        if (node && (!source_file_qn || strcmp(node->qualified_name, source_file_qn) != 0) &&
+            (!php_only || node_in_php_file(node)) && !declaring_file_is_scala(node)) {
+            return node;
+        }
     }
     return NULL;
 }
@@ -4131,6 +4543,120 @@ static const cbm_gbuf_node_t *resolve_declared_import(
     return generated;
 }
 
+/* Collect the final path segments, closest to the imported member first.
+ * A dotted member import may bind to its enclosing type. */
+static size_t import_fallback_segments(char *path, const char **cands, size_t count,
+                                       size_t capacity) {
+    for (char *p = path; *p; p++) {
+        if (*p == '\\' || *p == ':' || *p == '/') {
+            *p = '.';
+        }
+    }
+    char *end = path + strlen(path);
+    while (end > path && count < capacity) {
+        char *seg = end;
+        while (seg > path && seg[-1] != '.') {
+            seg--;
+        }
+        if (*seg && strcmp(seg, "*") != 0) {
+            bool duplicate = false;
+            for (size_t i = 0; i < count; i++) {
+                if (strcmp(cands[i], seg) == 0) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (!duplicate) {
+                cands[count++] = seg;
+            }
+        }
+        if (seg == path) {
+            break;
+        }
+        end = seg - 1;
+        *end = '\0';
+    }
+    return count;
+}
+
+static const cbm_gbuf_node_t *resolve_import_symbol_fallback(
+    const cbm_pipeline_ctx_t *ctx, const char *source_rel, const char *source_file_qn,
+    const CBMImport *imp, CBMLanguage src_lang, CBMLanguage language, bool php_only) {
+    char symbuf[256];
+    size_t len;
+    const char *spelled = import_candidate_symbol(imp->module_path, &len);
+    char *sym = spelled ? import_text_copy(spelled, len, symbuf, sizeof(symbuf)) : NULL;
+    /* Use local_name only when the specifier provides no name. It may be an alias. */
+    const char *name = spelled ? sym : imp->local_name;
+    const char *cands[8];
+    size_t count = 0;
+    if (name && *name && strcmp(name, "*") != 0) {
+        cands[count++] = name;
+    }
+    char local[PKGMAP_PATH_BUF];
+    size_t path_len = (size_t)(import_path_body_end(imp->module_path) - imp->module_path);
+    char *path = import_text_copy(imp->module_path, path_len, local, sizeof(local));
+    if (path) {
+        count = import_fallback_segments(path, cands, count, sizeof(cands) / sizeof(cands[0]));
+    }
+
+    /* #2127: an external Python import may only bind to a hit spelling its chain. */
+    bool py_external =
+        src_lang == CBM_LANG_PYTHON && !python_import_module_in_project(ctx, imp->module_path);
+    const cbm_gbuf_node_t *hit = NULL;
+    for (size_t i = 0; i < count && !hit; i++) {
+        hit = find_import_symbol(ctx, source_rel, source_file_qn, imp, cands[i], i > 0, php_only,
+                                 py_external, language);
+    }
+    cbm_free(CBM_MEM_CLASS_OTHER, path == local ? NULL : path);
+    cbm_free(CBM_MEM_CLASS_OTHER, sym == symbuf ? NULL : sym);
+    return hit;
+}
+
+/* Resolve a glob or a crate-relative module, then try its module prefixes. */
+static const cbm_gbuf_node_t *resolve_import_module_fallback(const cbm_pipeline_ctx_t *ctx,
+                                                             const char *source_rel,
+                                                             const char *source_file_qn,
+                                                             const char *module_path,
+                                                             bool php_only) {
+    char local[PKGMAP_PATH_BUF];
+    size_t len = (size_t)(import_path_body_end(module_path) - module_path);
+    char *path = import_text_copy(module_path, len, local, sizeof(local));
+    if (!path) {
+        return NULL;
+    }
+    /* Collapse Rust's :: to / and remove glob and whitespace decorations. */
+    char *end = path;
+    for (const char *p = path; *p; p++) {
+        if (*p == ':') {
+            if (end == path || end[-1] != '/') {
+                *end++ = '/';
+            }
+        } else if (*p != '*' && *p != ' ') {
+            *end++ = *p;
+        }
+    }
+    while (end > path && end[-1] == '/') {
+        end--;
+    }
+    *end = '\0';
+
+    char *body = path;
+    static const char *prefixes[] = {"crate/", "self/", "super/", NULL};
+    for (const char **prefix = prefixes; *prefix; prefix++) {
+        size_t length = strlen(*prefix);
+        if (strncmp(body, *prefix, length) == 0) {
+            body += length;
+            break;
+        }
+    }
+    const cbm_gbuf_node_t *hit =
+        *body ? resolve_module_prefixes(ctx, source_rel, source_file_qn, body, 0, false, php_only)
+              : NULL;
+    cbm_free(CBM_MEM_CLASS_OTHER, path == local ? NULL : path);
+    return hit;
+}
+
 static const cbm_gbuf_node_t *resolve_import_after_path(
     const cbm_pipeline_ctx_t *ctx, const char *source_rel, const char *source_file_qn,
     const CBMImport *imp, CBMHashTable *namespace_map, CBMLanguage src_lang, bool php_only,
@@ -4203,241 +4729,27 @@ static const cbm_gbuf_node_t *resolve_import_after_path(
         return resolve_scala_namespace_import(ctx, source_file_qn, imp, namespace_map, scala_index);
     }
 
-    /* Strategy 2: namespace map.  `using App.Utils`, `import com.example.Foo`,
-     * `use App\Utils\Helper` name a NAMESPACE (or a member of it) that the
-     * path-based QN cannot express.  Try the full module path and progressively
-     * shorter prefixes (dropping the trailing member segment) so both a bare
-     * namespace import and a member import resolve to the declaring file. */
+    /* Strategy 2: namespace imports independent of the repository layout. */
     if (namespace_map) {
-        /* Normalize separators to '.' for namespace keys (PHP uses '\\').
-         * Strip decorations first so `com.example.Util as U`, `crate::ops::*`
-         * and `App\Utils\{A, B}` reduce to a clean dotted path. */
-        char norm[1024];
-        snprintf(norm, sizeof(norm), "%s", imp->module_path);
-        char *brace = strchr(norm, '{');
-        if (brace) {
-            *brace = '\0'; /* drop the group; the prefix is the namespace */
-        }
-        char *as = strstr(norm, " as ");
-        if (as) {
-            *as = '\0';
-        }
-        for (char *p = norm; *p; p++) {
-            if (*p == '\\' || *p == ':' || *p == '/') {
-                *p = '.';
-            }
-        }
-        /* Strip trailing glob/separator noise. */
-        size_t nl = strlen(norm);
-        while (nl > 0 && (norm[nl - 1] == '*' || norm[nl - 1] == '.' || norm[nl - 1] == ' ')) {
-            norm[--nl] = '\0';
-        }
-        /* Collapse any "::"-induced empty segments ("a..b" → "a.b"). */
-        for (;;) {
-            char *dd = strstr(norm, "..");
-            if (!dd) {
-                break;
-            }
-            memmove(dd, dd + 1, strlen(dd + 1) + 1);
-        }
-        for (;;) {
-            const cbm_gbuf_node_t *n = first_namespace_file(
-                ctx->gbuf, cbm_ht_get(namespace_map, norm), source_file_qn, php_only);
-            if (n) {
-                return n;
-            }
-            char *dot = strrchr(norm, '.');
-            if (!dot) {
-                break;
-            }
-            *dot = '\0';
+        const cbm_gbuf_node_t *declared = resolve_declared_namespace(
+            ctx->gbuf, namespace_map, imp->module_path, source_file_qn, php_only);
+        if (declared) {
+            return declared;
         }
     }
 
-    /* Strategy 3: symbol-name fallback.  Derive a representative imported
-     * symbol (handling alias / glob / grouped forms) and match it against an
-     * in-graph definition of the same simple name in another file
-     * (Rust `helper`, Java `Util`, Kotlin grouped, ...).
-     * Gated per importing-file language, like Strategy 1b above (#1934). */
-    char symbuf[256];
-    /* Prefer the clean candidate from the module path; the local_name may be an
-     * alias (Rust `as h`, Kotlin `as U`) that names no real symbol. */
-    const char *seg = import_candidate_symbol(imp->module_path, symbuf, sizeof(symbuf));
-    if (!seg && imp->local_name && imp->local_name[0] && strcmp(imp->local_name, "*") != 0) {
-        seg = imp->local_name;
-    }
-    /* Build the candidate symbol list: the derived symbol plus, when the import
-     * is a dotted member path like `com.example.Config.DEFAULT`, the enclosing
-     * type segments (`Config`).  This resolves object/class-member imports to
-     * the declaring type when the leaf member isn't an importable node. */
-    const char *cands[8];
-    int ncands = 0;
-    if (seg && seg[0] && strcmp(seg, "*") != 0) {
-        cands[ncands++] = seg;
-    }
-    {
-        /* Strip decorations, normalize separators to '.', and collect the
-         * trailing path segments (last first) as fallback candidates. */
-        char mp[1024];
-        snprintf(mp, sizeof(mp), "%s", imp->module_path);
-        char *br = strchr(mp, '{');
-        if (br) {
-            *br = '\0';
-        }
-        char *as3 = strstr(mp, " as ");
-        if (as3) {
-            *as3 = '\0';
-        }
-        for (char *p = mp; *p; p++) {
-            if (*p == '\\' || *p == ':' || *p == '/') {
-                *p = '.';
-            }
-        }
-        /* Walk segments from the end. */
-        char *end = mp + strlen(mp);
-        while (end > mp && ncands < 8) {
-            char *dot = NULL;
-            for (char *p = end - 1; p >= mp; p--) {
-                if (*p == '.') {
-                    dot = p;
-                    break;
-                }
-            }
-            const char *s = dot ? dot + 1 : mp;
-            if (s[0] && strcmp(s, "*") != 0) {
-                bool dup = false;
-                for (int k = 0; k < ncands; k++) {
-                    if (strcmp(cands[k], s) == 0) {
-                        dup = true;
-                        break;
-                    }
-                }
-                if (!dup) {
-                    cands[ncands++] = s;
-                }
-            }
-            if (!dot) {
-                break;
-            }
-            *dot = '\0';
-            end = dot;
-        }
-        /* #2127: a Python import whose module is not in the project (stdlib /
-         * third party) may only fall back to a hit that spells its chain. */
-        const bool py_external =
-            symbol_fallback_allowed && src_lang == CBM_LANG_PYTHON &&
-            !python_import_module_in_project(ctx, source_rel, imp->module_path);
-        for (int ci = 0; symbol_fallback_allowed && ci < ncands; ci++) {
-            const cbm_gbuf_node_t **hits = NULL;
-            int n = 0;
-            if (cbm_gbuf_find_by_name(ctx->gbuf, cands[ci], &hits, &n) == 0 && hits) {
-                /* Deterministic winner: hits[] is in node-registration order,
-                 * which under parallel extraction varies run to run — taking
-                 * the FIRST targetable hit made the same import resolve to
-                 * different same-named nodes across runs (xfs: 360 flickering
-                 * IMPORTS diff lines between two MT runs). Pick the candidate
-                 * with the lexicographically smallest qualified name instead:
-                 * stable, content-derived, identical for ST and MT. */
-                const cbm_gbuf_node_t *best = NULL;
-                for (int i = 0; i < n; i++) {
-                    const cbm_gbuf_node_t *cand = hits[i];
-                    if (!cand || (php_only && !node_in_php_file(cand)) ||
-                        !import_targetable_label(cand->label)) {
-                        continue;
-                    }
-                    /* A VB6 import is `Implements IFoo`: it names a class,
-                     * never a same-named property or procedure (an
-                     * `Implements EncoderFallback` took a same-named Method,
-                     * and the parallel route's INHERITS, which follows the
-                     * import, was lost; #2564). */
-                    if (language == CBM_LANG_VB6 && !cbm_label_is_type_like(cand->label)) {
-                        continue;
-                    }
-                    /* A Python def-local (#1548) is no importable name. */
-                    if (import_candidate_is_python_local(ctx->gbuf, cand)) {
-                        continue;
-                    }
-                    /* Nor is a generated member (a Java record's implicit
-                     * accessor, an instance method no import can name). It is
-                     * registered by qualified name only, and a package segment
-                     * that merely spells it (`javax.crypto.spec` -> spec())
-                     * must not bind the import -- or every use of the
-                     * imported name -- to it. */
-                    if (cbm_node_props_generated(cand->properties_json)) {
-                        continue;
-                    }
-                    if (source_file_qn && cand->qualified_name &&
-                        strcmp(cand->qualified_name, source_file_qn) == 0) {
-                        continue; /* self */
-                    }
-                    if (py_external && python_external_hit_rejected(imp, cands[ci], ci > 0, cand)) {
-                        continue; /* #2127: not the external module's symbol */
-                    }
-                    if (!best || import_hit_before(language, source_rel, cand, best)) {
-                        best = cand;
-                    }
-                }
-                if (best) {
-                    return best;
-                }
-            }
+    /* Strategy 3: match the import's symbol or enclosing type by name. */
+    if (symbol_fallback_allowed) {
+        const cbm_gbuf_node_t *symbol = resolve_import_symbol_fallback(
+            ctx, source_rel, source_file_qn, imp, src_lang, language, php_only);
+        if (symbol) {
+            return symbol;
         }
     }
 
-    /* Strategy 4: crate-relative module path → File/Module node.  Rust glob
-     * `use crate::ops::*` names a module, not a symbol; strip the glob and the
-     * `crate::`/`self::`/`super::` prefix, convert `::`→`/`, then resolve the
-     * remaining path (and successive prefixes) to a Module/File node. */
-    {
-        char mp[1024];
-        snprintf(mp, sizeof(mp), "%s", imp->module_path);
-        char *brace = strchr(mp, '{');
-        if (brace) {
-            *brace = '\0';
-        }
-        char *as2 = strstr(mp, " as ");
-        if (as2) {
-            *as2 = '\0';
-        }
-        /* Convert "::" → "/" (drop the doubled colon cleanly). */
-        char clean[1024] = ""; /* first byte defined even on the zero-write path */
-        size_t ci = 0;
-        for (const char *p = mp; *p && ci + 1 < sizeof(clean); p++) {
-            if (*p == ':') {
-                if (ci > 0 && clean[ci - 1] == '/') {
-                    continue; /* collapse "::" → single "/" */
-                }
-                clean[ci++] = '/';
-            } else if (*p == '*' || *p == ' ') {
-                continue;
-            } else {
-                clean[ci++] = *p;
-            }
-        }
-        clean[ci] = '\0';
-        /* Drop trailing slashes. */
-        while (ci > 0 && clean[ci - 1] == '/') {
-            clean[--ci] = '\0';
-        }
-        /* Strip a leading crate-relative prefix. */
-        const char *body = clean;
-        static const char *prefixes[] = {"crate/", "self/", "super/", NULL};
-        for (const char **pf = prefixes; *pf; pf++) {
-            size_t pl = strlen(*pf);
-            if (strncmp(body, *pf, pl) == 0) {
-                body += pl;
-                break;
-            }
-        }
-        if (body[0]) {
-            char work[1024];
-            snprintf(work, sizeof(work), "%s", body);
-            return resolve_module_prefixes(ctx, source_rel, source_file_qn, work, 0, false,
-                                           php_only);
-        }
-    }
-
-    return NULL;
+    /* Strategy 4: try the normalized module path and its prefixes. */
+    return resolve_import_module_fallback(ctx, source_rel, source_file_qn, imp->module_path,
+                                          php_only);
 }
 
 /* ── PHP `use` of a namespaced name (#1186 follow-up) ─────────────── */
@@ -4486,17 +4798,7 @@ static php_use_shape_t php_use_shape(const char *source_rel, const CBMImport *im
 static const cbm_gbuf_node_t *php_bucket_next(const cbm_gbuf_t *gbuf, const char **cursor,
                                               const char *source_file_qn) {
     while (*cursor && **cursor) {
-        const char *seg = *cursor;
-        const char *eol = strchr(seg, '\n');
-        size_t len = eol ? (size_t)(eol - seg) : strlen(seg);
-        *cursor = eol ? eol + SKIP_ONE : NULL;
-        char qbuf[CBM_SZ_1K];
-        if (len == 0 || len >= sizeof(qbuf)) {
-            continue;
-        }
-        memcpy(qbuf, seg, len);
-        qbuf[len] = '\0';
-        const cbm_gbuf_node_t *n = cbm_gbuf_find_by_qn(gbuf, qbuf);
+        const cbm_gbuf_node_t *n = namespace_bucket_node(gbuf, cursor);
         if (n && n->label && strcmp(n->label, "File") == 0 && node_in_php_file(n) &&
             (!source_file_qn || strcmp(n->qualified_name, source_file_qn) != 0)) {
             return n;
@@ -4540,11 +4842,11 @@ static const cbm_gbuf_node_t *resolve_php_declared_use(const cbm_pipeline_ctx_t 
                                                        const CBMImport *imp,
                                                        CBMHashTable *namespace_map) {
     const char *name = imp->module_path[0] == '\\' ? imp->module_path + SKIP_ONE : imp->module_path;
-    char key[CBM_SZ_1K];
-    if (strlen(name) >= sizeof(key)) {
+    char local[CBM_SZ_1K];
+    char *key = import_text_copy(name, strlen(name), local, sizeof(local));
+    if (!key) {
         return NULL;
     }
-    snprintf(key, sizeof(key), "%s", name);
     for (char *p = key; *p; p++) {
         if (*p == '\\') {
             *p = '.';
@@ -4566,7 +4868,25 @@ static const cbm_gbuf_node_t *resolve_php_declared_use(const cbm_pipeline_ctx_t 
         const char *cursor = parent_bucket;
         hit = php_bucket_next(ctx->gbuf, &cursor, source_file_qn);
     }
+    cbm_free(CBM_MEM_CLASS_OTHER, key == local ? NULL : key);
     return hit;
+}
+
+static bool import_is_node_builtin(CBMLanguage language, const CBMImport *imp) {
+    return (language == CBM_LANG_JAVASCRIPT || language == CBM_LANG_TYPESCRIPT ||
+            language == CBM_LANG_TSX) &&
+           imp->module_path && strncmp(imp->module_path, "node:", sizeof("node:") - 1) == 0;
+}
+
+void cbm_pipeline_format_import_edge(char *props, size_t capacity, CBMLanguage language,
+                                     const CBMImport *imp) {
+    char local_name[CBM_SZ_128];
+    cbm_json_escape(local_name, sizeof(local_name), imp->local_name ? imp->local_name : "");
+    bool node_builtin = import_is_node_builtin(language, imp);
+    /* Keep the binding through existing resolution passes. With the marker appended,
+     * equal-key graph dedup prefers the unmarked JSON of any real import ('}' > ','). */
+    snprintf(props, capacity, "{\"local_name\":\"%s\"%s}", local_name,
+             node_builtin ? ",\"node_builtin_compat\":true" : "");
 }
 
 const cbm_gbuf_node_t *cbm_pipeline_resolve_import_node(const cbm_pipeline_ctx_t *ctx,
@@ -4645,7 +4965,7 @@ const cbm_gbuf_node_t *cbm_pipeline_resolve_import_node(const cbm_pipeline_ctx_t
  * bytes, so that no name is cut: a cut name is another name, and a cut text is
  * no JSON. Escaping makes six characters of a control byte, at most two of any
  * other. */
-enum { IMPORT_PROPS_KEYS = CBM_SZ_64, JSON_ESCAPE_GROWTH = 6 };
+enum { IMPORT_PROPS_KEYS = CBM_SZ_128, JSON_ESCAPE_GROWTH = 6 };
 
 static size_t import_props_size(const char *local, const char *member) {
     return IMPORT_PROPS_KEYS + (JSON_ESCAPE_GROWTH * (strlen(local) + strlen(member)));
@@ -4662,7 +4982,7 @@ static int import_props_put(char *buf, int cap, int n, const char *text) {
 }
 
 static void import_props_write(char *buf, size_t size, const CBMImport *imp, const char *local,
-                               const char *member) {
+                               const char *member, bool node_builtin) {
     int cap = (int)size;
     int n = import_props_put(buf, cap, 0, "{\"local_name\":\"");
     n += cbm_json_escape(buf + n, cap - n, local);
@@ -4675,7 +4995,14 @@ static void import_props_write(char *buf, size_t size, const CBMImport *imp, con
         n = import_props_put(buf, cap, n, "\",\"reexport\":\"namespace");
     }
     bool stand_in = imp->local_name_synthesized && imp->reexport == CBM_REEXPORT_NONE;
-    (void)import_props_put(buf, cap, n, stand_in ? "\"," CBM_IMPORT_PROP_STAND_IN "}" : "\"}");
+    n = import_props_put(buf, cap, n, "\"");
+    if (stand_in) {
+        n = import_props_put(buf, cap, n, "," CBM_IMPORT_PROP_STAND_IN);
+    }
+    if (node_builtin) {
+        n = import_props_put(buf, cap, n, ",\"node_builtin_compat\":true");
+    }
+    (void)import_props_put(buf, cap, n, "}");
 }
 
 void cbm_pipeline_insert_import_edge(const cbm_pipeline_ctx_t *ctx, const char *rel,
@@ -4687,7 +5014,8 @@ void cbm_pipeline_insert_import_edge(const cbm_pipeline_ctx_t *ctx, const char *
     char small[CBM_SZ_1K];
     char *props = size <= sizeof(small) ? small : (char *)cbm_alloc(CBM_MEM_CLASS_OTHER, size);
     if (props) {
-        import_props_write(props, size, imp, local, member);
+        CBMLanguage lang = cbm_language_for_filename(path_leaf(rel));
+        import_props_write(props, size, imp, local, member, import_is_node_builtin(lang, imp));
     }
     /* Out of memory: the dependency alone, without its names. */
     cbm_gbuf_insert_edge(ctx->gbuf, source->id, target->id, "IMPORTS", props ? props : "{}");
@@ -4695,6 +5023,25 @@ void cbm_pipeline_insert_import_edge(const cbm_pipeline_ctx_t *ctx, const char *
         cbm_free(CBM_MEM_CLASS_OTHER, props);
     }
     cbm_pxc_ts_barrels_request(barrels, rel, imp, target);
+}
+
+static const cbm_gbuf_node_t *php_declared_base_file(const cbm_gbuf_t *gbuf,
+                                                     const CBMHashTable *map, const char *name,
+                                                     const char *last) {
+    char local[CBM_SZ_1K];
+    char *key = import_text_copy(name, (size_t)(last - name), local, sizeof(local));
+    if (!key) {
+        return NULL;
+    }
+    for (char *p = key; *p; p++) {
+        if (*p == '\\') {
+            *p = '.';
+        }
+    }
+    const cbm_gbuf_node_t *file =
+        php_bucket_declaring(gbuf, cbm_ht_get(map, key), NULL, last + SKIP_ONE);
+    cbm_free(CBM_MEM_CLASS_OTHER, key == local ? NULL : key);
+    return file;
 }
 
 /* PHP (#3124): the project type base `b` of `def` names, read from its fully
@@ -4728,19 +5075,7 @@ bool cbm_pipeline_php_base_type(const cbm_gbuf_t *gbuf, const CBMDefinition *def
     imp.kind = CBM_IMPORT_KIND_DEFAULT;
     const cbm_gbuf_node_t *file = NULL;
     if (resolve_php_psr4_class(gbuf, NULL, &imp, &file) != PSR4_RESOLVED) {
-        char key[CBM_SZ_1K];
-        size_t ns_len = (size_t)(last - name);
-        if (ns_len >= sizeof(key)) {
-            return false;
-        }
-        memcpy(key, name, ns_len);
-        key[ns_len] = '\0';
-        for (char *p = key; *p; p++) {
-            if (*p == '\\') {
-                *p = '.';
-            }
-        }
-        file = php_bucket_declaring(gbuf, (const char *)cbm_ht_get(nsmap, key), NULL, leaf);
+        file = php_declared_base_file(gbuf, nsmap, name, last);
     }
     if (!file || !file->file_path) {
         return true;
@@ -5132,7 +5467,6 @@ int cbm_pipeline_php_create_import_edges(cbm_pipeline_ctx_t *ctx, const CBMFileR
                 continue;
             yyjson_mut_val *copy = yyjson_val_mut_copy(doc, value);
             if (!copy || !yyjson_mut_obj_add_val(doc, root, name, copy)) {
-                ok = false;
                 goto done;
             }
         }
@@ -5150,7 +5484,6 @@ int cbm_pipeline_php_create_import_edges(cbm_pipeline_ctx_t *ctx, const CBMFileR
         yyjson_mut_val *entry =
             php_binding_json(doc, imp, targets[i] ? targets[i]->qualified_name : NULL);
         if (!entry || !yyjson_mut_arr_add_val(manifest, entry)) {
-            ok = false;
             goto done;
         }
     }
@@ -5210,7 +5543,7 @@ done:
 /* The File node of the path `rel`, or NULL. */
 static const cbm_gbuf_node_t *file_node_of(const cbm_gbuf_t *gbuf, const char *project_name,
                                            const char *rel) {
-    char *qn = cbm_pipeline_fqn_compute(project_name, rel, "__file__");
+    char *qn = cbm_pipeline_fqn_file(project_name, rel);
     const cbm_gbuf_node_t *file = qn ? cbm_gbuf_find_by_qn(gbuf, qn) : NULL;
     free(qn);
     return file;
@@ -5326,36 +5659,102 @@ bool cbm_pipeline_php_vendor_usage(const cbm_php_vendor_names_t *value, const CB
 /* Persist a file's package clause on its File node so an incremental run
  * can rebuild the namespace map and the Scala index for the files it does
  * not re-extract (see incr_load_stored_namespaces). */
-static void file_node_set_package(const cbm_pipeline_ctx_t *ctx, const char *file_qn,
-                                  const char *namespace_name) {
+static bool file_node_set_package(const cbm_pipeline_ctx_t *ctx, const char *file_qn,
+                                  const char *rel, const char *namespace_name) {
     cbm_gbuf_node_t *node = (cbm_gbuf_node_t *)cbm_gbuf_find_by_qn(ctx->gbuf, file_qn);
-    if (!node || !node->label || strcmp(node->label, "File") != 0) {
-        return;
+    if (!node || !node->label || strcmp(node->label, "File") != 0 || !node->file_path ||
+        strcmp(node->file_path, rel) != 0) {
+        return true;
     }
     /* Append to the existing object ({"extension":".scala"}); the previous
      * generation's value is gone with the purge of a changed file, so a
      * `package` key already present means this pass set it, or the file is
      * one the pass does not re-extract. */
     const char *props = node->properties_json ? node->properties_json : "{}";
-    if (strstr(props, "\"package\"")) {
-        return;
+    if (strstr(props, "\"package\":")) {
+        return true;
     }
     size_t props_len = strlen(props);
     if (props_len < 2 || props[props_len - 1] != '}') {
-        return;
+        return false;
     }
-    char escaped[PKGMAP_PATH_BUF];
-    cbm_json_escape(escaped, sizeof(escaped), namespace_name);
-    char json[PKGMAP_PATH_BUF * 2];
-    int n = snprintf(json, sizeof(json), "%.*s%s\"package\":\"%s\"}", (int)props_len - 1, props,
-                     props_len > 2 ? "," : "", escaped);
-    if (n < 0 || n >= (int)sizeof(json)) {
-        return;
-    }
-    cbm_gbuf_node_set_properties_json(ctx->gbuf, node, json);
+    /* cbm_json_escape can emit six bytes per control character. A shortened
+     * value would change the namespace key when the next run reads it back. */
+    static const char field[] = ",\"package\":\"";
+    size_t len = strlen(namespace_name);
+    if (len > (INT_MAX - 1) / 6)
+        return false;
+    int escape_cap = (int)(len * 6 + 1);
+    size_t extra = sizeof(field) + (size_t)escape_cap + 2;
+    if (props_len > SIZE_MAX - extra)
+        return false;
+    char local[PKGMAP_PATH_BUF * 2];
+    size_t cap = props_len + extra;
+    char *json = cap <= sizeof(local) ? local : cbm_alloc(CBM_MEM_CLASS_OTHER, cap);
+    if (!json)
+        return false;
+    size_t pos = props_len - 1;
+    memcpy(json, props, pos);
+    size_t start = props_len == 2 ? 1 : 0;
+    memcpy(json + pos, field + start, sizeof(field) - 1 - start);
+    pos += sizeof(field) - 1 - start;
+    pos += (size_t)cbm_json_escape(json + pos, escape_cap, namespace_name);
+    memcpy(json + pos, "\"}", sizeof("\"}"));
+    bool ok = cbm_gbuf_node_set_properties_json(ctx->gbuf, node, json) == 0;
+    if (json != local)
+        cbm_free(CBM_MEM_CLASS_OTHER, json);
+    return ok;
 }
 
 /* ── Namespace map ───────────────────────────────────────────────── */
+
+/* Go has no content probe. Reuse discovery's classifier so extension
+ * overrides and suffixes that belong to other probes keep their precedence. */
+static bool is_go_package_file(const char *rel) {
+    return cbm_language_classify(path_leaf(rel), NULL, 0, false, false) == CBM_LANG_GO;
+}
+
+/* Clear *file_qn if the map takes ownership. */
+static bool namespace_map_put(CBMHashTable *map, const char *namespace_name, char **file_qn) {
+    char *key = cbm_mem_strdup(CBM_MEM_CLASS_OTHER, namespace_name);
+    if (!key)
+        return false;
+    for (char *p = key; *p; p++) {
+        if (*p == '\\' || *p == ':' || *p == '/')
+            *p = '.';
+    }
+    /* Insertion and allocation failure both return NULL. Verify which
+     * pointers the table adopted before releasing the others. */
+    const char *stored = cbm_ht_get_key(map, key);
+    if (!stored) {
+        cbm_ht_set(map, key, *file_qn);
+        bool took_key = cbm_ht_get_key(map, key) == key;
+        bool took_value = cbm_ht_get(map, key) == *file_qn;
+        if (!took_key)
+            cbm_free(CBM_MEM_CLASS_OTHER, key);
+        if (took_value)
+            *file_qn = NULL;
+        return took_key && took_value;
+    }
+    /* Keep the borrowed key stable when appending a sibling. */
+    cbm_free(CBM_MEM_CLASS_OTHER, key);
+    const char *cur = cbm_ht_get(map, stored);
+    size_t cur_len = cur ? strlen(cur) : 0, file_len = strlen(*file_qn);
+    if (!cur || file_len > SIZE_MAX - 2 || cur_len > SIZE_MAX - file_len - 2)
+        return false;
+    size_t need = cur_len + 1 + file_len + 1;
+    char *combined = malloc(need);
+    if (!combined)
+        return false;
+    snprintf(combined, need, "%s\n%s", cur, *file_qn);
+    cbm_ht_set(map, stored, combined);
+    if (cbm_ht_get(map, stored) != combined) {
+        free(combined);
+        return false;
+    }
+    free((void *)cur);
+    return true;
+}
 
 /* The namespace names themselves, so a caller that has parked some results on
  * disk can still contribute their namespaces (see
@@ -5381,75 +5780,15 @@ static CBMHashTable *namespace_map_build(const cbm_pipeline_ctx_t *ctx, const ch
         if (!namespace_name || !namespace_name[0]) {
             continue;
         }
-        char *file_qn = NULL;
-        char *key = NULL;
-        bool ok = false;
-        if (!rels[i])
-            goto item_done;
-        file_qn = cbm_pipeline_fqn_compute(project_name, rels[i], "__file__");
-        if (!file_qn) {
-            goto item_done;
+        char *file_qn = rels[i] ? cbm_pipeline_fqn_file(project_name, rels[i]) : NULL;
+        bool ok = file_qn && (!ctx || file_node_set_package(ctx, file_qn, rels[i], namespace_name));
+        /* A Go package name identifies siblings, never a global import path. */
+        if (ok) {
+            if (is_go_package_file(rels[i]))
+                ok = !ctx || cbm_gbuf_note_package(ctx->gbuf, rels[i], namespace_name);
+            else
+                ok = namespace_map_put(map, namespace_name, &file_qn);
         }
-        if (ctx) {
-            file_node_set_package(ctx, file_qn, namespace_name);
-        }
-        /* Normalize the namespace key to dot-separated form so it matches the
-         * dot-normalized lookups in cbm_pipeline_resolve_import_node (PHP uses
-         * '\\', some grammars '::' or '/'). */
-        key = cbm_mem_strdup(CBM_MEM_CLASS_OTHER, namespace_name);
-        if (!key) {
-            goto item_done;
-        }
-        for (char *p = key; *p; p++) {
-            if (*p == '\\' || *p == ':' || *p == '/') {
-                *p = '.';
-            }
-        }
-        /* Store ALL files declaring a namespace as a '\n'-delimited list so the
-         * resolver can pick a non-importer sibling (see resolve loop). The hash
-         * table does not copy keys. The map owns memory-core keys and libc
-         * values from fqn_compute or the combined allocation below. */
-        if (!cbm_ht_has(map, key)) {
-            cbm_ht_set(map, key, file_qn); /* map owns key + file_qn */
-            /* set returns NULL for both insertion and allocation failure.
-             * These lookups allocate nothing and verify ownership transfer. */
-            const char *stored_key = cbm_ht_get_key(map, key);
-            void *stored_value = cbm_ht_get(map, key);
-            ok = stored_key == key && stored_value == file_qn;
-            if (stored_key == key)
-                key = NULL;
-            if (stored_value == file_qn)
-                file_qn = NULL;
-        } else {
-            /* Append to the existing list. Re-key with the STORED key pointer
-             * (not our fresh copy) so the map's key pointer never changes —
-             * otherwise Verstable would adopt the new key and our cleanup
-             * below would free the live key (use-after-free). */
-            const char *stored_key = cbm_ht_get_key(map, key);
-            const char *cur = (const char *)cbm_ht_get(map, key);
-            char *combined = NULL;
-            if (stored_key && cur) {
-                size_t cur_len = strlen(cur), file_len = strlen(file_qn);
-                if (file_len > SIZE_MAX - 2 || cur_len > SIZE_MAX - file_len - 2) {
-                    goto item_done;
-                }
-                size_t need = cur_len + 1 + file_len + 1;
-                combined = malloc(need);
-                if (combined) {
-                    snprintf(combined, need, "%s\n%s", cur, file_qn);
-                    (void)cbm_ht_set(map, stored_key, combined);
-                    if (cbm_ht_get(map, stored_key) != combined) {
-                        free(combined);
-                        combined = NULL;
-                    } else {
-                        free((void *)cur); /* replaced value string */
-                    }
-                }
-            }
-            ok = combined != NULL;
-        }
-    item_done:
-        cbm_free(CBM_MEM_CLASS_OTHER, key);
         free(file_qn);
         if (!ok) {
             cbm_pipeline_namespace_map_free(map);
@@ -5523,6 +5862,8 @@ typedef struct {
     cbm_scala_index_t *index;
     const cbm_pipeline_ctx_t *ctx;
     bool symbols; /* a Scala importer reads `symbols` and `packages` */
+    bool failed;
+    bool test_fail_symbol;
 } scala_index_build_t;
 
 /* The language whose module QN a file's top-level symbols hang off.
@@ -5543,25 +5884,28 @@ static CBMLanguage pkgmap_file_language(const char *rel) {
 }
 
 /* Keep the two smallest File nodes of a package (see scala_package_files_t). */
-static void scala_index_note_package_file(cbm_scala_index_t *index, const char *package,
+static bool scala_index_note_package_file(cbm_scala_index_t *index, const char *package,
                                           const cbm_gbuf_node_t *file_node) {
     if (!index->packages) {
         index->packages = cbm_ht_create(CBM_SZ_64);
         if (!index->packages) {
-            return;
+            return false;
         }
     }
     scala_package_files_t *pf = cbm_ht_get(index->packages, package);
     if (!pf) {
         pf = cbm_calloc(CBM_MEM_CLASS_OTHER, sizeof(*pf));
         char *key = pf ? cbm_mem_strdup(CBM_MEM_CLASS_OTHER, package) : NULL;
-        if (!key) {
-            cbm_free(CBM_MEM_CLASS_OTHER, pf);
-            return;
+        if (key) {
+            pf->first = file_node;
+            cbm_ht_set(index->packages, key, pf);
+            if (cbm_ht_get(index->packages, key) == pf) {
+                return true; /* index owns key and pf */
+            }
         }
-        pf->first = file_node;
-        cbm_ht_set(index->packages, key, pf); /* index owns key + pf */
-        return;
+        cbm_free(CBM_MEM_CLASS_OTHER, key);
+        cbm_free(CBM_MEM_CLASS_OTHER, pf);
+        return false;
     }
     int c = strcmp(file_node->qualified_name, pf->first->qualified_name);
     if (c < 0) {
@@ -5571,6 +5915,44 @@ static void scala_index_note_package_file(cbm_scala_index_t *index, const char *
                (!pf->second || strcmp(file_node->qualified_name, pf->second->qualified_name) < 0)) {
         pf->second = file_node;
     }
+    return true;
+}
+
+static bool scala_index_note_symbol(cbm_scala_index_t *index, const char *package, const char *tail,
+                                    const cbm_gbuf_node_t *node, bool fail_key) {
+    if (!index->symbols) {
+        index->symbols = cbm_ht_create(CBM_SZ_256);
+        if (!index->symbols) {
+            return false;
+        }
+    }
+    char local[PKGMAP_PATH_BUF];
+    char *key = fail_key ? NULL : format_import_key(local, sizeof(local), "%s.%s", package, tail);
+    if (!key) {
+        return false;
+    }
+    const char *stored_key = cbm_ht_get_key(index->symbols, key);
+    if (stored_key) {
+        if (key != local) {
+            cbm_free(CBM_MEM_CLASS_OTHER, key);
+        }
+        const cbm_gbuf_node_t *previous = cbm_ht_get(index->symbols, stored_key);
+        if (previous == node || previous == &scala_toplevel_ambiguous) {
+            return true;
+        }
+        cbm_ht_set(index->symbols, stored_key, (void *)&scala_toplevel_ambiguous);
+        return cbm_ht_get(index->symbols, stored_key) == &scala_toplevel_ambiguous;
+    }
+    char *owned = key == local ? cbm_mem_strdup(CBM_MEM_CLASS_OTHER, key) : key;
+    if (!owned) {
+        return false;
+    }
+    cbm_ht_set(index->symbols, owned, (void *)node);
+    if (cbm_ht_get_key(index->symbols, owned) == owned) {
+        return true; /* index owns key */
+    }
+    cbm_free(CBM_MEM_CLASS_OTHER, owned);
+    return false;
 }
 
 /* Note the file `rel` as declaring `key`. */
@@ -5587,10 +5969,13 @@ static void note_declaring_file(scala_index_build_t *b, const char *key, const c
     const char *stored =
         first ? cbm_ht_get_key(index->declaring, key) : cbm_arena_strdup(&index->arena, key);
     declaring_file_t *entry = cbm_arena_alloc(&index->arena, sizeof(*entry));
-    if (stored && entry) {
-        *entry = (declaring_file_t){.file = file, .next = first};
-        cbm_ht_set(index->declaring, stored, entry);
+    if (!stored || !entry) {
+        b->failed = true;
+        return;
     }
+    *entry = (declaring_file_t){.file = file, .next = first};
+    cbm_ht_set(index->declaring, stored, entry);
+    b->failed = cbm_ht_get(index->declaring, stored) != entry;
 }
 
 /* The names a file declares without a node: the class a Kotlin file's
@@ -5642,8 +6027,8 @@ static void scala_index_note_declaration(scala_index_build_t *b, const cbm_gbuf_
  * package's `import pkg._` target. */
 static void scala_index_visit_node(const cbm_gbuf_node_t *node, void *ud) {
     scala_index_build_t *b = ud;
-    if (!node || !node->label || !node->qualified_name || !node->file_path || !node->name ||
-        strcmp(node->label, "Module") == 0 ||
+    if (b->failed || !node || !node->label || !node->qualified_name || !node->file_path ||
+        !node->name || strcmp(node->label, "Module") == 0 ||
         !cbm_gbuf_node_name_lookup(node)) { /* imports name it: never a typed-only node */
         return;
     }
@@ -5655,11 +6040,11 @@ static void scala_index_visit_node(const cbm_gbuf_node_t *node, void *ud) {
     if (b->index->declaring && strcmp(node->label, "File") != 0) {
         scala_index_note_declaration(b, node, fe);
     }
-    if (!b->symbols || fe->declares_only || !import_targetable_label(node->label)) {
+    if (b->failed || !b->symbols || fe->declares_only || !import_targetable_label(node->label)) {
         return;
     }
     if (strcmp(node->label, "File") == 0) {
-        scala_index_note_package_file(b->index, fe->namespace_name, node);
+        b->failed = !scala_index_note_package_file(b->index, fe->namespace_name, node);
         return;
     }
     size_t mod_len = strlen(fe->module_qn);
@@ -5668,28 +6053,9 @@ static void scala_index_visit_node(const cbm_gbuf_node_t *node, void *ud) {
         strchr(qn + mod_len + 1, '.')) {
         return;
     }
-    const char *tail = qn + mod_len + 1;
-    char key[PKGMAP_PATH_BUF];
-    if (snprintf(key, sizeof(key), "%s.%s", fe->namespace_name, tail) >= (int)sizeof(key)) {
-        return;
-    }
-    if (!b->index->symbols) {
-        b->index->symbols = cbm_ht_create(CBM_SZ_256);
-        if (!b->index->symbols) {
-            return;
-        }
-    }
-    const char *stored_key = cbm_ht_get_key(b->index->symbols, key);
-    if (!stored_key) {
-        char *owned = cbm_mem_strdup(CBM_MEM_CLASS_OTHER, key);
-        if (owned) {
-            cbm_ht_set(b->index->symbols, owned, (void *)node); /* index owns key */
-        }
-        return;
-    }
-    if (cbm_ht_get(b->index->symbols, stored_key) != node) {
-        cbm_ht_set(b->index->symbols, stored_key, (void *)&scala_toplevel_ambiguous);
-    }
+    bool fail_key = b->test_fail_symbol && b->index->symbols;
+    b->failed =
+        !scala_index_note_symbol(b->index, fe->namespace_name, qn + mod_len + 1, node, fail_key);
 }
 
 static void scala_index_free_file_entry(const char *key, void *value, void *ud) {
@@ -5703,7 +6069,7 @@ static void scala_index_free_file_entry(const char *key, void *value, void *ud) 
 static void scala_index_free_symbol(const char *key, void *value, void *ud) {
     (void)value; /* borrowed gbuf node or the ambiguity marker */
     (void)ud;
-    cbm_free(CBM_MEM_CLASS_OTHER, (void *)key); /* cbm_mem_strdup'd in scala_index_visit_node */
+    cbm_free(CBM_MEM_CLASS_OTHER, (void *)key);
 }
 
 static void scala_index_free_package(const char *key, void *value, void *ud) {
@@ -5731,6 +6097,42 @@ static void scala_index_free(cbm_scala_index_t *index) {
     cbm_free(CBM_MEM_CLASS_OTHER, index);
 }
 
+static bool scala_index_add_file(scala_index_build_t *build, CBMArena *qn_arena,
+                                 const char *project, const char *rel, const char *namespace_name) {
+    if (!build->files) {
+        build->files = cbm_ht_create(CBM_SZ_64);
+        if (!build->files) {
+            return false;
+        }
+    }
+    scala_file_entry_t *fe = cbm_calloc(CBM_MEM_CLASS_OTHER, sizeof(*fe));
+    if (!fe) {
+        return false;
+    }
+    fe->namespace_name = cbm_mem_strdup(CBM_MEM_CLASS_OTHER, namespace_name);
+    CBMLanguage lang = pkgmap_file_language(rel);
+    fe->declares_only = cbm_package_for_jvm_only(lang);
+    fe->module_qn = cbm_fqn_module_source_lang(qn_arena, project, rel, lang);
+    if (!fe->namespace_name || !fe->module_qn) {
+        scala_index_free_file_entry(rel, fe, NULL);
+        return false;
+    }
+    for (char *p = fe->namespace_name; *p; p++) {
+        if (*p == '\\' || *p == ':' || *p == '/') {
+            *p = '.';
+        }
+    }
+    void *prev = cbm_ht_set(build->files, rel, fe);
+    if (prev) {
+        scala_index_free_file_entry(rel, prev, NULL);
+    }
+    if (cbm_ht_get(build->files, rel) == fe) {
+        return true;
+    }
+    scala_index_free_file_entry(rel, fe, NULL);
+    return false;
+}
+
 /* Every file declaring a namespace contributes, not only Scala ones: a Scala
  * import routinely names a Java class of the same (mixed) package. */
 static cbm_scala_index_t *scala_index_build(const cbm_pipeline_ctx_t *ctx,
@@ -5743,56 +6145,45 @@ static cbm_scala_index_t *scala_index_build(const cbm_pipeline_ctx_t *ctx,
     }
     if (for_declarations) {
         b.index->declaring = cbm_ht_create(CBM_SZ_1K);
-        if (b.index->declaring) {
-            cbm_arena_init(&b.index->arena);
+        if (!b.index->declaring) {
+            scala_index_free(b.index);
+            return NULL;
         }
+        cbm_arena_init(&b.index->arena);
     }
+#if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS
+    b.test_fail_symbol = (ctx->test_fault_mask & CBM_PIPELINE_TEST_FAULT_SCALA_SYMBOL_NULL) != 0;
+#endif
     CBMArena qn_arena; /* the declaring files' module QNs, build-time only */
-    cbm_arena_init(&qn_arena);
+    cbm_arena_init_lazy(&qn_arena, CBM_ARENA_DEFAULT_BLOCK_SIZE);
     for (int i = 0; i < count; i++) {
-        if (!namespaces[i] || !namespaces[i][0] || !rels[i]) {
+        if (!namespaces[i] || !namespaces[i][0] || !rels[i] || is_go_package_file(rels[i])) {
             continue;
         }
-        if (!b.files) {
-            b.files = cbm_ht_create(CBM_SZ_64);
-            if (!b.files) {
+        if (!scala_index_add_file(&b, &qn_arena, ctx->project_name, rels[i], namespaces[i])) {
+            b.failed = true;
+            break;
+        }
+        const scala_file_entry_t *fe = cbm_ht_get(b.files, rels[i]);
+        if (for_declarations) {
+            note_file_names(&b, rels[i], fe, pkgmap_file_language(rels[i]));
+            if (b.failed) {
                 break;
             }
         }
-        scala_file_entry_t *fe = cbm_calloc(CBM_MEM_CLASS_OTHER, sizeof(*fe));
-        if (!fe) {
-            continue;
-        }
-        fe->namespace_name = cbm_mem_strdup(CBM_MEM_CLASS_OTHER, namespaces[i]);
-        CBMLanguage lang = pkgmap_file_language(rels[i]);
-        fe->declares_only = cbm_package_for_jvm_only(lang);
-        fe->module_qn = cbm_fqn_module_source_lang(&qn_arena, ctx->project_name, rels[i], lang);
-        if (!fe->namespace_name || !fe->module_qn) {
-            scala_index_free_file_entry(rels[i], fe, NULL);
-            continue;
-        }
-        for (char *p = fe->namespace_name; *p; p++) {
-            if (*p == '\\' || *p == ':' || *p == '/') {
-                *p = '.';
-            }
-        }
-        void *prev = cbm_ht_set(b.files, rels[i], fe);
-        if (prev) {
-            scala_index_free_file_entry(rels[i], prev, NULL);
-        }
-        if (for_declarations) {
-            note_file_names(&b, rels[i], fe, lang);
-        }
     }
-    if (!b.files) {
-        cbm_arena_destroy(&qn_arena);
+    if (b.files) {
+        if (!b.failed) {
+            cbm_gbuf_foreach_node(ctx->gbuf, scala_index_visit_node, &b);
+        }
+        cbm_ht_foreach(b.files, scala_index_free_file_entry, NULL);
+        cbm_ht_free(b.files);
+    }
+    cbm_arena_destroy(&qn_arena);
+    if (b.failed) {
         scala_index_free(b.index);
         return NULL;
     }
-    cbm_gbuf_foreach_node(ctx->gbuf, scala_index_visit_node, &b);
-    cbm_ht_foreach(b.files, scala_index_free_file_entry, NULL);
-    cbm_ht_free(b.files);
-    cbm_arena_destroy(&qn_arena);
     return b.index;
 }
 
@@ -5809,7 +6200,7 @@ void cbm_pipeline_import_maps_build(const cbm_pipeline_ctx_t *ctx, const cbm_fil
                                     CBMHashTable **namespace_map, cbm_scala_index_t **scala_index) {
     *namespace_map = NULL;
     *scala_index = NULL;
-    if (!ctx || !ctx->gbuf || !files || !namespaces) {
+    if (!ctx || !ctx->gbuf || file_count < 0 || (file_count && (!files || !namespaces))) {
         return;
     }
     /* The fresh files and the previous generation's clauses for the files this
@@ -5817,6 +6208,8 @@ void cbm_pipeline_import_maps_build(const cbm_pipeline_ctx_t *ctx, const cbm_fil
      * the two sets are disjoint), by path as a full index lists them: an
      * import of a package takes the first of its files. */
     int stored = ctx->stored_namespaces ? ctx->stored_namespace_count : 0;
+    if (stored < 0 || file_count > INT_MAX - stored)
+        return;
     size_t total = (size_t)file_count + (size_t)stored;
     cbm_file_namespace_t *all =
         cbm_calloc(CBM_MEM_CLASS_OTHER, (total ? total : SKIP_ONE) * sizeof(*all));
@@ -5854,17 +6247,21 @@ void cbm_pipeline_import_maps_build(const cbm_pipeline_ctx_t *ctx, const cbm_fil
     }
     /* Not for the namespace map, but their File nodes keep the package for the
      * next update. */
+    bool stored_packages = true;
     for (size_t i = 0; i < total; i++) {
         if (all_ns[i] && all_rels[i] &&
             cbm_package_for_jvm_only(pkgmap_file_language(all_rels[i]))) {
             const cbm_gbuf_node_t *file = file_node_of(ctx->gbuf, ctx->project_name, all_rels[i]);
-            if (file) {
-                file_node_set_package(ctx, file->qualified_name, all_ns[i]);
+            if (file && !file_node_set_package(ctx, file->qualified_name, all_rels[i], all_ns[i])) {
+                stored_packages = false;
+                break;
             }
             all_ns[i] = NULL;
         }
     }
-    *namespace_map = namespace_map_build(ctx, ctx->project_name, all_ns, all_rels, (int)total);
+    if (stored_packages && (*scala_index || (!scala_importer && !declaration_importer))) {
+        *namespace_map = namespace_map_build(ctx, ctx->project_name, all_ns, all_rels, (int)total);
+    }
     cbm_free(CBM_MEM_CLASS_OTHER, all_ns);
     cbm_free(CBM_MEM_CLASS_OTHER, all_rels);
 }

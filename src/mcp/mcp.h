@@ -27,6 +27,7 @@ typedef struct {
     int64_t id;             /* request ID (numeric form; -1 if notification) */
     const char *id_str;     /* non-NULL when id is a JSON string (issue #253) */
     bool has_id;            /* false for notifications */
+    bool initialize;        /* frontend request can establish a new session */
     const char *params_raw; /* raw JSON string of params */
 } cbm_jsonrpc_request_t;
 
@@ -43,6 +44,9 @@ typedef struct {
 /* Parse a JSON-RPC request line. Returns 0 on success, -1 on error.
  * Caller must call cbm_jsonrpc_request_free(). */
 int cbm_jsonrpc_parse(const char *line, cbm_jsonrpc_request_t *out);
+/* Read only the request ID, initialization and cancellation flags. Only cancellation
+ * notifications carry parsed params. Free the result as for cbm_jsonrpc_parse. */
+int cbm_jsonrpc_parse_frontend(const char *line, cbm_jsonrpc_request_t *out, bool *cancellation);
 void cbm_jsonrpc_request_free(cbm_jsonrpc_request_t *r);
 
 /* Format a JSON-RPC response. Returns heap-allocated JSON string. */
@@ -113,6 +117,11 @@ int cbm_mcp_get_int_arg(const char *args_json, const char *key, int default_val)
 /* Extract a bool argument. Returns false if not found. */
 bool cbm_mcp_get_bool_arg(const char *args_json, const char *key);
 
+#ifdef CBM_ENABLE_TEST_SEAMS
+/* Return and reset this thread's argument and request parse count. */
+unsigned cbm_mcp_take_request_parse_count_for_testing(void);
+#endif
+
 /* Extract the tool name from a tools/call params JSON. Heap-allocated. */
 char *cbm_mcp_get_tool_name(const char *params_json);
 
@@ -163,12 +172,34 @@ typedef char *(*cbm_mcp_index_status_fn)(void *context, const char *project);
 typedef bool (*cbm_mcp_project_mutation_begin_fn)(void *context, const char *project);
 typedef void (*cbm_mcp_project_mutation_end_fn)(void *context, const char *project);
 
+/* 项目库删除或确认不存在后通知 daemon 清理项目所有权 watcher。 */
+typedef void (*cbm_mcp_project_deleted_fn)(void *context, const char *project);
+
 /* Nonblocking counterpart for opportunistic writes during a read request. A
  * successful call is released through the primary mutation guard's end hook. */
 typedef bool (*cbm_mcp_project_mutation_try_begin_fn)(void *context, const char *project);
 
 /* Create an MCP server. store_path is the SQLite database directory. */
 cbm_mcp_server_t *cbm_mcp_server_new(const char *store_path);
+
+/* Create the supervised worker's server. On Windows, failure to allocate it
+ * exits the worker with the memory-exhaustion status. */
+cbm_mcp_server_t *cbm_mcp_index_worker_new_server(void);
+
+#if defined(_WIN32) && defined(CBM_ENABLE_TEST_SEAMS)
+cbm_mcp_server_t *cbm_mcp_index_worker_new_server_fail_alloc_for_test(void);
+#endif
+#ifdef CBM_ENABLE_TEST_SEAMS
+typedef enum {
+    CBM_INDEX_RESPONSE_FAIL_ALLOC = 1,
+    CBM_INDEX_RESPONSE_FAIL_NORMALIZE,
+    CBM_INDEX_RESPONSE_FAIL_ENVELOPE,
+    CBM_INDEX_RESPONSE_FAIL_WRITE,
+    CBM_INDEX_RESPONSE_FAIL_FALLBACK
+} cbm_index_response_fault_t;
+void cbm_mcp_index_response_fail_for_test(cbm_index_response_fault_t fault);
+char *cbm_mcp_index_run_supervised_for_test(const char *args);
+#endif
 
 /* Select the tool surface exposed by tools/list and enforced by dispatch. */
 void cbm_mcp_server_set_tool_profile(cbm_mcp_server_t *srv, cbm_mcp_tool_profile_t profile);
@@ -238,6 +269,10 @@ void cbm_mcp_server_set_project_mutation_guard(cbm_mcp_server_t *srv,
 void cbm_mcp_server_set_project_mutation_try_guard(cbm_mcp_server_t *srv,
                                                    cbm_mcp_project_mutation_try_begin_fn try_begin);
 
+void cbm_mcp_server_set_project_deleted_callback(cbm_mcp_server_t *srv,
+                                                 cbm_mcp_project_deleted_fn callback,
+                                                 void *context);
+
 /* Read one complete MCP message from in. Supports newline-delimited JSON and
  * Content-Length framing, including additional headers. Returns 1 on success,
  * 0 on clean EOF, and -1 on invalid input or an I/O/allocation error. On
@@ -260,9 +295,8 @@ char *cbm_mcp_handle_tool(cbm_mcp_server_t *srv, const char *tool_name, const ch
 
 /* ── Supervised background index (RSS isolation, #832) ────────── */
 
-/* #1300: the explicit error response for a worker that exited cleanly without
- * writing a response (worker_result->response_missing). Names the retained
- * worker log and the last phase it reached; caller frees. */
+/* Missing worker response after a clean exit or response file I/O failure.
+ * Names the retained worker log and the last phase reached. Caller frees. */
 char *cbm_mcp_index_worker_no_response_failure(const char *args,
                                                const cbm_index_worker_result_t *worker_result);
 
@@ -282,6 +316,11 @@ typedef enum {
 
 cbm_mcp_supervised_result_disposition_t cbm_mcp_supervised_result_disposition(
     int spawn_result, const cbm_index_worker_result_t *worker_result);
+
+/* Resolve a canonical root without an explicit label. NULL owner selects the
+ * path-derived name. Release owner with cbm_project_name_free and error
+ * with cbm_free(CBM_MEM_CLASS_OTHER, ...). */
+bool cbm_mcp_index_root_owner_resolve(const char *repo_path, char **owner_out, char **error_out);
 
 /* Run a full index of root_path in a supervised worker SUBPROCESS (the same
  * crash/hang-isolating runner used by handle_index_repository), so the child
@@ -337,6 +376,8 @@ bool cbm_mcp_server_cancel_active(cbm_mcp_server_t *srv);
  * successful begin must be paired with end. */
 bool cbm_mcp_server_request_scope_begin(cbm_mcp_server_t *srv);
 void cbm_mcp_server_request_scope_end(cbm_mcp_server_t *srv);
+/* Called by the request owner if the response could not be sent. */
+void cbm_mcp_server_discard_pending_read_tag(cbm_mcp_server_t *srv);
 
 /* ── URI helpers ───────────────────────────────────────────────── */
 

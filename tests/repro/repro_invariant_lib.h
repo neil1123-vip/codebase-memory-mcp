@@ -136,6 +136,7 @@ static inline void inv_count_calls_by_source(cbm_store_t *store, const char *pro
             (*callable_sourced)++;
         else if (strcmp(l, "Module") == 0 || strcmp(l, "File") == 0)
             (*module_sourced)++;
+        cbm_node_free_fields(&src);
     }
     cbm_store_free_edges(edges, n);
 }
@@ -150,11 +151,13 @@ static inline int inv_count_dangling_edges(cbm_store_t *store, const char *proje
         return -1;
     int dangling = 0;
     for (int i = 0; i < n; i++) {
-        cbm_node_t a, b;
+        cbm_node_t a = {0}, b = {0};
         if (cbm_store_find_node_by_id(store, edges[i].source_id, &a) != CBM_STORE_OK)
             dangling++;
         else if (cbm_store_find_node_by_id(store, edges[i].target_id, &b) != CBM_STORE_OK)
             dangling++;
+        cbm_node_free_fields(&a);
+        cbm_node_free_fields(&b);
     }
     cbm_store_free_edges(edges, n);
     return dangling;
@@ -199,6 +202,7 @@ static inline int inv_no_calls_edge_to_qn(cbm_store_t *store, const char *projec
             continue;
         if (tgt.qualified_name && callee_substr && strstr(tgt.qualified_name, callee_substr))
             found = 1;
+        cbm_node_free_fields(&tgt);
     }
     cbm_store_free_edges(edges, n);
     return !found;
@@ -223,6 +227,7 @@ static inline int inv_calls_target_qn_suffix(cbm_store_t *store, const char *pro
             if (ql >= sl && strcmp(qn + ql - sl, suffix) == 0)
                 found = 1;
         }
+        cbm_node_free_fields(&tgt);
     }
     cbm_store_free_edges(edges, n);
     return found;

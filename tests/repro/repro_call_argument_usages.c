@@ -1304,7 +1304,7 @@ TEST(repro_cpp_cuda_compound_assignment_calls_are_semantic_and_occurrence_exact)
 }
 
 TEST(repro_kotlin_synthetic_calls_require_semantic_resolution) {
-    static const char source[] = "class Box { operator fun plus(other: Box): Box = this }\n"
+    static const char source[] = "class Box { operator fun plus(other: Box): Box = this; }\n"
                                  "fun mixed(lhs: Box, rhs: Box, a: Int, b: Int) {\n"
                                  "  val custom = lhs + rhs\n"
                                  "  val primitive = a + b\n"

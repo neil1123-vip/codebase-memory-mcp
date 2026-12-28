@@ -322,7 +322,7 @@ TEST(yaml_vars_exceed_256) {
  * cbm_init() must bind the vendored tree-sitter runtime to mimalloc via
  * ts_set_allocator(). Otherwise the runtime allocates through its overridable
  * ts_current_malloc/free defaults (plain malloc/free); under the production
- * MI_OVERRIDE=1 build (esp. Windows static-MinGW + --allow-multiple-definition)
+ * MI_OVERRIDE=1 build (formerly Windows static-MinGW + --allow-multiple-definition)
  * ts_malloc and ts_free can resolve to different allocators, corrupting the
  * heap and crashing mid-parse on large templated C++ headers. Asserting the
  * binding reproduces the mismatch CONDITION deterministically on every

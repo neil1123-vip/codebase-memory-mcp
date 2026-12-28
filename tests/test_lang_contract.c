@@ -2013,7 +2013,8 @@ static int calls_pair_count(cbm_store_t *store, const char *project, const char 
  * function in another module and not to a local Variable), keep the module
  * IMPORTS edge, and leave a member the module does not define unlinked even
  * though another file defines a function of that name. */
-static void cjs_destructure_case(const char *ext, const char *dir, int *failures) {
+static void cjs_destructure_case(const char *ext, const char *dir, const char *loader,
+                                 int *failures) {
     char entry[64];
     char lib[64];
     char other[64];
@@ -2023,15 +2024,15 @@ static void cjs_destructure_case(const char *ext, const char *dir, int *failures
     snprintf(lib, sizeof(lib), "%s/lib.%s", dir, ext);
     snprintf(other, sizeof(other), "%s/other.%s", dir, ext);
     snprintf(entry_src, sizeof(entry_src),
-             "const { lift, scale: triple } = require('./lib.%s');\n"
-             "const { missing: wrong } = require('./lib.%s');\n"
+             "const { lift, scale: triple } = %s('./lib.%s');\n"
+             "const { missing: wrong } = %s('./lib.%s');\n"
              "triple(1);\n"
              "function run(n) { return triple(lift(n)); }\n"
              "function callAbsent() { return wrong(); }\n"
              "function withCallback(lift) { return lift(1); }\n"
              "function withAlias(triple) { return triple(1); }\n"
              "module.exports = { run, callAbsent, withCallback, withAlias };\n",
-             ext, ext);
+             loader, ext, loader, ext);
     snprintf(lib_src, sizeof(lib_src),
              "function lift(n) { return n + 1; }\n"
              "function scale(n) { return 3 * n; }\n"
@@ -2106,8 +2107,9 @@ static void cjs_destructure_case(const char *ext, const char *dir, int *failures
 
 TEST(contract_edge_commonjs_destructured_require_resolves_issue3406) {
     int failures = 0;
-    cjs_destructure_case("cjs", "a", &failures);
-    cjs_destructure_case("js", "b", &failures);
+    cjs_destructure_case("cjs", "a", "require", &failures);
+    cjs_destructure_case("js", "b", "require", &failures);
+    cjs_destructure_case("cjs", "escaped", "r\\u0065quire", &failures);
     ASSERT_EQ(failures, 0);
     PASS();
 }
@@ -2130,6 +2132,9 @@ static int cjs_module_exports_case(bool parallel) {
         {"src/bare.js", "exports = function (x) {\n  return x;\n};\n"},
         {"src/caller.js", "const convert = require('./wrap');\n"
                           "const apply = require('./wrapfn');\n"
+                          "let replaced = require('./wrap');\n"
+                          "replaced = other;\n"
+                          "function changed(x) { return replaced(x); }\n"
                           "function run(x) { return convert(x); }\n"
                           "function runFn(x) { return apply(x); }\n"
                           "function shadow(convert) { return convert(1); }\n"}};
@@ -2142,6 +2147,7 @@ static int cjs_module_exports_case(bool parallel) {
     int fn = calls_pair_count(store, lp.project, ".caller.runFn", "Function",
                               ".src.wrapfn.<module_exports>");
     int shadowed = calls_pair_count(store, lp.project, ".caller.shadow", "Function", NULL);
+    int reassigned = calls_pair_count(store, lp.project, ".caller.changed", "Function", NULL);
     int file_level = calls_pair_count(store, lp.project, ".src.caller", "Function", NULL);
     cbm_node_t *named = NULL;
     int named_count = 0;
@@ -2167,6 +2173,7 @@ static int cjs_module_exports_case(bool parallel) {
     ASSERT_EQ(found, CBM_STORE_OK);
     ASSERT_EQ(arrow, 1);
     ASSERT_EQ(fn, 1);
+    ASSERT_EQ(reassigned, 0);
     ASSERT_EQ(shadowed, 0);
     ASSERT_EQ(file_level, 0);
     ASSERT_EQ(named_count, 2); /* wrap.js and wrapfn.js, one each */
@@ -2180,6 +2187,88 @@ TEST(contract_edge_commonjs_anonymous_module_exports_issue3446) {
 
 TEST(contract_edge_commonjs_anonymous_module_exports_parallel_issue3446) {
     return cjs_module_exports_case(true);
+}
+
+TEST(contract_commonjs_node_loader_diagnostics) {
+    static const LangFile files[] = {
+        {"native.cjs", "#!/usr/bin/env node\n"
+                       "'use strict';\n"
+                       "const path = require('node:path');\n"
+                       "const {test: run}=require('node:test'), fs=require('node:fs/promises');\n"},
+        {"esm.mjs", "const fs=require('node:fs');\n"},
+        {"shadowed.cjs", "const fs=require('node:fs');\n"
+                         "const {require}=other;\n"},
+        {"hoisted.cjs", "const fs=require('node:fs');\n"
+                        "if (flag) { var require = replacement; }\n"},
+        {"written.cjs", "require=other;\nconst fs=require('node:fs');\n"},
+        {"indirect.cjs", "const load=require;\nconst fs=require('node:fs');\n"},
+        {"dynamic.cjs", "const fs=require(name);\n"},
+        {"template.cjs", "const fs=require(`node:fs`);\n"},
+        {"unknown.cjs", "const lib=require('node:cbm-nonexistent');\n"
+                        "const fs=require('node:fs');\n"},
+        {"relative.cjs", "function later() { return require('./late.cjs'); }\n"
+                         "const init=require('./init.cjs'), fs=require('node:fs');\n"},
+        {"relative_receiver.cjs", "const init=require('../init.cjs').start();\n"
+                                  "const path=require('node:path');\n"},
+        {"relative_after_package.cjs", "const path=require('node:path');\n"
+                                       "const package=require('package');\n"
+                                       "const init=require('./init.cjs');\n"},
+        {"escaped_loader.cjs", "const path=require('node:path');\n"
+                               "function requ\\u0069re(name) { return name; }\n"
+                               "const init=require('./init.cjs');\n"},
+        {"block_loader.cjs", "const path=require('node:path');\n"
+                             "if (flag) { var {require}=other; }\n"
+                             "const init=require('./init.cjs');\n"},
+        {"side_effect.cjs", "configure();\nconst fs=require('node:fs');\n"},
+        {"prefix.cjs", "const empty = [];\nasync function later() { configure(); }\n"
+                       "const fs = require('node:fs');\n"},
+        {"receiver.cjs", "const run = require('node:util').promisify(getFunction());\n"
+                         "const fs = require('node:fs');\n"},
+        {"effectful_array.cjs", "const values = [configure()];\n"
+                                "const fs = require('node:fs');\n"},
+        {"destructured.cjs", "const [] = [];\nconst fs = require('node:fs');\n"},
+        {"with_loader.cjs", "const path=require('node:path');\n"
+                            "with ({require: replacement}) { register(() => require('node:fs')); }\n"},
+        {"initializer_receiver.cjs", "const path=require('node:path');\n"
+                                     "configure();\n"
+                                     "const strings=require('./strings.cjs').strings();\n"
+                                     "const fs=consume(require('node:fs'));\n"},
+    };
+    LangProj lp;
+    cbm_store_t *store = lang_index_files(&lp, files, (int)(sizeof(files) / sizeof(files[0])));
+    ASSERT_TRUE(store != NULL);
+    sqlite3_stmt *stmt = NULL;
+    const char *sql =
+        "WITH loads AS (SELECT rel_path, category, target_qn, reason, "
+        "row_number() OVER (PARTITION BY rel_path ORDER BY start_byte) AS pos "
+        "FROM call_sites WHERE project=? AND leaf='require' AND NOT is_reference), "
+        "expected AS (SELECT *, rel_path IN ('native.cjs','prefix.cjs') "
+        "OR (rel_path IN ('receiver.cjs','relative_receiver.cjs','relative_after_package.cjs') "
+        "AND pos=1) OR (rel_path IN ('with_loader.cjs','initializer_receiver.cjs') AND pos=1) "
+        "OR (rel_path='relative.cjs' AND pos=2) AS external, "
+        "((rel_path IN ('receiver.cjs','relative_receiver.cjs') AND pos=2) "
+        "OR (rel_path IN ('relative.cjs','relative_after_package.cjs') AND pos=3) "
+        "OR (rel_path='relative.cjs' AND pos=1) "
+        "OR (rel_path='initializer_receiver.cjs' AND pos=2)) AS unverified "
+        "FROM loads) "
+        "SELECT count(*), sum(external AND category='external_dependency' "
+        "AND target_qn='__cbm_lib.node.require' AND reason='external_symbol_not_indexed'), "
+        "sum(NOT external AND category IN ('unresolved','dynamic_callable')), "
+        "sum(unverified AND category='unresolved' AND reason='commonjs_loader_context_unverified'), "
+        "sum(NOT unverified AND reason='commonjs_loader_context_unverified') "
+        "FROM expected";
+    ASSERT_EQ(sqlite3_prepare_v2(cbm_store_get_db(store), sql, -1, &stmt, NULL), SQLITE_OK);
+    ASSERT_EQ(sqlite3_bind_text(stmt, 1, lp.project, -1, SQLITE_STATIC), SQLITE_OK);
+    ASSERT_EQ(sqlite3_step(stmt), SQLITE_ROW);
+    ASSERT_EQ(sqlite3_column_int(stmt, 0), 35);
+    ASSERT_EQ(sqlite3_column_int(stmt, 1), 10);
+    ASSERT_EQ(sqlite3_column_int(stmt, 2), 25);
+    ASSERT_EQ(sqlite3_column_int(stmt, 3), 6);
+    ASSERT_EQ(sqlite3_column_int(stmt, 4), 0);
+    sqlite3_finalize(stmt);
+    ASSERT_EQ(cbm_store_count_edges_by_type(store, lp.project, "CALLS"), 0);
+    lang_cleanup(&lp, store);
+    PASS();
 }
 
 /* DEPENDS_ON — Helm Chart.yaml `dependencies:` -> per-dependency Chart node.
@@ -2241,21 +2330,28 @@ TEST(contract_edge_parallel_service_edges) {
          "};\n}\n\n"
          "export function loadUser(id: string) {\n  const client = createTRPCProxyClient({ id });\n"
          "  return client;\n}\n"},
-        /* GRPC_CALLS: Go ServiceClient suffix heuristic (cross-package call). */
+        /* GRPC_CALLS: a Go interface method in the generated client source. */
         {"go.mod", "module example.com/grpcdemo\n\ngo 1.21\n"},
         {"cartpb/cart_grpc.pb.go",
+         "// Code generated by protoc-gen-go-grpc. DO NOT EDIT.\n\n"
          "package cartpb\n\nimport \"context\"\n\ntype GetCartRequest struct{ UserId string }\n"
-         "type GetCartResponse struct{ Items int }\n\ntype CartServiceClient interface {\n"
-         "\tGetCart(ctx context.Context, in *GetCartRequest) (*GetCartResponse, error)\n}\n\n"
-         "type cartServiceClient struct{}\n\nfunc NewCartServiceClient(cc interface{}) "
-         "CartServiceClient {\n"
-         "\treturn &cartServiceClient{}\n}\n\nfunc (c *cartServiceClient) GetCart(ctx "
+         "const (\n\tSnakeCaseService_GetItem_FullMethodName = "
+         "\"/shop.v1.snake_case_service/get_item\"\n)\n\n"
+         "type GetCartResponse struct{ Items int }\n\ntype SnakeCaseServiceClient interface {\n"
+         "\tGetItem(ctx context.Context, in *GetCartRequest) (*GetCartResponse, error)\n}\n\n"
+         "type CartServiceClient interface { GetItem() }\n\n"
+         "type snakeCaseServiceClient struct{}\n\nfunc NewSnakeCaseServiceClient(cc interface{}) "
+         "SnakeCaseServiceClient {\n"
+         "\treturn &snakeCaseServiceClient{}\n}\n\nfunc (c *snakeCaseServiceClient) GetItem(ctx "
          "context.Context, "
          "in *GetCartRequest) (*GetCartResponse, error) {\n\treturn &GetCartResponse{}, nil\n}\n"},
         {"client/main.go",
          "package main\n\nimport (\n\t\"context\"\n\n\tpb \"example.com/grpcdemo/cartpb\"\n)\n\n"
-         "func FetchCart(conn interface{}) {\n\tclient := pb.NewCartServiceClient(conn)\n"
-         "\tclient.GetCart(context.Background(), &pb.GetCartRequest{UserId: \"u1\"})\n}\n\n"
+         "func FetchCart(conn interface{}) {\n\tclient := pb.NewSnakeCaseServiceClient(conn)\n"
+         "\tclient.GetItem(context.Background(), &pb.GetCartRequest{UserId: \"u1\"})\n}\n\n"
+         "type CartServiceClient interface { GetItem() }\n"
+         "func FetchLocal(client CartServiceClient) { client.GetItem() }\n"
+         "func FetchBusiness(client pb.CartServiceClient) { client.GetItem() }\n\n"
          "func main() {\n\tFetchCart(nil)\n}\n"},
         /* INFRA_MAPS: ASYNC_CALLS topic route (pubsub) matched to an infra YAML
          * subscription whose push_endpoint becomes the infra route. */
@@ -2274,16 +2370,33 @@ TEST(contract_edge_parallel_service_edges) {
     int trpc = store ? cbm_store_count_edges_by_type(store, lp.project, "TRPC_CALLS") : -1;
     int infra = store ? cbm_store_count_edges_by_type(store, lp.project, "INFRA_MAPS") : -1;
     int invalid_props = -1;
+    int grpc_contract = -1;
+    int dynamic_sites = -1;
+    int direct_interface_call = -1;
     if (store) {
         sqlite3_stmt *stmt = NULL;
         sqlite3 *db = cbm_store_get_db(store);
+        const char *sql =
+            "SELECT (SELECT count(*) FROM edges WHERE properties IS NOT NULL "
+            "AND properties != '' AND json_valid(properties)=0),"
+            "(SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id "
+            "JOIN nodes t ON t.id=e.target_id WHERE e.type='GRPC_CALLS' AND s.name='FetchCart' "
+            "AND t.qualified_name='__grpc__shop.v1.snake_case_service/get_item' AND EXISTS "
+            "(SELECT 1 FROM call_sites c WHERE c.caller_qn=s.qualified_name AND c.leaf='GetItem' "
+            "AND c.origin=0 AND c.is_reference=0 AND c.strategy='lsp_interface_dispatch')),"
+            "(SELECT count(*) FROM call_sites WHERE rel_path='client/main.go' AND leaf='GetItem' "
+            "AND origin=0 AND is_reference=0 AND category='dynamic_callable' AND target_qn='' "
+            "AND reason='dynamic_callable_target_unknown'),"
+            "(SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id "
+            "JOIN nodes t ON t.id=e.target_id WHERE e.type='CALLS' AND t.name='GetItem' "
+            "AND s.name IN ('FetchCart','FetchLocal','FetchBusiness'))";
         if (db &&
-            sqlite3_prepare_v2(db,
-                               "SELECT count(*) FROM edges WHERE properties IS NOT NULL "
-                               "AND properties != '' AND json_valid(properties)=0;",
-                               -1, &stmt, NULL) == SQLITE_OK &&
+            sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK &&
             sqlite3_step(stmt) == SQLITE_ROW) {
             invalid_props = sqlite3_column_int(stmt, 0);
+            grpc_contract = sqlite3_column_int(stmt, 1);
+            dynamic_sites = sqlite3_column_int(stmt, 2);
+            direct_interface_call = sqlite3_column_int(stmt, 3);
         }
         sqlite3_finalize(stmt);
     }
@@ -2296,7 +2409,10 @@ TEST(contract_edge_parallel_service_edges) {
     }
     lang_cleanup(&lp, store);
     ASSERT_TRUE(graphql >= 1);
-    ASSERT_TRUE(grpc >= 1);
+    ASSERT_EQ(grpc, 1);
+    ASSERT_EQ(grpc_contract, 1);
+    ASSERT_EQ(dynamic_sites, 3);
+    ASSERT_EQ(direct_interface_call, 0);
     ASSERT_TRUE(trpc >= 1);
     ASSERT_TRUE(infra >= 1);
     ASSERT_EQ(invalid_props, 0);
@@ -2426,6 +2542,7 @@ SUITE(lang_contract) {
     RUN_TEST(contract_edge_commonjs_destructured_require_resolves_issue3406);
     RUN_TEST(contract_edge_commonjs_anonymous_module_exports_issue3446);
     RUN_TEST(contract_edge_commonjs_anonymous_module_exports_parallel_issue3446);
+    RUN_TEST(contract_commonjs_node_loader_diagnostics);
     RUN_TEST(contract_edge_depends_on);
     RUN_TEST(contract_edge_parallel_service_edges);
     RUN_TEST(contract_edge_file_changes_with);

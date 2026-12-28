@@ -2,6 +2,7 @@
  * test_yaml.c — Tests for foundation/yaml YAML parser.
  */
 #include "test_framework.h"
+#include "../src/foundation/mem_core.h"
 #include "../src/foundation/yaml.h"
 
 /* ── Parsing: NULL and empty input ─────────────────────────────── */
@@ -566,6 +567,16 @@ TEST(yaml_equals_in_value) {
 
 /* ── Edge cases: deeply nested (4+ levels) ─────────────────────── */
 
+TEST(yaml_trailing_spaces_respect_input_length) {
+    const char yaml[] = {'a', ':', '\n', ' ', ' '};
+    cbm_yaml_node_t *root = cbm_yaml_parse(yaml, sizeof(yaml));
+    ASSERT_NOT_NULL(root);
+    ASSERT_TRUE(cbm_yaml_has(root, "a"));
+    ASSERT_NULL(cbm_yaml_get_str(root, "a"));
+    cbm_yaml_free(root);
+    PASS();
+}
+
 TEST(yaml_deeply_nested) {
     const char *yaml =
         "l1:\n"
@@ -997,6 +1008,78 @@ TEST(yaml_indented_top_level) {
     PASS();
 }
 
+#if defined(CBM_MEM_TEST_API) && CBM_MEM_TEST_API
+TEST(yaml_allocation_failure_discards_keys_values_and_list_items) {
+    const char source[] = "name: fixture\npaths:\n  - first\n  - second\n";
+    const size_t nodes = cbm_mem_class_live_blocks(CBM_MEM_CLASS_OTHER);
+    const size_t arrays = cbm_mem_class_live_blocks(CBM_MEM_CLASS_DYN_ARRAY);
+    cbm_yaml_node_t *root = cbm_yaml_parse(source, sizeof(source) - 1);
+    ASSERT_NOT_NULL(root);
+    const char *items[2];
+    int count = cbm_yaml_get_str_list(root, "paths", items, 2);
+    const char *name = cbm_yaml_get_str(root, "name");
+    bool complete =
+        name && strcmp(name, "fixture") == 0 && count == 2 && strcmp(items[1], "second") == 0;
+    const size_t allocations = cbm_mem_class_live_blocks(CBM_MEM_CLASS_OTHER) - nodes;
+    cbm_yaml_free(root);
+    ASSERT_TRUE(complete && allocations > 0);
+
+    /* This fixture retains all its node and string allocations until free. */
+    for (size_t skip = 0; skip < allocations; skip++) {
+        cbm_mem_test_fail_alloc_after(CBM_MEM_CLASS_OTHER, skip);
+        cbm_yaml_node_t *partial = cbm_yaml_parse(source, sizeof(source) - 1);
+        bool injected = cbm_mem_test_reset_alloc_failure();
+        bool rejected = partial == NULL;
+        cbm_yaml_free(partial);
+        ASSERT_TRUE(injected && rejected);
+        ASSERT_EQ(cbm_mem_class_live_blocks(CBM_MEM_CLASS_OTHER), nodes);
+        ASSERT_EQ(cbm_mem_class_live_blocks(CBM_MEM_CLASS_DYN_ARRAY), arrays);
+    }
+    PASS();
+}
+
+TEST(yaml_child_array_failure_releases_wide_partial_tree) {
+    enum { ITEM_COUNT = 300 };
+    const char prefix[] = "paths:\n";
+    const char item[] = "  - fixture\n";
+    const char suffix[] = "late:\n  leaf: present\n";
+    char source[sizeof(prefix) - 1 + ITEM_COUNT * (sizeof(item) - 1) + sizeof(suffix)];
+    char *next = source;
+    memcpy(next, prefix, sizeof(prefix) - 1);
+    next += sizeof(prefix) - 1;
+    for (int i = 0; i < ITEM_COUNT; i++) {
+        memcpy(next, item, sizeof(item) - 1);
+        next += sizeof(item) - 1;
+    }
+    memcpy(next, suffix, sizeof(suffix));
+
+    const size_t nodes = cbm_mem_class_live_blocks(CBM_MEM_CLASS_OTHER);
+    const size_t arrays = cbm_mem_class_live_blocks(CBM_MEM_CLASS_DYN_ARRAY);
+    /* The initial arrays for the root and wide list precede the late map's array. */
+    cbm_mem_test_fail_alloc_after(CBM_MEM_CLASS_DYN_ARRAY, 2);
+    cbm_yaml_node_t *partial = cbm_yaml_parse(source, sizeof(source) - 1);
+    bool injected = cbm_mem_test_reset_alloc_failure();
+    bool rejected = partial == NULL;
+    cbm_yaml_free(partial);
+    ASSERT_TRUE(injected && rejected);
+    ASSERT_EQ(cbm_mem_class_live_blocks(CBM_MEM_CLASS_OTHER), nodes);
+    ASSERT_EQ(cbm_mem_class_live_blocks(CBM_MEM_CLASS_DYN_ARRAY), arrays);
+
+    cbm_yaml_node_t *root = cbm_yaml_parse(source, sizeof(source) - 1);
+    ASSERT_NOT_NULL(root);
+    const char *items[ITEM_COUNT];
+    int count = cbm_yaml_get_str_list(root, "paths", items, ITEM_COUNT);
+    const char *leaf = cbm_yaml_get_str(root, "late.leaf");
+    bool recovered = leaf && strcmp(leaf, "present") == 0 && count == ITEM_COUNT &&
+                     strcmp(items[ITEM_COUNT - 1], "fixture") == 0;
+    cbm_yaml_free(root);
+    ASSERT_TRUE(recovered);
+    ASSERT_EQ(cbm_mem_class_live_blocks(CBM_MEM_CLASS_OTHER), nodes);
+    ASSERT_EQ(cbm_mem_class_live_blocks(CBM_MEM_CLASS_DYN_ARRAY), arrays);
+    PASS();
+}
+#endif
+
 /* ── Suite registration ────────────────────────────────────────── */
 
 SUITE(yaml) {
@@ -1005,6 +1088,10 @@ SUITE(yaml) {
     RUN_TEST(yaml_parse_empty_string);
     RUN_TEST(yaml_parse_negative_len);
     RUN_TEST(yaml_free_null);
+#if defined(CBM_MEM_TEST_API) && CBM_MEM_TEST_API
+    RUN_TEST(yaml_allocation_failure_discards_keys_values_and_list_items);
+    RUN_TEST(yaml_child_array_failure_releases_wide_partial_tree);
+#endif
 
     /* Parsing: key-value */
     RUN_TEST(yaml_single_kv);
@@ -1076,6 +1163,7 @@ SUITE(yaml) {
     RUN_TEST(yaml_special_chars_in_value);
     RUN_TEST(yaml_equals_in_value);
     RUN_TEST(yaml_deeply_nested);
+    RUN_TEST(yaml_trailing_spaces_respect_input_length);
     RUN_TEST(yaml_missing_intermediate);
     RUN_TEST(yaml_tab_not_indentation);
     RUN_TEST(yaml_crlf_line_endings);

@@ -1076,11 +1076,11 @@ static void sc_tmpl_defs(cbm_closure_t *s, sc_tmpl_t *t) {
             one = d;
         }
     }
-    t->readable = t->ndefs == SKIP_ONE && !one->conditional && !s->files[one->file].opaque;
-    t->pflag = t->ndefs == SKIP_ONE && (one->flags & CBM_SCOPE_PARENTS) != 0;
+    bool unique = one && t->ndefs == SKIP_ONE;
+    t->readable = unique && !one->conditional && !s->files[one->file].opaque;
+    t->pflag = unique && (one->flags & CBM_SCOPE_PARENTS) != 0;
     t->prelude = !t->object && (!x || x->n == 0) ? sc_prelude(t->row, t->full) : NULL;
-    t->ok = t->prelude ||
-            (t->ndefs == SKIP_ONE && t->readable && !t->unread && (!t->pflag || t->recorded));
+    t->ok = t->prelude || (unique && t->readable && !t->unread && (!t->pflag || t->recorded));
 }
 
 /* Every template's `known`: each parent resolved, ok and known, no cycle

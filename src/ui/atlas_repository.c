@@ -18,7 +18,7 @@ static void map_text(yyjson_mut_doc *doc, yyjson_mut_val *obj, const char *key, 
                      int col) {
     const char *value = (const char *)sqlite3_column_text(st, col);
     if (value && *value)
-        yyjson_mut_obj_add_strcpy(doc, obj, key, value);
+        cbm_atlas_add_identity(doc, obj, key, value);
 }
 
 char *cbm_atlas_repository_json(cbm_store_t *store, const char *project) {
@@ -84,7 +84,7 @@ char *cbm_atlas_repository_json(cbm_store_t *store, const char *project) {
         map_text(doc, node, "qualified_name", st, 3);
         const char *qualified_name = (const char *)sqlite3_column_text(st, 3);
         if (qualified_name)
-            yyjson_mut_obj_add_strcpy(doc, node, "package_name", cbm_qn_to_package(qualified_name));
+            cbm_atlas_add_identity(doc, node, "package_name", cbm_qn_to_package(qualified_name));
         map_text(doc, node, "file_path", st, 4);
         yyjson_mut_obj_add_int(doc, node, "start_line", sqlite3_column_int64(st, 5));
         yyjson_mut_obj_add_int(doc, node, "end_line", sqlite3_column_int64(st, 6));

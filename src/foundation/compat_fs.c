@@ -7,7 +7,9 @@
 #include "foundation/constants.h"
 #include "foundation/compat_fs.h"
 #include "foundation/compat_fs_internal.h"
-#include "foundation/git_env.h"
+#include "foundation/compat.h"
+#include "foundation/log.h"
+#include "foundation/subprocess.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -27,20 +29,21 @@
 #include <direct.h>   /* _wmkdir */
 #include <errno.h>    /* errno for spawn-failure logging */
 #include <fcntl.h>    /* _O_RDONLY */
+#include <fileapi.h>  /* GetFinalPathNameByHandleW */
 #include <io.h>       /* _wunlink, _open_osfhandle, _close */
 #include <share.h>    /* _SH_DENYRW */
 #include <sys/stat.h> /* _S_IREAD */
 #include <stdint.h>   /* intptr_t */
-#include "foundation/log.h"
 #include "foundation/win_utf8.h"
 
 struct cbm_dir {
     HANDLE find_handle;
     WIN32_FIND_DATAW find_data;
-    wchar_t wide_pattern[CBM_PATH_MAX];
     cbm_dirent_t entry;
     bool first;
     bool done;
+    bool failed;
+    wchar_t wide_pattern[];
 };
 
 cbm_dir_t *cbm_opendir(const char *path) {
@@ -53,12 +56,13 @@ cbm_dir_t *cbm_opendir(const char *path) {
     }
 
     size_t wlen = wcslen(wpath);
-    if (wlen == 0 || wlen + 2 >= CBM_PATH_MAX) {
+    if (wlen == 0 || wlen > (SIZE_MAX - sizeof(cbm_dir_t)) / sizeof(wchar_t) - 3) {
         free(wpath);
         return NULL;
     }
 
-    cbm_dir_t *d = (cbm_dir_t *)calloc(CBM_ALLOC_ONE, sizeof(cbm_dir_t));
+    /* Reserve the full search pattern, including a possible separator, '*' and NUL. */
+    cbm_dir_t *d = calloc(CBM_ALLOC_ONE, sizeof(*d) + (wlen + 3) * sizeof(wchar_t));
     if (!d) {
         free(wpath);
         return NULL;
@@ -92,6 +96,9 @@ cbm_dirent_t *cbm_readdir(cbm_dir_t *d) {
     }
     if (!d->first) {
         if (!FindNextFileW(d->find_handle, &d->find_data)) {
+            if (GetLastError() != ERROR_NO_MORE_FILES) {
+                d->failed = true;
+            }
             d->done = true;
             return NULL;
         }
@@ -102,6 +109,9 @@ cbm_dirent_t *cbm_readdir(cbm_dir_t *d) {
            (d->find_data.cFileName[1] == L'\0' ||
             (d->find_data.cFileName[1] == L'.' && d->find_data.cFileName[2] == L'\0'))) {
         if (!FindNextFileW(d->find_handle, &d->find_data)) {
+            if (GetLastError() != ERROR_NO_MORE_FILES) {
+                d->failed = true;
+            }
             d->done = true;
             return NULL;
         }
@@ -109,11 +119,13 @@ cbm_dirent_t *cbm_readdir(cbm_dir_t *d) {
 
     char *u8 = cbm_wide_to_utf8(d->find_data.cFileName);
     if (!u8) {
+        d->failed = true;
         d->done = true;
         return NULL;
     }
     size_t nlen = strlen(u8);
     if (nlen >= CBM_DIRENT_NAME_MAX) {
+        d->failed = true;
         nlen = CBM_DIRENT_NAME_MAX - SKIP_ONE;
     }
     memcpy(d->entry.name, u8, nlen);
@@ -215,6 +227,7 @@ enum { CBM_POPEN_MAX = 16 };
 static struct {
     FILE *fp;
     HANDLE proc;
+    int status; /* Git capture is already reaped when proc is NULL. */
 } g_popen_tab[CBM_POPEN_MAX];
 static CRITICAL_SECTION g_popen_lock;
 static INIT_ONCE g_popen_once = INIT_ONCE_STATIC_INIT;
@@ -423,26 +436,32 @@ FILE *cbm_popen(const char *cmd, const char *mode) {
     return _popen(cmd, mode);
 }
 
-FILE *cbm_popen_git(const char *cmd) {
-    /* Fail closed: without the scrubbed block the child would inherit a
-     * caller's GIT_DIR and read the wrong repository (#2003). */
-    wchar_t *env = cbm_git_child_env_block();
-    if (!env) {
-        cbm_log_warn("compat.popen_git_env_failed", "stage", "env_block");
-        return NULL;
+static bool git_capture_register(FILE *fp, int status) {
+    InitOnceExecuteOnce(&g_popen_once, cbm_popen_init, NULL, NULL);
+    EnterCriticalSection(&g_popen_lock);
+    for (int i = 0; i < CBM_POPEN_MAX; i++) {
+        if (!g_popen_tab[i].fp) {
+            g_popen_tab[i].fp = fp;
+            g_popen_tab[i].status = status;
+            LeaveCriticalSection(&g_popen_lock);
+            return true;
+        }
     }
-    FILE *fp = cbm_popen_read_isolated(cmd, env);
-    cbm_git_child_env_free(env); /* CreateProcessW copies the block into the child */
-    return fp;
+    LeaveCriticalSection(&g_popen_lock);
+    return false;
 }
 
 int cbm_pclose(FILE *f) {
     InitOnceExecuteOnce(&g_popen_once, cbm_popen_init, NULL, NULL);
 
     HANDLE proc = NULL;
+    int status = 0;
+    bool tracked = false;
     EnterCriticalSection(&g_popen_lock);
     for (int i = 0; i < CBM_POPEN_MAX; i++) {
         if (g_popen_tab[i].fp == f) {
+            tracked = true;
+            status = g_popen_tab[i].status;
             proc = g_popen_tab[i].proc;
             g_popen_tab[i].fp = NULL;
             g_popen_tab[i].proc = NULL;
@@ -451,8 +470,11 @@ int cbm_pclose(FILE *f) {
     }
     LeaveCriticalSection(&g_popen_lock);
 
-    if (!proc) {
+    if (!tracked) {
         return _pclose(f); /* opened via _popen (non-read mode) */
+    }
+    if (!proc) {
+        return fclose(f) == 0 ? status : -1;
     }
     fclose(f);
     WaitForSingleObject(proc, INFINITE);
@@ -806,9 +828,10 @@ int cbm_exec_no_shell(const char *const *argv) {
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
-#include <spawn.h>
 #include <sys/file.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/wait.h>
@@ -817,6 +840,7 @@ int cbm_exec_no_shell(const char *const *argv) {
 struct cbm_dir {
     DIR *dir;
     cbm_dirent_t entry;
+    bool failed;
 };
 
 cbm_dir_t *cbm_opendir(const char *path) {
@@ -840,8 +864,15 @@ cbm_dirent_t *cbm_readdir(cbm_dir_t *d) {
     if (!d || !d->dir) {
         return NULL;
     }
-    struct dirent *de;
-    while ((de = readdir(d->dir)) != NULL) {
+    for (;;) {
+        errno = 0;
+        struct dirent *de = readdir(d->dir);
+        if (!de) {
+            if (errno != 0) {
+                d->failed = true;
+            }
+            return NULL;
+        }
         /* Skip "." and ".." */
         if (de->d_name[0] == '.' &&
             (de->d_name[SKIP_ONE] == '\0' ||
@@ -850,6 +881,7 @@ cbm_dirent_t *cbm_readdir(cbm_dir_t *d) {
         }
         size_t nlen = strlen(de->d_name);
         if (nlen >= CBM_DIRENT_NAME_MAX) {
+            d->failed = true;
             nlen = CBM_DIRENT_NAME_MAX - SKIP_ONE;
         }
         memcpy(d->entry.name, de->d_name, nlen);
@@ -873,7 +905,6 @@ cbm_dirent_t *cbm_readdir(cbm_dir_t *d) {
         d->entry.d_type = type;
         return &d->entry;
     }
-    return NULL;
 }
 
 int cbm_path_info_utf8(const char *path, cbm_path_info_t *out) {
@@ -926,103 +957,28 @@ void cbm_closedir(cbm_dir_t *d) {
     }
 }
 
-FILE *cbm_popen(const char *cmd, const char *mode) {
-    return popen(cmd, mode);
-}
-
-/* Streams opened by cbm_popen_git: popen() cannot take an environment, so
- * those children are spawned here and reaped by cbm_pclose via this list. */
+/* The child is already reaped. Retain only its status for cbm_pclose. */
 typedef struct cbm_popen_git_entry {
     FILE *fp;
-    pid_t pid;
+    int status;
     struct cbm_popen_git_entry *next;
 } cbm_popen_git_entry_t;
 
 static cbm_popen_git_entry_t *g_popen_git_list = NULL;
 static pthread_mutex_t g_popen_git_lock = PTHREAD_MUTEX_INITIALIZER;
 
-static bool cbm_fd_set_cloexec(int fd) {
-    int flags = fcntl(fd, F_GETFD);
-    return flags >= 0 && fcntl(fd, F_SETFD, flags | FD_CLOEXEC) == 0;
-}
-
-/* `/bin/sh -c cmd` with stdout on a pipe, stdin on /dev/null (never the MCP
- * transport), stderr inherited like popen(), and `envp` as the environment. */
-static pid_t cbm_popen_spawn_sh(const char *cmd, char **envp, int *read_fd) {
-    int fds[2];
-    if (pipe(fds) != 0) {
-        return -1;
-    }
-    if (!cbm_fd_set_cloexec(fds[0]) || !cbm_fd_set_cloexec(fds[1])) {
-        (void)close(fds[0]);
-        (void)close(fds[1]);
-        return -1;
-    }
-    posix_spawn_file_actions_t actions;
-    if (posix_spawn_file_actions_init(&actions) != 0) {
-        (void)close(fds[0]);
-        (void)close(fds[1]);
-        return -1;
-    }
-    /* dup2 clears close-on-exec on the child's stdout; both pipe ends
-     * themselves stay close-on-exec, so no other child ever holds them. */
-    bool configured =
-        posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0) == 0 &&
-        posix_spawn_file_actions_adddup2(&actions, fds[1], STDOUT_FILENO) == 0;
-    char *const argv[] = {(char *)"sh", (char *)"-c", (char *)cmd, NULL};
-    pid_t pid = -1;
-    int rc = configured ? posix_spawn(&pid, "/bin/sh", &actions, NULL, argv, envp) : -1;
-    (void)posix_spawn_file_actions_destroy(&actions);
-    (void)close(fds[1]);
-    if (rc != 0 || pid <= 0) {
-        (void)close(fds[0]);
-        return -1;
-    }
-    *read_fd = fds[0];
-    return pid;
-}
-
-static int cbm_popen_git_wait(pid_t pid) {
-    int status = 0;
-    while (waitpid(pid, &status, 0) < 0) {
-        if (errno != EINTR) {
-            return -1;
-        }
-    }
-    return status;
-}
-
-FILE *cbm_popen_git(const char *cmd) {
-    if (!cmd) {
-        return NULL;
-    }
-    /* Fail closed: without the scrubbed environment the child would inherit
-     * a caller's GIT_DIR and read the wrong repository (#2003). */
-    char **envp = cbm_git_child_envp();
-    if (!envp) {
-        return NULL;
-    }
-    int read_fd = -1;
-    pid_t pid = cbm_popen_spawn_sh(cmd, envp, &read_fd);
-    cbm_git_child_env_free(envp); /* posix_spawn copied it into the child */
-    if (pid < 0) {
-        return NULL;
-    }
-    cbm_popen_git_entry_t *entry = (cbm_popen_git_entry_t *)malloc(sizeof(*entry));
-    FILE *fp = entry ? fdopen(read_fd, "r") : NULL;
-    if (!fp) {
-        free(entry);
-        (void)close(read_fd);
-        (void)cbm_popen_git_wait(pid);
-        return NULL;
+static bool git_capture_register(FILE *fp, int status) {
+    cbm_popen_git_entry_t *entry = malloc(sizeof(*entry));
+    if (!entry) {
+        return false;
     }
     entry->fp = fp;
-    entry->pid = pid;
+    entry->status = status;
     pthread_mutex_lock(&g_popen_git_lock);
     entry->next = g_popen_git_list;
     g_popen_git_list = entry;
     pthread_mutex_unlock(&g_popen_git_lock);
-    return fp;
+    return true;
 }
 
 int cbm_pclose(FILE *f) {
@@ -1039,10 +995,9 @@ int cbm_pclose(FILE *f) {
     if (!found) {
         return pclose(f); /* opened by popen() */
     }
-    pid_t pid = found->pid;
+    int status = found->status;
     free(found);
-    (void)fclose(f);
-    return cbm_popen_git_wait(pid); /* the raw wait status, as pclose() */
+    return fclose(f) == 0 ? status : -1;
 }
 
 FILE *cbm_fopen(const char *path, const char *mode) {
@@ -1575,50 +1530,275 @@ bool cbm_index_staging_cleanup(const char *final_db_path, const char *stage_toke
     return ok;
 }
 
-/* Canonicalize an EXISTING path (collapse `..`, resolve links/junctions):
- * realpath on POSIX; a final path queried from an opened handle on Windows.
- * The previous Windows callers used the ANSI CRT (_access/_fullpath) on UTF-8
- * input — locale-dependent by construction: on a CJK system codepage (e.g.
- * Big5) the UTF-8 bytes of a CJK path re-decode into different characters and
- * canonicalization corrupts the path (#973).  GetFullPathNameW alone is also
- * only lexical and would let an allowed-root check follow a junction outside
- * the root.  Returns 0 when the path does not exist or cannot be resolved. */
-int cbm_canonical_path(const char *path, char *out, size_t out_sz) {
-    if (!path || !out || out_sz == 0) {
-        return 0;
+/* A blocking read on a pipe cannot observe the child's deadline. Capture into
+ * a private, self-removing file instead. Do not expose a prefix to callers if
+ * the command times out or exceeds the capture limit. */
+static FILE *git_capture_file(void) {
+    char path[CBM_SZ_4K];
+    int n = snprintf(path, sizeof(path), "%s/cbm-git-XXXXXX", cbm_tmpdir());
+    if (n < 0 || (size_t)n >= sizeof(path)) {
+        return NULL;
     }
 #ifdef _WIN32
-    wchar_t *wpath = cbm_path_to_wide(path);
-    if (!wpath) {
-        return 0;
+    int fd = cbm_mkstemp_delete_on_close(path);
+    if (fd < 0) {
+        return NULL;
     }
-    HANDLE handle = CreateFileW(wpath, FILE_READ_ATTRIBUTES,
-                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
-                                OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
-    free(wpath);
-    if (handle == INVALID_HANDLE_VALUE) {
-        return 0;
+    FILE *fp = _fdopen(fd, "rb");
+    if (!fp) {
+        (void)_close(fd);
     }
-    DWORD needed =
-        GetFinalPathNameByHandleW(handle, NULL, 0, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
-    /* MAXDWORD keeps the +1 below safe; calloc rejects an unrepresentable
-     * capacity * sizeof(wchar_t) allocation on narrower size_t targets. */
-    if (needed == 0 || needed == MAXDWORD) {
-        (void)CloseHandle(handle);
-        return 0;
+#else
+#if defined(__linux__) || defined(__FreeBSD__) || defined(__APPLE__)
+    int fd = mkostemp(path, O_CLOEXEC);
+#else
+    int fd = mkstemp(path);
+#endif
+    if (fd < 0) {
+        return NULL;
     }
-    size_t capacity = (size_t)needed + 1;
-    wchar_t *wfull = calloc(capacity, sizeof(*wfull));
-    if (!wfull) {
-        (void)CloseHandle(handle);
-        return 0;
+    if (unlink(path) != 0 || fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) {
+        (void)close(fd);
+        return NULL;
     }
-    DWORD n = GetFinalPathNameByHandleW(handle, wfull, (DWORD)capacity,
-                                        FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
-    (void)CloseHandle(handle);
-    if (n == 0 || (size_t)n >= capacity) {
-        free(wfull);
-        return 0;
+    FILE *fp = fdopen(fd, "w+b");
+    if (!fp) {
+        (void)close(fd);
+    }
+#endif
+    return fp;
+}
+
+#ifdef _WIN32
+static bool git_capture_fits(FILE *fp, size_t limit) {
+    LARGE_INTEGER sz;
+    return GetFileSizeEx((HANDLE)_get_osfhandle(_fileno(fp)), &sz) && sz.QuadPart >= 0 &&
+           (uint64_t)sz.QuadPart <= limit;
+}
+#else
+static bool capture_in_worker;
+
+void cbm_capture_use_worker_session(void) {
+    capture_in_worker = true;
+}
+
+static bool capture_use_new_session(void) {
+    if (capture_in_worker)
+        return false;
+#if defined(__linux__)
+    /* In a chroot without procfs we can supervise a process group, but
+     * cannot enumerate a whole session. Require EOF in either case. */
+    return access("/proc/self/stat", R_OK) == 0 && access("/proc", R_OK | X_OK) == 0;
+#elif defined(__FreeBSD__) || defined(__APPLE__)
+    return true;
+#else
+    return false;
+#endif
+}
+
+/* Only the supervisor may own the unlinked file. Even a helper which starts
+ * a new session can keep at most a pipe writer, never the disk allocation. */
+static bool capture_pipe_open(int ends[2]) {
+#if defined(__linux__) || defined(__FreeBSD__)
+    if (pipe2(ends, O_CLOEXEC) != 0)
+        return false;
+#else
+    if (pipe(ends) != 0)
+        return false;
+#endif
+    int flags = fcntl(ends[0], F_GETFL);
+    if (flags >= 0 && fcntl(ends[0], F_SETFL, flags | O_NONBLOCK) == 0 &&
+        fcntl(ends[0], F_SETFD, FD_CLOEXEC) == 0 && fcntl(ends[1], F_SETFD, FD_CLOEXEC) == 0)
+        return true;
+    (void)close(ends[0]);
+    (void)close(ends[1]);
+    return false;
+}
+
+static bool capture_to_file(cbm_subprocess_t *child, cbm_proc_result_t *result, int reader,
+                            FILE *fp, size_t remaining) {
+    bool failed = false, eof = false, terminal = false;
+    unsigned char buffer[CBM_SZ_4K * 4];
+    while (!terminal) {
+        terminal = cbm_subprocess_poll(child, result) == CBM_PROC_POLL_TERMINAL;
+        /* Bound work between polls even for a continuously writable stream.
+         * After termination, require EOF without waiting for stray writers. */
+        while (!failed && !eof) {
+            ssize_t n = read(reader, buffer, sizeof(buffer));
+            if (n > 0) {
+                if ((size_t)n > remaining || fwrite(buffer, 1, (size_t)n, fp) != (size_t)n) {
+                    failed = true;
+                } else {
+                    remaining -= (size_t)n;
+                }
+            } else if (n == 0) {
+                eof = true;
+            } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                if (terminal) {
+                    failed = true;
+                } else {
+                    struct pollfd wait = {.fd = reader, .events = POLLIN};
+                    if (poll(&wait, 1, 5) < 0 && errno != EINTR)
+                        failed = true;
+                }
+            } else if (errno != EINTR || terminal) {
+                failed = true;
+            }
+            if (!terminal)
+                break;
+        }
+        if (!terminal && (failed || eof)) {
+            if (failed)
+                (void)cbm_subprocess_request_cancel(child);
+            cbm_usleep(5000);
+        }
+    }
+    (void)close(reader);
+    return !failed && fflush(fp) == 0;
+}
+#endif
+
+static FILE *capture_run(const char *cmd, int timeout_ms, size_t max_bytes, bool git) {
+    if (!cmd || !*cmd || timeout_ms <= 0) {
+        return NULL;
+    }
+    FILE *fp = git_capture_file();
+    if (!fp) {
+        return NULL;
+    }
+    cbm_proc_opts_t opts = {
+        .strip_git_repo_env = git,
+        /* There is no tailed log, so this is a wall-clock deadline. */
+        .quiet_timeout_ms = timeout_ms,
+    };
+#ifdef _WIN32
+    wchar_t *wide = cbm_resolve_comspec();
+    char *shell = wide ? cbm_wide_to_utf8(wide) : NULL;
+    free(wide);
+    opts.bin = shell;
+    opts.windows_cmd_payload = cmd;
+    opts.windows_stdout_handle = (HANDLE)_get_osfhandle(_fileno(fp));
+#else
+    const char *argv[] = {"sh", "-c", cmd, NULL};
+    /* The supervisor writes the capture file. Never cross its file-size
+     * limit and deliver SIGXFSZ to the host instead of the child. */
+    struct rlimit file_limit;
+    if (getrlimit(RLIMIT_FSIZE, &file_limit) != 0) {
+        fclose(fp);
+        return NULL;
+    }
+    if (file_limit.rlim_cur != RLIM_INFINITY && file_limit.rlim_cur < max_bytes)
+        max_bytes = (size_t)file_limit.rlim_cur;
+    int ends[2];
+    if (!capture_pipe_open(ends)) {
+        fclose(fp);
+        return NULL;
+    }
+    opts.bin = "/bin/sh";
+    opts.argv = argv;
+    opts.posix_stdout_fd = &ends[1];
+    opts.posix_session = capture_use_new_session();
+#endif
+    cbm_subprocess_t *child = NULL;
+    int rc = cbm_subprocess_spawn(&opts, &child);
+#ifdef _WIN32
+    free(shell);
+#else
+    (void)close(ends[1]);
+#endif
+    if (rc != 0) {
+#ifndef _WIN32
+        (void)close(ends[0]);
+#endif
+        fclose(fp);
+        return NULL;
+    }
+    cbm_proc_result_t result;
+#ifdef _WIN32
+    enum { CAPTURE_POLL_MS = 5 };
+    bool exceeded = false;
+    while (cbm_subprocess_poll(child, &result) != CBM_PROC_POLL_TERMINAL) {
+        if (!exceeded && !git_capture_fits(fp, max_bytes)) {
+            exceeded = true;
+            (void)cbm_subprocess_request_cancel(child);
+        }
+        cbm_subprocess_wait_for_poll(child, CAPTURE_POLL_MS);
+    }
+    bool captured = !exceeded && git_capture_fits(fp, max_bytes);
+#else
+    bool captured = capture_to_file(child, &result, ends[0], fp, max_bytes);
+#endif
+    cbm_subprocess_destroy(child);
+    if (result.supervision_failed || !result.tree_quiesced) {
+        cbm_log_error("compat.capture_supervision_failed");
+    }
+    if (!captured || !result.tree_quiesced || result.supervision_failed ||
+        result.cancellation_requested ||
+        (result.outcome != CBM_PROC_CLEAN && result.outcome != CBM_PROC_EXIT_NONZERO) ||
+        fseek(fp, 0, SEEK_SET) != 0) {
+        fclose(fp);
+        return NULL;
+    }
+#ifdef _WIN32
+    int status = result.exit_code;
+#else
+    int status = result.exit_code << 8; /* normal POSIX wait status */
+#endif
+    if (!git_capture_register(fp, status)) {
+        fclose(fp);
+        return NULL;
+    }
+    return fp;
+}
+
+enum { CAPTURE_TIMEOUT_MS = 30000, CAPTURE_MAX_BYTES = 32U * 1024U * 1024U };
+
+#ifndef _WIN32
+FILE *cbm_popen(const char *cmd, const char *mode) {
+    /* Also isolate the UI's process listing on platforms where accept and
+     * setting FD_CLOEXEC require separate calls. */
+    if (mode && strcmp(mode, "r") == 0) {
+        return capture_run(cmd, CAPTURE_TIMEOUT_MS, CAPTURE_MAX_BYTES, false);
+    }
+    return popen(cmd, mode);
+}
+#endif
+
+FILE *cbm_popen_git(const char *cmd) {
+    return capture_run(cmd, CAPTURE_TIMEOUT_MS, CAPTURE_MAX_BYTES, true);
+}
+
+#ifdef CBM_ENABLE_TEST_SEAMS
+FILE *cbm_popen_git_for_testing(const char *cmd, int timeout_ms, size_t max_bytes) {
+    return capture_run(cmd, timeout_ms, max_bytes, true);
+}
+#endif
+
+bool cbm_dir_failed(const cbm_dir_t *d) {
+    return !d || d->failed;
+}
+
+#ifdef _WIN32
+static char *cbm_canonical_handle_path(HANDLE handle) {
+    wchar_t local[MAX_PATH];
+    wchar_t *wfull = local;
+    const DWORD flags = FILE_NAME_NORMALIZED | VOLUME_NAME_DOS;
+    DWORD n = GetFinalPathNameByHandleW(handle, local, MAX_PATH, flags);
+    if (n == 0 || n == UINT32_MAX) {
+        return NULL;
+    }
+    if (n >= MAX_PATH) {
+        /* Retry only long paths, still rejecting a name that outgrows the buffer. */
+        DWORD capacity = n + SKIP_ONE;
+        wfull = calloc(capacity, sizeof(*wfull));
+        if (!wfull) {
+            return NULL;
+        }
+        n = GetFinalPathNameByHandleW(handle, wfull, capacity, flags);
+        if (n == 0 || n >= capacity) {
+            free(wfull);
+            return NULL;
+        }
     }
 
     /* Preserve the conventional DOS/UNC form returned by the old API while
@@ -1633,22 +1813,158 @@ int cbm_canonical_path(const char *path, char *out, size_t out_sz) {
         wmemmove(wfull, wfull + 4, tail_length + 1);
     }
     char *utf8 = cbm_wide_to_utf8(wfull);
-    free(wfull);
-    if (!utf8) {
+    if (wfull != local) {
+        free(wfull);
+    }
+    return utf8;
+}
+
+static char *cbm_canonical_path_alloc(const char *path) {
+    wchar_t *wpath = cbm_path_to_wide(path);
+    if (!wpath) {
+        return NULL;
+    }
+    HANDLE handle = CreateFileW(wpath, FILE_READ_ATTRIBUTES,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                                OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    free(wpath);
+    if (handle == INVALID_HANDLE_VALUE) {
+        return NULL;
+    }
+    char *resolved = cbm_canonical_handle_path(handle);
+    (void)CloseHandle(handle);
+    return resolved;
+}
+
+static char *cbm_indexed_expected_path(const char *root, const char *relative) {
+    if (strchr(relative, ':')) {
+        return NULL;
+    }
+    char *canonical_root = cbm_canonical_path_alloc(root);
+    if (!canonical_root) {
+        return NULL;
+    }
+    size_t length = strlen(canonical_root);
+    if (length && canonical_root[length - 1] == '\\') {
+        --length;
+    }
+    size_t relative_len = strlen(relative);
+    char *expected = relative_len <= SIZE_MAX - length - 2
+                         ? cbm_alloc(CBM_MEM_CLASS_OTHER, length + relative_len + 2)
+                         : NULL;
+    if (expected) {
+        memcpy(expected, canonical_root, length);
+        expected[length] = '\\';
+        memcpy(expected + length + 1, relative, relative_len + 1);
+        for (char *p = expected; *p; p++) {
+            if (*p == '/') {
+                *p = '\\';
+            }
+        }
+    }
+    free(canonical_root);
+    return expected;
+}
+
+static bool cbm_indexed_handle_matches(HANDLE handle, const char *expected) {
+    BY_HANDLE_FILE_INFORMATION info;
+    if (GetFileType(handle) != FILE_TYPE_DISK || !GetFileInformationByHandle(handle, &info) ||
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
+        return false;
+    }
+    char *actual = cbm_canonical_handle_path(handle);
+    bool matches = actual && strcmp(actual, expected) == 0;
+    free(actual);
+    return matches;
+}
+#endif
+
+int cbm_canonical_path(const char *path, char *out, size_t out_sz) {
+    if (!path || !out || out_sz == 0) {
         return 0;
     }
-    size_t len = strlen(utf8);
-    if (len >= out_sz) {
-        free(utf8);
+#ifdef _WIN32
+    char *resolved = cbm_canonical_path_alloc(path);
+    if (!resolved) {
         return 0;
     }
-    memcpy(out, utf8, len + 1);
-    free(utf8);
-    return 1;
+    size_t len = strlen(resolved);
+    if (len < out_sz) {
+        memcpy(out, resolved, len + 1);
+    }
+    free(resolved);
+    return len < out_sz;
 #else
     /* Callers pass >= 4K buffers (>= PATH_MAX on our platforms). */
     return realpath(path, out) != NULL;
 #endif
+}
+
+FILE *cbm_fopen_indexed_source(const char *root, const char *relative) {
+#ifdef _WIN32
+    char *expected = cbm_indexed_expected_path(root, relative);
+    if (!expected) {
+        return NULL;
+    }
+    wchar_t *path = cbm_path_to_wide(expected);
+    if (!path) {
+        cbm_free(CBM_MEM_CLASS_OTHER, expected);
+        return NULL;
+    }
+    HANDLE handle = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                                FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    free(path);
+    bool matches = handle != INVALID_HANDLE_VALUE && cbm_indexed_handle_matches(handle, expected);
+    cbm_free(CBM_MEM_CLASS_OTHER, expected);
+    if (!matches) {
+        if (handle != INVALID_HANDLE_VALUE) {
+            CloseHandle(handle);
+        }
+        return NULL;
+    }
+    int fd = _open_osfhandle((intptr_t)handle, _O_RDONLY | _O_BINARY | _O_NOINHERIT);
+    if (fd < 0) {
+        CloseHandle(handle);
+        return NULL;
+    }
+    FILE *file = _fdopen(fd, "rb");
+    if (!file) {
+        _close(fd);
+    }
+#else
+    char path[CBM_SZ_4K];
+    size_t length = strlen(relative);
+    if (length >= sizeof(path)) {
+        return NULL;
+    }
+    memcpy(path, relative, length + 1);
+    const int dir_flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+    int fd = open(root, dir_flags);
+    char *component = path;
+    while (fd >= 0) {
+        char *separator = strchr(component, '/');
+        if (separator) {
+            *separator = '\0';
+        }
+        int next = openat(fd, component,
+                          separator ? dir_flags : O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+        close(fd);
+        fd = next;
+        if (!separator) {
+            break;
+        }
+        component = separator + 1;
+    }
+    if (fd < 0) {
+        return NULL;
+    }
+    struct stat info;
+    FILE *file = fstat(fd, &info) == 0 && S_ISREG(info.st_mode) ? fdopen(fd, "rb") : NULL;
+    if (!file) {
+        close(fd);
+    }
+#endif
+    return file;
 }
 
 /* rename() with overwrite semantics on every platform: POSIX rename already

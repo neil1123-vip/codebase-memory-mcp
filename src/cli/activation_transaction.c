@@ -1459,8 +1459,8 @@ static bool activation_path_matches(const cbm_activation_transaction_t *transact
 
 static bool activation_sync_directory(const cbm_activation_transaction_t *transaction) {
 #ifdef _WIN32
-    /* MoveFileExW(MOVEFILE_WRITE_THROUGH) is the strongest portable
-     * directory-entry durability primitive available here. */
+    /* Windows publication uses write-through rename or flushes the replacement
+     * file after ReplaceFileW. There is no separate directory sync here. */
     (void)transaction;
     return true;
 #else
@@ -1496,6 +1496,62 @@ static bool activation_rename_error_is_transient(DWORD error) {
     return error == ERROR_SHARING_VIOLATION || error == ERROR_ACCESS_DENIED ||
            error == ERROR_LOCK_VIOLATION;
 }
+
+static bool activation_windows_replacement_ready(const cbm_activation_transaction_t *transaction) {
+    bool exists = false;
+    return activation_directory_still_valid(transaction) &&
+           activation_path_matches(transaction, transaction->target_path, transaction->target_name,
+                                   &transaction->target_identity, &exists) &&
+           exists &&
+           activation_path_matches(transaction, transaction->staged_path, transaction->staged_name,
+                                   &transaction->staged_identity, &exists) &&
+           exists &&
+           activation_path_matches(transaction, transaction->backup_path, transaction->backup_name,
+                                   &transaction->backup_identity, &exists) &&
+           exists;
+}
+
+static bool activation_windows_sync_replacement(const cbm_activation_transaction_t *transaction,
+                                                const wchar_t *path) {
+    HANDLE file =
+        CreateFileW(path, GENERIC_WRITE | FILE_READ_ATTRIBUTES | READ_CONTROL, FILE_SHARE_READ,
+                    NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    activation_file_identity_t identity;
+    /* ReplaceFileW does not support REPLACEFILE_WRITE_THROUGH. */
+    bool synced = file != INVALID_HANDLE_VALUE &&
+                  activation_windows_identity(file, &identity, true) &&
+                  activation_identity_equal(&identity, &transaction->staged_identity) &&
+                  activation_windows_owner_is_current(file) &&
+                  activation_windows_acl_secure(file) && activation_native_sync(file);
+    return activation_native_close(file) && synced;
+}
+
+#ifdef CBM_ENABLE_TEST_SEAMS
+static cbm_activation_transaction_before_windows_replace_for_test_fn
+    activation_before_windows_replace_for_test;
+static void *activation_before_windows_replace_context_for_test;
+
+void cbm_activation_transaction_set_before_windows_replace_for_test(
+    cbm_activation_transaction_before_windows_replace_for_test_fn hook, void *context) {
+    activation_before_windows_replace_for_test = hook;
+    activation_before_windows_replace_context_for_test = context;
+}
+#endif
+
+static DWORD activation_windows_replace(const cbm_activation_transaction_t *transaction,
+                                        const wchar_t *source, const wchar_t *destination) {
+#ifdef CBM_ENABLE_TEST_SEAMS
+    if (activation_before_windows_replace_for_test) {
+        return activation_before_windows_replace_for_test(
+            transaction->target_path, activation_before_windows_replace_context_for_test);
+    }
+#endif
+    if (!ReplaceFileW(destination, source, NULL, 0, NULL, NULL)) {
+        return GetLastError();
+    }
+    return activation_windows_sync_replacement(transaction, destination) ? ERROR_SUCCESS
+                                                                         : ERROR_WRITE_FAULT;
+}
 #endif
 
 void cbm_activation_transaction_rename_failures_set_for_test(unsigned int count) {
@@ -1507,25 +1563,55 @@ void cbm_activation_transaction_rename_failures_set_for_test(unsigned int count)
 }
 
 static bool activation_rename(const cbm_activation_transaction_t *transaction, const char *source,
-                              const char *source_name, const char *destination,
-                              const char *destination_name, bool replace_destination) {
+                              const char *source_name,
+                              const activation_file_identity_t *source_identity,
+                              const char *destination, const char *destination_name,
+                              const activation_file_identity_t *destination_identity) {
     if (!activation_directory_still_valid(transaction)) {
         return false;
     }
 #ifdef _WIN32
     wchar_t *wide_source = activation_utf8_to_wide(source);
     wchar_t *wide_destination = activation_utf8_to_wide(destination);
-    DWORD flags = MOVEFILE_WRITE_THROUGH | (replace_destination ? MOVEFILE_REPLACE_EXISTING : 0);
+    DWORD flags = MOVEFILE_WRITE_THROUGH | (destination_identity ? MOVEFILE_REPLACE_EXISTING : 0);
     bool moved = false;
     for (unsigned int attempt = 0;
          wide_source && wide_destination && !moved && attempt < ACTIVATION_RENAME_ATTEMPTS;
          attempt++) {
+        bool source_exists = false;
+        bool destination_exists = false;
+        if (!activation_path_matches(transaction, source, source_name, source_identity,
+                                     &source_exists) ||
+            !source_exists ||
+            !activation_path_matches(transaction, destination, destination_name,
+                                     destination_identity ? destination_identity : source_identity,
+                                     &destination_exists) ||
+            destination_exists != (destination_identity != NULL)) {
+            break;
+        }
+        DWORD error = ERROR_ACCESS_DENIED;
         if (activation_rename_failures_for_test > 0) {
             activation_rename_failures_for_test--;
         } else if (MoveFileExW(wide_source, wide_destination, flags) != 0) {
             moved = true;
             break;
-        } else if (!activation_rename_error_is_transient(GetLastError())) {
+        } else {
+            error = GetLastError();
+        }
+        /* A retired image can still deny overwrite. Only publication has
+         * an independent, synced backup if ReplaceFileW removes the target. */
+        if (error == ERROR_ACCESS_DENIED && destination_identity &&
+            source == transaction->staged_path) {
+            if (!activation_windows_replacement_ready(transaction)) {
+                break;
+            }
+            error = activation_windows_replace(transaction, wide_source, wide_destination);
+            if (error == ERROR_SUCCESS) {
+                moved = true;
+                break;
+            }
+        }
+        if (!activation_rename_error_is_transient(error)) {
             break;
         }
         if (attempt + 1U < ACTIVATION_RENAME_ATTEMPTS) {
@@ -1539,7 +1625,8 @@ static bool activation_rename(const cbm_activation_transaction_t *transaction, c
 #else
     (void)source;
     (void)destination;
-    (void)replace_destination;
+    (void)source_identity;
+    (void)destination_identity;
     int result;
     do {
         result = renameat(transaction->directory_fd, source_name, transaction->directory_fd,
@@ -2189,7 +2276,9 @@ static bool activation_remove_linked_backup(cbm_activation_transaction_t *transa
 /* Publish over an existing target without a disappearance window. POSIX
  * retains the old inode through a same-directory hard link before renameat.
  * Windows copies the verified old bytes into the already-private backup, then
- * MoveFileExW atomically replaces the target with the private staged file. */
+ * publication uses a write-through rename or the verified ReplaceFileW fallback. */
+static bool activation_target_still_original(const cbm_activation_transaction_t *transaction);
+
 static activation_publish_status_t activation_publish_existing_replacement(
     cbm_activation_transaction_t *transaction) {
 #ifdef _WIN32
@@ -2198,7 +2287,14 @@ static activation_publish_status_t activation_publish_existing_replacement(
         return ACTIVATION_PUBLISH_UNCHANGED_ERROR;
     }
     if (!activation_rename(transaction, transaction->staged_path, transaction->staged_name,
-                           transaction->target_path, transaction->target_name, true)) {
+                           &transaction->staged_identity, transaction->target_path,
+                           transaction->target_name, &transaction->target_identity)) {
+        /* ReplaceFileW can fail after detaching the original. Preserve the
+         * verified backup and let rollback check the destination identity. */
+        if (!activation_target_still_original(transaction)) {
+            transaction->backup_contains_target = true;
+            return ACTIVATION_PUBLISH_CHANGED_ERROR;
+        }
         return ACTIVATION_PUBLISH_UNCHANGED_ERROR;
     }
     transaction->staged_exists = false;
@@ -2238,7 +2334,8 @@ static activation_publish_status_t activation_publish_existing_replacement(
                                                             : ACTIVATION_PUBLISH_CHANGED_ERROR;
     }
     if (!activation_rename(transaction, transaction->staged_path, transaction->staged_name,
-                           transaction->target_path, transaction->target_name, true)) {
+                           &transaction->staged_identity, transaction->target_path,
+                           transaction->target_name, &transaction->target_identity)) {
         return activation_remove_linked_backup(transaction) ? ACTIVATION_PUBLISH_UNCHANGED_ERROR
                                                             : ACTIVATION_PUBLISH_CHANGED_ERROR;
     }
@@ -2357,7 +2454,9 @@ static cbm_activation_transaction_status_t activation_rollback_internal(
             return CBM_ACTIVATION_TRANSACTION_ROLLBACK_FAILED;
         }
         if (!activation_rename(transaction, transaction->backup_path, transaction->backup_name,
-                               transaction->target_path, transaction->target_name, target_exists)) {
+                               &transaction->backup_identity, transaction->target_path,
+                               transaction->target_name,
+                               target_exists ? &transaction->staged_identity : NULL)) {
             transaction->state = ACTIVATION_RECOVERY_NEEDED;
             return CBM_ACTIVATION_TRANSACTION_ROLLBACK_FAILED;
         }
@@ -2425,7 +2524,8 @@ cbm_activation_transaction_status_t cbm_activation_transaction_commit(
                                          &reservation_exists) ||
                 !reservation_exists ||
                 !activation_rename(transaction, transaction->target_path, transaction->target_name,
-                                   transaction->backup_path, transaction->backup_name, true)) {
+                                   &transaction->target_identity, transaction->backup_path,
+                                   transaction->backup_name, &transaction->backup_identity)) {
                 return CBM_ACTIVATION_TRANSACTION_IO;
             }
             transaction->backup_identity = transaction->target_identity;

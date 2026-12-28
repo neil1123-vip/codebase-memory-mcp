@@ -19,7 +19,7 @@ int tf_deselected_count = 0;
 #include "foundation/log.h"            /* crash-durable worker log probe */
 #include "foundation/mem.h"            /* cbm_mem_init — worker budget */
 #include "foundation/log.h"            /* worker liveness heartbeat probe */
-#include "foundation/platform.h"       /* cbm_file_exists — blocking-git marker */
+#include "foundation/platform.h"       /* cbm_canonical_path — fixture isolation */
 #include "foundation/test_selection.h" /* shared executable selection token bound */
 #include "daemon/bootstrap.h"          /* runner rendezvous isolation */
 #include "daemon/runtime.h"            /* bounded worker response probe */
@@ -58,15 +58,6 @@ int tf_deselected_count = 0;
 #include <sys/stat.h> /* reject detectable failure-channel descriptor replacement */
 #endif
 #endif
-
-/* daemon_runtime places an exact copy of this runner at a private PATH entry
- * named git/git.exe. Only that copied basename plus this private marker opt in
- * to the probe, so an inherited environment value cannot turn the ordinary
- * test runner into a blocking process. The first invocation publishes its PID
- * with create-exclusive semantics and ignores graceful termination; later git
- * invocations see the marker and exit cleanly, allowing the parent shell to
- * unwind after either production containment or the test's verified backstop. */
-#define TF_BLOCKING_GIT_MARKER_ENV "CBM_TEST_RUNTIME_BLOCKING_GIT_PID_FILE"
 
 /* Native child for subprocess_windows_job_object_enforces_memory_limit. The
  * fixed-size commit keeps the RED path bounded: without a Job memory limit it
@@ -264,25 +255,37 @@ static void tf_index_worker_probe(const char *args_json, const char *response_ou
         return;
     }
     if (strstr(args_json, "\"clean\"")) {
-        FILE *response = response_out ? cbm_fopen(response_out, "wb") : NULL;
-        if (response) {
-            (void)fputs("{\"probe\":\"clean\"}", response);
-            (void)fclose(response);
-        }
+        int status = cbm_index_worker_write_response(response_out, "{\"probe\":\"clean\"}");
         (void)fprintf(stderr, "async worker clean probe\n");
         fflush(NULL);
-        _Exit(response ? 0 : 1);
+        _Exit(status);
     }
     if (strstr(args_json, "\"heartbeat\"")) {
-        FILE *response = response_out ? cbm_fopen(response_out, "wb") : NULL;
-        if (response) {
-            (void)fputs("{\"probe\":\"heartbeat\"}", response);
-            (void)fclose(response);
-        }
+        int status = cbm_index_worker_write_response(response_out, "{\"probe\":\"heartbeat\"}");
         cbm_log_info("pipeline.discover", "files", "1");
         (void)fprintf(stderr, "async worker heartbeat probe ready\n");
         fflush(NULL);
-        _Exit(response ? 0 : 1);
+        _Exit(status);
+    }
+    if (strstr(args_json, "\"index-response-nonzero\"")) {
+        _Exit(1);
+    }
+    if (strstr(args_json, "\"index-response-partial\"")) {
+        const char *marker = getenv("CBM_INDEX_MARKER_FILE");
+        if (marker && *marker) {
+            FILE *fp = cbm_fopen(marker, "ab");
+            if (fp) {
+                fputs("S crashing.c\n", fp);
+                fclose(fp);
+            }
+            _Exit(1);
+        }
+        const char *quarantine = getenv("CBM_INDEX_QUARANTINE_FILE");
+        if (!quarantine || !*quarantine)
+            _Exit(1);
+        cbm_log_info("index.partial.silent", "attempt", "final");
+        fflush(NULL);
+        _Exit(0);
     }
     if (strstr(args_json, "\"silent-exit\"")) {
         /* #1300: reach a phase, then exit 0 without writing the response. The
@@ -297,6 +300,14 @@ static void tf_index_worker_probe(const char *args_json, const char *response_ou
         fflush(NULL);
         abort();
     }
+#ifdef _WIN32
+    if (strstr(args_json, "\"status-no-memory\"")) {
+        ExitProcess(0xC0000017u);
+    }
+    if (strstr(args_json, "\"status-commitment-limit\"")) {
+        ExitProcess(0xC000012Du);
+    }
+#endif
     if (strstr(args_json, "\"buffered-kill\"")) {
         /* The 0-byte-worker-log repro. tf_maybe_run_index_worker has already
          * put stderr into the FULL buffering a redirected stderr gets from the
@@ -409,21 +420,40 @@ static int tf_maybe_run_index_worker(int argc, char **argv) {
     cbm_mem_init_with_cap(0.5, invocation.memory_budget_bytes);
     cbm_log_init_for_process(false, true);
     tf_index_worker_probe(invocation.args_json, invocation.response_out);
-    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+#if defined(_WIN32) && defined(CBM_ENABLE_TEST_SEAMS)
+    bool fail_server_allocation =
+        strstr(invocation.args_json, "\"__cbm_test_worker\":\"server-allocation-failure\"") != NULL;
+    cbm_mcp_server_t *srv = fail_server_allocation
+                                ? cbm_mcp_index_worker_new_server_fail_alloc_for_test()
+                                : cbm_mcp_index_worker_new_server();
+#else
+    cbm_mcp_server_t *srv = cbm_mcp_index_worker_new_server();
+#endif
     if (!srv) {
         return 1;
     }
-    char *result = cbm_mcp_handle_tool(srv, "index_repository", invocation.args_json);
-    if (result) {
-        const char *ro = cbm_index_worker_response_out();
-        if (ro) {
-            FILE *rf = cbm_fopen(ro, "wb");
-            if (rf) {
-                (void)fputs(result, rf);
-                (void)fclose(rf);
-            }
-        }
+#ifdef CBM_ENABLE_TEST_SEAMS
+    if (strstr(invocation.args_json, "\"__cbm_test_worker\":\"index-response-allocation\"")) {
+        cbm_mcp_index_response_fail_for_test(CBM_INDEX_RESPONSE_FAIL_ALLOC);
+    } else if (strstr(invocation.args_json, "\"__cbm_test_worker\":\"index-response-normalize\"")) {
+        cbm_mcp_index_response_fail_for_test(CBM_INDEX_RESPONSE_FAIL_NORMALIZE);
+    } else if (strstr(invocation.args_json, "\"__cbm_test_worker\":\"index-response-envelope\"")) {
+        cbm_mcp_index_response_fail_for_test(CBM_INDEX_RESPONSE_FAIL_ENVELOPE);
+    } else if (strstr(invocation.args_json, "\"__cbm_test_worker\":\"index-response-encoding\"")) {
+        cbm_mcp_index_response_fail_for_test(CBM_INDEX_RESPONSE_FAIL_WRITE);
+    } else if (strstr(invocation.args_json, "\"__cbm_test_worker\":\"index-response-fallback\"")) {
+        cbm_mcp_index_response_fail_for_test(CBM_INDEX_RESPONSE_FAIL_FALLBACK);
     }
+#endif
+    char *result = cbm_mcp_handle_tool(srv, "index_repository", invocation.args_json);
+    const char *response_path = cbm_index_worker_response_out();
+    if (result && strstr(invocation.args_json, "\"index-response-io\"")) {
+        /* A failed transport may leave bytes in the parent's response file. */
+        if (cbm_index_worker_write_response(response_path, "{\"content\":") != 0)
+            _Exit(1);
+        response_path = ".";
+    }
+    int exit_code = result ? cbm_index_worker_write_response(response_path, result) : 1;
     /* Faithful worker exit: mirror run_cli's supervised-worker fast path.
      * The worker-role pipeline deliberately skips its teardown (the OS
      * reclaims everything wholesale on process death), so a normal return
@@ -434,7 +464,7 @@ static int tf_maybe_run_index_worker(int argc, char **argv) {
      * absent on macOS/Windows). _Exit skips atexit/LSan by design,
      * exactly like the production worker in run_cli. */
     fflush(NULL);
-    _Exit(result ? 0 : 1);
+    _Exit(exit_code);
 }
 
 /* #798 follow-up: socket-isolation probe. The parent test
@@ -1564,6 +1594,20 @@ extern void suite_git_context(void);
 extern void suite_discover(void);
 extern void suite_graph_buffer(void);
 extern void suite_registry(void);
+extern void suite_compiler_facts(void);
+extern void suite_compiler_chunks(void);
+extern void suite_compiler_compact(void);
+extern void suite_compiler_runner(void);
+extern void suite_compiler_projection(void);
+extern void suite_compiler_pipeline(void);
+extern void suite_call_sites_store(void);
+extern void suite_runtime_observations(void);
+extern int cbm_test_compiler_runner_helper(int argc, char **argv);
+extern int cbm_test_compiler_pipeline_real_probe(int argc, char **argv);
+extern int cbm_test_compiler_pipeline_go_helper(int argc, char **argv);
+extern int cbm_test_compiler_chunks_probe(int argc, char **argv);
+extern int cbm_test_compiler_compact_probe(int argc, char **argv);
+extern int cbm_test_ts_type_rows_probe(int argc, char **argv);
 extern void suite_pipeline(void);
 extern void suite_pipeline_d(void);
 extern void suite_pipeline_b(void);
@@ -1723,6 +1767,7 @@ extern void cbm_kind_in_set_free_cache(void);
 /* Runner roles and the runner-image bindings implemented with their tests. */
 extern int tf_role_subprocess_stdin_probe(int argc, char **argv);
 extern int tf_role_subprocess_stdout_probe(int argc, char **argv);
+extern int tf_role_mem_map_probe(int argc, char **argv);
 extern void tf_subprocess_set_binary(const char *path);
 extern void tf_test_impact_runner_filter_set_binary(const char *path);
 extern int tf_role_git_facts_diff_probe(int argc, char **argv);
@@ -2124,12 +2169,19 @@ typedef struct {
 
 // clang-format off
 static const tf_role_t tf_roles[] = {
+    TF_ROLE(TF_PHASE_RAW, "__cbm_compiler_runner_helper", cbm_test_compiler_runner_helper),
+    TF_ROLE(TF_PHASE_RAW, "__cbm_compiler_pipeline_real_probe", cbm_test_compiler_pipeline_real_probe),
+    TF_ROLE(TF_PHASE_RAW, "__cbm_compiler_chunks_probe", cbm_test_compiler_chunks_probe),
+    TF_ROLE(TF_PHASE_RAW, "__cbm_compiler_compact_probe", cbm_test_compiler_compact_probe),
+    TF_ROLE(TF_PHASE_RAW, "__cbm_ts_type_rows_probe", cbm_test_ts_type_rows_probe),
+    TF_ROLE(TF_PHASE_RAW, "--root", cbm_test_compiler_pipeline_go_helper),
     TF_ROLE(TF_PHASE_RAW, "__cbm_env_values", tf_role_env_values),
     TF_ROLE(TF_PHASE_RAW, "__cbm_env_isolation", tf_role_env_isolation),
     TF_ROLE(TF_PHASE_RAW, "__cbm_rss_tree_root", tf_role_rss_tree_root),
     TF_ROLE(TF_PHASE_RAW, "__cbm_rss_tree_hold", tf_role_rss_tree_hold),
     TF_ROLE(TF_PHASE_GIT_CLEAN, "__cbm_subprocess_stdin_probe", tf_role_subprocess_stdin_probe),
     TF_ROLE(TF_PHASE_GIT_CLEAN, "__cbm_subprocess_stdout_probe", tf_role_subprocess_stdout_probe),
+    TF_ROLE(TF_PHASE_GIT_CLEAN, "__cbm_mem_map_probe", tf_role_mem_map_probe),
     TF_ROLE(TF_PHASE_GIT_CLEAN, "__cbm_git_facts_diff_probe", tf_role_git_facts_diff_probe),
     TF_ROLE(TF_PHASE_GIT_CLEAN, "__cbm_git_facts_hostile_diff_probe", tf_role_git_facts_hostile_diff_probe),
     TF_ROLE(TF_PHASE_GIT_CLEAN, "__cbm_windows_memory_limit_probe", tf_maybe_run_windows_memory_limit_probe),
@@ -2152,8 +2204,7 @@ static const tf_role_t tf_roles[] = {
      * pins off for every test process, so a spawner names one of the two. */
     TF_ROLE(TF_PHASE_WORKER, "--index-worker", tf_maybe_run_index_worker),
     TF_ROLE(TF_PHASE_SPAWNER, "CBM_INDEX_SUPERVISOR", tf_maybe_run_index_worker),
-    /* The blocking-git probe: argv[0] (this runner copied as git) enters it, so
-     * main calls it directly; a spawner sets the marker it writes. */
+    /* Main calls the Git probe directly. The spawner sets the marker. */
     TF_ROLE(TF_PHASE_SPAWNER, "CBM_TEST_RUNTIME_BLOCKING_GIT_PID_FILE", tf_maybe_run_blocking_git_probe),
 };
 // clang-format on
@@ -2298,8 +2349,7 @@ int main(int argc, char **argv) {
     if (role_rc >= 0) {
         return role_rc;
     }
-    /* argv[0] (this runner copied as git) enters the blocking-git probe, not
-     * argv[1], so main calls it here; tf_roles names its spawners. */
+    /* Dispatch by the Git copy's identity. See tf_roles for its spawners. */
     int blocking_git_rc = tf_maybe_run_blocking_git_probe(argc, argv);
     if (blocking_git_rc >= 0) {
         return blocking_git_rc;
@@ -2504,6 +2554,14 @@ int main(int argc, char **argv) {
 
     /* Pipeline (M8) */
     RUN_SELECTED_SUITE(registry);
+    RUN_SELECTED_SUITE(compiler_facts);
+    RUN_SELECTED_SUITE(compiler_chunks);
+    RUN_SELECTED_SUITE(compiler_compact);
+    RUN_SELECTED_SUITE(compiler_runner);
+    RUN_SELECTED_SUITE(compiler_projection);
+    RUN_SELECTED_SUITE(compiler_pipeline);
+    RUN_SELECTED_SUITE(call_sites_store);
+    RUN_SELECTED_SUITE(runtime_observations);
     RUN_SELECTED_SUITE(pipeline);
     RUN_SELECTED_SUITE(pipeline_d);
     RUN_SELECTED_SUITE(pipeline_b);

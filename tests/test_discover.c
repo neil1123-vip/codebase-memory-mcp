@@ -8,7 +8,36 @@
 #include "discover/discover.h"
 #include "discover/userconfig.h"
 #include "discover/discover_policy_internal.h"
+#include "foundation/constants.h"
 #include "foundation/platform.h"
+#include "foundation/subprocess.h"
+#include "pipeline/pipeline_internal.h"
+
+static int disc_git_run(const char *dir, const char *const *args) {
+#ifdef _WIN32
+    const char *git = "C:/Program Files/Git/cmd/git.exe";
+#else
+    const char *git = "git";
+#endif
+    const char *argv[32] = {git, "-C", dir, "-c", "user.name=t", "-c", "user.email=t@t.io",
+                            "-c", "commit.gpgsign=false", "-c", "init.defaultBranch=master",
+                            "-c", "core.hooksPath="};
+    size_t at = 13;
+    for (size_t i = 0; args[i]; i++) {
+        if (at + 1 >= sizeof(argv) / sizeof(argv[0])) {
+            return -1;
+        }
+        argv[at++] = args[i];
+    }
+    argv[at] = NULL;
+    cbm_proc_opts_t opts = {.bin = git, .argv = argv, .strip_git_repo_env = true};
+    cbm_proc_result_t result = {0};
+    return cbm_subprocess_run(&opts, &result) == 0 && result.outcome == CBM_PROC_CLEAN
+               ? result.exit_code
+               : -1;
+}
+
+#define disc_git(dir, ...) disc_git_run((dir), (const char *const[]){__VA_ARGS__, NULL})
 
 typedef struct {
     char *home;
@@ -217,6 +246,12 @@ TEST(suffix_tmp) {
 }
 TEST(suffix_tilde) {
     ASSERT_TRUE(cbm_has_ignored_suffix("file~", CBM_MODE_FULL));
+    PASS();
+}
+TEST(suffix_pickle) {
+    /* .pkl also names Pkl source; the content classifier rejects binary caches. */
+    ASSERT_FALSE(cbm_has_ignored_suffix("cache.pkl", CBM_MODE_FULL));
+    ASSERT_TRUE(cbm_has_ignored_suffix("cache.pickle", CBM_MODE_FULL));
     PASS();
 }
 
@@ -451,11 +486,225 @@ TEST(discover_wide_sibling_fanout_exceeds_initial_walk_stack) {
     int rc = cbm_discover(base, &opts, &files, &count);
     ASSERT_EQ(rc, 0);
     ASSERT_EQ(count, WIDE_SIBLINGS);
+    for (int i = 1; i < count; i++)
+        ASSERT_LT(strcmp(files[i - 1].rel_path, files[i].rel_path), 0);
 
     cbm_discover_free(files, count);
     th_cleanup(base);
     PASS();
 }
+
+#if defined(_WIN32) || defined(__linux__)
+static bool discover_make_deep_dir(char *path, const char *base, size_t length) {
+    size_t end = strlen(base);
+    if (end >= length) {
+        return false;
+    }
+    enum { SEGMENT_LENGTH = 126 };
+    memcpy(path, base, end);
+    while (end < length) {
+        path[end++] = '/';
+        size_t remaining = length - end;
+        size_t segment = remaining <= SEGMENT_LENGTH + 1 ? remaining : SEGMENT_LENGTH;
+        memset(path + end, 'd', segment);
+        end += segment;
+    }
+    path[end] = '\0';
+    return cbm_mkdir_p(path, 0700);
+}
+
+/* The fixture has already created the parent directories. */
+static bool discover_write_fixture_file(const char *path, const char *text) {
+    FILE *file = cbm_fopen(path, "wb");
+    if (!file) {
+        return false;
+    }
+    int written = fputs(text, file);
+    return fclose(file) == 0 && written >= 0;
+}
+
+static int discover_expect_one_file(const char *root, const char *path) {
+    cbm_discover_opts_t opts = {.mode = CBM_MODE_FULL};
+    cbm_file_info_t *files = NULL;
+    int count = 0;
+    cbm_discover_status_t status = cbm_discover(root, &opts, &files, &count);
+    bool exact = files && count == 1 && strcmp(files[0].path, path) == 0;
+    cbm_discover_free(files, count);
+    ASSERT_EQ(status, CBM_DISCOVER_OK);
+    ASSERT_TRUE(exact);
+    return 0;
+}
+#endif
+
+#ifdef _WIN32
+static int discover_write_deep_sources(char *path, size_t size) {
+    const struct {
+        const char *name;
+        const char *text;
+    } entries[] = {{"/.gitignore", "/ignored.py\n"},
+                   {"/conf.py", "source_suffix = '.docrst'\n"},
+                   {"/ignored.py", "ignored = 0\n"},
+                   {"/value.docrst", "Long absolute path\n==================\n"}};
+    size_t len = strlen(path);
+    for (size_t i = 0; i < sizeof(entries) / sizeof(entries[0]); i++) {
+        int written = snprintf(path + len, size - len, "%s", entries[i].name);
+        ASSERT_TRUE(written > 0 && (size_t)written < size - len);
+        ASSERT_TRUE(discover_write_fixture_file(path, entries[i].text));
+    }
+    return 0;
+}
+
+static int discover_check_deep_sources(const char *root, const char *path) {
+    cbm_discover_opts_t opts = {.mode = CBM_MODE_FULL};
+    cbm_file_info_t *files = NULL;
+    int count = 0;
+    cbm_discover_status_t status = cbm_discover(root, &opts, &files, &count);
+    const char *relative = path + strlen(root) + 1;
+    bool exact_path_found = false;
+    for (int i = 0; i < count; i++) {
+        exact_path_found |= strcmp(files[i].path, path) == 0 &&
+                            strcmp(files[i].rel_path, relative) == 0 &&
+                            files[i].language == CBM_LANG_RST;
+    }
+    cbm_file_hash_t *manifest = NULL;
+    int input_count = 0;
+    int manifest_rc = cbm_pipeline_build_semantic_manifest(
+        NULL, "long-path", root, files, count, NULL, 0, NULL, NULL, &manifest, &input_count);
+    cbm_pipeline_free_semantic_manifest(manifest, input_count);
+    cbm_discover_free(files, count);
+    int bounded_count = -1;
+    cbm_discover_status_t bounded = cbm_discover_count_bounded(root, &opts, 2, 0, &bounded_count);
+    ASSERT_EQ(status, CBM_DISCOVER_OK);
+    ASSERT_TRUE(exact_path_found);
+    ASSERT_EQ(manifest_rc, 0);
+    ASSERT_EQ(count, 2); /* conf.py and the configured reST suffix */
+    ASSERT_EQ(bounded, CBM_DISCOVER_OK);
+    ASSERT_EQ(bounded_count, count);
+    return 0;
+}
+
+static int discover_check_deep_gitlink(const char *root, const char *path) {
+    ASSERT_TRUE(discover_write_fixture_file(path, "gitdir: ../worktrees/linked\n"));
+    cbm_discover_opts_t opts = {.mode = CBM_MODE_FULL};
+    cbm_file_info_t *files = NULL;
+    int count = 0;
+    int status = cbm_discover(root, &opts, &files, &count);
+    cbm_discover_free(files, count);
+    int linked_count = -1;
+    cbm_discover_status_t linked = cbm_discover_count_bounded(root, &opts, 2, 0, &linked_count);
+    ASSERT_EQ(cbm_unlink(path), 0);
+    ASSERT_EQ(status, CBM_DISCOVER_ERROR);
+    ASSERT_EQ(count, 0);
+    ASSERT_EQ(linked, CBM_DISCOVER_ERROR);
+    ASSERT_EQ(linked_count, -1);
+    return 0;
+}
+
+static int discover_check_deep_tracked(const char *root, const char *path) {
+    /* Git for Windows can read such an index but its own directory walk fails here. */
+    ASSERT_EQ(disc_git(root, "init", "-q", "--object-format=sha1"), 0);
+    ASSERT_EQ(disc_git(root, "update-index", "--add", "--cacheinfo", "100644",
+                       "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391", path + strlen(root) + 1),
+              0);
+    return discover_expect_one_file(root, path);
+}
+#endif
+
+TEST(discover_absolute_path_boundaries) {
+#if !defined(_WIN32) && !defined(__linux__)
+    SKIP_PLATFORM("Windows extended paths and Linux PATH_MAX");
+#else
+    char *base = th_mktempdir("cbm_disc_long");
+    ASSERT_NOT_NULL(base);
+    char root[CBM_SZ_512];
+    char root_segment[CBM_SZ_64];
+    memset(root_segment, 'r', sizeof(root_segment) - 1);
+    root_segment[sizeof(root_segment) - 1] = '\0';
+    int written = snprintf(root, sizeof(root), "%s/%s", base, root_segment);
+    ASSERT_TRUE(written > 0 && (size_t)written < sizeof(root));
+#ifdef _WIN32
+    enum { DIRECTORY_LENGTH = CBM_SZ_4K + 24 };
+#else
+    enum { DIRECTORY_LENGTH = CBM_SZ_4K - sizeof("/x.c") };
+#endif
+    char path[DIRECTORY_LENGTH + CBM_SZ_32];
+    ASSERT_TRUE(discover_make_deep_dir(path, root, DIRECTORY_LENGTH));
+#ifdef _WIN32
+    ASSERT_EQ(discover_write_deep_sources(path, sizeof(path)), 0);
+    ASSERT_TRUE(strlen(path + (size_t)written + 1) < CBM_SZ_4K);
+    int sources = discover_check_deep_sources(root, path);
+    memcpy(path + DIRECTORY_LENGTH, "/.git", sizeof("/.git"));
+    int linked = discover_check_deep_gitlink(root, path);
+    memcpy(path + DIRECTORY_LENGTH, "/conf.py", sizeof("/conf.py"));
+    int tracked = discover_check_deep_tracked(root, path);
+    bool ok = sources == 0 && linked == 0 && tracked == 0;
+#else
+    /* The file fits even though the speculative .git and .gitignore paths do not. */
+    memcpy(path + DIRECTORY_LENGTH, "/x.c", sizeof("/x.c"));
+    ASSERT_TRUE(discover_write_fixture_file(path, "int x;\n"));
+    bool ok = discover_expect_one_file(root, path) == 0;
+#endif
+    ASSERT_EQ(th_rmtree(base), 0);
+    ASSERT_TRUE(ok);
+    PASS();
+#endif
+}
+
+#ifdef _WIN32
+TEST(discover_windows_deep_root_ignore_files) {
+    char *base = th_mktempdir("cbm_disc_long_ignore");
+    ASSERT_NOT_NULL(base);
+    /* The root and its .git marker fit the Git reader's path limit. */
+    enum { ROOT_LENGTH = CBM_SZ_4K - sizeof("/.git") };
+    char root[ROOT_LENGTH + 1];
+    ASSERT_TRUE(discover_make_deep_dir(root, base, ROOT_LENGTH));
+    char path[ROOT_LENGTH + sizeof("/.cbmignore")];
+    memcpy(path, root, ROOT_LENGTH);
+    memcpy(path + ROOT_LENGTH, "/.gitignore", sizeof("/.gitignore"));
+    bool ready = discover_write_fixture_file(path, "/g.py\n");
+    memcpy(path + ROOT_LENGTH, "/.cbmignore", sizeof("/.cbmignore"));
+    ready &= discover_write_fixture_file(path, "/c.py\n");
+    memcpy(path + ROOT_LENGTH, "/g.py", sizeof("/g.py"));
+    ready &= discover_write_fixture_file(path, "g = 1\n");
+    memcpy(path + ROOT_LENGTH, "/c.py", sizeof("/c.py"));
+    ready &= discover_write_fixture_file(path, "c = 1\n");
+    memcpy(path + ROOT_LENGTH, "/k.py", sizeof("/k.py"));
+    ready &= discover_write_fixture_file(path, "k = 1\n");
+    ASSERT_TRUE(ready);
+    int status = discover_expect_one_file(root, path);
+    int count = -1;
+    cbm_discover_status_t bounded = cbm_discover_count_bounded(root, NULL, 1, 0, &count);
+    ASSERT_EQ(th_rmtree(base), 0);
+    ASSERT_EQ(status, 0);
+    ASSERT_EQ(bounded, CBM_DISCOVER_OK);
+    ASSERT_EQ(count, 1);
+    PASS();
+}
+
+TEST(discover_windows_deep_root_git_marker) {
+    char *base = th_mktempdir("cbm_disc_long_root");
+    ASSERT_NOT_NULL(base);
+    /* Truncating the appended /.git to 4 KiB here leaves the root directory. */
+    enum { ROOT_LENGTH = CBM_SZ_4K - 2 };
+    char root[ROOT_LENGTH + 1];
+    ASSERT_TRUE(discover_make_deep_dir(root, base, ROOT_LENGTH));
+    char path[ROOT_LENGTH + sizeof("/.git")];
+    memcpy(path, root, ROOT_LENGTH);
+    memcpy(path + ROOT_LENGTH, "/x.c", sizeof("/x.c"));
+    ASSERT_TRUE(discover_write_fixture_file(path, "int x;\n"));
+    int discover_rc = discover_expect_one_file(root, path);
+    int count = -1;
+    cbm_discover_status_t bounded = cbm_discover_count_bounded(root, NULL, 1, 0, &count);
+    memcpy(path + ROOT_LENGTH, "/.git", sizeof("/.git"));
+    int gitlink_rc = discover_check_deep_gitlink(root, path);
+    ASSERT_EQ(th_rmtree(base), 0);
+    ASSERT_EQ(discover_rc, 0);
+    ASSERT_EQ(bounded, CBM_DISCOVER_OK);
+    ASSERT_EQ(count, 1);
+    ASSERT_EQ(gitlink_rc, 0);
+    PASS();
+}
+#endif
 
 TEST(discover_bounded_count_is_allocation_free_and_limit_exact) {
     char *base = th_mktempdir("cbm_disc_bounded");
@@ -492,6 +741,218 @@ TEST(discover_bounded_count_fails_closed_after_deadline) {
     th_cleanup(base);
     ASSERT_EQ(status, CBM_DISCOVER_ERROR);
     ASSERT_EQ(count, -1);
+    PASS();
+}
+
+TEST(discover_temporary_path_uses_component_boundaries) {
+    ASSERT_FALSE(cbm_discover_is_temporary_path(NULL));
+    ASSERT_FALSE(cbm_discover_is_temporary_path(""));
+    ASSERT_FALSE(cbm_discover_is_temporary_path("/tmp/temp/proj.tmp-data/.tmpfiles/"));
+    ASSERT_TRUE(cbm_discover_is_temporary_path(".tmp"));
+    ASSERT_TRUE(cbm_discover_is_temporary_path("project//.tmp-run/source/"));
+#ifdef _WIN32
+    ASSERT_TRUE(cbm_discover_is_temporary_path("C:.TMP-run"));
+    ASSERT_TRUE(cbm_discover_is_temporary_path("C:\\project/.TmP-run\\source/"));
+    ASSERT_FALSE(cbm_discover_is_temporary_path("C:\\Users\\user\\Temp\\repo"));
+#else
+    ASSERT_FALSE(cbm_discover_is_temporary_path("project/.TMP-run/source"));
+    ASSERT_FALSE(cbm_discover_is_temporary_path("project\\.tmp-run/source"));
+#endif
+    PASS();
+}
+
+TEST(discover_temporary_dirs_are_opt_in_for_source_files) {
+    char *base = th_mktempdir("cbm_disc_temp_dirs");
+    ASSERT_NOT_NULL(base);
+    ASSERT_EQ(th_write_file(TH_PATH(base, ".cbmignore"), "!.tmp/\n!.tmp-*/\n"), 0);
+    ASSERT_EQ(th_write_file(TH_PATH(base, "src/keep.c"), "int keep;\n"), 0);
+    ASSERT_EQ(th_write_file(TH_PATH(base, "src/.tmp-file.c"), "int keep_dotted;\n"), 0);
+    ASSERT_EQ(th_write_file(TH_PATH(base, "src/.tmp-run/other.c"), "int other;\n"), 0);
+    ASSERT_EQ(th_write_file(TH_PATH(base, ".tmp/another.c"), "int another;\n"), 0);
+
+    cbm_discover_opts_t opts = {.mode = CBM_MODE_FULL};
+    cbm_file_info_t *files = NULL;
+    int count = 0;
+    ASSERT_EQ(cbm_discover(base, &opts, &files, &count), CBM_DISCOVER_OK);
+    ASSERT_EQ(count, 4);
+    cbm_discover_free(files, count);
+
+    opts.exclude_temporary_dirs = true;
+    ASSERT_EQ(cbm_discover(base, &opts, &files, &count), CBM_DISCOVER_OK);
+    ASSERT_EQ(count, 2);
+    ASSERT_TRUE(discover_has_rel_path(files, count, "src/keep.c"));
+    ASSERT_TRUE(discover_has_rel_path(files, count, "src/.tmp-file.c"));
+    cbm_discover_free(files, count);
+    ASSERT_EQ(cbm_discover_count_bounded(base, &opts, 2, 0, &count), CBM_DISCOVER_OK);
+    ASSERT_EQ(count, 2);
+
+    th_cleanup(base);
+    PASS();
+}
+
+TEST(discover_git_roots_prunes_temporary_subtrees_and_roots) {
+    char *base = th_mktempdir("cbm_git_roots_temp_dirs");
+    ASSERT_NOT_NULL(base);
+    ASSERT_EQ(th_write_file(TH_PATH(base, ".cbmignore"), "!.tmp/\n!.tmp-*/\n"), 0);
+    ASSERT_EQ(th_mkdir_p(TH_PATH(base, "group/.tmp-files/repo/.git")), 0);
+    ASSERT_EQ(th_mkdir_p(TH_PATH(base, "group/.tmp-files/.gitignore")), 0);
+    ASSERT_EQ(th_mkdir_p(TH_PATH(base, ".tmp/repo/.git")), 0);
+    ASSERT_EQ(th_mkdir_p(TH_PATH(base, "group/.git")), 0); /* stale parent marker */
+    ASSERT_EQ(th_mkdir_p(TH_PATH(base, "group/.tmpfiles/normal")), 0);
+    ASSERT_EQ(disc_git(TH_PATH(base, "group/.tmpfiles/normal"), "init", "-q"), 0);
+
+    char **roots = NULL;
+    int count = -1;
+    ASSERT_EQ(cbm_discover_git_roots(base, NULL, 0, NULL, NULL, &roots, &count), CBM_DISCOVER_OK);
+    ASSERT_EQ(count, 1);
+    char normal[4096];
+    ASSERT_TRUE(
+        cbm_canonical_path(TH_PATH(base, "group/.tmpfiles/normal"), normal, sizeof(normal)));
+    cbm_normalize_path_sep(normal);
+    ASSERT_EQ(strcmp(roots[0], normal), 0);
+    cbm_discover_free_excluded(roots, count);
+
+    const char *temporary_repo = TH_PATH(base, "group/.tmp-files/repo");
+    ASSERT_EQ(cbm_discover_git_roots(temporary_repo, NULL, 0, NULL, NULL, &roots, &count),
+              CBM_DISCOVER_OK);
+    ASSERT_EQ(count, 0);
+    ASSERT(roots == NULL);
+
+    th_cleanup(base);
+    PASS();
+}
+
+TEST(discover_git_roots_reuses_filters_and_stops_at_repositories) {
+    char *base = th_mktempdir("cbm_git_roots");
+    ASSERT(base != NULL);
+    th_mkdir_p(TH_PATH(base, "one/.git"));
+    ASSERT_EQ(disc_git(TH_PATH(base, "one"), "init", "-q"), 0);
+    th_mkdir_p(TH_PATH(base, "one/nested/.git"));
+    ASSERT_EQ(disc_git(TH_PATH(base, "one/nested"), "init", "-q"), 0);
+    th_write_file(TH_PATH(base, "group/two/.git"), "gitdir: ../../one/.git\n");
+    th_write_file(TH_PATH(base, ".gitignore"), "root_ignored/\n");
+    th_write_file(TH_PATH(base, "group/.gitignore"), "ignored/\n");
+    th_write_file(TH_PATH(base, "group/deep/.gitignore"), "blocked/\n");
+    th_write_file(TH_PATH(base, ".cbmignore"), "private/\n!vendor/\n");
+    const char *excluded[] = {"root_ignored", "group/ignored", "group/deep/blocked", "private",
+                              "node_modules", ".worktrees",    ".codebase-memory"};
+    for (size_t i = 0; i < sizeof(excluded) / sizeof(excluded[0]); i++) {
+        char rel[128];
+        snprintf(rel, sizeof(rel), "%s/repo/.git", excluded[i]);
+        char anchor[4096];
+        snprintf(anchor, sizeof(anchor), "gitdir: %s/one/.git\n", base);
+        ASSERT_EQ(th_write_file(TH_PATH(base, rel), anchor), 0);
+    }
+    th_mkdir_p(TH_PATH(base, "vendor/.git"));
+    ASSERT_EQ(disc_git(TH_PATH(base, "vendor"), "init", "-q"), 0);
+    th_write_file(TH_PATH(base, "loose/source.c"), "int unrelated;\n");
+#ifndef _WIN32
+    char link[512];
+    snprintf(link, sizeof(link), "%s/link", base);
+    ASSERT_EQ(symlink(TH_PATH(base, "one"), link), 0);
+#endif
+
+    char **roots = NULL;
+    int count = -1;
+    cbm_discover_opts_t opts = {.mode = CBM_MODE_FULL};
+    ASSERT_EQ(cbm_discover_git_roots(base, &opts, cbm_now_ms() + 5000, NULL, NULL, &roots, &count),
+              CBM_DISCOVER_OK);
+    ASSERT_EQ(count, 3);
+    const char *expected[] = {"one", "group/two", "vendor"};
+    for (int i = 0; i < count; i++) {
+        char absolute[4096];
+        ASSERT_TRUE(cbm_canonical_path(TH_PATH(base, expected[i]), absolute, sizeof(absolute)));
+        cbm_normalize_path_sep(absolute);
+        bool found = false;
+        for (int j = 0; j < count; j++) {
+            found = found || strcmp(roots[j], absolute) == 0;
+        }
+        ASSERT_TRUE(found);
+    }
+    cbm_discover_free_excluded(roots, count);
+
+    /* An explicit ignore file uses the same overrides as source discovery. */
+    th_write_file(TH_PATH(base, "custom.ignore"), "one/\ngroup/\nprivate/\n");
+    opts.ignore_file = TH_PATH(base, "custom.ignore");
+    ASSERT_EQ(cbm_discover_git_roots(base, &opts, 0, NULL, NULL, &roots, &count), CBM_DISCOVER_OK);
+    ASSERT_EQ(count, 0);
+    cbm_discover_free_excluded(roots, count);
+    th_cleanup(base);
+    PASS();
+}
+
+static bool cancel_git_root_discovery(void *context) {
+    int *checks = context;
+    return ++*checks >= 5;
+}
+
+TEST(discover_git_roots_empty_and_incomplete_results) {
+    char *base = th_mktempdir("cbm_git_roots_fail");
+    ASSERT(base != NULL);
+    th_write_file(TH_PATH(base, "loose/source.c"), "int unrelated;\n");
+    char **roots = NULL;
+    int count = -1;
+    ASSERT_EQ(cbm_discover_git_roots(base, NULL, 0, NULL, NULL, &roots, &count), CBM_DISCOVER_OK);
+    ASSERT_EQ(count, 0);
+    ASSERT(roots == NULL);
+
+    th_mkdir_p(TH_PATH(base, "one/.git"));
+    int checks = 0;
+    ASSERT_EQ(
+        cbm_discover_git_roots(base, NULL, 0, cancel_git_root_discovery, &checks, &roots, &count),
+        CBM_DISCOVER_ERROR);
+    ASSERT(checks >= 5);
+    ASSERT(roots == NULL);
+    ASSERT_EQ(count, 0);
+    ASSERT_EQ(cbm_discover_git_roots(base, NULL, 1, NULL, NULL, &roots, &count),
+              CBM_DISCOVER_ERROR);
+    ASSERT(roots == NULL);
+    ASSERT_EQ(count, 0);
+    ASSERT_EQ(cbm_discover_git_roots(TH_PATH(base, "missing"), NULL, 0, NULL, NULL, &roots, &count),
+              CBM_DISCOVER_ERROR);
+    ASSERT(roots == NULL);
+    ASSERT_EQ(count, 0);
+
+#ifndef _WIN32
+    /* Unreadable/symlinked rules must not silently remove an existing root. */
+    th_write_file(TH_PATH(base, "rules"), "!vendor/\n");
+    char ignore_link[512];
+    snprintf(ignore_link, sizeof(ignore_link), "%s/.cbmignore", base);
+    ASSERT_EQ(symlink(TH_PATH(base, "rules"), ignore_link), 0);
+    ASSERT_EQ(cbm_discover_git_roots(base, NULL, 0, NULL, NULL, &roots, &count),
+              CBM_DISCOVER_ERROR);
+    ASSERT(roots == NULL);
+    ASSERT_EQ(count, 0);
+    ASSERT_EQ(unlink(ignore_link), 0);
+#endif
+
+    /* A malformed ignore control path cannot turn a failed scan into an empty set. */
+    th_mkdir_p(TH_PATH(base, "loose/.gitignore"));
+    ASSERT_EQ(cbm_discover_git_roots(base, NULL, 0, NULL, NULL, &roots, &count),
+              CBM_DISCOVER_ERROR);
+    ASSERT(roots == NULL);
+    ASSERT_EQ(count, 0);
+    th_cleanup(base);
+    PASS();
+}
+
+TEST(discover_git_roots_limit_discards_partial_results) {
+    char *base = th_mktempdir("cbm_git_roots_limit");
+    ASSERT(base != NULL);
+    ASSERT_EQ(th_mkdir_p(TH_PATH(base, ".tmp-git")), 0);
+    ASSERT_EQ(disc_git(TH_PATH(base, ".tmp-git"), "init", "-q"), 0);
+    for (int i = 0; i < 1025; i++) {
+        char rel[64];
+        snprintf(rel, sizeof(rel), "repo%04d/.git", i);
+        ASSERT_EQ(th_write_file(TH_PATH(base, rel), "gitdir: ../.tmp-git/.git\n"), 0);
+    }
+    char **roots = NULL;
+    int count = -1;
+    ASSERT_EQ(cbm_discover_git_roots(base, NULL, 0, NULL, NULL, &roots, &count),
+              CBM_DISCOVER_LIMIT_EXCEEDED);
+    ASSERT(roots == NULL);
+    ASSERT_EQ(count, 0);
+    th_cleanup(base);
     PASS();
 }
 
@@ -860,9 +1321,9 @@ TEST(discover_skips_git_dir) {
     char *base = th_mktempdir("cbm_disc_git");
     ASSERT(base != NULL);
 
-    th_mkdir_p(TH_PATH(base, ".git"));
-    th_write_file(TH_PATH(base, ".git/config"), "x\n");
+    ASSERT_EQ(disc_git(base, "init", "-q"), 0);
     th_write_file(TH_PATH(base, "src/main.go"), "package main\n");
+    ASSERT_EQ(disc_git(base, "add", "src/main.go"), 0);
 
     cbm_discover_opts_t opts = {0};
     cbm_file_info_t *files = NULL;
@@ -881,10 +1342,11 @@ TEST(discover_with_gitignore) {
     char *base = th_mktempdir("cbm_disc_gi");
     ASSERT(base != NULL);
 
-    th_mkdir_p(TH_PATH(base, ".git"));
+    ASSERT_EQ(disc_git(base, "init", "-q"), 0);
     th_write_file(TH_PATH(base, ".gitignore"), "*.log\n");
     th_write_file(TH_PATH(base, "src/main.go"), "package main\n");
     th_write_file(TH_PATH(base, "src/debug.log"), "error\n");
+    ASSERT_EQ(disc_git(base, "add", "src/main.go"), 0);
 
     cbm_discover_opts_t opts = {0};
     cbm_file_info_t *files = NULL;
@@ -915,12 +1377,13 @@ TEST(discover_with_global_xdg_ignore) {
     cbm_setenv("HOME", home, 1);
     cbm_setenv("XDG_CONFIG_HOME", xdg_env, 1);
 
-    th_mkdir_p(TH_PATH(repo, ".git"));
-    th_write_file(TH_PATH(repo, ".git/config"), "[core]\n");
+    th_mkdir_p(repo);
+    ASSERT_EQ(disc_git(repo, "init", "-q"), 0);
     th_write_file(TH_PATH(xdg, "git/ignore"), "secret.go\nignored_dir/\n");
     th_write_file(TH_PATH(repo, "main.go"), "package main\n");
     th_write_file(TH_PATH(repo, "secret.go"), "package secret\n");
     th_write_file(TH_PATH(repo, "ignored_dir/thing.go"), "package ignored\n");
+    ASSERT_EQ(disc_git(repo, "add", "main.go"), 0);
 
     cbm_discover_opts_t opts = {0};
     cbm_file_info_t *files = NULL;
@@ -952,12 +1415,13 @@ TEST(discover_global_excludesfile_from_gitconfig_tilde) {
     cbm_setenv("HOME", home, 1);
     cbm_unsetenv("XDG_CONFIG_HOME");
 
-    th_mkdir_p(TH_PATH(repo, ".git"));
-    th_write_file(TH_PATH(repo, ".git/config"), "[core]\n");
+    th_mkdir_p(repo);
+    ASSERT_EQ(disc_git(repo, "init", "-q"), 0);
     th_write_file(TH_PATH(home, ".gitconfig"), "[core]\n    excludesFile = ~/custom-ignore\n");
     th_write_file(TH_PATH(home, "custom-ignore"), "skip-me.go\n");
     th_write_file(TH_PATH(repo, "keep.go"), "package keep\n");
     th_write_file(TH_PATH(repo, "skip-me.go"), "package skip\n");
+    ASSERT_EQ(disc_git(repo, "add", "keep.go"), 0);
 
     cbm_discover_opts_t opts = {0};
     cbm_file_info_t *files = NULL;
@@ -990,11 +1454,13 @@ TEST(discover_repo_local_excludesfile_is_ignored) {
     cbm_setenv("HOME", home, 1);
     cbm_unsetenv("XDG_CONFIG_HOME");
 
-    th_mkdir_p(TH_PATH(repo, ".git"));
+    th_mkdir_p(repo);
+    ASSERT_EQ(disc_git(repo, "init", "-q"), 0);
     th_write_file(TH_PATH(repo, ".git/config"), config);
     th_write_file(secret, "skip-me.go\n");
     th_write_file(TH_PATH(repo, "keep.go"), "package keep\n");
     th_write_file(TH_PATH(repo, "skip-me.go"), "package skip\n");
+    ASSERT_EQ(disc_git(repo, "add", "-f", "keep.go", "skip-me.go"), 0);
 
     cbm_discover_opts_t opts = {0};
     cbm_file_info_t *files = NULL;
@@ -1025,10 +1491,11 @@ TEST(discover_missing_global_excludes_is_noop) {
     cbm_setenv("HOME", home, 1);
     cbm_unsetenv("XDG_CONFIG_HOME");
 
-    th_mkdir_p(TH_PATH(repo, ".git"));
-    th_write_file(TH_PATH(repo, ".git/config"), "[core]\n");
+    th_mkdir_p(repo);
+    ASSERT_EQ(disc_git(repo, "init", "-q"), 0);
     th_write_file(TH_PATH(repo, "main.go"), "package main\n");
     th_write_file(TH_PATH(repo, "would-be-global.go"), "package global\n");
+    ASSERT_EQ(disc_git(repo, "add", "main.go", "would-be-global.go"), 0);
 
     cbm_discover_opts_t opts = {0};
     cbm_file_info_t *files = NULL;
@@ -1046,7 +1513,7 @@ TEST(discover_missing_global_excludes_is_noop) {
     PASS();
 }
 
-TEST(discover_cbmignore_negates_global_ignore) {
+TEST(discover_cbmignore_cannot_include_untracked_global_ignored) {
     git_env_snapshot_t env = save_git_env();
     char *tmp = th_mktempdir("cbm_disc_global_neg");
     ASSERT(tmp != NULL);
@@ -1060,13 +1527,14 @@ TEST(discover_cbmignore_negates_global_ignore) {
     cbm_setenv("HOME", home, 1);
     cbm_setenv("XDG_CONFIG_HOME", xdg, 1);
 
-    th_mkdir_p(TH_PATH(repo, ".git"));
-    th_write_file(TH_PATH(repo, ".git/config"), "[core]\n");
+    th_mkdir_p(repo);
+    ASSERT_EQ(disc_git(repo, "init", "-q"), 0);
     th_write_file(TH_PATH(xdg, "git/ignore"), "rescued.go\nblocked.go\n");
     th_write_file(TH_PATH(repo, ".cbmignore"), "!rescued.go\n");
     th_write_file(TH_PATH(repo, "main.go"), "package main\n");
     th_write_file(TH_PATH(repo, "rescued.go"), "package rescued\n");
     th_write_file(TH_PATH(repo, "blocked.go"), "package blocked\n");
+    ASSERT_EQ(disc_git(repo, "add", "main.go"), 0);
 
     cbm_discover_opts_t opts = {0};
     cbm_file_info_t *files = NULL;
@@ -1074,9 +1542,9 @@ TEST(discover_cbmignore_negates_global_ignore) {
 
     int rc = cbm_discover(repo, &opts, &files, &count);
     ASSERT_EQ(rc, 0);
-    ASSERT_EQ(count, 2);
+    ASSERT_EQ(count, 1);
     ASSERT_TRUE(discover_has_rel_path(files, count, "main.go"));
-    ASSERT_TRUE(discover_has_rel_path(files, count, "rescued.go"));
+    ASSERT_FALSE(discover_has_rel_path(files, count, "rescued.go"));
     ASSERT_FALSE(discover_has_rel_path(files, count, "blocked.go"));
 
     cbm_discover_free(files, count);
@@ -1092,11 +1560,12 @@ TEST(discover_gitignore_dir_excluded_issue234) {
     char *base = th_mktempdir("cbm_disc_gi234");
     ASSERT(base != NULL);
 
-    th_mkdir_p(TH_PATH(base, ".git"));
+    ASSERT_EQ(disc_git(base, "init", "-q"), 0);
     th_write_file(TH_PATH(base, ".gitignore"), "vendor/\n");
     th_write_file(TH_PATH(base, "src/main.php"), "<?php\nfunction appmain() {}\n");
     th_write_file(TH_PATH(base, "vendor/autoload.php"), "<?php\nfunction autoload() {}\n");
     th_write_file(TH_PATH(base, "vendor/pkg/lib.php"), "<?php\nfunction lib() {}\n");
+    ASSERT_EQ(disc_git(base, "add", "src/main.php"), 0);
 
     cbm_discover_opts_t opts = {0};
     cbm_file_info_t *files = NULL;
@@ -1113,14 +1582,6 @@ TEST(discover_gitignore_dir_excluded_issue234) {
     cbm_discover_free(files, count);
     th_cleanup(base);
     PASS();
-}
-
-static int disc_git(const char *dir, const char *args) {
-    char cmd[1024];
-    snprintf(cmd, sizeof(cmd),
-             "git -C \"%s\" -c user.name=t -c user.email=t@t.io -c init.defaultBranch=master %s",
-             dir, args);
-    return system(cmd);
 }
 
 static bool disc_has(const cbm_file_info_t *files, int count, const char *rel_path) {
@@ -1140,7 +1601,7 @@ static bool disc_has(const cbm_file_info_t *files, int count, const char *rel_pa
 TEST(discover_gitignore_never_hides_tracked_files) {
     char *base = th_mktempdir("cbm_disc_tracked");
     ASSERT(base != NULL);
-    if (disc_git(base, "init -q") != 0) {
+    if (disc_git(base, "init", "-q") != 0) {
         th_cleanup(base);
         FAIL("git init failed");
     }
@@ -1152,9 +1613,9 @@ TEST(discover_gitignore_never_hides_tracked_files) {
     th_write_file(TH_PATH(base, "config/manager/tmp/build.go"), "package tmp\n\nfunc B() {}\n");
     th_write_file(TH_PATH(base, "api/types.gen.go"), "package api\n\nfunc Gen() {}\n");
     th_write_file(TH_PATH(base, "api/other.gen.go"), "package api\n\nfunc Other() {}\n");
-    int add_rc = disc_git(base, "add .gitignore main.go");
-    int force_rc = disc_git(base, "add -f config/manager/manager.go config/manager/sub/deep.go "
-                                  "api/types.gen.go");
+    int add_rc = disc_git(base, "add", ".gitignore", "main.go");
+    int force_rc = disc_git(base, "add", "-f", "config/manager/manager.go",
+                            "config/manager/sub/deep.go", "api/types.gen.go");
 
     cbm_discover_opts_t opts = {0};
     cbm_file_info_t *files = NULL;
@@ -1185,6 +1646,186 @@ TEST(discover_gitignore_never_hides_tracked_files) {
     PASS();
 }
 
+TEST(discover_git_tracked_paths_only) {
+    char *base = th_mktempdir("cbm_disc_git_scope");
+    ASSERT(base != NULL);
+    ASSERT_EQ(disc_git(base, "init", "-q"), 0);
+    ASSERT_EQ(th_write_file(TH_PATH(base, ".gitignore"), "ignored.go\n"), 0);
+    ASSERT_EQ(th_write_file(TH_PATH(base, "main.go"), "package main\n"), 0);
+    ASSERT_EQ(th_write_file(TH_PATH(base, "nested/kept.go"), "package nested\n"), 0);
+    ASSERT_EQ(th_write_file(TH_PATH(base, "scratch.go"), "package scratch\n"), 0);
+    ASSERT_EQ(th_write_file(TH_PATH(base, "nested/scratch.go"), "package nested\n"), 0);
+    ASSERT_EQ(th_write_file(TH_PATH(base, "untracked/other.go"), "package other\n"), 0);
+    ASSERT_EQ(th_write_file(TH_PATH(base, "ignored.go"), "package ignored\n"), 0);
+    ASSERT_EQ(disc_git(base, "add", "main.go", "nested/kept.go"), 0);
+
+    cbm_discover_opts_t opts = {0};
+    cbm_file_info_t *files = NULL;
+    int count = 0;
+    ASSERT_EQ(cbm_discover(base, &opts, &files, &count), CBM_DISCOVER_OK);
+    ASSERT_EQ(count, 2);
+    ASSERT_TRUE(discover_has_rel_path(files, count, "main.go"));
+    ASSERT_TRUE(discover_has_rel_path(files, count, "nested/kept.go"));
+    cbm_discover_free(files, count);
+
+    int bounded_count = -1;
+    ASSERT_EQ(cbm_discover_count_bounded(base, &opts, 2, 0, &bounded_count), CBM_DISCOVER_OK);
+    ASSERT_EQ(bounded_count, 2);
+
+    ASSERT_EQ(cbm_discover(TH_PATH(base, "nested"), &opts, &files, &count), CBM_DISCOVER_OK);
+    ASSERT_EQ(count, 1);
+    ASSERT_TRUE(discover_has_rel_path(files, count, "kept.go"));
+    cbm_discover_free(files, count);
+
+    ASSERT_EQ(disc_git(base, "add", "scratch.go"), 0);
+    ASSERT_EQ(cbm_discover(base, &opts, &files, &count), CBM_DISCOVER_OK);
+    ASSERT_EQ(count, 3);
+    ASSERT_TRUE(discover_has_rel_path(files, count, "scratch.go"));
+    cbm_discover_free(files, count);
+
+    ASSERT_EQ(disc_git(base, "rm", "--cached", "-q", "-f", "scratch.go"), 0);
+    ASSERT_TRUE(cbm_file_exists(TH_PATH(base, "scratch.go")));
+    ASSERT_EQ(cbm_discover(base, &opts, &files, &count), CBM_DISCOVER_OK);
+    ASSERT_EQ(count, 2);
+    ASSERT_FALSE(discover_has_rel_path(files, count, "scratch.go"));
+    cbm_discover_free(files, count);
+    th_cleanup(base);
+    PASS();
+}
+
+#ifdef _WIN32
+TEST(discover_git_tracks_case_only_worktree_renames) {
+    char *base = th_mktempdir("cbm_disc_git_case");
+    ASSERT(base != NULL);
+    ASSERT_EQ(disc_git(base, "init", "-q"), 0);
+    ASSERT_EQ(disc_git(base, "config", "core.ignorecase", "true"), 0);
+    ASSERT_EQ(th_write_file(TH_PATH(base, "main.go"), "package main\n"), 0);
+    ASSERT_EQ(th_write_file(TH_PATH(base, "nested/kept.go"), "package nested\n"), 0);
+    ASSERT_EQ(th_write_file(TH_PATH(base, "nested/scratch.go"), "package scratch\n"), 0);
+    ASSERT_EQ(disc_git(base, "add", "main.go", "nested/kept.go"), 0);
+
+    ASSERT_EQ(cbm_rename_replace(TH_PATH(base, "main.go"), TH_PATH(base, "renaming.go")), 0);
+    ASSERT_EQ(cbm_rename_replace(TH_PATH(base, "renaming.go"), TH_PATH(base, "Main.go")), 0);
+    cbm_discover_opts_t opts = {0};
+    cbm_file_info_t *files = NULL;
+    int count = 0;
+    ASSERT_EQ(cbm_discover(base, &opts, &files, &count), CBM_DISCOVER_OK);
+    ASSERT_EQ(count, 2);
+    ASSERT_TRUE(discover_has_rel_path(files, count, "Main.go"));
+    ASSERT_TRUE(discover_has_rel_path(files, count, "nested/kept.go"));
+    cbm_discover_free(files, count);
+
+    ASSERT_EQ(cbm_rename_replace(TH_PATH(base, "nested"), TH_PATH(base, "renaming")), 0);
+    ASSERT_EQ(cbm_rename_replace(TH_PATH(base, "renaming"), TH_PATH(base, "Nested")), 0);
+    ASSERT_EQ(cbm_discover(base, &opts, &files, &count), CBM_DISCOVER_OK);
+    ASSERT_EQ(count, 2);
+    ASSERT_TRUE(discover_has_rel_path(files, count, "Main.go"));
+    ASSERT_TRUE(discover_has_rel_path(files, count, "Nested/kept.go"));
+    ASSERT_FALSE(discover_has_rel_path(files, count, "Nested/scratch.go"));
+    cbm_discover_free(files, count);
+
+    ASSERT_EQ(cbm_discover_count_bounded(base, &opts, 2, 0, &count), CBM_DISCOVER_OK);
+    ASSERT_EQ(count, 2);
+    ASSERT_EQ(cbm_discover(TH_PATH(base, "Nested"), &opts, &files, &count), CBM_DISCOVER_OK);
+    ASSERT_EQ(count, 1);
+    ASSERT_TRUE(discover_has_rel_path(files, count, "kept.go"));
+    cbm_discover_free(files, count);
+    th_cleanup(base);
+    PASS();
+}
+
+TEST(discover_git_tracked_junction_does_not_include_untracked_target) {
+    char *base = th_mktempdir("cbm_disc_git_junction");
+    ASSERT(base != NULL);
+    ASSERT_EQ(disc_git(base, "init", "-q"), 0);
+    ASSERT_EQ(th_write_file(TH_PATH(base, "main.go"), "package main\n"), 0);
+    ASSERT_EQ(th_write_file(TH_PATH(base, "tracked/kept.go"), "package tracked\n"), 0);
+    ASSERT_EQ(disc_git(base, "add", "main.go", "tracked/kept.go"), 0);
+    ASSERT_EQ(cbm_unlink(TH_PATH(base, "tracked/kept.go")), 0);
+    ASSERT_EQ(cbm_rmdir(TH_PATH(base, "tracked")), 0);
+    ASSERT_EQ(th_write_file(TH_PATH(base, "untracked/kept.go"), "package untracked\n"), 0);
+
+    char junction[512], target[512];
+    snprintf(junction, sizeof(junction), "%s/tracked", base);
+    snprintf(target, sizeof(target), "%s/untracked", base);
+    for (char *cursor = junction; *cursor; cursor++) {
+        if (*cursor == '/') {
+            *cursor = '\\';
+        }
+    }
+    for (char *cursor = target; *cursor; cursor++) {
+        if (*cursor == '/') {
+            *cursor = '\\';
+        }
+    }
+    const char *argv[] = {"cmd.exe", "/d", "/c", "mklink", "/J", junction, target, NULL};
+    ASSERT_EQ(cbm_exec_no_shell(argv), 0);
+
+    cbm_discover_opts_t opts = {0};
+    cbm_file_info_t *files = NULL;
+    int count = 0;
+    int rc = cbm_discover(base, &opts, &files, &count);
+    bool kept_main = discover_has_rel_path(files, count, "main.go");
+    bool included_target = discover_has_rel_path(files, count, "untracked/kept.go");
+    cbm_discover_free(files, count);
+    int bounded_count = -1;
+    cbm_discover_status_t bounded =
+        cbm_discover_count_bounded(base, &opts, 1, 0, &bounded_count);
+    ASSERT_EQ(cbm_rmdir(junction), 0);
+    bool target_survived = cbm_file_exists(TH_PATH(base, "untracked/kept.go"));
+    th_cleanup(base);
+
+    ASSERT_EQ(rc, CBM_DISCOVER_OK);
+    ASSERT_EQ(count, 1);
+    ASSERT_TRUE(kept_main);
+    ASSERT_FALSE(included_target);
+    ASSERT_EQ(bounded, CBM_DISCOVER_OK);
+    ASSERT_EQ(bounded_count, 1);
+    ASSERT_TRUE(target_survived);
+    PASS();
+}
+#endif
+
+TEST(discover_git_empty_index_excludes_untracked_paths) {
+    char *base = th_mktempdir("cbm_disc_git_empty");
+    ASSERT(base != NULL);
+    ASSERT_EQ(disc_git(base, "init", "-q"), 0);
+    ASSERT_EQ(th_write_file(TH_PATH(base, "main.go"), "package main\n"), 0);
+    ASSERT_EQ(th_write_file(TH_PATH(base, "nested/file.go"), "package nested\n"), 0);
+
+    cbm_discover_opts_t opts = {0};
+    cbm_file_info_t *files = NULL;
+    int count = -1;
+    ASSERT_EQ(cbm_discover(base, &opts, &files, &count), CBM_DISCOVER_OK);
+    ASSERT_EQ(count, 0);
+    cbm_discover_free(files, count);
+
+    ASSERT_EQ(cbm_discover_count_bounded(base, &opts, 0, 0, &count), CBM_DISCOVER_OK);
+    ASSERT_EQ(count, 0);
+    th_cleanup(base);
+    PASS();
+}
+
+TEST(discover_git_enumeration_failure_does_not_scan_untracked_paths) {
+    char *base = th_mktempdir("cbm_disc_git_failure");
+    ASSERT(base != NULL);
+    ASSERT_EQ(disc_git(base, "init", "-q"), 0);
+    ASSERT_EQ(th_write_file(TH_PATH(base, "main.go"), "package main\n"), 0);
+    ASSERT_EQ(disc_git(base, "add", "main.go"), 0);
+    ASSERT_EQ(th_write_file(TH_PATH(base, ".git/index"), "broken\n"), 0);
+
+    cbm_discover_opts_t opts = {0};
+    cbm_file_info_t *files = NULL;
+    int count = -1;
+    ASSERT_EQ(cbm_discover(base, &opts, &files, &count), CBM_DISCOVER_ERROR);
+    ASSERT_NULL(files);
+    ASSERT_EQ(count, 0);
+    ASSERT_EQ(cbm_discover_count_bounded(base, &opts, 10, 0, &count), CBM_DISCOVER_ERROR);
+    ASSERT_EQ(count, -1);
+    th_cleanup(base);
+    PASS();
+}
+
 TEST(discover_max_file_size) {
     char *base = th_mktempdir("cbm_disc_size");
     ASSERT(base != NULL);
@@ -1208,6 +1849,16 @@ TEST(discover_max_file_size) {
     int rc = cbm_discover(base, &opts, &files, &count);
     ASSERT_EQ(rc, 0);
     ASSERT_EQ(count, 1);
+#ifdef _WIN32
+    wchar_t *wide = cbm_path_to_wide(files[0].path);
+    ASSERT_NOT_NULL(wide);
+    struct _stat64 expected;
+    int stat_rc = _wstat64(wide, &expected);
+    free(wide);
+    ASSERT_EQ(stat_rc, 0);
+    ASSERT_EQ(files[0].size, expected.st_size);
+    ASSERT_EQ(files[0].mtime_ns, expected.st_mtime * 1000000000LL);
+#endif
 
     cbm_discover_free(files, count);
     th_cleanup(base);
@@ -1271,7 +1922,6 @@ TEST(discover_cbmignore) {
     char *base = th_mktempdir("cbm_disc_cbmi");
     ASSERT(base != NULL);
 
-    th_mkdir_p(TH_PATH(base, ".git"));
     th_write_file(TH_PATH(base, ".cbmignore"), "generated/\n*.pb.go\n");
     th_write_file(TH_PATH(base, "main.go"), "package main\n");
     th_write_file(TH_PATH(base, "generated/types.go"), "package gen\n");
@@ -1295,7 +1945,6 @@ TEST(discover_cbmignore_stacks) {
     char *base = th_mktempdir("cbm_disc_stack");
     ASSERT(base != NULL);
 
-    th_mkdir_p(TH_PATH(base, ".git"));
     th_write_file(TH_PATH(base, ".gitignore"), "*.log\n");
     th_write_file(TH_PATH(base, ".cbmignore"), "docs/\n");
     th_write_file(TH_PATH(base, "main.go"), "package main\n");
@@ -2083,6 +2732,7 @@ TEST(discover_cbmignore_negation_last_match_wins) {
 TEST(discover_cbmignore_negation_cannot_unskip_safety_core) {
     char *base = th_mktempdir("cbm_disc_cbmi_safety");
     ASSERT(base != NULL);
+    ASSERT_EQ(disc_git(base, "init", "-q"), 0);
 
     th_write_file(TH_PATH(base, ".cbmignore"),
                   "!.git/\n!node_modules/\n!.worktrees/\n!.claude-worktrees/\n");
@@ -2091,6 +2741,8 @@ TEST(discover_cbmignore_negation_cannot_unskip_safety_core) {
     th_write_file(TH_PATH(base, "node_modules/pkg/index.js"), "module.exports = 1;\n");
     th_write_file(TH_PATH(base, ".worktrees/wt/dup.go"), "package dup\n");
     th_write_file(TH_PATH(base, ".claude-worktrees/wt/dup.go"), "package dup\n");
+    ASSERT_EQ(disc_git(base, "add", "-f", "main.go", "node_modules/pkg/index.js",
+                       ".worktrees/wt/dup.go", ".claude-worktrees/wt/dup.go"), 0);
 
     cbm_discover_opts_t opts = {0};
     cbm_file_info_t *files = NULL;
@@ -2119,10 +2771,11 @@ TEST(discover_git_info_exclude) {
     char *base = th_mktempdir("cbm_disc_exc");
     ASSERT(base != NULL);
 
-    th_mkdir_p(TH_PATH(base, ".git/info"));
+    ASSERT_EQ(disc_git(base, "init", "-q"), 0);
     th_write_file(TH_PATH(base, ".git/info/exclude"), "worktrees/\n");
     th_write_file(TH_PATH(base, "src/main.go"), "package main\n");
     th_write_file(TH_PATH(base, "worktrees/feature/app.go"), "package app\n");
+    ASSERT_EQ(disc_git(base, "add", "src/main.go"), 0);
 
     cbm_discover_opts_t opts = {0};
     cbm_file_info_t *files = NULL;
@@ -2141,12 +2794,13 @@ TEST(discover_git_info_exclude_stacks_with_gitignore) {
     char *base = th_mktempdir("cbm_disc_exc_stack");
     ASSERT(base != NULL);
 
-    th_mkdir_p(TH_PATH(base, ".git/info"));
+    ASSERT_EQ(disc_git(base, "init", "-q"), 0);
     th_write_file(TH_PATH(base, ".gitignore"), "*.log\n");
     th_write_file(TH_PATH(base, ".git/info/exclude"), "scratch/\n");
     th_write_file(TH_PATH(base, "main.go"), "package main\n");
     th_write_file(TH_PATH(base, "debug.log"), "log\n");
     th_write_file(TH_PATH(base, "scratch/tmp.go"), "package scratch\n");
+    ASSERT_EQ(disc_git(base, "add", "main.go"), 0);
 
     cbm_discover_opts_t opts = {0};
     cbm_file_info_t *files = NULL;
@@ -2174,53 +2828,100 @@ TEST(discover_git_info_exclude_stacks_with_gitignore) {
 
 /* ── Linked-worktree ignore tests ──────────────────────────────── */
 
+TEST(discover_excludes_nested_linked_worktree) {
+    char *base = th_mktempdir("cbm_disc_nested_wt");
+    ASSERT_NOT_NULL(base);
+    ASSERT_EQ(disc_git(base, "init", "-q"), 0);
+    ASSERT_EQ(th_write_file(TH_PATH(base, "src/main.go"), "package main\n"), 0);
+    ASSERT_EQ(disc_git(base, "add", "src/main.go"), 0);
+    ASSERT_EQ(disc_git(base, "commit", "-q", "-m", "fixture"), 0);
+
+    /* Leave a tracked path in the main index at a location now occupied by
+     * the linked checkout. A tracked-only walk must still honor the boundary. */
+    const char *nested = "checkouts/topic";
+    const char *overlap = "checkouts/topic/shadow.go";
+    ASSERT_EQ(th_write_file(TH_PATH(base, overlap), "package original\n"), 0);
+    ASSERT_EQ(disc_git(base, "add", overlap), 0);
+    ASSERT_EQ(cbm_unlink(TH_PATH(base, overlap)), 0);
+    ASSERT_EQ(cbm_rmdir(TH_PATH(base, nested)), 0);
+    ASSERT_EQ(disc_git(base, "worktree", "add", "-q", "--detach", nested), 0);
+    ASSERT_EQ(th_write_file(TH_PATH(base, overlap), "package linked\n"), 0);
+
+    char worktree[1024];
+    snprintf(worktree, sizeof(worktree), "%s/%s", base, nested);
+    ASSERT_EQ(disc_git(worktree, "add", "shadow.go"), 0);
+
+    cbm_discover_opts_t opts = {.mode = CBM_MODE_FULL};
+    cbm_file_info_t *files = NULL;
+    char **excluded = NULL;
+    int count = 0;
+    int excluded_count = 0;
+    ASSERT_EQ(cbm_discover_ex(base, &opts, &files, &count, &excluded, &excluded_count),
+              CBM_DISCOVER_OK);
+    ASSERT_EQ(count, 1);
+    ASSERT_TRUE(discover_has_rel_path(files, count, "src/main.go"));
+    ASSERT_TRUE(discover_excluded_contains(excluded, excluded_count, nested));
+    cbm_discover_free(files, count);
+    cbm_discover_free_excluded(excluded, excluded_count);
+
+    ASSERT_EQ(cbm_discover_count_bounded(base, &opts, 1, 0, &count), CBM_DISCOVER_OK);
+    ASSERT_EQ(count, 1);
+    ASSERT_EQ(cbm_discover(worktree, &opts, &files, &count), CBM_DISCOVER_OK);
+    ASSERT_EQ(count, 2);
+    ASSERT_TRUE(discover_has_rel_path(files, count, "src/main.go"));
+    ASSERT_TRUE(discover_has_rel_path(files, count, "shadow.go"));
+    cbm_discover_free(files, count);
+
+    th_cleanup(base);
+    PASS();
+}
+
 /* In a linked worktree, <repo>/.git is a regular file ("gitdir: <path>"), not a
  * directory, and info/exclude + config live in the shared common dir named by
  * <gitdir>/commondir. The discover step must follow the gitlink so per-clone
  * excludes are honored exactly as in an ordinary checkout. Regression for the
  * worktree gap left by issue #489 (which only handled .git as a directory). */
 TEST(discover_worktree_info_exclude) {
-    char *base = th_mktempdir("cbm_disc_wt_exc");
-    ASSERT(base != NULL);
-
-    /* Worktree gitlink -> per-worktree gitdir (relative to the worktree root). */
-    th_write_file(TH_PATH(base, ".git"), "gitdir: maingit/worktrees/wt\n");
-    /* Per-worktree gitdir points back to the shared common dir via commondir. */
-    th_mkdir_p(TH_PATH(base, "maingit/worktrees/wt"));
-    th_write_file(TH_PATH(base, "maingit/worktrees/wt/commondir"), "../..\n");
-    /* Shared exclude lives in the common dir, not the per-worktree gitdir. */
-    th_mkdir_p(TH_PATH(base, "maingit/info"));
-    th_write_file(TH_PATH(base, "maingit/info/exclude"), "build/\n");
-
-    th_write_file(TH_PATH(base, "src/main.go"), "package main\n");
-    th_write_file(TH_PATH(base, "build/gen.go"), "package build\n");
+    char *tmp = th_mktempdir("cbm_disc_wt_exc");
+    ASSERT(tmp != NULL);
+    char root[512], repo[512], worktree[512];
+    snprintf(root, sizeof(root), "%s", tmp);
+    snprintf(repo, sizeof(repo), "%s/main", root);
+    snprintf(worktree, sizeof(worktree), "%s/wt", root);
+    th_mkdir_p(repo);
+    ASSERT_EQ(disc_git(repo, "init", "-q"), 0);
+    th_write_file(TH_PATH(repo, "src/main.go"), "package main\n");
+    th_write_file(TH_PATH(repo, ".git/info/exclude"), "build/\n");
+    ASSERT_EQ(disc_git(repo, "add", "src/main.go"), 0);
+    ASSERT_EQ(disc_git(repo, "commit", "-q", "-m", "fixture"), 0);
+    ASSERT_EQ(disc_git(repo, "worktree", "add", "-q", "--detach", worktree), 0);
+    th_write_file(TH_PATH(worktree, "build/gen.go"), "package build\n");
 
     cbm_discover_opts_t opts = {0};
     cbm_file_info_t *files = NULL;
     int count = 0;
-    int rc = cbm_discover(base, &opts, &files, &count);
+    int rc = cbm_discover(worktree, &opts, &files, &count);
     ASSERT_EQ(rc, 0);
     ASSERT_EQ(count, 1);
     ASSERT_TRUE(strstr(files[0].rel_path, "main.go") != NULL);
 
     cbm_discover_free(files, count);
-    th_cleanup(base);
+    th_cleanup(root);
     PASS();
 }
 
-/* Committed .gitignore must still apply in a worktree even when commondir is
- * absent (older gitdir layouts): the gitlink resolver falls back to the gitdir
- * itself, and the root .gitignore is loaded unconditionally (issue #510). */
+/* A separate git directory has a gitlink without commondir; root ignore rules
+ * still apply while discovery uses that checkout's index. */
 TEST(discover_worktree_committed_gitignore) {
     char *base = th_mktempdir("cbm_disc_wt_gi");
     ASSERT(base != NULL);
 
-    th_write_file(TH_PATH(base, ".git"), "gitdir: maingit/worktrees/wt\n");
-    th_mkdir_p(TH_PATH(base, "maingit/worktrees/wt"));
+    ASSERT_EQ(disc_git(base, "init", "-q", "--separate-git-dir", "maingit"), 0);
     th_write_file(TH_PATH(base, ".gitignore"), "build/\n");
 
     th_write_file(TH_PATH(base, "src/main.go"), "package main\n");
     th_write_file(TH_PATH(base, "build/gen.go"), "package build\n");
+    ASSERT_EQ(disc_git(base, "add", "src/main.go"), 0);
 
     cbm_discover_opts_t opts = {0};
     cbm_file_info_t *files = NULL;
@@ -2247,10 +2948,11 @@ TEST(discover_enclosing_repo_gitignore_issue510) {
     char *base = th_mktempdir("cbm_disc_enc_gi");
     ASSERT(base != NULL);
 
-    th_mkdir_p(TH_PATH(base, ".git"));
+    ASSERT_EQ(disc_git(base, "init", "-q"), 0);
     th_write_file(TH_PATH(base, ".gitignore"), "secret.py\n");
     th_write_file(TH_PATH(base, "pkg/secret.py"), "TOKEN = 1\n");
     th_write_file(TH_PATH(base, "pkg/keep.py"), "pass\n");
+    ASSERT_EQ(disc_git(base, "add", "pkg/keep.py"), 0);
 
     cbm_discover_opts_t opts = {0};
     cbm_file_info_t *files = NULL;
@@ -2273,10 +2975,11 @@ TEST(discover_enclosing_repo_info_exclude) {
     char *base = th_mktempdir("cbm_disc_enc_exc");
     ASSERT(base != NULL);
 
-    th_mkdir_p(TH_PATH(base, ".git/info"));
+    ASSERT_EQ(disc_git(base, "init", "-q"), 0);
     th_write_file(TH_PATH(base, ".git/info/exclude"), "scratch/\n");
     th_write_file(TH_PATH(base, "pkg/main.py"), "pass\n");
     th_write_file(TH_PATH(base, "pkg/scratch/tmp.py"), "pass\n");
+    ASSERT_EQ(disc_git(base, "add", "pkg/main.py"), 0);
 
     cbm_discover_opts_t opts = {0};
     cbm_file_info_t *files = NULL;
@@ -2302,11 +3005,12 @@ TEST(discover_enclosing_repo_gitignore_local_overrides) {
     char *base = th_mktempdir("cbm_disc_enc_gi_ovr");
     ASSERT(base != NULL);
 
-    th_mkdir_p(TH_PATH(base, ".git"));
+    ASSERT_EQ(disc_git(base, "init", "-q"), 0);
     th_write_file(TH_PATH(base, ".gitignore"), "*.py\n");
     th_write_file(TH_PATH(base, "pkg/.gitignore"), "!keep.py\n");
     th_write_file(TH_PATH(base, "pkg/keep.py"), "pass\n");
     th_write_file(TH_PATH(base, "pkg/drop.py"), "pass\n");
+    ASSERT_EQ(disc_git(base, "add", "pkg/keep.py"), 0);
 
     cbm_discover_opts_t opts = {0};
     cbm_file_info_t *files = NULL;
@@ -2337,10 +3041,11 @@ TEST(discover_enclosing_rooted_pattern_not_reanchored) {
     char *base = th_mktempdir("cbm_disc_enc_anchor");
     ASSERT(base != NULL);
 
-    th_mkdir_p(TH_PATH(base, ".git"));
+    ASSERT_EQ(disc_git(base, "init", "-q"), 0);
     th_write_file(TH_PATH(base, ".gitignore"), "/secret.py\n");
     th_write_file(TH_PATH(base, "pkg/secret.py"), "TOKEN = 1\n");
     th_write_file(TH_PATH(base, "pkg/keep.py"), "pass\n");
+    ASSERT_EQ(disc_git(base, "add", "pkg/keep.py", "pkg/secret.py"), 0);
 
     cbm_discover_opts_t opts = {0};
     cbm_file_info_t *files = NULL;
@@ -2364,10 +3069,11 @@ TEST(discover_enclosing_info_exclude_rooted_subpath) {
     char *base = th_mktempdir("cbm_disc_enc_exc_sub");
     ASSERT(base != NULL);
 
-    th_mkdir_p(TH_PATH(base, ".git/info"));
+    ASSERT_EQ(disc_git(base, "init", "-q"), 0);
     th_write_file(TH_PATH(base, ".git/info/exclude"), "pkg/scratch/\n");
     th_write_file(TH_PATH(base, "pkg/main.py"), "pass\n");
     th_write_file(TH_PATH(base, "pkg/scratch/tmp.py"), "pass\n");
+    ASSERT_EQ(disc_git(base, "add", "pkg/main.py"), 0);
 
     cbm_discover_opts_t opts = {0};
     cbm_file_info_t *files = NULL;
@@ -2392,10 +3098,11 @@ TEST(discover_enclosing_intermediate_gitignore) {
     char *base = th_mktempdir("cbm_disc_enc_mid");
     ASSERT(base != NULL);
 
-    th_mkdir_p(TH_PATH(base, ".git"));
+    ASSERT_EQ(disc_git(base, "init", "-q"), 0);
     th_write_file(TH_PATH(base, "a/.gitignore"), "/b/drop.py\n");
     th_write_file(TH_PATH(base, "a/b/drop.py"), "pass\n");
     th_write_file(TH_PATH(base, "a/b/keep.py"), "pass\n");
+    ASSERT_EQ(disc_git(base, "add", "a/b/keep.py"), 0);
 
     cbm_discover_opts_t opts = {0};
     cbm_file_info_t *files = NULL;
@@ -2420,11 +3127,12 @@ TEST(discover_enclosing_deeper_ancestor_negation_wins) {
     char *base = th_mktempdir("cbm_disc_enc_neg");
     ASSERT(base != NULL);
 
-    th_mkdir_p(TH_PATH(base, ".git"));
+    ASSERT_EQ(disc_git(base, "init", "-q"), 0);
     th_write_file(TH_PATH(base, ".gitignore"), "*.py\n");
     th_write_file(TH_PATH(base, "a/.gitignore"), "!/b/keep.py\n");
     th_write_file(TH_PATH(base, "a/b/drop.py"), "pass\n");
     th_write_file(TH_PATH(base, "a/b/keep.py"), "pass\n");
+    ASSERT_EQ(disc_git(base, "add", "a/b/keep.py"), 0);
 
     cbm_discover_opts_t opts = {0};
     cbm_file_info_t *files = NULL;
@@ -2447,7 +3155,6 @@ TEST(discover_nested_gitignore) {
     char *base = th_mktempdir("cbm_disc_ngi");
     ASSERT(base != NULL);
 
-    th_mkdir_p(TH_PATH(base, ".git"));
     th_write_file(TH_PATH(base, "main.go"), "package main\n");
     th_write_file(TH_PATH(base, "webapp/.gitignore"), "generated/\n");
     th_write_file(TH_PATH(base, "webapp/src/routes.js"), "export default []\n");
@@ -2479,7 +3186,6 @@ TEST(discover_nested_gitignore_stacks_with_root) {
     char *base = th_mktempdir("cbm_disc_ngi_stack");
     ASSERT(base != NULL);
 
-    th_mkdir_p(TH_PATH(base, ".git"));
     th_write_file(TH_PATH(base, ".gitignore"), "*.log\n");
     th_write_file(TH_PATH(base, "webapp/.gitignore"), ".output/\n");
     th_write_file(TH_PATH(base, "main.go"), "package main\n");
@@ -2576,7 +3282,6 @@ TEST(discover_nested_gitignore_below_ancestor_gitignore_issue1973) {
     char *base = th_mktempdir("cbm_disc_ngi_1973");
     ASSERT(base != NULL);
 
-    th_mkdir_p(TH_PATH(base, ".git"));
     th_write_file(TH_PATH(base, ".gitignore"), "node_modules/\n");
     th_write_file(TH_PATH(base, "storage/.gitignore"), "");
     th_write_file(TH_PATH(base, "storage/dump/.gitignore"), "*\n");
@@ -2622,7 +3327,6 @@ TEST(discover_nested_gitignore_negation_overrides_ancestor_pattern) {
     char *base = th_mktempdir("cbm_disc_ngi_neg");
     ASSERT(base != NULL);
 
-    th_mkdir_p(TH_PATH(base, ".git"));
     th_write_file(TH_PATH(base, ".gitignore"), "*.log\n");
     th_write_file(TH_PATH(base, "storage/.gitignore"), "*.json\n");
     th_write_file(TH_PATH(base, "storage/dump/.gitignore"), "!keep.json\n");
@@ -2656,7 +3360,6 @@ TEST(discover_nested_gitignore_three_levels_deeper_file_wins) {
     char *base = th_mktempdir("cbm_disc_ngi_3lvl");
     ASSERT(base != NULL);
 
-    th_mkdir_p(TH_PATH(base, ".git"));
     th_write_file(TH_PATH(base, ".gitignore"), "*.json\n");
     th_write_file(TH_PATH(base, "a/.gitignore"), "!*.json\n");
     th_write_file(TH_PATH(base, "a/b/.gitignore"), "");
@@ -2710,7 +3413,6 @@ TEST(discover_count_bounded_survives_a_symlink) {
     char *base = th_mktempdir("cbm_disc_link");
     ASSERT(base != NULL);
 
-    th_mkdir_p(TH_PATH(base, ".git"));
     th_write_file(TH_PATH(base, "main.go"), "package main\n");
     th_write_file(TH_PATH(base, "sub/helper.go"), "package sub\n");
     ASSERT_EQ(symlink("sub", TH_PATH(base, "linkdir")), 0);
@@ -3065,6 +3767,7 @@ SUITE(discover) {
     RUN_TEST(suffix_sqlite);
     RUN_TEST(suffix_tmp);
     RUN_TEST(suffix_tilde);
+    RUN_TEST(suffix_pickle);
     RUN_TEST(suffix_go);
     RUN_TEST(suffix_py);
     RUN_TEST(suffix_c);
@@ -3121,8 +3824,19 @@ SUITE(discover) {
     RUN_TEST(discover_simple);
     RUN_TEST(discover_lists_files_by_path_bytes);
     RUN_TEST(discover_wide_sibling_fanout_exceeds_initial_walk_stack);
+    RUN_TEST(discover_absolute_path_boundaries);
+#ifdef _WIN32
+    RUN_TEST(discover_windows_deep_root_ignore_files);
+    RUN_TEST(discover_windows_deep_root_git_marker);
+#endif
     RUN_TEST(discover_bounded_count_is_allocation_free_and_limit_exact);
     RUN_TEST(discover_bounded_count_fails_closed_after_deadline);
+    RUN_TEST(discover_temporary_path_uses_component_boundaries);
+    RUN_TEST(discover_temporary_dirs_are_opt_in_for_source_files);
+    RUN_TEST(discover_git_roots_prunes_temporary_subtrees_and_roots);
+    RUN_TEST(discover_git_roots_reuses_filters_and_stops_at_repositories);
+    RUN_TEST(discover_git_roots_empty_and_incomplete_results);
+    RUN_TEST(discover_git_roots_limit_discards_partial_results);
     RUN_TEST(discover_bounded_count_matches_shebang_discovery);
     RUN_TEST(discover_resource_policy_off_matches_legacy_discovery);
     RUN_TEST(discover_resource_file_limit_is_exact_and_counts_only_accepted_sources);
@@ -3138,9 +3852,16 @@ SUITE(discover) {
     RUN_TEST(discover_global_excludesfile_from_gitconfig_tilde);
     RUN_TEST(discover_repo_local_excludesfile_is_ignored);
     RUN_TEST(discover_missing_global_excludes_is_noop);
-    RUN_TEST(discover_cbmignore_negates_global_ignore);
+    RUN_TEST(discover_cbmignore_cannot_include_untracked_global_ignored);
     RUN_TEST(discover_gitignore_dir_excluded_issue234);
     RUN_TEST(discover_gitignore_never_hides_tracked_files);
+    RUN_TEST(discover_git_tracked_paths_only);
+#ifdef _WIN32
+    RUN_TEST(discover_git_tracks_case_only_worktree_renames);
+    RUN_TEST(discover_git_tracked_junction_does_not_include_untracked_target);
+#endif
+    RUN_TEST(discover_git_empty_index_excludes_untracked_paths);
+    RUN_TEST(discover_git_enumeration_failure_does_not_scan_untracked_paths);
     RUN_TEST(discover_max_file_size);
     RUN_TEST(discover_null_path);
     RUN_TEST(discover_nonexistent_path);
@@ -3177,6 +3898,7 @@ SUITE(discover) {
     RUN_TEST(discover_git_info_exclude_stacks_with_gitignore);
 
     /* Linked-worktree ignore resolution (gitlink + commondir) */
+    RUN_TEST(discover_excludes_nested_linked_worktree);
     RUN_TEST(discover_worktree_info_exclude);
     RUN_TEST(discover_worktree_committed_gitignore);
 

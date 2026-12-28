@@ -6,7 +6,34 @@
 #include "scope.h"
 #include "type_registry.h"
 #include "../cbm.h"
+#include "../helpers.h"
 #include "go_lsp.h" // for CBMLSPDef, CBMResolvedCallArray (shared cross-language)
+
+struct CBMCompilerFacts;
+
+#define CBM_TS_JS_LOCAL_OBJECT_CANDIDATE "lsp_ts_local_object_candidate"
+/* Internal LSP import-map value prefix. The rest is a proven export QN. */
+#define CBM_TS_EXACT_EXPORT_PREFIX "\x1f"
+/* An exported const instance carries its receiver's class QN. */
+#define CBM_TS_EXPORT_INSTANCE_PREFIX "\x1e"
+
+struct TsHoistedScanState {
+    struct TsHoistedOwnerFacts *owner_facts;
+    size_t span_bytes;
+};
+
+struct TsHoistedPublicationState {
+    struct TsHoistedScanState scan;
+    TSNode block;
+    uint32_t after;
+    bool wrapper_safe, click_safe;
+};
+
+struct TsHoistedIndependentPrefixState {
+    TSNode arrow;
+    bool arrow_safe;
+    unsigned nodes;
+};
 
 // TSLSPContext holds state for TypeScript / JavaScript / JSX / TSX expression type
 // evaluation within a single file. One context per cbm_run_ts_lsp invocation.
@@ -27,6 +54,7 @@ typedef struct {
     int source_len;
     const CBMTypeRegistry *registry;
     CBMScope *current_scope;
+    CBMScope *written_functions; // file-level writes block only new function-value aliases
 
     // Import map: local_name -> module QN (resolved or opaque).
     // Parallel arrays of length import_count.
@@ -36,13 +64,15 @@ typedef struct {
     int import_capacity;     // rows the two arrays hold (ts_lsp_add_import)
     CBMNameRows import_rows; // import_local_names by name, rows in table order
 
-    // Renamed named imports (`import { foo as bar }`): local binding -> the name
-    // the module exports. Parallel arrays of length import_alias_count; a
-    // binding absent here is exported under its local name.
+    // Named import evidence: renamed imports and known library identity imports.
+    // Local binding -> exported name, in parallel arrays of import_alias_count.
+    // A binding absent here keeps its local name for ordinary symbol lookup.
     const char **import_alias_locals;
     const char **import_alias_exports;
     int import_alias_count;
     size_t import_alias_capacity;
+    CBMScope *node_constructor_imports;
+    bool node_constructor_escaped_binding;
 
     // Namespace imports (`import * as M from "./m"`): the local bindings that
     // name the module itself rather than one of its exports. The import table
@@ -59,6 +89,11 @@ typedef struct {
     const char *caller_scope_qn;
     const char *enclosing_func_qn;  // current function being walked, NULL at module scope
     const char *enclosing_class_qn; // current class for `this` resolution
+    CBMJsObjectOwners js_object_owners;
+    const CBMDefArray *file_defs;
+    const CBMImportArray *file_imports;
+    int *require_sites; // Indices into file_imports in source order.
+    int require_site_count;
 
     // Output: resolved calls accumulate here.
     CBMResolvedCallArray *resolved_calls;
@@ -90,6 +125,33 @@ typedef struct {
     /* While a file is processed: what it passes for the untyped parameters of its
      * functions, by function name (TsLiteralArgs in ts_lsp.c); NULL otherwise. */
     struct CBMHashTable *literal_args;
+    // Declaration facts stay separate from exact callable identities.
+    unsigned library_environment; // 0 unknown, 1 Node, 2 browser
+    struct TSLibCallbackFacts *callback_facts;
+    const struct TsLexicalLoop *lexical_loop;
+    TSNode file_root;
+    bool collecting_callback_facts;
+    bool has_library_facts;
+    bool isolated_page_context;
+    bool page_fetch_blocked;
+    bool js_closure_may_eval;
+    uint32_t js_parameter_scan_nodes;
+    uint32_t js_object_scan_nodes;
+    bool require_shadowed; // module declarations shadow the loader even without registry defs
+    uint32_t commonjs_load_end; // end of the leading verified Node load declarations
+    uint32_t commonjs_process_load_end; // includes bare child_process loads in .js files
+    const struct CBMCompilerFacts *compiler_facts;
+    const char *compiler_path;
+    const char *compiler_sha256;
+    struct TsHoistedScanState hoisted_scan, hoisted_timer_scan, hoisted_inline_map_scan;
+    struct TsHoistedPublicationState hoisted_publication, hoisted_inline_publication;
+    bool hoisted_timer_checked, hoisted_timer_safe;
+    struct {
+        uint32_t declaration_start;
+        bool is_private;
+    } hoisted_prefixes[16];
+    unsigned hoisted_prefix_count, hoisted_prefix_nodes;
+    struct TsHoistedIndependentPrefixState hoisted_independent_prefix, hoisted_foreach_prefix;
 } TSLSPContext;
 
 /* The type word of the TypeScript language that `text` is (`string`, `any`, ...), or
@@ -98,15 +160,20 @@ const char *cbm_ts_type_keyword(const char *text, size_t len);
 
 /* The imports with this local name, in table order (lsp_name_rows.h). */
 static inline int ts_import_first(TSLSPContext *ctx, const char *name) {
+    if (!ctx->import_local_names)
+        return -1;
     return cbm_name_rows_first(&ctx->import_rows, ctx->arena, ctx->import_local_names,
                                ctx->import_count, name);
 }
 static inline int ts_import_next(const TSLSPContext *ctx, const char *name, int row) {
+    if (!ctx->import_local_names)
+        return -1;
     return cbm_name_rows_next(&ctx->import_rows, ctx->import_local_names, ctx->import_count, name,
                               row);
 }
 
 #ifdef CBM_ENABLE_TEST_SEAMS
+void cbm_ts_lsp_test_reset_budget(uint64_t source_len);
 // Complexity-regression seam: remaining expression-eval budget / warned flag
 // for the calling thread, valid after a cbm_run_ts_lsp on the same thread.
 int64_t cbm_ts_lsp_test_budget_remaining(void);
@@ -136,6 +203,12 @@ void ts_lsp_add_import(TSLSPContext *ctx, const char *local_name, const char *mo
 // method body. Safe on any tree-sitter root; emits zero calls in dts_mode.
 void ts_lsp_process_file(TSLSPContext *ctx, TSNode root);
 
+/* Start anchor for a TS/JS invocation or its callee. The end stays unchanged. */
+TSNode cbm_ts_call_start_node(TSNode node, const char *source);
+
+/* A direct non-optional JS member call's property token, or a plain string key. */
+TSNode cbm_ts_js_object_call_key(TSNode call, TSNode member, const char *source);
+
 // --- Internals exposed for tests and stdlib data ---
 
 // Evaluate the type of a TS/JS expression node. Returns cbm_type_unknown() on miss.
@@ -146,6 +219,29 @@ const CBMType *ts_parse_type_node(TSLSPContext *ctx, TSNode node);
 
 // Process a single statement node, binding any variables it declares into ctx->current_scope.
 void ts_process_statement(TSLSPContext *ctx, TSNode node);
+
+/* RAW proof for a local `const` arrow. */
+bool cbm_ts_js_const_if_block(TSNode block);
+bool cbm_ts_js_const_program_block(TSNode block);
+bool cbm_ts_js_const_arrow_source_safe(TSNode root, const char *source);
+bool cbm_ts_js_program_arrow_has_direct_call(TSNode root, TSNode block, TSNode name,
+                                             const char *source, const char *leaf,
+                                             unsigned *remaining);
+/* A direct call in a program block returns the program node as its caller anchor. */
+bool cbm_ts_js_function_body_const_arrow(TSNode root, const char *source, const CBMResolvedCall *row,
+                                        TSNode *caller_name, TSNode *target_name, unsigned *remaining);
+bool cbm_ts_js_nested_const_arrow(TSNode root, const char *source, const CBMResolvedCall *row,
+                                 TSNode *caller_name, TSNode *target_name, unsigned *remaining,
+                                 bool *callback, bool onclick_self_only);
+typedef enum {
+    CBM_TS_JS_ARROW_UNCHECKED,
+    CBM_TS_JS_ARROW_OPEN,
+    CBM_TS_JS_ARROW_DIRECT_ONLY,
+    CBM_TS_JS_ARROW_OBSERVER_ARGUMENT,
+    CBM_TS_JS_ARROW_CLOSED,
+} CBMTSJSArrowClosure;
+CBMTSJSArrowClosure cbm_ts_js_const_arrow_closure(TSNode name, const char *source, const char *leaf,
+                                                unsigned *remaining);
 
 // --- Entry points ---
 
@@ -158,11 +254,20 @@ void cbm_run_ts_lsp(CBMArena *arena, CBMFileResult *result, const char *source, 
 
 // Cross-file LSP. Caller passes in cross-file definitions (CBMLSPDef list) and the
 // resolved import → module-QN map. Re-parses source if cached_tree is NULL.
-void cbm_run_ts_lsp_cross(CBMArena *arena, const char *source, int source_len,
-                          const char *module_qn, bool js_mode, bool jsx_mode, bool dts_mode,
-                          CBMLSPDef *defs, int def_count, const char **import_names,
-                          const char **import_qns, int import_count, TSTree *cached_tree,
-                          CBMResolvedCallArray *out);
+void cbm_run_ts_lsp_cross_for_file(
+    CBMArena *arena, const char *source, int source_len, const char *module_qn, bool js_mode,
+    bool jsx_mode, bool dts_mode, CBMLSPDef *defs, int def_count, const char **import_names,
+    const char **import_qns, int import_count, TSTree *cached_tree, CBMResolvedCallArray *out,
+    const CBMDefArray *file_defs);
+
+static inline void cbm_run_ts_lsp_cross(
+    CBMArena *arena, const char *source, int source_len, const char *module_qn, bool js_mode,
+    bool jsx_mode, bool dts_mode, CBMLSPDef *defs, int def_count, const char **import_names,
+    const char **import_qns, int import_count, TSTree *cached_tree, CBMResolvedCallArray *out) {
+    cbm_run_ts_lsp_cross_for_file(arena, source, source_len, module_qn, js_mode, jsx_mode, dts_mode,
+                                  defs, def_count, import_names, import_qns, import_count,
+                                  cached_tree, out, NULL);
+}
 
 // Same with a separate `caller_scope_qn` (see cbm_run_ts_lsp_cross_with_registry_scoped).
 void cbm_run_ts_lsp_cross_scoped(CBMArena *arena, const char *source, int source_len,
@@ -170,6 +275,15 @@ void cbm_run_ts_lsp_cross_scoped(CBMArena *arena, const char *source, int source
                                  bool jsx_mode, bool dts_mode, CBMLSPDef *defs, int def_count,
                                  const char **import_names, const char **import_qns,
                                  int import_count, TSTree *cached_tree, CBMResolvedCallArray *out);
+
+void cbm_run_ts_lsp_cross_for_file_scoped(CBMArena *arena, const char *source, int source_len,
+                                          const char *module_qn, const char *caller_scope_qn,
+                                          bool js_mode, bool jsx_mode, bool dts_mode,
+                                          CBMLSPDef *defs, int def_count, const char **import_names,
+                                          const char **import_qns, int import_count,
+                                          TSTree *cached_tree, CBMResolvedCallArray *out,
+                                          const CBMDefArray *file_defs,
+                                          const CBMImportArray *file_imports);
 
 // Tier 2: build a project-wide TS/JS/TSX registry ONCE from all defs
 // (filters by lang). Shared READ-ONLY base; per-file overlays chain to
@@ -196,6 +310,23 @@ void cbm_run_ts_lsp_cross_with_registry_scoped(CBMArena *arena, const char *sour
                                                const char **import_names, const char **import_qns,
                                                int import_count, TSTree *cached_tree,
                                                CBMResolvedCallArray *out);
+
+/* Verified snapshot types are merged after native AST refinement. */
+void cbm_run_ts_lsp_cross_with_compiler(
+    CBMArena *arena, const char *source, int source_len, const char *module_qn, bool js_mode,
+    bool jsx_mode, bool dts_mode, CBMTypeRegistry *reg, CBMLSPDef *defs, int def_count,
+    const char **import_names, const char **import_qns, int import_count, TSTree *cached_tree,
+    CBMResolvedCallArray *out, const struct CBMCompilerFacts *facts, const char *rel_path,
+    const char *sha256, const CBMDefArray *file_defs);
+
+/* Preserve source-file caller identities when the file's module QN differs. */
+void cbm_run_ts_lsp_cross_with_compiler_scoped(
+    CBMArena *arena, const char *source, int source_len, const char *module_qn,
+    const char *caller_scope_qn, bool js_mode, bool jsx_mode, bool dts_mode, CBMTypeRegistry *reg,
+    CBMLSPDef *defs, int def_count, const char **import_names, const char **import_qns,
+    int import_count, TSTree *cached_tree, CBMResolvedCallArray *out,
+    const struct CBMCompilerFacts *facts, const char *rel_path, const char *sha256,
+    const CBMDefArray *file_defs, const CBMImportArray *file_imports);
 
 // Register the TypeScript / JavaScript stdlib subset (Promise, Array<T>, Map<K,V>, Set<T>,
 // Object, Function, console, JSON) into a registry. v1 is hand-curated; a generator script

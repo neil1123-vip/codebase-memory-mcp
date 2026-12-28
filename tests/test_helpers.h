@@ -111,16 +111,15 @@ static inline int th_unlink_force(const char *path) {
 
 /* Remove a file or directory tree recursively. Cross-platform rm -rf. */
 static inline int th_rmtree(const char *path) {
-    /* The platform wrappers preserve UTF-8 and add the extended-length prefix
-     * on Windows; narrow CRT stat() silently treats paths beyond MAX_PATH as
-     * absent and leaves their parents nonempty. */
-    if (!cbm_file_exists(path)) {
-        return 0; /* doesn't exist — success */
-    }
-
-    if (!cbm_is_dir(path)) {
+    cbm_path_info_t info;
+    int status = cbm_path_info_utf8(path, &info);
+    if (status != CBM_PATH_INFO_OK)
+        return status == CBM_PATH_INFO_ABSENT ? 0 : -1;
+    if (!info.is_directory)
         return th_unlink_force(path);
-    }
+    /* Windows junctions have the directory bit. Remove only the junction. */
+    if (info.is_symlink)
+        return cbm_rmdir(path);
 
     /* Directory — recurse into children */
     cbm_dir_t *d = cbm_opendir(path);
@@ -131,21 +130,24 @@ static inline int th_rmtree(const char *path) {
     cbm_dirent_t *entry;
     int rc = 0;
     while ((entry = cbm_readdir(d)) != NULL) {
+        if (cbm_dir_failed(d))
+            break;
         if (strcmp(entry->name, ".") == 0 || strcmp(entry->name, "..") == 0) {
             continue;
         }
-        char child[1024];
-        snprintf(child, sizeof(child), "%s/%s", path, entry->name);
-        if (entry->is_dir) {
-            if (th_rmtree(child) != 0) {
-                rc = -1;
-            }
-        } else {
-            if (th_unlink_force(child) != 0) {
-                rc = -1;
-            }
+        size_t size = strlen(path) + strlen(entry->name) + 2;
+        char *child = malloc(size);
+        if (!child) {
+            rc = -1;
+            break;
         }
+        snprintf(child, size, "%s/%s", path, entry->name);
+        if ((entry->is_dir ? th_rmtree(child) : th_unlink_force(child)) != 0)
+            rc = -1;
+        free(child);
     }
+    if (cbm_dir_failed(d))
+        rc = -1;
     cbm_closedir(d);
     if (cbm_rmdir(path) != 0) {
         rc = -1;

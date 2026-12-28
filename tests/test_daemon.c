@@ -397,6 +397,29 @@ TEST(daemon_bridge_reads_newline_and_content_length_messages) {
     PASS();
 }
 
+TEST(daemon_bridge_keeps_next_message_after_long_line) {
+    char wire[8192];
+    int n = snprintf(wire, sizeof(wire), "{\"method\":\"ping\",\"params\":\"%4096s\"}\r\n"
+                                         "{\"id\":2,\"method\":\"ping\"}", "");
+    ASSERT_TRUE(n > 4096 && (size_t)n < sizeof(wire));
+    FILE *stream = message_stream(wire);
+    ASSERT_NOT_NULL(stream);
+    char *message = NULL;
+    bool framed = true;
+    ASSERT_EQ(cbm_mcp_read_message(stream, &message, &framed), 1);
+    ASSERT_FALSE(framed);
+    *strchr(wire, '\r') = '\0';
+    ASSERT_STR_EQ(message, wire);
+    free(message);
+    ASSERT_EQ(cbm_mcp_read_message(stream, &message, &framed), 1);
+    ASSERT_STR_EQ(message, "{\"id\":2,\"method\":\"ping\"}");
+    free(message);
+    ASSERT_EQ(cbm_mcp_read_message(stream, &message, &framed), 0);
+    ASSERT_NULL(message);
+    fclose(stream);
+    PASS();
+}
+
 TEST(daemon_bridge_rejects_malformed_content_length) {
     char *message = NULL;
     bool framed = false;
@@ -496,6 +519,7 @@ SUITE(daemon) {
     RUN_TEST(daemon_completed_job_is_not_cancelled_on_later_disconnect);
     RUN_TEST(daemon_frame_header_rejects_wrong_protocol_and_oversize);
     RUN_TEST(daemon_bridge_reads_newline_and_content_length_messages);
+    RUN_TEST(daemon_bridge_keeps_next_message_after_long_line);
     RUN_TEST(daemon_bridge_rejects_malformed_content_length);
     RUN_TEST(daemon_bridge_rejects_embedded_nul_body);
     RUN_TEST(daemon_bridge_rejects_oversized_headers);

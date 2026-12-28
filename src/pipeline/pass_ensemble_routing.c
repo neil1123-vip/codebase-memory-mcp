@@ -419,33 +419,25 @@ static void collect_prod_defs(cbm_pipeline_ctx_t *ctx, ens_prod_def_t ***defs_ou
         char full_path[CBM_SZ_1K];
         snprintf(full_path, sizeof(full_path), "%s/%s", ctx->repo_path, xd->file_path);
 
+        if (!xd->qualified_name)
+            continue;
+        /* Owner = base QN minus its leaf (#2061 suffixes hold no '.'). */
+        size_t base_len = cbm_qn_callable_base_len_named(xd->qualified_name, xd->name);
+        const char *dot = NULL;
+        for (size_t i = 0; i < base_len; i++) {
+            if (xd->qualified_name[i] == '.')
+                dot = xd->qualified_name + i;
+        }
+        char class_qn[CBM_SZ_256];
+        size_t len = dot ? (size_t)(dot - xd->qualified_name) : 0;
+        if (!len || len >= sizeof(class_qn))
+            continue;
+        memcpy(class_qn, xd->qualified_name, len);
+        class_qn[len] = '\0';
+
         char *source = read_file(full_path);
         if (!source)
             continue;
-
-        char class_qn[CBM_SZ_256];
-        class_qn[0] = '\0';
-        if (xd->qualified_name) {
-            /* Owner = base QN minus its leaf (#2061 suffixes hold no '.'). */
-            const char *dot = NULL;
-            size_t base_len = cbm_qn_callable_base_len_named(xd->qualified_name, xd->name);
-            for (size_t i = 0; i < base_len; i++) {
-                if (xd->qualified_name[i] == '.') {
-                    dot = xd->qualified_name + i;
-                }
-            }
-            if (dot) {
-                int len = (int)(dot - xd->qualified_name);
-                if (len > 0 && len < CBM_SZ_256) {
-                    memcpy(class_qn, xd->qualified_name, (size_t)len);
-                    class_qn[len] = '\0';
-                }
-            }
-        }
-        if (!class_qn[0]) {
-            free(source);
-            continue;
-        }
 
         const char *xml_start = strstr(source, "<Production ");
         if (!xml_start)

@@ -49,12 +49,8 @@
  *     lsp_embed_dispatch        (go_lsp.c:1164)       embedded-struct promoted
  *                                                     method (method receiver
  *                                                     type != outer type)
- *     lsp_interface_resolve     (go_lsp.c:1226)       call through an interface
- *                                                     with EXACTLY ONE concrete
- *                                                     implementer in the project
- *     lsp_interface_dispatch    (go_lsp.c:1236)       call through an interface
- *                                                     with 0 or >=2 implementers
- *                                                     (generic fallback)
+ *     lsp_interface_dispatch    call-site diagnostic for a call through an
+ *                               interface with no proven runtime receiver type
  *     lsp_strategy_cross_file   (go_lsp.c:2925)       cross-file fast-resolve of
  *                                                     an unresolved call against
  *                                                     the global registry
@@ -109,6 +105,7 @@
 
 #include "test_framework.h"
 #include "repro_invariant_lib.h"
+#include <sqlite3.h>
 #include <store/store.h>
 
 #include <string.h>
@@ -278,33 +275,27 @@ static const char kGoEmbedDispatch[] =
     "    return o.Greet(1)\n"
     "}\n";
 
-/* lsp_interface_resolve — call through an interface that has EXACTLY ONE
- * concrete implementer in the project (go_lsp.c:1220-1226: impl_count == 1 →
- * resolve to the sole implementer's concrete method). Speaker has one
- * implementer (Dog), so s.Speak() resolves to Dog.Speak. */
-static const char kGoInterfaceResolve[] =
-    "package main\n"
-    "type Speaker interface{ Speak(x int) int }\n"
-    "type Dog struct{}\n"
-    "func (d Dog) Speak(x int) int { return x * 2 }\n"
-    "func caller(s Speaker) int {\n"
-    "    return s.Speak(3)\n"
-    "}\n";
+/* The single implementation visible in the index cannot prove s's type. */
+static const char kGoInterfaceResolve[] = "package main\n"
+                                          "type Speaker interface{ Speak(x int) int }\n"
+                                          "type Dog struct{}\n"
+                                          "func (d Dog) Speak(x int) int { return x * 2 }\n"
+                                          "func caller(s Speaker) int {\n"
+                                          "    return s.Speak(3)\n"
+                                          "}\n"
+                                          "func concrete(d Dog) int { return d.Speak(3) }\n";
 
-/* lsp_interface_dispatch — call through an interface with TWO implementers, so
- * the sole-implementer shortcut does not fire and the generic interface
- * fallback emits "<iface>.<method>" (go_lsp.c:1232-1236). Speaker has Dog and
- * Cat → ambiguous → generic dispatch. */
-static const char kGoInterfaceDispatch[] =
-    "package main\n"
-    "type Speaker interface{ Speak(x int) int }\n"
-    "type Dog struct{}\n"
-    "func (d Dog) Speak(x int) int { return x * 2 }\n"
-    "type Cat struct{}\n"
-    "func (c Cat) Speak(x int) int { return x * 3 }\n"
-    "func caller(s Speaker) int {\n"
-    "    return s.Speak(3)\n"
-    "}\n";
+/* Two visible implementations also leave the interface call dynamic. */
+static const char kGoInterfaceDispatch[] = "package main\n"
+                                           "type Speaker interface{ Speak(x int) int }\n"
+                                           "type Dog struct{}\n"
+                                           "func (d Dog) Speak(x int) int { return x * 2 }\n"
+                                           "type Cat struct{}\n"
+                                           "func (c Cat) Speak(x int) int { return x * 3 }\n"
+                                           "func caller(s Speaker) int {\n"
+                                           "    return s.Speak(3)\n"
+                                           "}\n"
+                                           "func concrete(d Dog) int { return d.Speak(3) }\n";
 
 /* lsp_strategy_cross_file — an unresolved per-file call (callee defined in
  * ANOTHER file) is fixed up by the cross-file fast resolver against the global
@@ -510,14 +501,44 @@ TEST(repro_lsp_go_embed_dispatch) {
     return assert_lsp_strategy("main.go", kGoEmbedDispatch, "lsp_embed_dispatch");
 }
 
+static int assert_go_interface_site(const char *src) {
+    RProj lp;
+    cbm_store_t *store = rh_index(&lp, "main.go", src);
+    ASSERT_NOT_NULL(store);
+    const char *sql =
+        "WITH calls AS (SELECT s.name AS caller, t.qualified_name AS target_qn FROM edges e "
+        "JOIN nodes s ON s.id=e.source_id JOIN nodes t ON t.id=e.target_id "
+        "WHERE e.project=?1 AND e.type='CALLS') "
+        "SELECT (SELECT COUNT(*) FROM calls WHERE caller='caller'), "
+        "(SELECT COUNT(*) FROM calls WHERE caller='concrete' AND target_qn LIKE '%.Dog.Speak'), "
+        "(SELECT COUNT(*) FROM call_sites WHERE project=?1 AND rel_path='main.go' "
+        "AND caller_qn LIKE '%.caller' AND leaf='Speak' AND is_reference=0 "
+        "AND category='dynamic_callable' AND target_qn='' AND strategy='lsp_interface_dispatch' "
+        "AND reason='dynamic_callable_target_unknown')";
+    sqlite3_stmt *site = NULL;
+    int step = sqlite3_prepare_v2(cbm_store_get_db(store), sql, -1, &site, NULL);
+    if (step == SQLITE_OK)
+        step = sqlite3_bind_text(site, 1, lp.project, -1, SQLITE_TRANSIENT);
+    if (step == SQLITE_OK)
+        step = sqlite3_step(site);
+    int interface_edges = step == SQLITE_ROW ? sqlite3_column_int(site, 0) : -1;
+    int concrete_edges = step == SQLITE_ROW ? sqlite3_column_int(site, 1) : -1;
+    int dynamic_sites = step == SQLITE_ROW ? sqlite3_column_int(site, 2) : -1;
+    sqlite3_finalize(site);
+    rh_cleanup(&lp, store);
+    ASSERT_EQ(step, SQLITE_ROW);
+    ASSERT_EQ(interface_edges, 0);
+    ASSERT_EQ(concrete_edges, 1);
+    ASSERT_EQ(dynamic_sites, 1);
+    PASS();
+}
+
 TEST(repro_lsp_go_interface_resolve) {
-    return assert_lsp_strategy("main.go", kGoInterfaceResolve,
-                               "lsp_interface_resolve");
+    return assert_go_interface_site(kGoInterfaceResolve);
 }
 
 TEST(repro_lsp_go_interface_dispatch) {
-    return assert_lsp_strategy("main.go", kGoInterfaceDispatch,
-                               "lsp_interface_dispatch");
+    return assert_go_interface_site(kGoInterfaceDispatch);
 }
 
 TEST(repro_lsp_go_strategy_cross_file) {
@@ -563,6 +584,262 @@ TEST(repro_lsp_py_method) {
 
 TEST(repro_lsp_py_super) {
     return assert_lsp_strategy("main.py", kPySuper, "lsp_super");
+}
+
+static bool py_super_edge_matches(cbm_store_t *store, const char *project, const char *caller,
+                                  const char *expected_class) {
+    cbm_node_t *nodes = NULL;
+    int node_count = 0;
+    cbm_edge_t *edges = NULL;
+    int edge_count = 0;
+    bool ok =
+        cbm_store_find_nodes_by_name(store, project, caller, &nodes, &node_count) == CBM_STORE_OK &&
+        node_count == 1 &&
+        cbm_store_find_edges_by_source_type(store, nodes[0].id, "CALLS", &edges, &edge_count) ==
+            CBM_STORE_OK;
+    int method_count = 0;
+    for (int i = 0; ok && i < edge_count; i++) {
+        cbm_node_t target = {0};
+        ok = cbm_store_find_node_by_id(store, edges[i].target_id, &target) == CBM_STORE_OK;
+        if (ok && strcmp(target.name, "run") == 0) {
+            method_count++;
+            ok = expected_class && strstr(target.qualified_name, expected_class) &&
+                 edges[i].properties_json && strstr(edges[i].properties_json, "lsp_super");
+        }
+        cbm_node_free_fields(&target);
+    }
+    cbm_store_free_edges(edges, edge_count);
+    cbm_store_free_nodes(nodes, node_count);
+    return ok && method_count == (expected_class ? 1 : 0);
+}
+
+TEST(repro_lsp_py_super_explicit_anchor_and_shadow) {
+    RProj lp;
+    cbm_store_t *store = rh_index(&lp, "main.py",
+                                  "class Root:\n"
+                                  "    def run(self): return 1\n"
+                                  "class Mid(Root):\n"
+                                  "    def run(self): return 2\n"
+                                  "class End(Mid):\n"
+                                  "    def implicit(self): return super().run()\n"
+                                  "    def explicit(self): return super(Mid, self).run()\n"
+                                  "    def shadowed(self, super): return super().run()\n");
+    ASSERT_NOT_NULL(store);
+    bool implicit = py_super_edge_matches(store, lp.project, "implicit", ".Mid.run");
+    bool explicit_anchor = py_super_edge_matches(store, lp.project, "explicit", ".Root.run");
+    bool shadowed = py_super_edge_matches(store, lp.project, "shadowed", NULL);
+    rh_cleanup(&lp, store);
+    ASSERT_TRUE(implicit);
+    ASSERT_TRUE(explicit_anchor);
+    ASSERT_TRUE(shadowed);
+    PASS();
+}
+
+TEST(repro_lsp_py_super_imported_anchor_and_rebinding) {
+    static const RFile files[] = {
+        {"pkg/__init__.py", "from .bases import Mid as PublicMid\n"},
+        {"pkg/bases.py", "class Root:\n"
+                         "    def run(self): return 1\n"
+                         "class Mid(Root):\n"
+                         "    def run(self): return 2\n"},
+        {"pkg/rebound.py", "class Root:\n"
+                           "    def run(self): return 1\n"
+                           "class Mid(Root): pass\n"
+                           "class Original(Mid): pass\n"
+                           "Mid = Mid()\n"},
+        {"pkg/main.py",
+         "from .bases import Mid as Anchor, Mid as Rebound\n"
+         "from . import PublicMid\n"
+         "import pkg.bases as source\n"
+         "class End(Anchor):\n"
+         "    def imported(self): return super(Anchor, self).run()\n"
+         "    def reexported(self): return super(PublicMid, self).run()\n"
+         "    def qualified(self): return super(source.Mid, self).run()\n"
+         "    def module_shadow(self, source): return super(source.Mid, self).run()\n"
+         "    def parameter_shadow(self, Anchor):\n"
+         "        return super(Anchor, self).run()\n"
+         "    def late_local_shadow(self):\n"
+         "        return super(Anchor, self).run()\n"
+         "        Anchor = None\n"
+         "    def module_rebound(self): return super(Rebound, self).run()\n"
+         "Rebound = Rebound()\n"},
+        {"pkg/from_rebound.py", "from .rebound import Original, Mid\n"
+                                "class End(Original):\n"
+                                "    def source_rebound(self): return super(Mid, self).run()\n"},
+        {"plain_base.py", "class Root:\n"
+                          "    def run(self): return 1\n"
+                          "class Mid(Root): pass\n"},
+        {"plain.py", "import plain_base\n"
+                     "from plain_base import Mid\n"
+                     "class End(Mid):\n"
+                     "    def plain_qualified(self): return super(plain_base.Mid, self).run()\n"},
+        {"pkg/dotted.py",
+         "import pkg.bases\n"
+         "from .bases import Mid\n"
+         "class End(Mid):\n"
+         "    def dotted_qualified(self): return super(pkg.bases.Mid, self).run()\n"},
+        {"pkg/module_write.py",
+         "import pkg.bases as source\n"
+         "import pkg.bases as alias\n"
+         "from .bases import Mid\n"
+         "class End(Mid):\n"
+         "    def member_written(self): return super(source.Mid, self).run()\n"
+         "    def patched_import(self): return super(Patched, self).run()\n"
+         "    def retained_import(self): return super(Mid, self).run()\n"
+         "alias.Mid = Mid()\n"
+         "from .bases import Mid as Patched\n"},
+        {"pkg/parent_write.py",
+         "import pkg as alias\n"
+         "import pkg.bases\n"
+         "from .bases import Mid\n"
+         "class End(Mid):\n"
+         "    def parent_written(self): return super(pkg.bases.Mid, self).run()\n"
+         "alias.bases = None\n"},
+        {"pkg/dynamic.py", "class Root:\n"
+                           "    def run(self): return 1\n"
+                           "class Decoy:\n"
+                           "    def run(self): return 2\n"
+                           "class Meta(type):\n"
+                           "    def mro(cls): return [cls, Root, object]\n"
+                           "class Dynamic(Decoy, metaclass=Meta): pass\n"},
+        {"pkg/star_class.py", "from .bases import Mid as Relay\n"
+                              "__all__ = ['Relay']\n"},
+        {"pkg/star_reexport.py", "from .star_class import *\n"},
+        {"pkg/star_shadow.py", "from .star_class import *\n"
+                               "Relay = None\n"},
+        {"pkg/type_only.py", "from typing import TYPE_CHECKING\n"
+                             "from .bases import Mid as Anchor, Mid as Replaced\n"
+                             "if TYPE_CHECKING:\n"
+                             "    from .bases import Root as Anchor, Mid as OnlyTyped\n"
+                             "    from .bases import Root as Replaced\n"
+                             "Replaced = None\n"},
+        {"pkg/type_relay.py", "from .type_only import Anchor as Relay, OnlyTyped, Replaced\n"},
+        {"pkg/type_barrier.py", "from .bases import Mid as Anchor\n"
+                                "from typing import TYPE_CHECKING\n"
+                                "if TYPE_CHECKING:\n"
+                                "    opaque()\n"},
+        {"pkg/runtime_barrier.py", "from .bases import Mid as Anchor\n"
+                                   "opaque()\n"},
+        {"pkg/decorated.py", "class Actual:\n"
+                             "    def run(self): return 1\n"
+                             "class Decoy:\n"
+                             "    def run(self): return 2\n"
+                             "def wrap(cls): return type(cls.__name__, (Actual,), {})\n"
+                             "@wrap\n"
+                             "class Middle(Decoy): pass\n"},
+        {"pkg/use_decorated.py", "from .decorated import Middle\n"
+                                 "class End(Middle):\n"
+                                 "    def decorated_base(self): return super(End, self).run()\n"},
+        {"pkg/subscripted.py", "class Actual:\n"
+                               "    def run(self): return 1\n"
+                               "class Selector:\n"
+                               "    def run(self): return 2\n"
+                               "    def __class_getitem__(cls, item): return Actual\n"},
+        {"pkg/use_subscripted.py",
+         "from .subscripted import Selector\n"
+         "class End(Selector[0]):\n"
+         "    def subscript_implicit(self): return super().run()\n"
+         "    def subscript_explicit(self): return super(End, self).run()\n"},
+        {"pkg/assigned_getitem.py", "class Actual:\n"
+                                    "    def run(self): return 1\n"
+                                    "class Selector:\n"
+                                    "    def run(self): return 2\n"
+                                    "    __class_getitem__ = classmethod(lambda cls, _: Actual)\n"},
+        {"pkg/use_assigned_getitem.py",
+         "from typing import Generic, TypeVar\n"
+         "from .assigned_getitem import Selector\n"
+         "T = TypeVar('T')\n"
+         "class Subscripted(Selector[0]):\n"
+         "    def assigned_hook(self): return super(Subscripted, self).run()\n"
+         "class Plain(Selector, Generic[T]):\n"
+         "    def unsubscripted_hook(self): return super().run()\n"},
+        {"pkg/use_indirect.py",
+         "from .bases import Mid\n"
+         "from .star_reexport import Relay\n"
+         "from .star_shadow import Relay as Shadow\n"
+         "from .type_relay import Relay as Runtime, OnlyTyped, Replaced\n"
+         "from .type_barrier import Anchor as Preserved\n"
+         "from .runtime_barrier import Anchor as Unverified\n"
+         "class End(Mid):\n"
+         "    def star_reexport(self): return super(Relay, self).run()\n"
+         "    def star_overwrite(self): return super(Shadow, self).run()\n"
+         "    def runtime_anchor(self): return super(Runtime, self).run()\n"
+         "    def type_only(self): return super(OnlyTyped, self).run()\n"
+         "    def real_overwrite(self): return super(Replaced, self).run()\n"
+         "    def type_barrier(self): return super(Preserved, self).run()\n"
+         "    def runtime_barrier(self): return super(Unverified, self).run()\n"},
+        {"pkg/use_dynamic.py", "from .dynamic import Dynamic\n"
+                               "class End(Dynamic):\n"
+                               "    def custom_meta(self): return super(Dynamic, self).run()\n"
+                               "class Middle(Dynamic): pass\n"
+                               "class Near(Middle): pass\n"
+                               "class Far(Near):\n"
+                               "    def ancestor_meta(self): return super().run()\n"},
+    };
+    RProj lp;
+    cbm_store_t *store = rh_index_files(&lp, files, (int)(sizeof(files) / sizeof(files[0])));
+    ASSERT_NOT_NULL(store);
+    bool direct = py_super_edge_matches(store, lp.project, "imported", ".bases.Root.run");
+    bool reexport = py_super_edge_matches(store, lp.project, "reexported", ".bases.Root.run");
+    bool qualified = py_super_edge_matches(store, lp.project, "qualified", ".bases.Root.run");
+    bool module_shadow = py_super_edge_matches(store, lp.project, "module_shadow", NULL);
+    bool parameter = py_super_edge_matches(store, lp.project, "parameter_shadow", NULL);
+    bool local = py_super_edge_matches(store, lp.project, "late_local_shadow", NULL);
+    bool rebound = py_super_edge_matches(store, lp.project, "module_rebound", NULL);
+    bool source_rebound = py_super_edge_matches(store, lp.project, "source_rebound", NULL);
+    bool module_write = py_super_edge_matches(store, lp.project, "member_written", NULL);
+    bool patched_import = py_super_edge_matches(store, lp.project, "patched_import", NULL);
+    bool retained_import =
+        py_super_edge_matches(store, lp.project, "retained_import", ".bases.Root.run");
+    bool plain =
+        py_super_edge_matches(store, lp.project, "plain_qualified", ".plain_base.Root.run");
+    bool dotted = py_super_edge_matches(store, lp.project, "dotted_qualified", ".bases.Root.run");
+    bool custom_meta = py_super_edge_matches(store, lp.project, "custom_meta", NULL);
+    bool ancestor_meta = py_super_edge_matches(store, lp.project, "ancestor_meta", NULL);
+    bool parent_write = py_super_edge_matches(store, lp.project, "parent_written", NULL);
+    bool star = py_super_edge_matches(store, lp.project, "star_reexport", ".bases.Root.run");
+    bool star_shadow = py_super_edge_matches(store, lp.project, "star_overwrite", NULL);
+    bool runtime = py_super_edge_matches(store, lp.project, "runtime_anchor", ".bases.Root.run");
+    bool type_only = py_super_edge_matches(store, lp.project, "type_only", NULL);
+    bool real_overwrite = py_super_edge_matches(store, lp.project, "real_overwrite", NULL);
+    bool decorated = py_super_edge_matches(store, lp.project, "decorated_base", NULL);
+    bool subscript_implicit = py_super_edge_matches(store, lp.project, "subscript_implicit", NULL);
+    bool subscript_explicit = py_super_edge_matches(store, lp.project, "subscript_explicit", NULL);
+    bool assigned_hook = py_super_edge_matches(store, lp.project, "assigned_hook", NULL);
+    bool unsubscripted_hook = py_super_edge_matches(store, lp.project, "unsubscripted_hook",
+                                                    ".assigned_getitem.Selector.run");
+    bool type_barrier = py_super_edge_matches(store, lp.project, "type_barrier", ".bases.Root.run");
+    bool runtime_barrier = py_super_edge_matches(store, lp.project, "runtime_barrier", NULL);
+    rh_cleanup(&lp, store);
+    ASSERT_TRUE(direct);
+    ASSERT_TRUE(reexport);
+    ASSERT_TRUE(qualified);
+    ASSERT_TRUE(module_shadow);
+    ASSERT_TRUE(parameter);
+    ASSERT_TRUE(local);
+    ASSERT_TRUE(rebound);
+    ASSERT_TRUE(source_rebound);
+    ASSERT_TRUE(module_write);
+    ASSERT_TRUE(patched_import);
+    ASSERT_TRUE(retained_import);
+    ASSERT_TRUE(plain);
+    ASSERT_TRUE(dotted);
+    ASSERT_TRUE(custom_meta);
+    ASSERT_TRUE(ancestor_meta);
+    ASSERT_TRUE(parent_write);
+    ASSERT_TRUE(star);
+    ASSERT_TRUE(star_shadow);
+    ASSERT_TRUE(runtime);
+    ASSERT_TRUE(type_only);
+    ASSERT_TRUE(real_overwrite);
+    ASSERT_TRUE(decorated);
+    ASSERT_TRUE(subscript_implicit);
+    ASSERT_TRUE(subscript_explicit);
+    ASSERT_TRUE(assigned_hook);
+    ASSERT_TRUE(unsubscripted_hook);
+    ASSERT_TRUE(type_barrier);
+    ASSERT_TRUE(runtime_barrier);
+    PASS();
 }
 
 TEST(repro_lsp_py_super_init) {
@@ -645,6 +922,8 @@ SUITE(repro_lsp_go_py) {
     RUN_TEST(repro_lsp_py_constructor_init);
     RUN_TEST(repro_lsp_py_method);
     RUN_TEST(repro_lsp_py_super);
+    RUN_TEST(repro_lsp_py_super_explicit_anchor_and_shadow);
+    RUN_TEST(repro_lsp_py_super_imported_anchor_and_rebinding);
     RUN_TEST(repro_lsp_py_super_init);
     RUN_TEST(repro_lsp_py_module_attr);
     RUN_TEST(repro_lsp_py_module_attr_unresolved);

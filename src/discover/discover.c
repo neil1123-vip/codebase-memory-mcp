@@ -23,14 +23,18 @@
 #include "foundation/subprocess.h"
 #include "foundation/workspace.h"
 #include "foundation/platform.h"
+#include "git/git_context.h"
 #include "mcp/test_impact_engine.h" // cbm_test_impact_find_git
 #ifdef _WIN32
 #include "foundation/win_utf8.h"
+#include <errhandlingapi.h>
 #include <io.h> // _close
+#include <winerror.h>
 #else
 #include <unistd.h> // close
 #endif
 #include <ctype.h>
+#include <errno.h>
 #include <stdint.h> // int64_t
 #include <stdio.h>
 #include <stdlib.h>
@@ -143,10 +147,10 @@ static const char *FAST_SKIP_DIRS[] = {
 /* ── Ignored suffixes ───────────────────────────────── */
 
 static const char *ALWAYS_IGNORED_SUFFIXES[] = {
-    ".tmp",    "~",        ".pyc",  ".pyo",   ".o",   ".a",   ".so",  ".dll",
-    ".class",  ".png",     ".jpg",  ".jpeg",  ".gif", ".ico", ".bmp", ".tiff",
-    ".webp",   ".svg",     ".wasm", ".node",  ".exe", ".bin", ".dat", ".db",
-    ".sqlite", ".sqlite3", ".woff", ".woff2", ".ttf", ".eot", ".otf", NULL};
+    ".tmp",   "~",      ".pyc",  ".pyo",  ".pickle", ".o",   ".a",   ".so",     ".dll",
+    ".class", ".png",   ".jpg",  ".jpeg", ".gif",    ".ico", ".bmp", ".tiff",   ".webp",
+    ".svg",   ".wasm",  ".node", ".exe",  ".bin",    ".dat", ".db",  ".sqlite", ".sqlite3",
+    ".woff",  ".woff2", ".ttf",  ".eot",  ".otf",    NULL};
 
 /* SVG files that carry a diagram (diagram.c): read, not ignored as images. */
 static const char *DIAGRAM_SVG_SUFFIXES[] = {".drawio.svg", ".excalidraw.svg", NULL};
@@ -280,6 +284,15 @@ static void path_join(char *out, size_t out_sz, const char *base, const char *re
         snprintf(out, out_sz, "%s/%s", base, rel);
     }
     cbm_normalize_path_sep(out);
+}
+
+static cbm_gitignore_t *load_local_ignore(const char *dir, const char *name) {
+    char path[CBM_JOINED_PATH_CAP];
+    int written = snprintf(path, sizeof(path), "%s/%s", dir, name);
+    if (written <= 0 || (size_t)written >= sizeof(path)) {
+        return NULL;
+    }
+    return cbm_gitignore_load(path);
 }
 
 static bool expand_git_path(const char *path, char *out, size_t out_sz) {
@@ -493,6 +506,38 @@ bool cbm_should_skip_dir(const char *dirname, cbm_index_mode_t mode) {
     return false;
 }
 
+bool cbm_discover_is_temporary_path(const char *path) {
+    if (!path) {
+        return false;
+    }
+#ifdef _WIN32
+    const char *separators = "/\\";
+    if (isalpha((unsigned char)path[0]) && path[1] == ':') {
+        path += PAIR_LEN;
+    }
+#else
+    const char *separators = "/";
+#endif
+    static const char prefix[] = ".tmp";
+    const size_t prefix_length = sizeof(prefix) - 1;
+    while (*path) {
+        path += strspn(path, separators);
+        size_t length = strcspn(path, separators);
+        if (length >= prefix_length && (length == prefix_length || path[prefix_length] == '-')) {
+#ifdef _WIN32
+            bool matches = _strnicmp(path, prefix, prefix_length) == 0;
+#else
+            bool matches = strncmp(path, prefix, prefix_length) == 0;
+#endif
+            if (matches) {
+                return true;
+            }
+        }
+        path += length;
+    }
+    return false;
+}
+
 bool cbm_discover_config_only_dir(const char *dirname) {
     return dirname && str_in_list(dirname, CONFIG_ONLY_DIRS);
 }
@@ -567,14 +612,11 @@ bool cbm_matches_fast_pattern(const char *filename, cbm_index_mode_t mode) {
 
 /* ── Dynamic file list ────────────────────────── */
 
-/* Paths git tracks under the discovery root, and every directory above one.
- * git applies ignore rules to untracked paths only, so .gitignore,
- * info/exclude and the global excludes file never hide a tracked path. Both
- * tables stay NULL when the root is not in a git repository or git cannot
- * run, and the ignore rules then apply exactly as before. */
+/* Git discovery is limited to tracked paths and their parent directories.
+ * Git applies ignore rules to untracked paths only, so .gitignore,
+ * info/exclude and the global excludes file never hide a tracked path. */
 typedef struct {
-    char *paths;         /* `git ls-files -z` output; holds the keys of `files` */
-    CBMHashTable *files; /* tracked path */
+    CBMHashTable *files; /* tracked path (owned key) */
     CBMHashTable *dirs;  /* directory above a tracked path (owned key) */
 } discover_tracked_t;
 
@@ -600,12 +642,16 @@ typedef struct {
     uint64_t source_files;
     uint64_t source_bytes;
     bool count_only;
+    bool git_roots_only;
+    bool (*cancelled)(void *);
+    void *cancel_context;
     bool collect_excluded;
     bool limit_exceeded;
     bool failed;
-    /* Directories skipped during the walk (rel paths), so callers can surface
-     * which subtrees were dropped (#411). strdup'd; freed by the caller via
-     * cbm_discover_free_excluded or internally when not requested. */
+    /* In git_roots_only mode this stores absolute Git roots instead.
+     * Otherwise these are skipped directories (relative paths), so callers can
+     * surface which subtrees were dropped (#411). strdup'd; freed by the caller
+     * via cbm_discover_free_excluded or internally when not requested. */
     char **excluded;
     int excluded_count;
     int excluded_cap;
@@ -655,6 +701,9 @@ static bool file_list_should_stop(file_list_t *fl) {
                                          limit);
         }
     }
+    if (!fl->failed && fl->cancelled && fl->cancelled(fl->cancel_context)) {
+        fl->failed = true;
+    }
     return fl->failed || fl->limit_exceeded;
 }
 
@@ -690,7 +739,8 @@ static void file_list_add_ignored(file_list_t *fl, const char *rel_path, const c
     }
     if (fl->ignored_count >= fl->ignored_cap) {
         int new_cap = fl->ignored_cap ? fl->ignored_cap * PAIR_LEN : CBM_SZ_64;
-        cbm_ignored_file_t *grown = realloc(fl->ignored, new_cap * sizeof(cbm_ignored_file_t));
+        cbm_ignored_file_t *grown =
+            cbm_realloc(CBM_MEM_CLASS_OTHER, fl->ignored, new_cap * sizeof(cbm_ignored_file_t));
         if (!grown) {
             fl->failed = true;
             return;
@@ -698,11 +748,11 @@ static void file_list_add_ignored(file_list_t *fl, const char *rel_path, const c
         fl->ignored = grown;
         fl->ignored_cap = new_cap;
     }
-    char *path_copy = strdup(rel_path);
-    char *reason_copy = strdup(reason ? reason : "");
+    char *path_copy = cbm_mem_strdup(CBM_MEM_CLASS_OTHER, rel_path);
+    char *reason_copy = cbm_mem_strdup(CBM_MEM_CLASS_OTHER, reason ? reason : "");
     if (!path_copy || !reason_copy) {
-        free(path_copy);
-        free(reason_copy);
+        cbm_free(CBM_MEM_CLASS_OTHER, path_copy);
+        cbm_free(CBM_MEM_CLASS_OTHER, reason_copy);
         fl->failed = true;
         return;
     }
@@ -711,8 +761,7 @@ static void file_list_add_ignored(file_list_t *fl, const char *rel_path, const c
     fl->ignored_count++;
 }
 
-/* Nanosecond mtime from a stat result, per platform. Windows' wide_stat only
- * carries whole seconds, so the value is seconds scaled to ns there. */
+/* Windows discovery keeps its whole-second timestamps for existing indexes. */
 #define DISCOVER_NS_PER_SEC 1000000000LL
 static int64_t discover_stat_mtime_ns(const struct stat *st) {
 #ifdef __APPLE__
@@ -1061,16 +1110,24 @@ static int wide_stat(const char *path, struct stat *st) {
 static int safe_stat(const char *abs_path, struct stat *st, bool *is_symlink) {
     *is_symlink = false;
 #ifdef _WIN32
-    wchar_t *wpath = cbm_path_to_wide(abs_path);
-    if (wpath) {
-        DWORD attr = GetFileAttributesW(wpath);
-        free(wpath);
-        if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_REPARSE_POINT)) {
-            *is_symlink = true;
-            return CBM_NOT_FOUND;
-        }
+    cbm_path_info_t info;
+    int rc = cbm_path_info_utf8(abs_path, &info);
+    if (rc != CBM_PATH_INFO_OK) {
+        errno = rc == CBM_PATH_INFO_ABSENT ? ENOENT : EACCES;
+        return CBM_NOT_FOUND;
     }
-    return wide_stat(abs_path, st);
+    *is_symlink = info.is_symlink;
+    if (*is_symlink) {
+        return CBM_NOT_FOUND;
+    }
+    /* The compatibility API clamps pre-epoch times to zero. */
+    if (info.mtime_ns <= 0) {
+        return wide_stat(abs_path, st);
+    }
+    st->st_mode = info.is_directory ? S_IFDIR : S_IFREG;
+    st->st_size = (off_t)info.size;
+    st->st_mtime = info.mtime_ns / DISCOVER_NS_PER_SEC;
+    return 0;
 #else
     if (lstat(abs_path, st) != 0) {
         return CBM_NOT_FOUND;
@@ -1098,7 +1155,7 @@ static bool dir_lists_exact(const char *dir, const char *name, size_t name_len, 
         listed = strlen(entry->name) == name_len && memcmp(entry->name, name, name_len) == 0;
     }
     cbm_closedir(d);
-    char path[CBM_SZ_4K];
+    char path[CBM_JOINED_PATH_CAP];
     int written = snprintf(path, sizeof(path), "%s/%.*s", dir, (int)name_len, name);
     if (!listed || written < 0 || (size_t)written >= sizeof(path)) {
         return false;
@@ -1113,7 +1170,7 @@ static bool dir_lists_exact(const char *dir, const char *name, size_t name_len, 
  * an exact entry of the directory before it, a directory on the way, a
  * regular file at the end. */
 static bool venv_marker_listed(const char *abs_dir, const char *marker) {
-    char dir[CBM_SZ_4K];
+    char dir[CBM_JOINED_PATH_CAP];
     int written = snprintf(dir, sizeof(dir), "%s", abs_dir);
     if (written < 0 || (size_t)written >= sizeof(dir)) {
         return false;
@@ -1165,6 +1222,101 @@ static bool dir_is_venv_on_disk(const char *abs_dir) {
         }
     }
     return false;
+}
+
+/* Root-set discovery must not silently drop unreadable ignore rules. Keep
+ * these control-file reads bounded; source files are never opened in this mode.
+ * ponytail: 1 MiB ignore-file cap; stream parsing if larger rules are needed. */
+static cbm_gitignore_t *git_roots_load_ignore(const char *path, file_list_t *out) {
+    struct stat st;
+    bool is_symlink = false;
+    errno = 0;
+    if (safe_stat(path, &st, &is_symlink) != 0) {
+        if (is_symlink || errno != ENOENT) {
+            out->failed = true;
+        }
+        return NULL;
+    }
+    if (!S_ISREG(st.st_mode) || st.st_size < 0 || st.st_size > 1024 * 1024 ||
+        file_list_should_stop(out)) {
+        out->failed = true;
+        return NULL;
+    }
+    FILE *file = cbm_fopen(path, "rb");
+    char *content = file ? malloc((size_t)st.st_size + 1) : NULL;
+    cbm_gitignore_t *ignore = NULL;
+    if (content) {
+        size_t size = fread(content, 1, (size_t)st.st_size + 1, file);
+        if (size == (size_t)st.st_size && !ferror(file) && !file_list_should_stop(out)) {
+            content[size] = '\0';
+            ignore = cbm_gitignore_parse(content);
+        }
+    }
+    free(content);
+    if (file) {
+        (void)fclose(file);
+    }
+    if (!ignore) {
+        out->failed = true;
+    }
+    return ignore;
+}
+
+/* Return true when this frame is a root, so the walker stops at its boundary. */
+static bool walk_git_root(const char *directory, file_list_t *out) {
+    char marker[CBM_JOINED_PATH_CAP];
+    int length = snprintf(marker, sizeof(marker), "%s/.git", directory);
+    if (length <= 0 || (size_t)length >= sizeof(marker)) {
+        out->failed = true;
+        return false;
+    }
+    struct stat st;
+    bool is_symlink = false;
+    errno = 0;
+    if (safe_stat(marker, &st, &is_symlink) != 0) {
+        if (!is_symlink && errno != ENOENT) {
+            out->failed = true;
+        }
+        return false;
+    }
+    /* The Git reader cannot classify longer worktree markers. */
+    if (length >= CBM_SZ_4K) {
+        out->failed = true;
+        return false;
+    }
+    /* A stale marker must not hide usable child checkouts below it. */
+    if ((!S_ISDIR(st.st_mode) && !S_ISREG(st.st_mode)) || !cbm_git_is_project_root(directory)) {
+        return false;
+    }
+    if (out->excluded_count >= 1024) {
+        out->limit_exceeded = true;
+    } else {
+        file_list_add_excluded(out, directory);
+    }
+    return true;
+}
+
+static bool walk_is_linked_root(const char *directory, file_list_t *out) {
+#ifndef _WIN32
+    (void)out;
+    return cbm_git_is_linked_worktree_root(directory);
+#else
+    if (strlen(directory) <= CBM_SZ_4K - sizeof("/.git")) {
+        return cbm_git_is_linked_worktree_root(directory);
+    }
+    /* Do not descend into a possible gitlink beyond the Git reader's limit. */
+    char marker[CBM_JOINED_PATH_CAP];
+    int length = snprintf(marker, sizeof(marker), "%s/.git", directory);
+    if (length <= 0 || (size_t)length >= sizeof(marker)) {
+        out->failed = true;
+        return false;
+    }
+    struct stat st;
+    bool is_symlink = false;
+    int status = safe_stat(marker, &st, &is_symlink);
+    out->failed = status == 0 ? S_ISREG(st.st_mode) : !is_symlink && errno != ENOENT;
+    return false;
+#endif
 }
 
 /* ── Sphinx documentation sets ────────────────────────────────────
@@ -1279,7 +1431,7 @@ static void sphinx_parse(const char *s, size_t n, sphinx_suffixes_t *out) {
 
 /* The documentation set this directory starts, if it has a conf.py. */
 static bool sphinx_load(const char *dir, sphinx_suffixes_t *out) {
-    char conf[CBM_SZ_4K];
+    char conf[CBM_JOINED_PATH_CAP];
     if (snprintf(conf, sizeof(conf), "%s/conf.py", dir) >= (int)sizeof(conf)) {
         return false;
     }
@@ -1313,44 +1465,8 @@ static bool sphinx_is_rst(const sphinx_suffixes_t *set, const char *name) {
     return false;
 }
 
-/* Process a single regular file entry during directory walk. */
-static void walk_dir_process_file(const char *abs_path, const char *rel_path, const char *name,
-                                  const cbm_discover_opts_t *opts,
-                                  const gitignore_link_t *ignore_chain,
-                                  const cbm_gitignore_t *global_gi,
-                                  const cbm_gitignore_t *cbmignore, const sphinx_suffixes_t *sphinx,
-                                  bool in_ignored_dir, bool config_only, const struct stat *st,
-                                  file_list_t *out) {
-    const char *skip_reason =
-        file_skip_reason(name, rel_path, opts, ignore_chain, global_gi, cbmignore, st->st_size,
-                         tracked_has_file(out->tracked, rel_path), in_ignored_dir);
-    if (skip_reason) {
-        /* Deliberately not indexed (#963) — record so callers can surface it.
-         * Unsupported-language files below are NOT recorded: "no grammar for
-         * this extension" is not an ignore decision, and listing every
-         * README/asset would drown the signal. */
-        file_list_add_ignored(out, rel_path, skip_reason);
-        return;
-    }
-    CBMLanguage lang = detect_file_language(name, abs_path);
-    if (lang == CBM_LANG_COUNT && sphinx_is_rst(sphinx, name)) {
-        lang = CBM_LANG_RST; /* its documentation set's source_suffix */
-    }
-    if (lang == CBM_LANG_COUNT) {
-        return;
-    }
-    if (config_only &&
-        (!cbm_language_is_deployment_config(lang) || cbm_discover_is_package_manifest(name))) {
-        /* Program source and package manifests in deploy/ or deployed/: the
-         * built-in skip list's rule for those directories (#963 records it). */
-        file_list_add_ignored(out, rel_path, "skip-list");
-        return;
-    }
-    fl_add(out, abs_path, rel_path, lang, st);
-}
-
 typedef struct {
-    char dir[CBM_SZ_4K];
+    char *dir;
     char prefix[CBM_SZ_4K];
     const gitignore_link_t *ignore_chain; /* deepest .gitignore governing this dir */
     sphinx_suffixes_t sphinx;             /* the documentation set's extra reST suffixes */
@@ -1358,6 +1474,74 @@ typedef struct {
     bool config_only; /* in or below a CONFIG_ONLY_DIRS directory: configuration files only */
     uint64_t depth;
 } walk_frame_t;
+
+static CBMLanguage walk_dir_file_language(const char *abs_path, const char *rel_path,
+                                          const char *name, const cbm_discover_opts_t *opts,
+                                          const cbm_gitignore_t *global_gi,
+                                          const cbm_gitignore_t *cbmignore,
+                                          const walk_frame_t *frame, const struct stat *st,
+                                          file_list_t *out) {
+    bool tracked = tracked_has_file(out->tracked, rel_path);
+    const char *skip_reason = file_skip_reason(name, rel_path, opts, frame->ignore_chain, global_gi,
+                                               cbmignore, st->st_size, tracked, frame->git_ignored);
+    if (!skip_reason && out->tracked && !tracked) {
+        skip_reason = "git-untracked";
+    }
+    if (skip_reason) {
+        /* Deliberately not indexed (#963) — record so callers can surface it.
+         * Unsupported-language files below are NOT recorded: "no grammar for
+         * this extension" is not an ignore decision, and listing every
+         * README/asset would drown the signal. */
+        file_list_add_ignored(out, rel_path, skip_reason);
+        return CBM_LANG_COUNT;
+    }
+    CBMLanguage lang = detect_file_language(name, abs_path);
+    if (lang == CBM_LANG_COUNT && sphinx_is_rst(&frame->sphinx, name)) {
+        lang = CBM_LANG_RST; /* its documentation set's source_suffix */
+    }
+    if (lang != CBM_LANG_COUNT && frame->config_only &&
+        (!cbm_language_is_deployment_config(lang) || cbm_discover_is_package_manifest(name))) {
+        /* Program source and package manifests in deploy/ or deployed/: the
+         * built-in skip list's rule for those directories (#963 records it). */
+        file_list_add_ignored(out, rel_path, "skip-list");
+        return CBM_LANG_COUNT;
+    }
+    return lang;
+}
+
+/* The semantic control walk also prunes built-in full-mode skip directories
+ * even when a discovery exception lets sources through. */
+static bool walk_dir_package_control_allowed(const char *rel_path) {
+    char name[CBM_SZ_4K];
+    for (const char *part = rel_path, *slash; (slash = strchr(part, '/')) != NULL;
+         part = slash + 1) {
+        size_t length = (size_t)(slash - part);
+        memcpy(name, part, length);
+        name[length] = '\0';
+        if (cbm_should_skip_dir(name, CBM_MODE_FULL)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void walk_dir_process_file(const char *abs_path, const char *rel_path, const char *name,
+                                  const cbm_discover_opts_t *opts, const cbm_gitignore_t *global_gi,
+                                  const cbm_gitignore_t *cbmignore, const walk_frame_t *frame,
+                                  const struct stat *st, file_list_t *out) {
+    CBMLanguage lang = walk_dir_file_language(abs_path, rel_path, name, opts, global_gi, cbmignore,
+                                              frame, st, out);
+    if (lang != CBM_LANG_COUNT) {
+        fl_add(out, abs_path, rel_path, lang, st);
+    } else if (opts && opts->observe_package_control && strcmp(name, "package.json") == 0 &&
+               walk_dir_package_control_allowed(rel_path)) {
+        if (!opts->observe_package_control(opts->package_control_context, abs_path, rel_path,
+                                           (int64_t)st->st_size, discover_stat_mtime_ns(st))) {
+            out->failed = true;
+        }
+    }
+}
+
 /* Initial capacity only — the stack grows on demand. A single directory can
  * hold more pending sibling frames than any fixed cap (dotnet/runtime has 855
  * subdirs in one JIT regression dir), so a hard cap here means whole-repo
@@ -1368,6 +1552,11 @@ typedef struct {
     walk_frame_t *frames;
     int top;
     int cap;
+    /* Child frames borrow these matchers and links until the walk ends. */
+    cbm_gitignore_t **owned_gis;
+    size_t owned_count;
+    size_t owned_capacity;
+    gitignore_link_t *owned_links;
 } walk_stack_t;
 /* Build abs/rel paths and process one directory entry. */
 /* Try to load a nested .gitignore from this directory. Returns owned pointer or
@@ -1377,12 +1566,21 @@ typedef struct {
  * (an EMPTY storage/.gitignore hid storage/dump/.gitignore's "*", so thousands
  * of git-ignored dumps were discovered and indexed until the OOM killer hit).
  * The root's own .gitignore is loaded by cbm_discover (merged with info/exclude). */
-static cbm_gitignore_t *try_load_nested_gitignore(const walk_frame_t *frame) {
+static cbm_gitignore_t *try_load_nested_gitignore(const walk_frame_t *frame, file_list_t *out) {
     if (frame->prefix[0] == '\0') {
         return NULL;
     }
-    char gi_path[CBM_SZ_4K];
-    snprintf(gi_path, sizeof(gi_path), "%s/.gitignore", frame->dir);
+    char gi_path[CBM_JOINED_PATH_CAP];
+    int length = snprintf(gi_path, sizeof(gi_path), "%s/.gitignore", frame->dir);
+    if (length <= 0 || (size_t)length >= sizeof(gi_path)) {
+        if (out->git_roots_only) {
+            out->failed = true;
+        }
+        return NULL;
+    }
+    if (out->git_roots_only) {
+        return git_roots_load_ignore(gi_path, out);
+    }
     struct stat gi_st;
     if (wide_stat(gi_path, &gi_st) == 0 && S_ISREG(gi_st.st_mode)) {
         return cbm_gitignore_load(gi_path);
@@ -1398,7 +1596,8 @@ static void walk_push_subdir(walk_stack_t *ws, const char *abs_path, const char 
                              file_list_t *out) {
     if (ws->top >= ws->cap) {
         int new_cap = ws->cap * 2;
-        walk_frame_t *grown = realloc(ws->frames, (size_t)new_cap * sizeof(*grown));
+        walk_frame_t *grown =
+            cbm_realloc(CBM_MEM_CLASS_OTHER, ws->frames, (size_t)new_cap * sizeof(*grown));
         if (!grown) {
             out->failed = true;
             return;
@@ -1407,13 +1606,12 @@ static void walk_push_subdir(walk_stack_t *ws, const char *abs_path, const char 
         ws->cap = new_cap;
     }
     walk_frame_t *slot = &ws->frames[ws->top];
-    int directory_length = snprintf(slot->dir, CBM_SZ_4K, "%s", abs_path);
-    int prefix_length = snprintf(slot->prefix, CBM_SZ_4K, "%s", rel_path);
-    if (directory_length <= 0 || directory_length >= CBM_SZ_4K || prefix_length < 0 ||
-        prefix_length >= CBM_SZ_4K) {
+    slot->dir = cbm_mem_strdup(CBM_MEM_CLASS_OTHER, abs_path);
+    if (!slot->dir) {
         out->failed = true;
         return;
     }
+    memcpy(slot->prefix, rel_path, strlen(rel_path) + SKIP_ONE);
     slot->ignore_chain = parent->ignore_chain;
     slot->sphinx = parent->sphinx;
     slot->git_ignored = git_ignored;
@@ -1439,7 +1637,7 @@ static void walk_dir_process_entry(cbm_dirent_t *entry, const walk_frame_t *fram
         out->entries++;
     }
 
-    char abs_path[CBM_SZ_4K];
+    char abs_path[CBM_JOINED_PATH_CAP];
     char rel_path[CBM_SZ_4K];
     int absolute_length = snprintf(abs_path, sizeof(abs_path), "%s/%s", frame->dir, entry->name);
     int relative_length;
@@ -1462,7 +1660,7 @@ static void walk_dir_process_entry(cbm_dirent_t *entry, const walk_frame_t *fram
          * symlink is not that case: it is skipped deliberately, on every walk.
          * Failing here made one symlink anywhere in a tree refuse the whole
          * repo, and the refusal surfaced as "unsafe_or_unavailable_path". */
-        if (out->count_only && !is_symlink) {
+        if ((out->count_only || out->git_roots_only) && !is_symlink) {
             out->failed = true;
         } else if (is_symlink) {
             /* Deliberately not indexed (#963): record so callers can
@@ -1475,13 +1673,19 @@ static void walk_dir_process_entry(cbm_dirent_t *entry, const walk_frame_t *fram
 
     if (S_ISDIR(st.st_mode)) {
         bool config_only = false;
+        bool exclude_temporary = out->git_roots_only || (opts && opts->exclude_temporary_dirs);
+        bool skip_directory = dir_is_cache_tree(abs_path) ||
+                              (exclude_temporary && cbm_discover_is_temporary_path(entry->name));
         dir_verdict_t verdict =
-            dir_is_cache_tree(abs_path)
+            skip_directory
                 ? DIR_SKIP
                 : directory_verdict(entry->name, rel_path, abs_path, opts, frame->ignore_chain,
                                     global_gi, cbmignore, &config_only);
         if (verdict == DIR_KEEP && frame->git_ignored) {
             verdict = DIR_GIT_IGNORED; /* below a git-ignored directory, as in git */
+        }
+        if (out->tracked && !tracked_has_dir(out->tracked, rel_path)) {
+            verdict = DIR_SKIP;
         }
         if (verdict == DIR_KEEP ||
             (verdict == DIR_GIT_IGNORED && tracked_has_dir(out->tracked, rel_path))) {
@@ -1505,13 +1709,12 @@ static void walk_dir_process_entry(cbm_dirent_t *entry, const walk_frame_t *fram
             }
             walk_push_subdir(ws, abs_path, rel_path, frame, verdict == DIR_GIT_IGNORED,
                              frame->config_only || config_only, out);
-        } else {
+        } else if (!out->git_roots_only) {
             /* Record the excluded subtree root so callers can report it (#411). */
             file_list_add_excluded(out, rel_path);
         }
-    } else if (S_ISREG(st.st_mode)) {
-        walk_dir_process_file(abs_path, rel_path, entry->name, opts, frame->ignore_chain, global_gi,
-                              cbmignore, &frame->sphinx, frame->git_ignored, frame->config_only,
+    } else if (!out->git_roots_only && S_ISREG(st.st_mode)) {
+        walk_dir_process_file(abs_path, rel_path, entry->name, opts, global_gi, cbmignore, frame,
                               &st, out);
     }
 }
@@ -1547,29 +1750,103 @@ static void walk_owned_gitignore_free(cbm_gitignore_t **owned, size_t count) {
     free(owned);
 }
 
+static cbm_dir_t *walk_open_frame(walk_stack_t *ws, walk_frame_t *frame, file_list_t *out) {
+    if (out->git_roots_only) {
+        if (walk_git_root(frame->dir, out)) {
+            return NULL;
+        }
+    } else if (frame->prefix[0] && walk_is_linked_root(frame->dir, out)) {
+        /* A nested linked checkout belongs to its own index. Report the
+         * boundary so auxiliary passes also skip the subtree. */
+        file_list_add_excluded(out, frame->prefix);
+        return NULL;
+    }
+    if (file_list_should_stop(out)) {
+        return NULL;
+    }
+    cbm_gitignore_t *loaded = try_load_nested_gitignore(frame, out);
+    if (loaded) {
+        if (!walk_owned_gitignore_append(&ws->owned_gis, &ws->owned_count, &ws->owned_capacity,
+                                         loaded)) {
+            cbm_gitignore_free(loaded);
+            out->failed = true;
+            return NULL;
+        }
+        /* owned_gis owns `loaded` from here on, even if the link fails. */
+        const gitignore_link_t *link =
+            gitignore_link_new(loaded, frame->prefix, "", frame->ignore_chain, &ws->owned_links);
+        if (!link) {
+            out->failed = true;
+            return NULL;
+        }
+        frame->ignore_chain = link;
+    }
+
+    sphinx_suffixes_t set;
+    if (!out->git_roots_only && !out->failed && sphinx_load(frame->dir, &set)) {
+        frame->sphinx = set; /* a (nested) documentation set starts here */
+    }
+    if (out->failed) {
+        return NULL;
+    }
+
+    cbm_dir_t *d = cbm_opendir(frame->dir);
+    if (!d && (out->count_only || out->git_roots_only)) {
+        out->failed = true;
+    }
+
+    return d;
+}
+
+static void walk_read_entries(cbm_dir_t *d, const walk_frame_t *frame,
+                              const cbm_discover_opts_t *opts, const cbm_gitignore_t *global_gi,
+                              const cbm_gitignore_t *cbmignore, walk_stack_t *ws,
+                              file_list_t *out) {
+    cbm_dirent_t *entry;
+    while (!file_list_should_stop(out)) {
+        errno = 0;
+#ifdef _WIN32
+        SetLastError(ERROR_SUCCESS);
+#endif
+        entry = cbm_readdir(d);
+        if (!entry) {
+            if (out->git_roots_only) {
+#ifdef _WIN32
+                out->failed = GetLastError() != ERROR_NO_MORE_FILES;
+#else
+                out->failed = errno != 0;
+#endif
+            }
+            break;
+        }
+        walk_dir_process_entry(entry, frame, opts, global_gi, cbmignore, ws, out);
+    }
+    cbm_closedir(d);
+}
+
 static void walk_dir(const char *dir_path, const char *rel_prefix, const cbm_discover_opts_t *opts,
                      const cbm_gitignore_t *gitignore, const gitignore_link_t *ancestors,
                      const cbm_gitignore_t *global_gi, const cbm_gitignore_t *cbmignore,
                      file_list_t *out) {
     walk_stack_t ws = {
-        .frames = calloc(WALK_STACK_CAP, sizeof(walk_frame_t)), .top = 0, .cap = WALK_STACK_CAP};
+        .frames = cbm_calloc_array(CBM_MEM_CLASS_OTHER, WALK_STACK_CAP, sizeof(walk_frame_t)),
+        .cap = WALK_STACK_CAP};
     if (!ws.frames) {
         out->failed = true;
         return;
     }
-    /* Collect all owned gitignores and chain links — freed at the end because
-     * child frames on the stack hold borrowed pointers to them. */
-    cbm_gitignore_t **owned_gis = NULL;
-    size_t owned_count = 0;
-    size_t owned_capacity = 0;
-    gitignore_link_t *owned_links = NULL;
-
-    int initial_directory_length = snprintf(ws.frames[0].dir, CBM_SZ_4K, "%s", dir_path);
+    size_t initial_directory_length = strlen(dir_path);
     int initial_prefix_length = snprintf(ws.frames[0].prefix, CBM_SZ_4K, "%s", rel_prefix);
-    if (initial_directory_length <= 0 || initial_directory_length >= CBM_SZ_4K ||
+    if (initial_directory_length == 0 || initial_directory_length >= CBM_SZ_4K ||
         initial_prefix_length < 0 || initial_prefix_length >= CBM_SZ_4K) {
         out->failed = true;
-        free(ws.frames);
+        cbm_free(CBM_MEM_CLASS_OTHER, ws.frames);
+        return;
+    }
+    ws.frames[0].dir = cbm_mem_strdup(CBM_MEM_CLASS_OTHER, dir_path);
+    if (!ws.frames[0].dir) {
+        out->failed = true;
+        cbm_free(CBM_MEM_CLASS_OTHER, ws.frames);
         return;
     }
     /* `ancestors` is the deepest link of the enclosing repository's chain (or
@@ -1577,10 +1854,11 @@ static void walk_dir(const char *dir_path, const char *rel_prefix, const cbm_dis
     ws.frames[0].ignore_chain = ancestors;
     if (gitignore) {
         ws.frames[0].ignore_chain =
-            gitignore_link_new(gitignore, rel_prefix, "", ancestors, &owned_links);
+            gitignore_link_new(gitignore, rel_prefix, "", ancestors, &ws.owned_links);
         if (!ws.frames[0].ignore_chain) {
             out->failed = true;
-            free(ws.frames);
+            cbm_free(CBM_MEM_CLASS_OTHER, ws.frames[0].dir);
+            cbm_free(CBM_MEM_CLASS_OTHER, ws.frames);
             return;
         }
     }
@@ -1590,45 +1868,18 @@ static void walk_dir(const char *dir_path, const char *rel_prefix, const cbm_dis
     while (ws.top > 0 && !file_list_should_stop(out)) {
         walk_frame_t frame = ws.frames[--ws.top];
 
-        cbm_gitignore_t *loaded = try_load_nested_gitignore(&frame);
-        if (loaded) {
-            if (!walk_owned_gitignore_append(&owned_gis, &owned_count, &owned_capacity, loaded)) {
-                cbm_gitignore_free(loaded);
-                out->failed = true;
-                break;
-            }
-            /* owned_gis owns `loaded` from here on, even if the link fails. */
-            const gitignore_link_t *link =
-                gitignore_link_new(loaded, frame.prefix, "", frame.ignore_chain, &owned_links);
-            if (!link) {
-                out->failed = true;
-                break;
-            }
-            frame.ignore_chain = link;
+        cbm_dir_t *dir = walk_open_frame(&ws, &frame, out);
+        if (dir) {
+            walk_read_entries(dir, &frame, opts, global_gi, cbmignore, &ws, out);
         }
-
-        sphinx_suffixes_t set;
-        if (sphinx_load(frame.dir, &set)) {
-            frame.sphinx = set; /* a (nested) documentation set starts here */
-        }
-
-        cbm_dir_t *d = cbm_opendir(frame.dir);
-        if (!d) {
-            if (out->count_only) {
-                out->failed = true;
-            }
-            continue;
-        }
-
-        cbm_dirent_t *entry;
-        while (!file_list_should_stop(out) && (entry = cbm_readdir(d)) != NULL) {
-            walk_dir_process_entry(entry, &frame, opts, global_gi, cbmignore, &ws, out);
-        }
-        cbm_closedir(d);
+        cbm_free(CBM_MEM_CLASS_OTHER, frame.dir);
     }
-    walk_owned_gitignore_free(owned_gis, owned_count);
-    gitignore_links_free(owned_links);
-    free(ws.frames);
+    for (int i = 0; i < ws.top; i++) {
+        cbm_free(CBM_MEM_CLASS_OTHER, ws.frames[i].dir);
+    }
+    walk_owned_gitignore_free(ws.owned_gis, ws.owned_count);
+    gitignore_links_free(ws.owned_links);
+    cbm_free(CBM_MEM_CLASS_OTHER, ws.frames);
 }
 
 /* ── Public API ───────────────────────────────── */
@@ -1654,12 +1905,14 @@ static void tracked_free_key(const char *key, void *value, void *userdata) {
 }
 
 static void tracked_free(discover_tracked_t *tracked) {
+    if (tracked->files) {
+        cbm_ht_foreach(tracked->files, tracked_free_key, NULL);
+    }
     if (tracked->dirs) {
         cbm_ht_foreach(tracked->dirs, tracked_free_key, NULL);
     }
     cbm_ht_free(tracked->dirs);
     cbm_ht_free(tracked->files);
-    cbm_free(CBM_MEM_CLASS_OTHER, tracked->paths);
     memset(tracked, 0, sizeof(*tracked));
 }
 
@@ -1738,74 +1991,121 @@ static bool tracked_add_dirs(CBMHashTable *dirs, const char *path) {
             return false;
         }
         cbm_ht_set(dirs, key, key);
+        if (!cbm_ht_has(dirs, key)) {
+            cbm_free(CBM_MEM_CLASS_OTHER, key);
+            return false;
+        }
     }
     return true;
 }
 
-/* Load what git tracks under repo_path; leaves `tracked` empty on any failure,
- * so the ignore rules then apply exactly as they did without it. */
-static void tracked_load(discover_tracked_t *tracked, const char *repo_path) {
+static char *tracked_worktree_key(const char *repo_path, const char *path) {
+#ifdef _WIN32
+    /* Resolve each component's case without mapping a tracked link to its target. */
+    char resolved[CBM_SZ_4K] = {0};
+    size_t used = 0;
+    for (const char *component = path; *component;) {
+        const char *slash = strchr(component, '/');
+        size_t prefix_length = slash ? (size_t)(slash - path) : strlen(path);
+        char absolute[CBM_JOINED_PATH_CAP];
+        int n =
+            snprintf(absolute, sizeof(absolute), "%s/%.*s", repo_path, (int)prefix_length, path);
+        if (n < 0 || (size_t)n >= sizeof(absolute)) {
+            return NULL;
+        }
+        struct stat st;
+        bool is_symlink = false;
+        if (safe_stat(absolute, &st, &is_symlink) != 0) {
+            /* Missing files and reparse points are skipped by the walk. */
+            return cbm_mem_strdup(CBM_MEM_CLASS_OTHER, path);
+        }
+        char canonical[CBM_JOINED_PATH_CAP];
+        if (!cbm_canonical_path(absolute, canonical, sizeof(canonical))) {
+            return NULL;
+        }
+        cbm_normalize_path_sep(canonical);
+        const char *name = strrchr(canonical, '/');
+        if (!name) {
+            return NULL;
+        }
+        n = snprintf(resolved + used, sizeof(resolved) - used, "%s%s", used ? "/" : "",
+                     name + SKIP_ONE);
+        if (n < 0 || (size_t)n >= sizeof(resolved) - used) {
+            return NULL;
+        }
+        used += (size_t)n;
+        if (!slash) {
+            break;
+        }
+        component = slash + SKIP_ONE;
+    }
+    return cbm_mem_strdup(CBM_MEM_CLASS_OTHER, resolved);
+#else
+    (void)repo_path;
+    return cbm_mem_strdup(CBM_MEM_CLASS_OTHER, path);
+#endif
+}
+
+/* A successful empty index is authoritative; Git failures must not broaden it. */
+static bool tracked_load(discover_tracked_t *tracked, const char *repo_path, const char *prefix) {
     memset(tracked, 0, sizeof(*tracked));
     size_t length = 0;
-    tracked->paths = tracked_read(repo_path, &length);
-    if (!tracked->paths || length == 0) {
-        tracked_free(tracked);
-        return;
+    size_t prefix_length = strlen(prefix);
+    char *paths = tracked_read(repo_path, &length);
+    if (!paths) {
+        goto fail;
     }
     tracked->files = cbm_ht_create(CBM_SZ_1K);
     tracked->dirs = cbm_ht_create(CBM_SZ_256);
     if (!tracked->files || !tracked->dirs) {
-        tracked_free(tracked);
-        return;
+        goto fail;
     }
     for (size_t at = 0; at < length;) {
-        const char *path = tracked->paths + at;
+        const char *path = paths + at;
         size_t n = strlen(path);
         if (n > 0) {
-            cbm_ht_set(tracked->files, path, (void *)path);
-            if (!tracked_add_dirs(tracked->dirs, path)) {
-                tracked_free(tracked);
-                return;
+            char *key = tracked_worktree_key(repo_path, path);
+            if (!key) {
+                goto fail;
+            }
+            if (prefix_length > 0) {
+                if (strncmp(key, prefix, prefix_length) != 0 || key[prefix_length] != '/') {
+                    cbm_free(CBM_MEM_CLASS_OTHER, key);
+                    at += n + SKIP_ONE;
+                    continue;
+                }
+                memmove(key, key + prefix_length + SKIP_ONE,
+                        strlen(key + prefix_length + SKIP_ONE) + SKIP_ONE);
+            }
+            if (cbm_ht_has(tracked->files, key)) {
+                cbm_free(CBM_MEM_CLASS_OTHER, key);
+            } else {
+                cbm_ht_set(tracked->files, key, key);
+                if (!cbm_ht_has(tracked->files, key)) {
+                    cbm_free(CBM_MEM_CLASS_OTHER, key);
+                    goto fail;
+                }
+                if (!tracked_add_dirs(tracked->dirs, key)) {
+                    goto fail;
+                }
             }
         }
         at += n + SKIP_ONE;
     }
+    cbm_free(CBM_MEM_CLASS_OTHER, paths);
+    return true;
+fail:
+    cbm_free(CBM_MEM_CLASS_OTHER, paths);
+    tracked_free(tracked);
+    return false;
 }
 
-/* Resolve the shared "common" git directory for repo_path.
- * Handles three layouts:
- *   1. <repo>/.git is a directory    - ordinary repo; common_dir == <repo>/.git
- *   2. <repo>/.git is a regular file - linked worktree gitlink "gitdir: <path>";
- *      the common dir is read from <git_dir>/commondir (git stores info/exclude +
- *      config there, shared across worktrees). Falls back to git_dir when no
- *      commondir file exists.
- *   3. neither - not a git repo.
- * Returns true when a git dir was resolved. Fixes the worktree case where
- * .git/info/exclude and core.excludesfile were silently dropped because the old
- * check required .git to be a directory (issue #489 only covered ordinary repos). */
-static bool resolve_git_common_dir(const char *repo_path, char *common_dir, size_t cd_sz) {
-    char dot_git[CBM_SZ_4K];
-    snprintf(dot_git, sizeof(dot_git), "%s/.git", repo_path);
-    struct stat st;
-    if (wide_stat(dot_git, &st) != 0) {
-        return false;
-    }
-    if (S_ISDIR(st.st_mode)) {
-        snprintf(common_dir, cd_sz, "%s", dot_git);
-        cbm_normalize_path_sep(common_dir);
-        return true;
-    }
-    if (!S_ISREG(st.st_mode)) {
-        return false;
-    }
-
-    /* Linked worktree: parse "gitdir: <path>" from the gitlink file.
-     * cbm_fopen (not raw fopen) so non-ASCII repo paths open on Windows. */
+/* Resolve "gitdir: <path>" in a linked checkout. */
+static bool read_gitlink(const char *repo_path, const char *dot_git, char git_dir[CBM_SZ_4K]) {
     FILE *f = cbm_fopen(dot_git, "r");
     if (!f) {
         return false;
     }
-    char git_dir[CBM_SZ_4K];
     bool got_git_dir = false;
     char line[CBM_SZ_4K];
     while (fgets(line, sizeof(line), f)) {
@@ -1814,10 +2114,9 @@ static bool resolve_git_common_dir(const char *repo_path, char *common_dir, size
             char *val = trim_ws(gs + 7);
             if (val[0] != '\0') {
                 if (discover_path_is_absolute(val)) {
-                    snprintf(git_dir, sizeof(git_dir), "%s", val);
-                    cbm_normalize_path_sep(git_dir);
+                    path_join(git_dir, CBM_SZ_4K, val, NULL);
                 } else {
-                    path_join(git_dir, sizeof(git_dir), repo_path, val);
+                    path_join(git_dir, CBM_SZ_4K, repo_path, val);
                 }
                 got_git_dir = true;
             }
@@ -1825,8 +2124,40 @@ static bool resolve_git_common_dir(const char *repo_path, char *common_dir, size
         }
     }
     fclose(f);
-    if (!got_git_dir) {
-        return false;
+    return got_git_dir;
+}
+
+typedef enum {
+    GIT_DIR_ABSENT,
+    GIT_DIR_FOUND,
+    GIT_DIR_UNSUPPORTED,
+} git_dir_status_t;
+
+/* The common directory holds config and info/exclude, shared across worktrees. */
+static git_dir_status_t resolve_git_common_dir(const char *repo_path, char common_dir[CBM_SZ_4K]) {
+    char dot_git[CBM_JOINED_PATH_CAP];
+    int length = snprintf(dot_git, sizeof(dot_git), "%s/.git", repo_path);
+    if (length <= 0 || (size_t)length >= sizeof(dot_git)) {
+        return GIT_DIR_ABSENT;
+    }
+#ifdef _WIN32
+    if (length >= CBM_SZ_4K) {
+        cbm_path_info_t info;
+        return cbm_path_info_utf8(dot_git, &info) == CBM_PATH_INFO_ABSENT ? GIT_DIR_ABSENT
+                                                                          : GIT_DIR_UNSUPPORTED;
+    }
+#endif
+    struct stat st;
+    if (wide_stat(dot_git, &st) != 0) {
+        return GIT_DIR_ABSENT;
+    }
+    if (S_ISDIR(st.st_mode)) {
+        path_join(common_dir, CBM_SZ_4K, dot_git, NULL);
+        return GIT_DIR_FOUND;
+    }
+    char git_dir[CBM_SZ_4K];
+    if (!S_ISREG(st.st_mode) || !read_gitlink(repo_path, dot_git, git_dir)) {
+        return GIT_DIR_ABSENT;
     }
 
     /* The shared dir holding info/exclude + config is named in <git_dir>/commondir
@@ -1841,37 +2172,26 @@ static bool resolve_git_common_dir(const char *repo_path, char *common_dir, size
             char *cs = trim_ws(cbuf);
             if (cs[0] != '\0') {
                 if (discover_path_is_absolute(cs)) {
-                    snprintf(common_dir, cd_sz, "%s", cs);
-                    cbm_normalize_path_sep(common_dir);
+                    path_join(common_dir, CBM_SZ_4K, cs, NULL);
                 } else {
-                    path_join(common_dir, cd_sz, git_dir, cs);
+                    path_join(common_dir, CBM_SZ_4K, git_dir, cs);
                 }
                 resolved = true;
             }
         }
         fclose(cf);
         if (resolved) {
-            return true;
+            return GIT_DIR_FOUND;
         }
     }
 
-    snprintf(common_dir, cd_sz, "%s", git_dir);
-    cbm_normalize_path_sep(common_dir);
-    return true;
+    path_join(common_dir, CBM_SZ_4K, git_dir, NULL);
+    return GIT_DIR_FOUND;
 }
 
-/* When repo_path itself carries no .git (resolve_git_common_dir already
- * returned false for it), walk upward looking for an enclosing repository,
- * exactly as `git` itself would when run from a subfolder. Bounded by the
- * filesystem/drive root: dir is truncated at each iteration, so the loop
- * cannot run more times than repo_path is characters long. Returns true and
- * fills ancestor_root (for the enclosing repo's own .gitignore) plus
- * common_dir (for its info/exclude + config, via the same resolution
- * resolve_git_common_dir already applies to an ordinary repo root). Fixes
- * the remaining half of issue #510: only the indexed directory's own
- * .gitignore was ever consulted, never an enclosing repo's. */
-static bool resolve_enclosing_git_root(const char *repo_path, char *ancestor_root, size_t ar_sz,
-                                       char *common_dir, size_t cd_sz) {
+/* Look for enclosing Git rules when discovery starts from a subdirectory (#510). */
+static git_dir_status_t resolve_enclosing_git_root(const char *repo_path, char *ancestor_root,
+                                                   char *common_dir) {
     char dir[CBM_SZ_4K];
     snprintf(dir, sizeof(dir), "%s", repo_path);
     cbm_normalize_path_sep(dir);
@@ -1881,14 +2201,31 @@ static bool resolve_enclosing_git_root(const char *repo_path, char *ancestor_roo
         /* No separator left, or only the root separator (POSIX "/") or a
          * bare drive prefix (Windows "C:/"): nothing above this to check. */
         if (!slash || slash == dir || (slash > dir && *(slash - 1) == ':')) {
-            return false;
+            return GIT_DIR_ABSENT;
         }
         *slash = '\0';
-        if (resolve_git_common_dir(dir, common_dir, cd_sz)) {
-            snprintf(ancestor_root, ar_sz, "%s", dir);
-            return true;
+        git_dir_status_t status = resolve_git_common_dir(dir, common_dir);
+        if (status == GIT_DIR_FOUND) {
+            path_join(ancestor_root, CBM_SZ_4K, dir, NULL);
+        }
+        if (status != GIT_DIR_ABSENT) {
+            return status;
         }
     }
+}
+
+static git_dir_status_t resolve_discovery_git(const char *repo_path, char *common_dir,
+                                              char *canonical_repo, char *enclosing_root) {
+    git_dir_status_t status = resolve_git_common_dir(repo_path, common_dir);
+    if (status != GIT_DIR_ABSENT) {
+        return status;
+    }
+    /* Normalize the input so a relative root inherits the same rules as an absolute one. */
+    if (!cbm_canonical_path(repo_path, canonical_repo, CBM_SZ_4K)) {
+        path_join(canonical_repo, CBM_SZ_4K, repo_path, NULL);
+    }
+    cbm_normalize_path_sep(canonical_repo);
+    return resolve_enclosing_git_root(canonical_repo, enclosing_root, common_dir);
 }
 
 /* The enclosing repository's ignore files, kept OUT of the indexed directory's
@@ -1954,9 +2291,7 @@ static bool ancestor_ignores_build(ancestor_ignores_t *anc, const char *root, co
     }
 
     for (;;) {
-        char gi_path[CBM_SZ_4K];
-        path_join(gi_path, sizeof(gi_path), dir, ".gitignore");
-        cbm_gitignore_t *gi = cbm_gitignore_load(gi_path);
+        cbm_gitignore_t *gi = load_local_ignore(dir, ".gitignore");
         if (root_extra) {
             /* First iteration: `dir` is the enclosing repository root, the one
              * directory info/exclude shares an anchor with. Merged after the
@@ -2038,12 +2373,167 @@ static void file_list_order(file_list_t *fl) {
     }
 }
 
-static cbm_discover_status_t discover_impl(const char *repo_path, const cbm_discover_opts_t *opts,
-                                           cbm_file_info_t **out, int *count, char ***excluded_out,
-                                           int *excluded_count_out,
-                                           cbm_ignored_file_t **ignored_out, int *ignored_count_out,
-                                           int *ignored_total_out, bool count_only, int max_files,
-                                           uint64_t deadline_ms) {
+static bool load_discovery_git_exclude(cbm_gitignore_t **gitignore, ancestor_ignores_t *ancestors,
+                                       const char *common_dir, const char *enclosing_root,
+                                       const char *canonical_repo) {
+    char exc_path[CBM_SZ_4K];
+    path_join(exc_path, sizeof(exc_path), common_dir, "info/exclude");
+    cbm_gitignore_t *git_exclude = cbm_gitignore_load(exc_path);
+    if (*enclosing_root) {
+        /* The enclosing repository's excludes keep their own anchor. The
+         * ancestor chain takes ownership of this matcher. */
+        return ancestor_ignores_build(ancestors, enclosing_root, canonical_repo, git_exclude);
+    }
+    if (git_exclude) {
+        if (!*gitignore) {
+            *gitignore = git_exclude;
+        } else {
+            /* Load info/exclude after the root .gitignore so later rules win.
+             * On allocation failure the merge leaves the root patterns intact. */
+            (void)cbm_gitignore_merge(*gitignore, git_exclude);
+            cbm_gitignore_free(git_exclude);
+        }
+    }
+    return true;
+}
+
+static void discover_impl(const char *repo_path, const cbm_discover_opts_t *opts, file_list_t *fl) {
+    fl->resource_policy = opts ? opts->resource_policy : NULL;
+    fl->resource_violation = opts ? opts->resource_violation : NULL;
+    fl->directories = 1;
+    if (fl->resource_policy && fl->resource_policy->discovery_deadline_ms.enabled) {
+        fl->resource_started_ms = discover_now_ms();
+    }
+    /* Verify directory exists */
+    struct stat st;
+    if (strlen(repo_path) >= CBM_SZ_4K || wide_stat(repo_path, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        fl->failed = true;
+        return;
+    }
+
+    /* Use the common directory so linked worktrees read the same config and
+     * info/exclude as the main checkout (#489). */
+    char gi_path[CBM_SZ_4K];
+    struct stat gi_stat;
+    char git_common_dir[CBM_SZ_4K];
+    char enclosing_root[CBM_SZ_4K] = {0};
+    char canonical_repo[CBM_SZ_4K];
+    git_dir_status_t git_status =
+        resolve_discovery_git(repo_path, git_common_dir, canonical_repo, enclosing_root);
+    if (git_status == GIT_DIR_UNSUPPORTED) {
+        fl->failed = true;
+        return;
+    }
+    bool is_git_repo = git_status == GIT_DIR_FOUND;
+    bool has_enclosing_repo = enclosing_root[0] != '\0';
+    bool has_git_config = false;
+    ancestor_ignores_t ancestors = {0};
+    /* Always honour the .gitignore at the indexed-directory root, even when the
+     * directory is not a git repo root (e.g. indexing a sub-package directly).
+     * Fixes issue #510: a root .gitignore was silently ignored without .git/. */
+    cbm_gitignore_t *gitignore = load_local_ignore(repo_path, ".gitignore");
+    if (is_git_repo) {
+        path_join(gi_path, sizeof(gi_path), git_common_dir, "config");
+        has_git_config = wide_stat(gi_path, &gi_stat) == 0 && S_ISREG(gi_stat.st_mode);
+
+        if (!load_discovery_git_exclude(&gitignore, &ancestors, git_common_dir, enclosing_root,
+                                        canonical_repo)) {
+            ancestor_ignores_free(&ancestors);
+            cbm_gitignore_free(gitignore);
+            fl->failed = true;
+            return;
+        }
+    }
+
+    cbm_gitignore_t *global_gi = NULL;
+    if (has_git_config && resolve_global_excludes_path(gi_path, sizeof(gi_path))) {
+        global_gi = cbm_gitignore_load(gi_path);
+    }
+
+    /* Load cbmignore if specified or exists at repo root */
+    cbm_gitignore_t *cbmignore = NULL;
+    if (opts && opts->ignore_file) {
+        cbmignore = cbm_gitignore_load(opts->ignore_file);
+    } else {
+        cbmignore = load_local_ignore(repo_path, ".cbmignore");
+    }
+
+    if (fl->resource_policy && fl->resource_policy->max_directories.enabled &&
+        fl->resource_policy->max_directories.value < 1U) {
+        file_list_resource_violation(fl, CBM_INDEX_RESOURCE_DIRECTORIES, 1,
+                                     fl->resource_policy->max_directories.value);
+    }
+    discover_tracked_t tracked = {0};
+    if (is_git_repo) {
+        /* Git's subdirectory prefix is case-sensitive even on Windows. */
+        const char *git_root = has_enclosing_repo ? enclosing_root : repo_path;
+        const char *prefix = has_enclosing_repo ? canonical_repo + strlen(enclosing_root) : "";
+        while (*prefix == '/') {
+            prefix++;
+        }
+        fl->failed = !tracked_load(&tracked, git_root, prefix);
+        fl->tracked = &tracked;
+    }
+    if (!fl->failed) {
+        walk_cache_dir_snapshot();
+        walk_dir(repo_path, "", opts, gitignore, ancestors.chain, global_gi, cbmignore, fl);
+        (void)file_list_should_stop(fl);
+    }
+
+    /* Cleanup */
+    fl->tracked = NULL;
+    tracked_free(&tracked);
+    ancestor_ignores_free(&ancestors);
+    cbm_gitignore_free(gitignore);
+    cbm_gitignore_free(global_gi);
+    cbm_gitignore_free(cbmignore);
+}
+
+static void reset_discovery_violation(const cbm_discover_opts_t *opts) {
+    if (opts && opts->resource_violation) {
+        *opts->resource_violation = (cbm_index_resource_violation_t){0};
+    }
+}
+
+static void free_discovery_lists(const file_list_t *fl) {
+    cbm_discover_free(fl->files, fl->count);
+    cbm_discover_free_excluded(fl->excluded, fl->excluded_count);
+    cbm_discover_free_ignored(fl->ignored, fl->ignored_count);
+}
+
+static void publish_discovery_lists(const file_list_t *fl, char ***excluded_out,
+                                    int *excluded_count_out, cbm_ignored_file_t **ignored_out,
+                                    int *ignored_count_out, int *ignored_total_out) {
+    /* Hand the excluded-dir list to the caller, or free it if not requested. */
+    if (excluded_out) {
+        *excluded_out = fl->excluded;
+        if (excluded_count_out) {
+            *excluded_count_out = fl->excluded_count;
+        }
+    } else {
+        cbm_discover_free_excluded(fl->excluded, fl->excluded_count);
+    }
+
+    /* Same handoff for the ignored-file list (#963). */
+    if (ignored_out) {
+        *ignored_out = fl->ignored;
+        if (ignored_count_out) {
+            *ignored_count_out = fl->ignored_count;
+        }
+        if (ignored_total_out) {
+            *ignored_total_out = fl->ignored_total;
+        }
+    } else {
+        cbm_discover_free_ignored(fl->ignored, fl->ignored_count);
+    }
+}
+
+enum { DISCOVER_NO_FILE_LIMIT = -1, DISCOVER_INVALID_COUNT = -1 };
+
+int cbm_discover_ex2(const char *repo_path, const cbm_discover_opts_t *opts, cbm_file_info_t **out,
+                     int *count, char ***excluded_out, int *excluded_count_out,
+                     cbm_ignored_file_t **ignored_out, int *ignored_count_out,
+                     int *ignored_total_out) {
     if (excluded_out) {
         *excluded_out = NULL;
     }
@@ -2059,219 +2549,105 @@ static cbm_discover_status_t discover_impl(const char *repo_path, const cbm_disc
     if (ignored_total_out) {
         *ignored_total_out = 0;
     }
-    if (opts && opts->resource_violation) {
-        *opts->resource_violation = (cbm_index_resource_violation_t){0};
-    }
-    if (!repo_path || !out || !count || (count_only && max_files < 0)) {
+    reset_discovery_violation(opts);
+    if (!repo_path || !out || !count) {
         return CBM_DISCOVER_ERROR;
     }
-
     *out = NULL;
     *count = 0;
 
-    /* Verify directory exists */
-    struct stat st;
-    if (wide_stat(repo_path, &st) != 0 || !S_ISDIR(st.st_mode)) {
-        return CBM_DISCOVER_ERROR;
-    }
-
-    /* Load gitignore sources for ordinary repos AND linked worktrees.
-     * Sources merged in order (later patterns win on conflict):
-     *   1. <repo>/.gitignore     — committed exclusions
-     *   2. <common>/info/exclude — per-clone exclusions, not committed
-     * <common> is the git common dir, resolved via resolve_git_common_dir() so a
-     * worktree (where .git is a gitlink file) reads the shared info/exclude/config
-     * just like a normal checkout. Both are folded into a single matcher so all
-     * downstream call paths remain unchanged. Fixes issue #489: OOM on repos whose
-     * worktrees are excluded only via .git/info/exclude (e.g. Sandcastle).
-     *
-     * An ENCLOSING repository's ignore files (indexing a git-less subfolder,
-     * issue #510) are deliberately NOT folded in here: their patterns are
-     * anchored to their own directories, so they stay separate matchers on the
-     * chain with a `base` offset. See ancestor_ignores_build(). */
-    cbm_gitignore_t *gitignore = NULL;
-    char gi_path[CBM_SZ_4K];
-    struct stat gi_stat;
-    /* Resolve the git common dir, transparently following a worktree gitlink so the
-     * .git/info/exclude and core.excludesfile sources are honoured inside linked
-     * worktrees too (where .git is a file pointing at the shared dir, not a directory). */
-    char git_common_dir[CBM_SZ_4K];
-    bool is_git_repo = resolve_git_common_dir(repo_path, git_common_dir, sizeof(git_common_dir));
-    bool has_git_config = false;
-    /* repo_path itself is not a git repo root: walk upward for an enclosing one,
-     * exactly as `git` does when run from a subfolder. Fixes the remaining half
-     * of issue #510: only the indexed directory's own .gitignore was ever
-     * consulted, never an enclosing repo's. The walk is lexical, so repo_path is
-     * canonicalized first — otherwise `cbm index pkg` and `cbm index /abs/pkg`
-     * would discover different files from the same directory. */
-    ancestor_ignores_t ancestors = {0};
-    char enclosing_root[CBM_SZ_4K];
-    char canonical_repo[CBM_SZ_4K];
-    bool has_enclosing_repo = false;
-    if (!is_git_repo) {
-        if (!cbm_canonical_path(repo_path, canonical_repo, sizeof(canonical_repo))) {
-            snprintf(canonical_repo, sizeof(canonical_repo), "%s", repo_path);
-        }
-        cbm_normalize_path_sep(canonical_repo);
-        has_enclosing_repo =
-            resolve_enclosing_git_root(canonical_repo, enclosing_root, sizeof(enclosing_root),
-                                       git_common_dir, sizeof(git_common_dir));
-        is_git_repo = has_enclosing_repo;
-    }
-    /* Always honour the .gitignore at the indexed-directory root, even when the
-     * directory is not a git repo root (e.g. indexing a sub-package directly).
-     * Fixes issue #510: a root .gitignore was silently ignored without .git/. */
-    snprintf(gi_path, sizeof(gi_path), "%s/.gitignore", repo_path);
-    gitignore = cbm_gitignore_load(gi_path);
-    if (is_git_repo) {
-        path_join(gi_path, sizeof(gi_path), git_common_dir, "config");
-        has_git_config = wide_stat(gi_path, &gi_stat) == 0 && S_ISREG(gi_stat.st_mode);
-
-        char exc_path[CBM_SZ_4K];
-        path_join(exc_path, sizeof(exc_path), git_common_dir, "info/exclude");
-        cbm_gitignore_t *git_exclude = cbm_gitignore_load(exc_path);
-        if (has_enclosing_repo) {
-            /* git_common_dir belongs to the ENCLOSING repository, so its
-             * info/exclude is anchored at that repository's root, not at the
-             * indexed subfolder. Ownership passes to the ancestor chain. */
-            if (!ancestor_ignores_build(&ancestors, enclosing_root, canonical_repo, git_exclude)) {
-                ancestor_ignores_free(&ancestors);
-                cbm_gitignore_free(gitignore);
-                return CBM_DISCOVER_ERROR;
-            }
-        } else if (git_exclude) {
-            if (!gitignore) {
-                gitignore = git_exclude;
-            } else {
-                /* On allocation failure the merge is atomic (dst unchanged), so
-                 * the .gitignore patterns still apply; the exclude patterns are
-                 * simply skipped — same as if .git/info/exclude were absent. */
-                (void)cbm_gitignore_merge(gitignore, git_exclude);
-                cbm_gitignore_free(git_exclude);
-            }
-        }
-    }
-
-    cbm_gitignore_t *global_gi = NULL;
-    if (has_git_config && resolve_global_excludes_path(gi_path, sizeof(gi_path))) {
-        global_gi = cbm_gitignore_load(gi_path);
-    }
-
-    /* Load cbmignore if specified or exists at repo root */
-    cbm_gitignore_t *cbmignore = NULL;
-    if (opts && opts->ignore_file) {
-        cbmignore = cbm_gitignore_load(opts->ignore_file);
-    } else {
-        snprintf(gi_path, sizeof(gi_path), "%s/.cbmignore", repo_path);
-        cbmignore = cbm_gitignore_load(gi_path);
-    }
-
-    /* Walk */
     file_list_t fl = {
-        .max_files = count_only ? max_files : -1,
-        .deadline_ms = count_only ? deadline_ms : 0,
-        .resource_policy = opts ? opts->resource_policy : NULL,
-        .resource_violation = opts ? opts->resource_violation : NULL,
-        .resource_started_ms =
-            opts && opts->resource_policy && opts->resource_policy->discovery_deadline_ms.enabled
-                ? discover_now_ms()
-                : 0,
-        .directories = 1,
-        .count_only = count_only,
-        .collect_excluded = !count_only && excluded_out != NULL,
-        .collect_ignored = !count_only && ignored_out != NULL,
+        .max_files = DISCOVER_NO_FILE_LIMIT,
+        .collect_excluded = excluded_out != NULL,
+        .collect_ignored = ignored_out != NULL,
     };
-    discover_tracked_t tracked = {0};
-    if (is_git_repo) {
-        tracked_load(&tracked, repo_path);
-        fl.tracked = &tracked;
-    }
-    if (fl.resource_policy && fl.resource_policy->max_directories.enabled &&
-        fl.resource_policy->max_directories.value < 1U) {
-        file_list_resource_violation(&fl, CBM_INDEX_RESOURCE_DIRECTORIES, 1,
-                                     fl.resource_policy->max_directories.value);
-    }
-    walk_cache_dir_snapshot();
-    walk_dir(repo_path, "", opts, gitignore, ancestors.chain, global_gi, cbmignore, &fl);
-    (void)file_list_should_stop(&fl);
-
-    /* Cleanup */
-    tracked_free(&tracked);
-    ancestor_ignores_free(&ancestors);
-    cbm_gitignore_free(gitignore);
-    cbm_gitignore_free(global_gi);
-    cbm_gitignore_free(cbmignore);
-
-    if (count_only) {
-        cbm_discover_free(fl.files, fl.count);
-        cbm_discover_free_excluded(fl.excluded, fl.excluded_count);
-        cbm_discover_free_ignored(fl.ignored, fl.ignored_count);
-        *count = fl.count;
-        if (fl.failed) {
-            return CBM_DISCOVER_ERROR;
-        }
-        return fl.limit_exceeded ? CBM_DISCOVER_LIMIT_EXCEEDED : CBM_DISCOVER_OK;
-    }
+    discover_impl(repo_path, opts, &fl);
     if (fl.failed || fl.limit_exceeded) {
-        cbm_discover_free(fl.files, fl.count);
-        cbm_discover_free_excluded(fl.excluded, fl.excluded_count);
-        cbm_discover_free_ignored(fl.ignored, fl.ignored_count);
+        free_discovery_lists(&fl);
         return fl.limit_exceeded ? CBM_DISCOVER_LIMIT_EXCEEDED : CBM_DISCOVER_ERROR;
     }
 
     file_list_order(&fl);
     *out = fl.files;
     *count = fl.count;
-
-    /* Hand the excluded-dir list to the caller, or free it if not requested. */
-    if (excluded_out) {
-        *excluded_out = fl.excluded;
-        if (excluded_count_out) {
-            *excluded_count_out = fl.excluded_count;
-        }
-    } else {
-        cbm_discover_free_excluded(fl.excluded, fl.excluded_count);
-    }
-
-    /* Same handoff for the ignored-file list (#963). */
-    if (ignored_out) {
-        *ignored_out = fl.ignored;
-        if (ignored_count_out) {
-            *ignored_count_out = fl.ignored_count;
-        }
-        if (ignored_total_out) {
-            *ignored_total_out = fl.ignored_total;
-        }
-    } else {
-        cbm_discover_free_ignored(fl.ignored, fl.ignored_count);
-    }
+    publish_discovery_lists(&fl, excluded_out, excluded_count_out, ignored_out, ignored_count_out,
+                            ignored_total_out);
     return CBM_DISCOVER_OK;
-}
-
-int cbm_discover_ex2(const char *repo_path, const cbm_discover_opts_t *opts, cbm_file_info_t **out,
-                     int *count, char ***excluded_out, int *excluded_count_out,
-                     cbm_ignored_file_t **ignored_out, int *ignored_count_out,
-                     int *ignored_total_out) {
-    return discover_impl(repo_path, opts, out, count, excluded_out, excluded_count_out, ignored_out,
-                         ignored_count_out, ignored_total_out, false, 0, 0);
 }
 
 cbm_discover_status_t cbm_discover_count_bounded(const char *repo_path,
                                                  const cbm_discover_opts_t *opts, int max_files,
                                                  uint64_t deadline_ms, int *count_out) {
     if (count_out) {
-        *count_out = -1;
+        *count_out = DISCOVER_INVALID_COUNT;
     }
     if (!repo_path || !count_out || max_files < 0) {
         return CBM_DISCOVER_ERROR;
     }
-    cbm_file_info_t *files = NULL;
-    int count = 0;
-    cbm_discover_status_t status = discover_impl(repo_path, opts, &files, &count, NULL, NULL, NULL,
-                                                 NULL, NULL, true, max_files, deadline_ms);
-    cbm_discover_free(files, count);
-    *count_out = status == CBM_DISCOVER_ERROR ? -1 : count;
-    return status;
+    reset_discovery_violation(opts);
+    file_list_t fl = {.max_files = max_files, .deadline_ms = deadline_ms, .count_only = true};
+    discover_impl(repo_path, opts, &fl);
+    free_discovery_lists(&fl);
+    if (fl.failed) {
+        *count_out = DISCOVER_INVALID_COUNT;
+        return CBM_DISCOVER_ERROR;
+    }
+    *count_out = fl.count;
+    return fl.limit_exceeded ? CBM_DISCOVER_LIMIT_EXCEEDED : CBM_DISCOVER_OK;
+}
+
+cbm_discover_status_t cbm_discover_git_roots(const char *root, const cbm_discover_opts_t *opts,
+                                             uint64_t deadline_ms, bool (*cancelled)(void *),
+                                             void *context, char ***roots_out, int *count_out) {
+    if (roots_out) {
+        *roots_out = NULL;
+    }
+    if (count_out) {
+        *count_out = 0;
+    }
+    if (!root || !roots_out || !count_out) {
+        return CBM_DISCOVER_ERROR;
+    }
+    file_list_t fl = {.max_files = -1,
+                      .deadline_ms = deadline_ms,
+                      .git_roots_only = true,
+                      .cancelled = cancelled,
+                      .cancel_context = context,
+                      .collect_excluded = true};
+    char absolute[CBM_SZ_4K];
+    struct stat st;
+    bool is_symlink = false;
+    if (file_list_should_stop(&fl) || safe_stat(root, &st, &is_symlink) != 0 ||
+        !S_ISDIR(st.st_mode) || !cbm_canonical_path(root, absolute, sizeof(absolute))) {
+        return CBM_DISCOVER_ERROR;
+    }
+    cbm_normalize_path_sep(absolute);
+    if (cbm_discover_is_temporary_path(absolute)) {
+        return CBM_DISCOVER_OK;
+    }
+    char path[CBM_SZ_4K];
+    int length = snprintf(path, sizeof(path), "%s/.gitignore", absolute);
+    if (length <= 0 || (size_t)length >= sizeof(path)) {
+        return CBM_DISCOVER_ERROR;
+    }
+    cbm_gitignore_t *gitignore = git_roots_load_ignore(path, &fl);
+    length = snprintf(path, sizeof(path), "%s/.cbmignore", absolute);
+    if (length <= 0 || (size_t)length >= sizeof(path)) {
+        fl.failed = true;
+    }
+    cbm_gitignore_t *cbmignore =
+        git_roots_load_ignore(opts && opts->ignore_file ? opts->ignore_file : path, &fl);
+    walk_cache_dir_snapshot();
+    walk_dir(absolute, "", opts, gitignore, NULL, NULL, cbmignore, &fl);
+    cbm_gitignore_free(gitignore);
+    cbm_gitignore_free(cbmignore);
+    if (file_list_should_stop(&fl)) {
+        cbm_discover_free_excluded(fl.excluded, fl.excluded_count);
+        return fl.failed ? CBM_DISCOVER_ERROR : CBM_DISCOVER_LIMIT_EXCEEDED;
+    }
+    *roots_out = fl.excluded;
+    *count_out = fl.excluded_count;
+    return CBM_DISCOVER_OK;
 }
 
 void cbm_discover_free(cbm_file_info_t *files, int count) {
@@ -2300,8 +2676,8 @@ void cbm_discover_free_ignored(cbm_ignored_file_t *ignored, int count) {
         return;
     }
     for (int i = 0; i < count; i++) {
-        free(ignored[i].rel_path);
-        free(ignored[i].reason);
+        cbm_free(CBM_MEM_CLASS_OTHER, ignored[i].rel_path);
+        cbm_free(CBM_MEM_CLASS_OTHER, ignored[i].reason);
     }
-    free(ignored);
+    cbm_free(CBM_MEM_CLASS_OTHER, ignored);
 }

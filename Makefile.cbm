@@ -188,8 +188,7 @@ CXXFLAGS_TSAN = $(CXXFLAGS_COMMON) -DCBM_SANITIZED_BUILD=1 $(DEBUG_INFO) $(TEST_
 
 # Windows needs ws2_32 (Winsock), psapi (GetProcessMemoryInfo), shell32
 # (CommandLineToArgvW — the UTF-8 argv path in main.c, #423/#20), and
-# advapi32 (owner-only activation-candidate ACLs), plus
-# --allow-multiple-definition (MinGW CRT symbol clashes).
+# advapi32 (owner-only activation-candidate ACLs).
 # Auto-detected via compiler; no manual override needed.
 IS_MINGW := $(if $(findstring define _WIN32 ,$(CC_DEFINES)),yes,no)
 WIN32_LIBS :=
@@ -224,7 +223,7 @@ ifeq ($(IS_MINGW),yes)
 # release is a brand-new file to a reputation system. Same motivation as
 # dropping mimalloc's __DATE__ banner; ELF and Mach-O have no equivalent field
 # to clear.
-WIN32_LIBS := -lws2_32 -lpsapi -lshell32 -ladvapi32 -lbcrypt -Wl,--allow-multiple-definition -Wl,--stack,8388608 -Wl,--no-insert-timestamp -static
+WIN32_LIBS := -lws2_32 -lpsapi -lshell32 -ladvapi32 -lbcrypt -Wl,--stack,8388608 -Wl,--no-insert-timestamp -static
 endif
 
 # STATIC=1 produces a fully static binary (for Alpine/musl portable builds)
@@ -477,18 +476,20 @@ ZSTD_SRCS = $(CBM_DIR)/zstd_store.c
 
 # Preprocessor (C++)
 PREPROCESSOR_SRC = $(CBM_DIR)/preprocessor.cpp
+PREPROCESSOR_DEPS = $(PREPROCESSOR_SRC) $(CBM_DIR)/preprocessor.h \
+                    $(CBM_DIR)/vendored/simplecpp/simplecpp.cpp $(CBM_DIR)/vendored/simplecpp/simplecpp.h
 
 # SQLite writer
 SQLITE_WRITER_SRC = $(CBM_DIR)/sqlite_writer.c
 
 # Store module (new)
-STORE_SRCS = src/store/store.c src/store/graph_mem.c src/store/architecture_projection.c src/store/store_impact.c src/store/store_graph_digest.c src/store/store_content_digest.c
+STORE_SRCS = src/store/store.c src/store/call_sites.c src/store/graph_mem.c src/store/architecture_projection.c src/store/store_impact.c src/store/store_graph_digest.c src/store/store_content_digest.c src/store/runtime_observations.c
 
 # Cypher module (new)
 CYPHER_SRCS = src/cypher/cypher.c
 
 # MCP server module (new)
-MCP_SRCS = src/mcp/mcp.c src/mcp/index_supervisor.c src/mcp/compact_out.c src/mcp/architecture_jobs.c \
+MCP_SRCS = src/mcp/mcp.c src/mcp/snippet_block.c src/mcp/index_supervisor.c src/mcp/compact_out.c src/mcp/architecture_jobs.c \
 	src/mcp/test_impact.c src/mcp/test_impact_diff.c src/mcp/test_impact_classify.c src/mcp/test_impact_source.c src/mcp/test_impact_seed.c src/mcp/test_impact_engine.c src/mcp/test_impact_engine_snapshot.c src/mcp/test_impact_engine_reach.c src/mcp/test_impact_engine_artifact.c src/mcp/test_impact_cli.c src/mcp/test_impact_artifact.c src/mcp/test_impact_changes.c src/mcp/test_impact_origins.c src/mcp/test_impact_coverage.c src/mcp/test_impact_config.c src/mcp/test_impact_select.c src/mcp/test_impact_policy.c src/mcp/test_impact_git.c src/mcp/test_impact_inventory.c src/mcp/test_impact_inventory_input.c src/mcp/test_impact_tree.c src/mcp/test_impact_tree_audit.c src/mcp/test_impact_tree_read.c src/mcp/test_impact_tree_batch.c src/mcp/test_impact_tree_digest.c src/mcp/test_impact_tree_names.c src/mcp/test_impact_tree_plan.c src/mcp/test_impact_tree_posix.c src/mcp/test_impact_tree_posix_acl.c src/mcp/test_impact_tree_posix_io.c src/mcp/test_impact_tree_util.c src/mcp/test_impact_tree_windows.c src/mcp/test_impact_tree_windows_acl.c src/mcp/test_impact_tree_windows_io.c \
 	src/mcp/test_impact_result.c src/mcp/test_impact_result_json.c src/mcp/test_impact_result_project.c src/mcp/test_impact_result_receipt.c src/mcp/test_impact_result_rows.c src/mcp/test_impact_result_util.c src/mcp/test_impact_result_validate.c src/mcp/test_impact_result_wire.c
 
@@ -530,6 +531,8 @@ GRAPH_BUFFER_SRCS = src/graph_buffer/graph_buffer.c
 PIPELINE_SRCS = \
     src/pipeline/fqn.c \
     src/pipeline/lsp_surface.c \
+    src/pipeline/compiler_facts.c \
+    src/pipeline/compiler_runner.c \
     src/pipeline/pipeline_delta.c \
     src/pipeline/path_alias.c \
     src/pipeline/laravel_routing.c \
@@ -778,7 +781,7 @@ EXISTING_C_SRCS = $(EXTRACTION_SRCS) $(LSP_SRCS) $(TS_RUNTIME_SRC) \
 # own explicit dep lists (TS_RUNTIME_DEPS, GRAMMAR_UNITY_DEPS), and globbing
 # tens of thousands of grammar headers would cost more than it protects.
 PROJECT_HDRS = $(wildcard src/*.h src/*/*.h $(CBM_DIR)/*.h $(CBM_DIR)/lsp/*.h tests/*.h \
-               tests/repro/*.h)
+               tests/repro/*.h) src/pipeline/compiler_facts_dictionary_function.inc
 
 # ── Test sources ─────────────────────────────────────────────────
 
@@ -1033,6 +1036,9 @@ TEST_REPRO_SRCS = \
     tests/repro/repro_lsp_java_cs.c \
     tests/repro/repro_lsp_kt_php_rust.c
 
+TEST_PIPELINE_SRCS += tests/test_compiler_facts.c tests/test_compiler_chunks.c tests/test_compiler_compact.c tests/test_compiler_runner.c tests/test_compiler_projection.c tests/test_compiler_pipeline.c
+TEST_STORE_SRCS += tests/test_call_sites_store.c tests/test_runtime_observations.c
+
 ALL_TEST_SRCS =$(TEST_FOUNDATION_SRCS) $(TEST_EXTRACTION_SRCS) $(TEST_STORE_SRCS) $(TEST_CYPHER_SRCS) $(TEST_MCP_SRCS) $(TEST_DAEMON_SRCS) $(TEST_DISCOVER_SRCS) $(TEST_GRAPH_BUFFER_SRCS) $(TEST_PIPELINE_SRCS) $(TEST_WATCHER_SRCS) $(TEST_LZ4_SRCS) $(TEST_ZSTD_SRCS) $(TEST_ARTIFACT_SRCS) $(TEST_SQLITE_WRITER_SRCS) $(TEST_GO_LSP_SRCS) $(TEST_C_LSP_SRCS) $(TEST_PHP_LSP_SRCS) $(TEST_CS_LSP_SRCS) $(TEST_CS_LSP_BENCH_SRCS) $(TEST_PERL_LSP_SRCS) $(TEST_RUBY_LSP_SRCS) $(TEST_SCOPE_SRCS) $(TEST_TYPE_REP_SRCS) $(TEST_PY_LSP_SRCS) $(TEST_PY_LSP_BENCH_SRCS) $(TEST_PY_LSP_STRESS_SRCS) $(TEST_PY_LSP_SCALE_SRCS) $(TEST_TS_LSP_SRCS) $(TEST_JAVA_LSP_SRCS) $(TEST_KOTLIN_LSP_SRCS) $(TEST_RUST_LSP_SRCS) $(TEST_TRACES_SRCS) $(TEST_CLI_SRCS) $(TEST_MEM_SRCS) $(TEST_UI_SRCS) $(TEST_HTTPD_SRCS) $(TEST_SECURITY_SRCS) $(TEST_YAML_SRCS) $(TEST_SEMANTIC_SRCS) $(TEST_AST_PROFILE_SRCS) $(TEST_SLAB_ALLOC_SRCS) $(TEST_SIMHASH_SRCS) $(TEST_STACK_OVERFLOW_SRCS) $(TEST_INTEGRATION_SRCS)
 
 
@@ -1156,9 +1162,9 @@ $(BUILD_DIR)/ts_runtime.o: $(TS_RUNTIME_DEPS) $(BUILD_DIR)/.test-build-config | 
 	$(CC) $(GRAMMAR_CFLAGS_TEST) -c -o $@ $<
 
 $(BUILD_DIR)/lsp_all.o: $(CBM_DIR)/lsp_all.c $(BUILD_DIR)/.test-build-config | $(BUILD_DIR)
-	$(CC) $(LSP_CFLAGS_TEST) $(TEST_COVERAGE_FLAGS) -MMD -MP -MF $(@:.o=.d) -c -o $@ $<
+	$(CC) $(LSP_CFLAGS_TEST) $(TEST_COVERAGE_FLAGS) -Isrc -MMD -MP -MF $(@:.o=.d) -c -o $@ $<
 
-$(BUILD_DIR)/preprocessor.o: $(CBM_DIR)/preprocessor.cpp $(BUILD_DIR)/.test-build-config | $(BUILD_DIR)
+$(BUILD_DIR)/preprocessor.o: $(PREPROCESSOR_DEPS) $(BUILD_DIR)/.test-build-config | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS_TEST) -w -I$(CBM_DIR)/vendored -c -o $@ $<
 
 $(BUILD_DIR)/tsan_%.o: $(CBM_DIR)/%.c $(GRAMMAR_UNITY_DEPS) $(BUILD_DIR)/.tsan-build-config | $(BUILD_DIR)
@@ -1168,9 +1174,9 @@ $(BUILD_DIR)/tsan_ts_runtime.o: $(TS_RUNTIME_DEPS) $(BUILD_DIR)/.tsan-build-conf
 	$(CC) $(GRAMMAR_CFLAGS_TSAN) -c -o $@ $<
 
 $(BUILD_DIR)/tsan_lsp_all.o: $(CBM_DIR)/lsp_all.c $(BUILD_DIR)/.tsan-build-config | $(BUILD_DIR)
-	$(CC) $(LSP_CFLAGS_TSAN) -MMD -MP -MF $(@:.o=.d) -c -o $@ $<
+	$(CC) $(LSP_CFLAGS_TSAN) -Isrc -MMD -MP -MF $(@:.o=.d) -c -o $@ $<
 
-$(BUILD_DIR)/tsan_preprocessor.o: $(CBM_DIR)/preprocessor.cpp $(BUILD_DIR)/.tsan-build-config | $(BUILD_DIR)
+$(BUILD_DIR)/tsan_preprocessor.o: $(PREPROCESSOR_DEPS) $(BUILD_DIR)/.tsan-build-config | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS_TSAN) -w -I$(CBM_DIR)/vendored -c -o $@ $<
 
 # ── Full test binary ─────────────────────────────────────────────
@@ -1403,6 +1409,8 @@ $(BUILD_DIR)/test-runner-tsan: $(TSAN_RUNNER_OBJS) $(OBJS_VENDORED_TSAN) $(PROJE
 		$(OBJS_VENDORED_TSAN) \
 		$(LDFLAGS_TSAN)
 
+# Start each serial suite in a fresh process. TSan keeps thread history
+# across suites and rejects threads started after a multi-threaded fork.
 test-tsan: $(BUILD_DIR)/test-runner-tsan
 	@echo "ThreadSanitizer workers: 4"
 	@cd $(CURDIR) && set -e; \
@@ -1436,16 +1444,17 @@ test-tsan: $(BUILD_DIR)/test-runner-tsan
 			CBM_WORKERS=4 TSAN_OPTIONS="$(TSAN_OPTIONS)" \
 				$(BUILD_DIR)/test-runner-tsan $$pipe_suites $$other_suites; \
 		fi; \
-		if [ -n "$$daemon_suites" ]; then \
+		for suite in $$daemon_suites; do \
 			CBM_WORKERS=4 TSAN_OPTIONS="$(TSAN_OPTIONS)" \
-				$(BUILD_DIR)/test-runner-tsan $$daemon_suites; \
-		fi
+				$(BUILD_DIR)/test-runner-tsan "$$suite"; \
+		done
 
 # Real-binary POSIX lifecycle smoke. The endpoint is deliberately account-wide;
 # an explicit Make invocation requires a clean rendezvous and fails rather than
 # silently skipping an occupied one. Deterministic C tests cover Windows IPC.
 test-daemon-smoke: $(BUILD_DIR)/codebase-memory-mcp
 	cd $(CURDIR) && CBM_DAEMON_SMOKE_REQUIRE_RUN=1 python3 tests/test_daemon_smoke.py $(BUILD_DIR)/codebase-memory-mcp
+	cd $(CURDIR) && CBM_DAEMON_SMOKE_REQUIRE_RUN=1 python3 tests/test_daemon_watcher_restore.py $(BUILD_DIR)/codebase-memory-mcp
 
 # ── Production binary ────────────────────────────────────────────
 
@@ -1468,9 +1477,9 @@ $(BUILD_DIR)/prod_ts_runtime.o: $(TS_RUNTIME_DEPS) $(BUILD_DIR)/.build-config | 
 	$(CC) $(GRAMMAR_CFLAGS) -c -o $@ $<
 
 $(BUILD_DIR)/prod_lsp_all.o: $(CBM_DIR)/lsp_all.c $(BUILD_DIR)/.build-config | $(BUILD_DIR)
-	$(CC) $(GRAMMAR_CFLAGS) $(TEST_COVERAGE_FLAGS) -MMD -MP -MF $(@:.o=.d) -c -o $@ $<
+	$(CC) $(GRAMMAR_CFLAGS) -Isrc $(TEST_COVERAGE_FLAGS) -MMD -MP -MF $(@:.o=.d) -c -o $@ $<
 
-$(BUILD_DIR)/prod_preprocessor.o: $(CBM_DIR)/preprocessor.cpp $(BUILD_DIR)/.build-config | $(BUILD_DIR)
+$(BUILD_DIR)/prod_preprocessor.o: $(PREPROCESSOR_DEPS) $(BUILD_DIR)/.build-config | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS_PROD) -w -I$(CBM_DIR)/vendored -c -o $@ $<
 
 # Vendored LZ4 (compiled separately, not unity-built via lz4_store.c)
@@ -1543,11 +1552,13 @@ PROD_SRCS_WITH_ASSETS = $(subst src/ui/embedded_stub.c,src/ui/embedded_assets.c,
 # Embedded asset object files (generated by embed script)
 EMBED_OBJS = $(wildcard $(BUILD_DIR)/embedded/embed_*.o)
 
-# PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: the UI's dev dependencies include
-# playwright for its local browser proofs; a plain `npm ci` would otherwise
-# download browsers, which no build or gate needs.
+# Keep CI and versioned builds independent of local frontend caches.
 frontend:
+ifneq ($(strip $(filter-out false 0,$(CI)) $(findstring -DCBM_VERSION,$(CFLAGS_EXTRA))),)
 	cd graph-ui && PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm ci && npm run build
+else
+	cd graph-ui && node tools/build-frontend.mjs
+endif
 
 embed: frontend
 	scripts/embed-frontend.sh graph-ui/dist $(BUILD_DIR)/embedded
@@ -1589,6 +1600,9 @@ LINT_SRCS = $(FOUNDATION_SRCS) $(STORE_SRCS) $(CYPHER_SRCS) $(MCP_SRCS) $(DAEMON
 LINT_HDRS = $(wildcard src/**/*.h src/*.h $(CBM_DIR)/*.h)
 LINT_TEST_SRCS = $(ALL_TEST_SRCS)
 
+# clang-tidy always uses Clang, even when the build compiler is GCC.
+lint-tidy lint-tidy-diff lint-mem lint-mem-ci: GCC_ONLY_FLAGS :=
+
 # clang-tidy: deep static analysis (config in .clang-tidy)
 lint-tidy:
 	@echo "=== clang-tidy ==="
@@ -1618,7 +1632,7 @@ lint-cppcheck:
 		fi; \
 		$(CPPCHECK) -j$(CPPCHECK_JOBS) --cppcheck-build-dir="$$cppcheck_dir" \
 		--enable=warning,style,performance,portability \
-		--std=c11 --language=c \
+		--std=c11 --language=c --include=scripts/cppcheck.h \
 		--suppressions-list=.cppcheck \
 		--error-exitcode=1 \
 		--inline-suppr \
@@ -1867,9 +1881,15 @@ lint-mem:
 # NOLINT is never honoured here.
 lint-mem-ci:
 	@echo "=== clang-analyzer memory gate ==="
-	@printf '%s\n' $(LINT_SRCS) | xargs -P 4 -I{} $(CLANG_TIDY) --quiet \
-		--checks='$(LINT_MEM_CHECKS)' {} -- $(CFLAGS_COMMON) $(SYSROOT_FLAG) 2>/dev/null \
-		| python3 scripts/lint-mem-gate.py
+	@# Let the gate judge analyzer findings, but fail on compiler or tool errors.
+	@set -e; \
+		report=$$(mktemp "$${TMPDIR:-/tmp}/cbm-lint-mem.XXXXXX"); \
+		trap 'rm -f "$$report"' EXIT; \
+		printf '%s\n' $(LINT_SRCS) | xargs -P 4 -I{} $(CLANG_TIDY) --quiet \
+			--warnings-as-errors='-clang-analyzer-*' --checks='$(LINT_MEM_CHECKS)' \
+			{} -- $(CFLAGS_COMMON) $(SYSROOT_FLAG) > "$$report" \
+			|| { cat "$$report" >&2; exit 1; }; \
+		python3 scripts/lint-mem-gate.py < "$$report"
 
 # ── Security audit (6 layers) ────────────────────────────────────
 
@@ -1922,4 +1942,6 @@ $(BUILD_DIR)/s/%.o: %.c $(BUILD_DIR)/.tsan-build-config | $$(@D)
 $(BUILD_DIR)/p/%.o: %.c $(BUILD_DIR)/.build-config | $$(@D)
 	$(CC) $(CFLAGS_PROD) -MMD -MP -MF $(@:.o=.d) -c -o $@ $<
 
--include $(ALL_FIRST_PARTY_OBJS:.o=.d) $(LSP_OBJ_TEST:.o=.d) $(LSP_OBJ_TSAN:.o=.d) $(LSP_OBJ_PROD:.o=.d)
+# Depfiles are compiler side effects. Avoid implicit-rule searches for every
+# missing build variant, even when the only goal is frontend or embed.
+-include $(wildcard $(ALL_FIRST_PARTY_OBJS:.o=.d) $(LSP_OBJ_TEST:.o=.d) $(LSP_OBJ_TSAN:.o=.d) $(LSP_OBJ_PROD:.o=.d))

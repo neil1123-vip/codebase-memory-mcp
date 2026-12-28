@@ -15,6 +15,7 @@
 #include "pipeline/pipeline.h"
 #include "store/store.h"
 #include "foundation/compat.h"
+#include "foundation/mem_core.h"
 
 #include <stdatomic.h>
 #include <string.h>
@@ -585,6 +586,82 @@ TEST(pass_similarity_creates_edges) {
     cbm_gbuf_free(gb);
     PASS();
 }
+
+#if defined(CBM_MEM_TEST_API) && CBM_MEM_TEST_API
+TEST(lsh_failed_insert_leaves_no_candidate) {
+    cbm_minhash_t fp = {0};
+    cbm_lsh_entry_t entry = {.node_id = 1, .fingerprint = &fp};
+    cbm_lsh_index_t *lsh = cbm_lsh_new();
+    ASSERT_NOT_NULL(lsh);
+
+    /* Allocate the entries and the first bucket before failing in a later band. */
+    cbm_mem_test_fail_alloc_after(CBM_MEM_CLASS_SEMANTIC, 2);
+    bool inserted = cbm_lsh_insert(lsh, &entry);
+    bool fired = cbm_mem_test_reset_alloc_failure();
+    ASSERT_TRUE(fired);
+    ASSERT_FALSE(inserted);
+    const cbm_lsh_entry_t *candidates[2];
+    ASSERT_EQ(cbm_lsh_query_into(lsh, &fp, candidates, 2), 0);
+    ASSERT_TRUE(cbm_lsh_insert(lsh, &entry));
+    ASSERT_EQ(cbm_lsh_query_into(lsh, &fp, candidates, 2), 1);
+    ASSERT_EQ(candidates[0]->node_id, entry.node_id);
+    cbm_lsh_free(lsh);
+    PASS();
+}
+
+static bool sim_alloc_failures_abort(cbm_pipeline_ctx_t *ctx) {
+    /* Inject in fingerprint collection, LSH insertion and the worker edge buffer.
+     * The two identical entries share the same bucket in every band. */
+    const size_t skip[] = {0, 3, 2 + CBM_LSH_BANDS};
+    bool aborted = true;
+    for (size_t i = 0; i < sizeof(skip) / sizeof(*skip); i++) {
+        cbm_mem_test_fail_alloc_after(CBM_MEM_CLASS_SEMANTIC, skip[i]);
+        int rc = cbm_pipeline_pass_similarity(ctx);
+        bool fired = cbm_mem_test_reset_alloc_failure();
+        aborted &=
+            fired && rc == CBM_PIPELINE_ABORT_PRESERVE_DB && count_similar_to_edges(ctx->gbuf) == 0;
+    }
+    return aborted;
+}
+
+TEST(pass_similarity_allocation_failure_aborts_and_retries) {
+    cbm_minhash_t fp = {0};
+    char props[1024];
+    make_fp_props(props, sizeof(props), &fp);
+    cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
+    ASSERT_NOT_NULL(gb);
+    cbm_gbuf_upsert_node(gb, "Function", "foo", "test.a.foo", "a.go", 1, 10, props);
+    cbm_gbuf_upsert_node(gb, "Function", "bar", "test.b.bar", "b.go", 1, 10, props);
+
+    atomic_int cancelled = 0;
+    cbm_pipeline_ctx_t ctx = {
+        .project_name = "test",
+        .repo_path = "/tmp",
+        .gbuf = gb,
+        .cancelled = &cancelled,
+    };
+    char *saved_workers = cbm_env_dup("CBM_WORKERS");
+    int set_rc = cbm_setenv("CBM_WORKERS", "1", 1);
+    cbm_mem_class_flush_thread();
+    size_t before = cbm_mem_class_live_blocks(CBM_MEM_CLASS_SEMANTIC);
+    bool aborted = sim_alloc_failures_abort(&ctx);
+    cbm_mem_class_flush_thread();
+    size_t after = cbm_mem_class_live_blocks(CBM_MEM_CLASS_SEMANTIC);
+    int restore_rc =
+        saved_workers ? cbm_setenv("CBM_WORKERS", saved_workers, 1) : cbm_unsetenv("CBM_WORKERS");
+    free(saved_workers);
+    int retry = cbm_pipeline_pass_similarity(&ctx);
+    int edges = count_similar_to_edges(gb);
+    cbm_gbuf_free(gb);
+    ASSERT_EQ(set_rc, 0);
+    ASSERT_EQ(restore_rc, 0);
+    ASSERT_TRUE(aborted);
+    ASSERT_EQ(after, before);
+    ASSERT_EQ(retry, 0);
+    ASSERT_EQ(edges, 1);
+    PASS();
+}
+#endif
 
 TEST(pass_similarity_no_edges_different) {
     cbm_minhash_t fp_a, fp_b;
@@ -1313,6 +1390,10 @@ SUITE(simhash) {
     RUN_TEST(lsh_different_bucket_dissimilar);
     RUN_TEST(lsh_reused_seen_set_matches_fresh_query);
     RUN_TEST(lsh_index_build_and_query);
+#if defined(CBM_MEM_TEST_API) && CBM_MEM_TEST_API
+    RUN_TEST(lsh_failed_insert_leaves_no_candidate);
+    RUN_TEST(pass_similarity_allocation_failure_aborts_and_retries);
+#endif
 
     /* Suite 3: Edge Generation */
     RUN_TEST(pass_similarity_creates_edges);

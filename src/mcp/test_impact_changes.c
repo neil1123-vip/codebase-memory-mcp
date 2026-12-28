@@ -327,6 +327,7 @@ static bool changes_hunks_usable(const cbm_diff_file_t *file) {
 }
 
 static void changes_reconcile(cbm_changes_t *changes, changes_match_t *matches) {
+    const size_t count = changes->count;
     int patch_count = 0;
     const cbm_diff_file_t *files = cbm_diff_files(changes->diff, &patch_count);
     if (!cbm_diff_complete(changes->diff)) {
@@ -338,7 +339,7 @@ static void changes_reconcile(cbm_changes_t *changes, changes_match_t *matches) 
         size_t index = changes_path_valid((const unsigned char *)file->path, length)
                            ? changes_find(changes, (const unsigned char *)file->path, length)
                            : SIZE_MAX;
-        if (index == SIZE_MAX) {
+        if (index >= count) {
             changes->issues |= CBM_CHANGES_PATCH_EXTRA_PATH;
             continue;
         }
@@ -352,18 +353,18 @@ static void changes_reconcile(cbm_changes_t *changes, changes_match_t *matches) 
             changes->issues |= CBM_CHANGES_PATCH_FLAG_MISMATCH;
         }
     }
-    for (size_t i = 0; i < changes->count; i++) {
+    for (size_t i = 0; i < count; i++) {
         if (!matches[i].count) {
             changes->issues |= CBM_CHANGES_PATCH_MISSING_PATH;
         }
     }
-    if (changes->count == 0 && changes->patch_length != 0) {
+    if (count == 0 && changes->patch_length != 0) {
         changes->issues |= CBM_CHANGES_PATCH_WITHOUT_NAMES;
     }
     changes_audit_headers(changes);
     changes->reconciled = changes->issues == 0;
     changes->can_narrow = changes->reconciled;
-    for (size_t i = 0; i < changes->count; i++) {
+    for (size_t i = 0; i < count; i++) {
         cbm_change_file_t *file = &changes->files[i];
         if (file->status == 'T') {
             file->reasons |= CBM_CHANGE_TYPE;

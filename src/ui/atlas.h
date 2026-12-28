@@ -10,6 +10,7 @@
 
 #include "store/store.h"
 #include "foundation/mem_core.h"
+#include <yyjson/yyjson.h>
 
 #include <stdint.h>
 
@@ -24,10 +25,15 @@ static inline void *cbm_atlas_calloc_array(size_t count, size_t element_size) {
     return cbm_calloc(CBM_MEM_CLASS_OTHER, count * element_size);
 }
 
+/* Preserve opaque indexed identities across the UI's JSON endpoints. */
+bool cbm_atlas_add_identity(yyjson_mut_doc *doc, yyjson_mut_val *obj, const char *key,
+                            const char *path);
+
 /* ── Modules tree (GET /api/tree) ─────────────────────────────────
  * Aggregated children of one folder: sub-folders with file/symbol counts,
  * files directly inside it, per-child dominant region and missed-coverage
- * counts. `path` is a repo-relative folder ("" or "." = root). */
+ * counts. `path` is a raw repo-relative folder ("" or "." = root).
+ * JSON names and paths use the reversible compact-output text encoding. */
 char *cbm_atlas_repository_json(cbm_store_t *store, const char *project);
 
 char *cbm_atlas_tree_json(cbm_store_t *store, const char *project, const char *path);

@@ -6,6 +6,7 @@
 
 #include "../src/foundation/compat.h"
 #include "../src/foundation/compat_fs.h"
+#include "../src/foundation/compat_thread.h"
 #include "../src/foundation/diagnostics.h"
 #include "../src/foundation/log.h"
 #include "../src/foundation/platform.h"
@@ -176,6 +177,34 @@ TEST(diagnostics_rejects_predictable_tmp_symlinks) {
     ASSERT_TRUE(emitted);
     ASSERT_TRUE(snapshot_untouched);
     ASSERT_TRUE(trajectory_untouched);
+    PASS();
+}
+#endif
+
+#ifdef CBM_ENABLE_TEST_SEAMS
+TEST(diagnostics_failed_detach_keeps_handle_until_stop_retries) {
+    ASSERT_EQ(cbm_setenv("CBM_DIAGNOSTICS", "1", 1), 0);
+    ASSERT_TRUE(cbm_diag_start());
+    diagnostics_paths_t paths;
+    bool captured = diagnostics_capture_paths(&paths);
+    int previous = cbm_thread_fail_detaches_for_testing(2);
+    cbm_diag_stop();
+    int unused = cbm_thread_fail_detaches_for_testing(previous);
+    bool blocked = !cbm_diag_start();
+    cbm_diag_stop();
+    if (captured) {
+        diagnostics_cleanup_outputs(&paths);
+    }
+    bool restarted = cbm_diag_start();
+    captured = restarted && diagnostics_capture_paths(&paths);
+    cbm_diag_stop();
+    if (captured) {
+        diagnostics_cleanup_outputs(&paths);
+    }
+    ASSERT_EQ(cbm_unsetenv("CBM_DIAGNOSTICS"), 0);
+    ASSERT_EQ(unused, 0);
+    ASSERT_TRUE(blocked);
+    ASSERT_TRUE(restarted);
     PASS();
 }
 #endif
@@ -656,6 +685,9 @@ SUITE(diagnostics) {
     RUN_TEST(diagnostics_rejects_predictable_tmp_symlinks);
 #endif
     RUN_TEST(diagnostics_stop_interrupts_periodic_wait);
+#ifdef CBM_ENABLE_TEST_SEAMS
+    RUN_TEST(diagnostics_failed_detach_keeps_handle_until_stop_retries);
+#endif
 #ifndef _WIN32
     RUN_TEST(diagnostics_outputs_are_owner_private_regular_files);
     RUN_TEST(diagnostics_placement_honors_tmpdir_with_spaces);

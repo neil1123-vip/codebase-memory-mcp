@@ -181,7 +181,7 @@ static int rp_raw_source_callable_def_count(const CBMFileResult *result, const c
 
 TEST(repro_kotlin_property_reference_does_not_borrow_same_name_function) {
     static const RFile files[] = {
-        {"Holder.kt", "class Holder { val handler: Int = 1 }\n"},
+        {"Holder.kt", "class Holder { val handler: Int = 1; }\n"},
         {"Functions.kt", "fun handler(): Unit {}\n"},
         {"Use.kt", "fun propertyReference(holder: Holder): kotlin.reflect.KProperty0<Int> = "
                    "holder::handler\n"},
@@ -223,7 +223,7 @@ TEST(repro_kotlin_constructor_reference_requires_concrete_constructor) {
      * spelling the class again in an annotation would be a legitimate USAGE. */
     static const RFile files[] = {{
         "Constructors.kt",
-        "class Explicit { constructor(seed: Int) {} }\n"
+        "class Explicit { constructor(seed: Int) {}; }\n"
         "class Implicit\n"
         "fun explicitReference() = ::Explicit\n"
         "fun implicitReference() = ::Implicit\n",

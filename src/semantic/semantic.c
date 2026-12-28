@@ -21,6 +21,7 @@
 #include "xxhash/xxhash.h"
 
 #include <ctype.h>
+#include <limits.h>
 #include <math.h>
 #include <stdatomic.h>
 #include <stddef.h>
@@ -156,28 +157,31 @@ static bool is_camel_break(const char *name, int i) {
 }
 
 /* Flush the current buffer as a token into out[]. */
-static void flush_token(char *buf, int *blen, char **out, int *count, int max_out) {
+static bool flush_token(char *buf, int *blen, char **out, int *count, int max_out) {
     if (*blen > 0 && *count < max_out) {
         buf[*blen] = '\0';
-        out[(*count)++] = cbm_mem_strdup(CBM_MEM_CLASS_SEMANTIC, buf);
+        char *token = cbm_mem_strdup(CBM_MEM_CLASS_SEMANTIC, buf);
+        if (!token) {
+            return false;
+        }
+        out[(*count)++] = token;
     }
     *blen = 0;
+    return true;
 }
 
-int cbm_sem_tokenize(const char *name, char **out, int max_out) {
-    if (!name || !out || max_out <= 0) {
-        return 0;
-    }
-    int count = 0;
+static bool split_tokens(const char *name, char **out, int *count, int max_out) {
     char buf[TOKEN_BUF_LEN];
     int blen = 0;
 
-    for (int i = 0; name[i] && count < max_out; i++) {
+    for (int i = 0; name[i] && *count < max_out; i++) {
         char c = name[i];
         bool split = is_token_delim(c);
         bool camel = is_camel_break(name, i);
         if (split || camel) {
-            flush_token(buf, &blen, out, &count, max_out);
+            if (!flush_token(buf, &blen, out, count, max_out)) {
+                return false;
+            }
             if (split) {
                 continue;
             }
@@ -186,8 +190,10 @@ int cbm_sem_tokenize(const char *name, char **out, int max_out) {
             buf[blen++] = (char)tolower((unsigned char)c);
         }
     }
-    flush_token(buf, &blen, out, &count, max_out);
+    return flush_token(buf, &blen, out, count, max_out);
+}
 
+static bool expand_abbrev_tokens(char **out, int *count, int max_out) {
     /* Abbreviation expansion: add expanded forms for common code abbreviations.
      * "err" → also add "error", "ctx" → "context", etc. */
     /* Cross-language abbreviation table — covers Go, Python, JS/TS, Rust,
@@ -355,17 +361,36 @@ int cbm_sem_tokenize(const char *name, char **out, int max_out) {
         {"ext", "extension"},
         {NULL, NULL},
     };
-    int orig_count = count;
-    for (int t = 0; t < orig_count && count < max_out; t++) {
+    int orig_count = *count;
+    for (int t = 0; t < orig_count && *count < max_out; t++) {
         for (int a = 0; abbrevs[a].abbrev; a++) {
             if (strcmp(out[t], abbrevs[a].abbrev) == 0) {
-                out[count++] = cbm_mem_strdup(CBM_MEM_CLASS_SEMANTIC, abbrevs[a].expanded);
+                char *expanded = cbm_mem_strdup(CBM_MEM_CLASS_SEMANTIC, abbrevs[a].expanded);
+                if (!expanded) {
+                    return false;
+                }
+                out[(*count)++] = expanded;
                 break;
             }
         }
     }
 
-    return count;
+    return true;
+}
+
+int cbm_sem_tokenize(const char *name, char **out, int max_out) {
+    if (!name || !out || max_out <= 0) {
+        return 0;
+    }
+    int count = 0;
+    if (split_tokens(name, out, &count, max_out) && expand_abbrev_tokens(out, &count, max_out)) {
+        return count;
+    }
+    for (int i = 0; i < count; i++) {
+        cbm_free(CBM_MEM_CLASS_SEMANTIC, out[i]);
+        out[i] = NULL;
+    }
+    return CBM_NOT_FOUND;
 }
 
 /* ── Dense vector operations ─────────────────────────────────────── */
@@ -395,11 +420,51 @@ static _Atomic int g_pretrained_ready = 0;
 static cbm_mutex_t g_pretrained_mtx;
 static _Atomic int g_pretrained_mtx_init = 0;
 
+/* Keys belong to corpus entries or the static pretrained vocabulary. */
+static bool set_token_index(CBMHashTable *map, const char *token, int index) {
+    char idx_buf[CBM_SZ_16];
+    snprintf(idx_buf, sizeof(idx_buf), "%d", index);
+    char *value = cbm_mem_strdup(CBM_MEM_CLASS_SEMANTIC, idx_buf);
+    if (!value) {
+        return false;
+    }
+    uint32_t before = cbm_ht_count(map);
+    void *old = cbm_ht_set(map, token, value);
+    if (!old && cbm_ht_count(map) == before) {
+        cbm_free(CBM_MEM_CLASS_SEMANTIC, value);
+        return false;
+    }
+    cbm_free(CBM_MEM_CLASS_SEMANTIC, old);
+    return true;
+}
+
+static void free_token_index(const char *key, void *value, void *userdata) {
+    (void)key;
+    (void)userdata;
+    cbm_free(CBM_MEM_CLASS_SEMANTIC, value);
+}
+
+static CBMHashTable *build_pretrained_map(void) {
+    CBMHashTable *map = cbm_ht_create(PRETRAINED_TOKEN_COUNT);
+    if (!map) {
+        return NULL;
+    }
+    for (int i = 0; i < PRETRAINED_TOKEN_COUNT; i++) {
+        const char *tok = PRETRAINED_TOKENS[i];
+        if (tok && tok[0] && !set_token_index(map, tok, i)) {
+            cbm_ht_foreach(map, free_token_index, NULL);
+            cbm_ht_free(map);
+            return NULL;
+        }
+    }
+    return map;
+}
+
 /* Thread-safe lazy init of the pretrained token lookup map.
  * Uses double-checked locking: fast path reads an atomic flag. */
-static void ensure_pretrained_map(void) {
+static bool ensure_pretrained_map(void) {
     if (atomic_load_explicit(&g_pretrained_ready, memory_order_acquire)) {
-        return;
+        return true;
     }
     /* First-time init of the mutex itself (also needs to be thread-safe) */
     int expected = MTX_STATE_UNINIT;
@@ -417,23 +482,18 @@ static void ensure_pretrained_map(void) {
     }
     cbm_mutex_lock(&g_pretrained_mtx);
     if (!atomic_load_explicit(&g_pretrained_ready, memory_order_acquire)) {
-        g_pretrained_map = cbm_ht_create(PRETRAINED_TOKEN_COUNT);
-        char idx_buf[CBM_SZ_16];
-        for (int i = 0; i < PRETRAINED_TOKEN_COUNT; i++) {
-            const char *tok = PRETRAINED_TOKENS[i];
-            if (tok && tok[0]) {
-                snprintf(idx_buf, sizeof(idx_buf), "%d", i);
-                cbm_ht_set(g_pretrained_map, cbm_mem_strdup(CBM_MEM_CLASS_SEMANTIC, tok),
-                           cbm_mem_strdup(CBM_MEM_CLASS_SEMANTIC, idx_buf));
-            }
+        g_pretrained_map = build_pretrained_map();
+        if (g_pretrained_map) {
+            atomic_store_explicit(&g_pretrained_ready, MAP_READY, memory_order_release);
         }
-        atomic_store_explicit(&g_pretrained_ready, MAP_READY, memory_order_release);
     }
+    bool ready = g_pretrained_map != NULL;
     cbm_mutex_unlock(&g_pretrained_mtx);
+    return ready;
 }
 
-void cbm_sem_ensure_ready(void) {
-    ensure_pretrained_map();
+bool cbm_sem_ensure_ready(void) {
+    return ensure_pretrained_map();
 }
 
 void cbm_sem_random_index(const char *token, cbm_sem_vec_t *out) {
@@ -443,8 +503,7 @@ void cbm_sem_random_index(const char *token, cbm_sem_vec_t *out) {
     }
 
     /* Try pretrained nomic-embed-code vector first (768d, distilled from 7B). */
-    ensure_pretrained_map();
-    const char *idx_str = cbm_ht_get(g_pretrained_map, token);
+    const char *idx_str = ensure_pretrained_map() ? cbm_ht_get(g_pretrained_map, token) : NULL;
     if (idx_str) {
         char *end = NULL;
         long idx = strtol(idx_str, &end, BASE_DECIMAL);
@@ -530,7 +589,9 @@ struct cbm_sem_corpus {
 };
 
 static int corpus_get_or_add(cbm_sem_corpus_t *c, const char *token) {
-    char idx_buf[CBM_SZ_16];
+    if (!token) {
+        return CBM_NOT_FOUND;
+    }
     const char *existing = cbm_ht_get(c->token_map, token);
     if (existing) {
         char *end = NULL;
@@ -538,6 +599,9 @@ static int corpus_get_or_add(cbm_sem_corpus_t *c, const char *token) {
         return (end != existing) ? (int)parsed : CBM_NOT_FOUND;
     }
     if (c->entry_count >= c->entry_cap) {
+        if (c->entry_cap > INT_MAX / PAIR_LEN) {
+            return CBM_NOT_FOUND;
+        }
         int new_cap = c->entry_cap < CORPUS_INIT_CAP ? CORPUS_INIT_CAP : c->entry_cap * PAIR_LEN;
         corpus_entry_t *grown = cbm_realloc(CBM_MEM_CLASS_SEMANTIC, c->entries,
                                             (size_t)new_cap * sizeof(corpus_entry_t));
@@ -547,13 +611,16 @@ static int corpus_get_or_add(cbm_sem_corpus_t *c, const char *token) {
         c->entries = grown;
         c->entry_cap = new_cap;
     }
-    int idx = c->entry_count++;
-    c->entries[idx].token = cbm_mem_strdup(CBM_MEM_CLASS_SEMANTIC, token);
+    int idx = c->entry_count;
+    char *key = cbm_mem_strdup(CBM_MEM_CLASS_SEMANTIC, token);
+    if (!key || !set_token_index(c->token_map, key, idx)) {
+        cbm_free(CBM_MEM_CLASS_SEMANTIC, key);
+        return CBM_NOT_FOUND;
+    }
+    c->entries[idx].token = key;
     c->entries[idx].doc_freq = 0;
     memset(&c->entries[idx].enriched_vec, 0, sizeof(cbm_sem_vec_t));
-    snprintf(idx_buf, sizeof(idx_buf), "%d", idx);
-    cbm_ht_set(c->token_map, cbm_mem_strdup(CBM_MEM_CLASS_SEMANTIC, token),
-               cbm_mem_strdup(CBM_MEM_CLASS_SEMANTIC, idx_buf));
+    c->entry_count++;
     return idx;
 }
 
@@ -561,61 +628,91 @@ cbm_sem_corpus_t *cbm_sem_corpus_new(void) {
     cbm_sem_corpus_t *c = cbm_calloc(CBM_MEM_CLASS_SEMANTIC, sizeof(cbm_sem_corpus_t));
     if (c) {
         c->token_map = cbm_ht_create(CORPUS_INIT_CAP);
+        if (!c->token_map) {
+            cbm_free(CBM_MEM_CLASS_SEMANTIC, c);
+            return NULL;
+        }
     }
     return c;
 }
 
-void cbm_sem_corpus_add_doc(cbm_sem_corpus_t *corpus, const char **tokens, int count) {
-    if (!corpus || !tokens || count <= 0) {
-        return;
+static bool corpus_reserve_docs(cbm_sem_corpus_t *corpus, int cap) {
+    if (cap <= corpus->doc_cap) {
+        return true;
     }
-    /* Track document for co-occurrence pass */
-    if (corpus->doc_count >= corpus->doc_cap) {
-        int new_cap =
-            corpus->doc_cap < DOC_TOKENS_INIT ? DOC_TOKENS_INIT : corpus->doc_cap * PAIR_LEN;
-        int **grown_ids = cbm_realloc(CBM_MEM_CLASS_SEMANTIC, corpus->doc_token_ids,
-                                      (size_t)new_cap * sizeof(int *));
-        int *grown_counts = cbm_realloc(CBM_MEM_CLASS_SEMANTIC, corpus->doc_token_counts,
-                                        (size_t)new_cap * sizeof(int));
-        if (!grown_ids || !grown_counts) {
-            cbm_free(CBM_MEM_CLASS_SEMANTIC, grown_ids);
-            cbm_free(CBM_MEM_CLASS_SEMANTIC, grown_counts);
-            return;
+    int **grown_ids =
+        cbm_realloc(CBM_MEM_CLASS_SEMANTIC, corpus->doc_token_ids, (size_t)cap * sizeof(int *));
+    if (!grown_ids) {
+        return false;
+    }
+    corpus->doc_token_ids = grown_ids;
+    int *grown_counts =
+        cbm_realloc(CBM_MEM_CLASS_SEMANTIC, corpus->doc_token_counts, (size_t)cap * sizeof(int));
+    if (!grown_counts) {
+        return false;
+    }
+    corpus->doc_token_counts = grown_counts;
+    corpus->doc_cap = cap;
+    return true;
+}
+
+static bool seen_token(const int *seen, int count, int token_id) {
+    for (int i = 0; i < count; i++) {
+        if (seen[i] == token_id) {
+            return true;
         }
-        corpus->doc_token_ids = grown_ids;
-        corpus->doc_token_counts = grown_counts;
-        corpus->doc_cap = new_cap;
+    }
+    return false;
+}
+
+bool cbm_sem_corpus_add_doc(cbm_sem_corpus_t *corpus, const char **tokens, int count) {
+    if (!corpus || corpus->finalized) {
+        return false;
+    }
+    if (count <= 0) {
+        return true;
+    }
+    if (!tokens || corpus->doc_count == INT_MAX) {
+        return false;
+    }
+    if (corpus->doc_count >= corpus->doc_cap) {
+        int cap = DOC_TOKENS_INIT;
+        if (corpus->doc_cap >= DOC_TOKENS_INIT) {
+            cap = corpus->doc_cap <= INT_MAX / PAIR_LEN ? corpus->doc_cap * PAIR_LEN : INT_MAX;
+        }
+        if (!corpus_reserve_docs(corpus, cap)) {
+            return false;
+        }
+    }
+    int *ids = cbm_alloc(CBM_MEM_CLASS_SEMANTIC, (size_t)count * sizeof(int));
+    if (!ids) {
+        return false;
     }
     int doc_idx = corpus->doc_count++;
-    corpus->doc_token_ids[doc_idx] = cbm_alloc(CBM_MEM_CLASS_SEMANTIC, (size_t)count * sizeof(int));
+    corpus->doc_token_ids[doc_idx] = ids;
     corpus->doc_token_counts[doc_idx] = count;
 
     /* Per-doc unique set for IDF */
-    int *seen =
-        cbm_calloc(CBM_MEM_CLASS_SEMANTIC,
-                   ((size_t)corpus->entry_cap + (size_t)count + CORPUS_INIT_CAP) * sizeof(int));
+    int *seen = cbm_alloc(CBM_MEM_CLASS_SEMANTIC, (size_t)count * sizeof(int));
+    if (!seen) {
+        return false;
+    }
     int seen_count = 0;
 
     for (int i = 0; i < count; i++) {
         int tid = corpus_get_or_add(corpus, tokens[i]);
-        corpus->doc_token_ids[doc_idx][i] = tid;
         if (tid < 0) {
-            continue;
+            cbm_free(CBM_MEM_CLASS_SEMANTIC, seen);
+            return false;
         }
-        /* Check uniqueness for IDF (simple linear scan — tokens per doc is small) */
-        bool is_new = true;
-        for (int j = 0; j < seen_count; j++) {
-            if (seen[j] == tid) {
-                is_new = false;
-                break;
-            }
-        }
-        if (is_new) {
+        ids[i] = tid;
+        if (!seen_token(seen, seen_count, tid)) {
             seen[seen_count++] = tid;
             corpus->entries[tid].doc_freq++;
         }
     }
     cbm_free(CBM_MEM_CLASS_SEMANTIC, seen);
+    return true;
 }
 
 /* ── Parallel corpus batch build ──────────────────────────────────── */
@@ -635,69 +732,49 @@ typedef struct {
     char **all_tokens;
     const size_t *offsets; /* document d = all_tokens[offsets[d] ..] */
     const int *token_counts;
+    int base_doc;
     int doc_count;
     _Atomic int *doc_freq_atomic; /* per-entry atomic counter (entry_count long) */
     _Atomic int next_idx;
+    _Atomic bool failed;
 } batch_resolve_ctx_t;
 
 /* Resolve one document: look up each token's global ID, fill the corpus
  * doc_token_ids[d], and bump the per-token doc_freq counter atomically.  The
  * caller is responsible for ensuring `seen` has capacity for `count` ints
  * before calling (the worker grows its per-thread scratch buffer). */
-static void batch_resolve_one_doc(batch_resolve_ctx_t *bc, int doc_index, int *seen) {
+static bool batch_resolve_one_doc(batch_resolve_ctx_t *bc, int doc_index, int *seen) {
     int count = bc->token_counts[doc_index];
     if (count <= 0) {
-        bc->corpus->doc_token_ids[doc_index] = NULL;
-        bc->corpus->doc_token_counts[doc_index] = 0;
-        return;
+        return true;
     }
     int *ids = cbm_alloc(CBM_MEM_CLASS_SEMANTIC, (size_t)count * sizeof(int));
-    bc->corpus->doc_token_ids[doc_index] = ids;
-    bc->corpus->doc_token_counts[doc_index] = count;
+    if (!ids) {
+        return false;
+    }
+    int doc = bc->base_doc + doc_index;
+    bc->corpus->doc_token_ids[doc] = ids;
+    bc->corpus->doc_token_counts[doc] = count;
 
     int seen_count = 0;
     char **tokens = &bc->all_tokens[bc->offsets[doc_index]];
     for (int i = 0; i < count; i++) {
-        const char *idx_str = cbm_ht_get(bc->corpus->token_map, tokens[i]);
-        int tid = CBM_NOT_FOUND;
-        if (idx_str) {
-            char *end = NULL;
-            long parsed = strtol(idx_str, &end, BASE_DECIMAL);
-            if (end != idx_str) {
-                tid = (int)parsed;
-            }
+        int tid = cbm_sem_corpus_token_index(bc->corpus, tokens[i]);
+        if (tid < 0) {
+            return false;
         }
         ids[i] = tid;
-        if (tid < 0) {
-            continue;
-        }
-        /* Unique-per-doc check for IDF */
-        bool is_new = true;
-        for (int j = 0; j < seen_count; j++) {
-            if (seen[j] == tid) {
-                is_new = false;
-                break;
-            }
-        }
-        if (is_new) {
+        if (!seen_token(seen, seen_count, tid)) {
             seen[seen_count++] = tid;
             atomic_fetch_add_explicit(&bc->doc_freq_atomic[tid], CBM_SEM_ATOMIC_INC,
                                       memory_order_relaxed);
         }
     }
+    return true;
 }
 
-static void batch_resolve_worker(int worker_id, void *ctx_ptr) {
-    (void)worker_id;
-    batch_resolve_ctx_t *bc = ctx_ptr;
-    /* Per-worker scratch for unique-per-doc tracking */
-    int local_seen_cap = CBM_SEM_SEEN_INIT_CAP;
-    int *seen = cbm_alloc(CBM_MEM_CLASS_SEMANTIC, (size_t)local_seen_cap * sizeof(int));
-    if (!seen) {
-        return;
-    }
-
-    while (true) {
+static void batch_resolve_docs(batch_resolve_ctx_t *bc, int **seen, int seen_cap) {
+    while (!atomic_load_explicit(&bc->failed, memory_order_relaxed)) {
         int start =
             atomic_fetch_add_explicit(&bc->next_idx, CBM_SEM_RESOLVE_CHUNK, memory_order_relaxed);
         if (start >= bc->doc_count) {
@@ -709,71 +786,55 @@ static void batch_resolve_worker(int worker_id, void *ctx_ptr) {
         }
         for (int d = start; d < end; d++) {
             int count = bc->token_counts[d];
-            if (count > local_seen_cap) {
-                int *grown = cbm_realloc(CBM_MEM_CLASS_SEMANTIC, seen, (size_t)count * sizeof(int));
+            if (count > seen_cap) {
+                int *grown =
+                    cbm_realloc(CBM_MEM_CLASS_SEMANTIC, *seen, (size_t)count * sizeof(int));
                 if (!grown) {
-                    continue;
+                    atomic_store_explicit(&bc->failed, true, memory_order_relaxed);
+                    return;
                 }
-                seen = grown;
-                local_seen_cap = count;
+                *seen = grown;
+                seen_cap = count;
             }
-            batch_resolve_one_doc(bc, d, seen);
+            if (!batch_resolve_one_doc(bc, d, *seen)) {
+                atomic_store_explicit(&bc->failed, true, memory_order_relaxed);
+                return;
+            }
         }
     }
+}
+
+static void batch_resolve_worker(int worker_id, void *ctx_ptr) {
+    (void)worker_id;
+    batch_resolve_ctx_t *bc = ctx_ptr;
+    int *seen = cbm_alloc(CBM_MEM_CLASS_SEMANTIC, CBM_SEM_SEEN_INIT_CAP * sizeof(int));
+    if (!seen) {
+        atomic_store_explicit(&bc->failed, true, memory_order_relaxed);
+        return;
+    }
+    batch_resolve_docs(bc, &seen, CBM_SEM_SEEN_INIT_CAP);
     cbm_free(CBM_MEM_CLASS_SEMANTIC, seen);
 }
 
-void cbm_sem_corpus_add_docs_batch(cbm_sem_corpus_t *corpus, char **all_tokens,
-                                   const size_t *offsets, const int *token_counts, int doc_count) {
-    if (!corpus || !all_tokens || !offsets || !token_counts || doc_count <= 0) {
-        return;
-    }
-
-    /* Phase A (SEQUENTIAL): Build token_map and allocate doc arrays.
-     * Hash table mutation can't be parallelized; strdup+insert is the cost. */
-    if (corpus->doc_cap < corpus->doc_count + doc_count) {
-        int new_cap = corpus->doc_count + doc_count;
-        int **grown_ids = cbm_realloc(CBM_MEM_CLASS_SEMANTIC, corpus->doc_token_ids,
-                                      (size_t)new_cap * sizeof(int *));
-        int *grown_counts = cbm_realloc(CBM_MEM_CLASS_SEMANTIC, corpus->doc_token_counts,
-                                        (size_t)new_cap * sizeof(int));
-        if (!grown_ids || !grown_counts) {
-            cbm_free(CBM_MEM_CLASS_SEMANTIC, grown_ids);
-            cbm_free(CBM_MEM_CLASS_SEMANTIC, grown_counts);
-            return;
-        }
-        corpus->doc_token_ids = grown_ids;
-        corpus->doc_token_counts = grown_counts;
-        corpus->doc_cap = new_cap;
-    }
-    int base_doc = corpus->doc_count;
-    corpus->doc_count += doc_count;
-
+static bool batch_build_token_map(cbm_sem_corpus_t *corpus, char **all_tokens,
+                                  const size_t *offsets, const int *token_counts, int doc_count) {
     for (int d = 0; d < doc_count; d++) {
         int count = token_counts[d];
-        char **tokens = &all_tokens[offsets[d]];
         for (int i = 0; i < count; i++) {
-            /* Inserts token into token_map if new; we discard return here —
-             * Phase B will re-lookup in read-only mode to get the ID. */
-            (void)corpus_get_or_add(corpus, tokens[i]);
+            if (!all_tokens || corpus_get_or_add(corpus, all_tokens[offsets[d] + (size_t)i]) < 0) {
+                return false;
+            }
         }
     }
+    return true;
+}
 
-    /* Phase B (PARALLEL): Resolve tokens → IDs and count doc_freq per entry.
-     * token_map is now read-only; each worker owns its doc range (no writes
-     * to shared state except atomic doc_freq counters). */
+static bool batch_resolve(cbm_sem_corpus_t *corpus, char **all_tokens, const size_t *offsets,
+                          const int *token_counts, int doc_count, int base_doc) {
     _Atomic int *doc_freq_atomic =
         cbm_calloc(CBM_MEM_CLASS_SEMANTIC, (size_t)corpus->entry_count * sizeof(_Atomic int));
     if (!doc_freq_atomic) {
-        /* OOM fallback: sequential path. Roll back doc_count first since
-         * add_doc increments it itself. */
-        corpus->doc_count = base_doc;
-        for (int d = 0; d < doc_count; d++) {
-            int count = token_counts[d];
-            char **tokens = &all_tokens[offsets[d]];
-            cbm_sem_corpus_add_doc(corpus, (const char **)tokens, count);
-        }
-        return;
+        return false;
     }
 
     int worker_count = cbm_default_worker_count(false);
@@ -782,24 +843,50 @@ void cbm_sem_corpus_add_docs_batch(cbm_sem_corpus_t *corpus, char **all_tokens,
         .all_tokens = all_tokens,
         .token_counts = token_counts,
         .offsets = offsets,
+        .base_doc = base_doc,
         .doc_count = doc_count,
         .doc_freq_atomic = doc_freq_atomic,
     };
     atomic_init(&bc.next_idx, 0);
-    /* Temporarily re-base doc arrays so workers write to base_doc..base_doc+doc_count */
-    corpus->doc_token_ids += base_doc;
-    corpus->doc_token_counts += base_doc;
+    atomic_init(&bc.failed, false);
     cbm_parallel_for_opts_t opts = {.max_workers = worker_count, .force_pthreads = false};
     cbm_parallel_for(worker_count, batch_resolve_worker, &bc, opts);
-    corpus->doc_token_ids -= base_doc;
-    corpus->doc_token_counts -= base_doc;
 
     /* Phase C (SEQUENTIAL reduce): atomic counters → entries[].doc_freq */
-    for (int i = 0; i < corpus->entry_count; i++) {
-        corpus->entries[i].doc_freq +=
-            atomic_load_explicit(&doc_freq_atomic[i], memory_order_relaxed);
+    bool ok = !atomic_load_explicit(&bc.failed, memory_order_relaxed);
+    if (ok) {
+        for (int i = 0; i < corpus->entry_count; i++) {
+            corpus->entries[i].doc_freq +=
+                atomic_load_explicit(&doc_freq_atomic[i], memory_order_relaxed);
+        }
     }
     cbm_free(CBM_MEM_CLASS_SEMANTIC, doc_freq_atomic);
+    return ok;
+}
+
+bool cbm_sem_corpus_add_docs_batch(cbm_sem_corpus_t *corpus, char **all_tokens,
+                                   const size_t *offsets, const int *token_counts, int doc_count) {
+    if (!corpus || corpus->finalized) {
+        return false;
+    }
+    if (doc_count <= 0) {
+        return true;
+    }
+    int base_doc = corpus->doc_count;
+    if (!offsets || !token_counts || doc_count > INT_MAX - base_doc ||
+        !corpus_reserve_docs(corpus, base_doc + doc_count)) {
+        return false;
+    }
+    memset(corpus->doc_token_ids + base_doc, 0, (size_t)doc_count * sizeof(int *));
+    memset(corpus->doc_token_counts + base_doc, 0, (size_t)doc_count * sizeof(int));
+    corpus->doc_count += doc_count;
+
+    /* Finish the shared token map before workers resolve documents against it. */
+    if (!batch_build_token_map(corpus, all_tokens, offsets, token_counts, doc_count)) {
+        return false;
+    }
+    return corpus->entry_count == 0 ||
+           batch_resolve(corpus, all_tokens, offsets, token_counts, doc_count, base_doc);
 }
 
 /* ── Parallel corpus_finalize ─────────────────────────────────────── */
@@ -905,7 +992,8 @@ static void cooccur_sparse_one_target(cooccur_sparse_ctx_t *cc, int tid, cbm_sem
     if (occ_end - occ_start > CBM_SEM_MAX_OCCUR) {
         occ_step = (occ_end - occ_start) / CBM_SEM_MAX_OCCUR;
     }
-    for (int p = occ_start; p < occ_end; p += occ_step) {
+    /* The last stride can land past INT_MAX even for a valid int offset. */
+    for (int64_t p = occ_start; p < occ_end; p += occ_step) {
         int d = cc->rev->flat[p].doc_id;
         int i = cc->rev->flat[p].pos;
         int *ids = cc->doc_token_ids[d];
@@ -992,7 +1080,7 @@ static void cooccur_int8_one_target(cooccur_int8_ctx_t *cc, int tid, cbm_sem_vec
     if (occ_end - occ_start > CBM_SEM_MAX_OCCUR) {
         occ_step = (occ_end - occ_start) / CBM_SEM_MAX_OCCUR;
     }
-    for (int p = occ_start; p < occ_end; p += occ_step) {
+    for (int64_t p = occ_start; p < occ_end; p += occ_step) {
         int d = cc->rev->flat[p].doc_id;
         int i = cc->rev->flat[p].pos;
         int *ids = cc->doc_token_ids[d];
@@ -1036,9 +1124,17 @@ static void cooccur_worker_int8(int worker_id, void *ctx_ptr) {
                 tile_end = chunk_end;
             }
             for (int tid = tile_start; tid < tile_end; tid++) {
-                /* RRI pass 2 starts from zero (no self-init) */
-                memset(&cc->entries[tid].enriched_vec, 0, sizeof(cbm_sem_vec_t));
-                cooccur_int8_one_target(cc, tid, &cc->entries[tid].enriched_vec);
+                /* Neighbors are read from pass1_q. The float pass-one result
+                 * can stay in the entry until this target finishes pass two. */
+                cbm_sem_vec_t pass2 = {0};
+                cbm_sem_vec_t *enriched = &cc->entries[tid].enriched_vec;
+                cooccur_int8_one_target(cc, tid, &pass2);
+                cbm_sem_normalize(&pass2);
+                for (int d = 0; d < CBM_SEM_DIM; d++) {
+                    enriched->v[d] =
+                        (CBM_SEM_RRI_BETA * enriched->v[d]) + (CBM_SEM_RRI_ALPHA * pass2.v[d]);
+                }
+                cbm_sem_normalize(enriched);
             }
         }
     }
@@ -1065,37 +1161,6 @@ static void normalize_worker(int worker_id, void *ctx_ptr) {
         }
         for (int i = start; i < end; i++) {
             cbm_sem_normalize(&nc->entries[i].enriched_vec);
-        }
-    }
-}
-
-typedef struct {
-    corpus_entry_t *entries;
-    const cbm_sem_vec_t *pass1;
-    int entry_count;
-    _Atomic int next_idx;
-} blend_ctx_t;
-
-static void blend_worker(int worker_id, void *ctx_ptr) {
-    (void)worker_id;
-    blend_ctx_t *bc = ctx_ptr;
-    while (true) {
-        int start = atomic_fetch_add_explicit(&bc->next_idx, CBM_SEM_WORKER_STACK_CAP,
-                                              memory_order_relaxed);
-        if (start >= bc->entry_count) {
-            break;
-        }
-        int end = start + CBM_SEM_WORKER_STACK_CAP;
-        if (end > bc->entry_count) {
-            end = bc->entry_count;
-        }
-        for (int i = start; i < end; i++) {
-            cbm_sem_normalize(&bc->entries[i].enriched_vec);
-            for (int d = 0; d < CBM_SEM_DIM; d++) {
-                bc->entries[i].enriched_vec.v[d] =
-                    (CBM_SEM_RRI_BETA * bc->pass1[i].v[d]) +
-                    (CBM_SEM_RRI_ALPHA * bc->entries[i].enriched_vec.v[d]);
-            }
         }
     }
 }
@@ -1240,10 +1305,16 @@ static reverse_index_t *build_reverse_index(cbm_sem_corpus_t *corpus) {
         cbm_free(CBM_MEM_CLASS_SEMANTIC, rev);
         return NULL;
     }
-    long total = 0;
+    int total = 0;
     for (int d = 0; d < corpus->doc_count; d++) {
         int *ids = corpus->doc_token_ids[d];
         int len = corpus->doc_token_counts[d];
+        /* Both per-token offsets and the final prefix sum are int. */
+        if (len > INT_MAX - total) {
+            cbm_free(CBM_MEM_CLASS_SEMANTIC, counts);
+            cbm_free(CBM_MEM_CLASS_SEMANTIC, rev);
+            return NULL;
+        }
         for (int i = 0; i < len; i++) {
             int tid = ids[i];
             if (tid >= 0 && tid < corpus->entry_count) {
@@ -1348,59 +1419,36 @@ static void finalize_pass1(finalize_params_t *p) {
 }
 
 /* Sub-phases 4+5: quantize pass1 to int8, run RRI pass 2, blend + normalize. */
-static void finalize_pass2(finalize_params_t *p) {
+static bool finalize_pass2(finalize_params_t *p) {
     int8_t *pass1_q = cbm_alloc(CBM_MEM_CLASS_SEMANTIC,
                                 (size_t)p->corpus->entry_count * CBM_SEM_DIM * sizeof(int8_t));
-    if (pass1_q) {
-        pass1_quant_ctx_t qc = {
-            .entries = p->corpus->entries,
-            .pass1_q = pass1_q,
-            .entry_count = p->corpus->entry_count,
-        };
-        atomic_init(&qc.next_idx, 0);
-        cbm_parallel_for(p->worker_count, pass1_quantize_worker, &qc, p->opts);
+    if (!pass1_q) {
+        return false;
     }
+    pass1_quant_ctx_t qc = {
+        .entries = p->corpus->entries,
+        .pass1_q = pass1_q,
+        .entry_count = p->corpus->entry_count,
+    };
+    atomic_init(&qc.next_idx, 0);
+    cbm_parallel_for(p->worker_count, pass1_quantize_worker, &qc, p->opts);
 
-    cbm_sem_vec_t *pass1 =
-        cbm_alloc(CBM_MEM_CLASS_SEMANTIC, (size_t)p->corpus->entry_count * sizeof(cbm_sem_vec_t));
-    if (pass1) {
-        for (int i = 0; i < p->corpus->entry_count; i++) {
-            pass1[i] = p->corpus->entries[i].enriched_vec;
-        }
-    }
-
-    if (pass1_q) {
-        cooccur_int8_ctx_t cc = {
-            .entries = p->corpus->entries,
-            .pass1_q = pass1_q,
-            .doc_token_ids = p->corpus->doc_token_ids,
-            .doc_token_counts = p->corpus->doc_token_counts,
-            .rev = p->rev,
-            .doc_count = p->corpus->doc_count,
-            .entry_count = p->corpus->entry_count,
-            .num_chunks = p->num_chunks,
-            .chunk_size = p->chunk_size,
-            .tile_size = p->tile_size,
-        };
-        atomic_init(&cc.next_chunk, 0);
-        cbm_parallel_for(p->worker_count, cooccur_worker_int8, &cc, p->opts);
-    }
-
-    if (pass1) {
-        blend_ctx_t bc = {
-            .entries = p->corpus->entries,
-            .pass1 = pass1,
-            .entry_count = p->corpus->entry_count,
-        };
-        atomic_init(&bc.next_idx, 0);
-        cbm_parallel_for(p->worker_count, blend_worker, &bc, p->opts);
-        cbm_free(CBM_MEM_CLASS_SEMANTIC, pass1);
-    }
+    cooccur_int8_ctx_t cc = {
+        .entries = p->corpus->entries,
+        .pass1_q = pass1_q,
+        .doc_token_ids = p->corpus->doc_token_ids,
+        .doc_token_counts = p->corpus->doc_token_counts,
+        .rev = p->rev,
+        .doc_count = p->corpus->doc_count,
+        .entry_count = p->corpus->entry_count,
+        .num_chunks = p->num_chunks,
+        .chunk_size = p->chunk_size,
+        .tile_size = p->tile_size,
+    };
+    atomic_init(&cc.next_chunk, 0);
+    cbm_parallel_for(p->worker_count, cooccur_worker_int8, &cc, p->opts);
     cbm_free(CBM_MEM_CLASS_SEMANTIC, pass1_q);
-
-    norm_ctx_t nc = {.entries = p->corpus->entries, .entry_count = p->corpus->entry_count};
-    atomic_init(&nc.next_idx, 0);
-    cbm_parallel_for(p->worker_count, normalize_worker, &nc, p->opts);
+    return true;
 }
 
 /* The per-document token id lists exist for the co-occurrence pass only;
@@ -1413,13 +1461,23 @@ static void corpus_release_docs(cbm_sem_corpus_t *corpus) {
     }
 }
 
-void cbm_sem_corpus_finalize(cbm_sem_corpus_t *corpus) {
-    if (!corpus || corpus->finalized) {
-        return;
+bool cbm_sem_corpus_finalize(cbm_sem_corpus_t *corpus) {
+    if (!corpus) {
+        return false;
+    }
+    if (corpus->finalized) {
+        return true;
+    }
+    if (corpus->entry_count == 0) {
+        corpus_release_docs(corpus);
+        corpus->finalized = true;
+        return true;
     }
 
     /* Eager init before parallel dispatch to avoid lazy-init races */
-    ensure_pretrained_map();
+    if (!ensure_pretrained_map()) {
+        return false;
+    }
 
     int worker_count = cbm_default_worker_count(false);
     cbm_parallel_for_opts_t opts = {.max_workers = worker_count, .force_pthreads = false};
@@ -1436,15 +1494,13 @@ void cbm_sem_corpus_finalize(cbm_sem_corpus_t *corpus) {
 
     reverse_index_t *rev = build_reverse_index(corpus);
     if (!rev) {
-        corpus->finalized = true;
-        return;
+        return false;
     }
     cbm_sem_src_entry_t *src_entries = cbm_calloc(
         CBM_MEM_CLASS_SEMANTIC, (size_t)corpus->entry_count * sizeof(cbm_sem_src_entry_t));
     if (!src_entries) {
         free_reverse_index(rev);
-        corpus->finalized = true;
-        return;
+        return false;
     }
 
     finalize_params_t params = {
@@ -1459,12 +1515,15 @@ void cbm_sem_corpus_finalize(cbm_sem_corpus_t *corpus) {
     };
     finalize_build_sources(&params);
     finalize_pass1(&params);
-    finalize_pass2(&params);
-
     cbm_free(CBM_MEM_CLASS_SEMANTIC, src_entries);
+
+    bool ok = finalize_pass2(&params);
     free_reverse_index(rev);
-    corpus_release_docs(corpus);
-    corpus->finalized = true;
+    if (ok) {
+        corpus_release_docs(corpus);
+        corpus->finalized = true;
+    }
+    return ok;
 }
 
 /* Parse a decimal index string via strtol, returning CBM_NOT_FOUND on parse
@@ -1554,29 +1613,19 @@ const char *cbm_sem_corpus_token_at(const cbm_sem_corpus_t *corpus, int index,
     return corpus->entries[index].token;
 }
 
-static void free_ht_kv(const char *key, void *value, void *userdata) {
-    (void)userdata;
-    cbm_free(CBM_MEM_CLASS_SEMANTIC, (void *)key);
-    cbm_free(CBM_MEM_CLASS_SEMANTIC, value);
-}
-
 void cbm_sem_corpus_free(cbm_sem_corpus_t *corpus) {
     if (!corpus) {
         return;
     }
+    cbm_ht_foreach(corpus->token_map, free_token_index, NULL);
+    cbm_ht_free(corpus->token_map);
     for (int i = 0; i < corpus->entry_count; i++) {
         cbm_free(CBM_MEM_CLASS_SEMANTIC, corpus->entries[i].token);
     }
     cbm_free(CBM_MEM_CLASS_SEMANTIC, corpus->entries);
-    for (int d = 0; d < corpus->doc_count; d++) {
-        cbm_free(CBM_MEM_CLASS_SEMANTIC, corpus->doc_token_ids[d]);
-    }
+    corpus_release_docs(corpus);
     cbm_free(CBM_MEM_CLASS_SEMANTIC, corpus->doc_token_ids);
     cbm_free(CBM_MEM_CLASS_SEMANTIC, corpus->doc_token_counts);
-    if (corpus->token_map) {
-        cbm_ht_foreach(corpus->token_map, free_ht_kv, NULL);
-        cbm_ht_free(corpus->token_map);
-    }
     cbm_free(CBM_MEM_CLASS_SEMANTIC, corpus);
 }
 

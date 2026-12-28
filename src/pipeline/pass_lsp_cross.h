@@ -115,6 +115,12 @@ cbm_type_scope_file_t *cbm_pxc_file_scope(const cbm_pipeline_ctx_t *ctx, CBMLang
 /* Collector failure distinct from missing configured test-owner definitions.
  * Every driver must fail the attempt, preserving the serving generation. */
 #define CBM_PXC_DEFS_OVER_BUDGET (-2)
+/* Replace only exact raw occurrences from a verified compiler snapshot.
+ * Unknown, dynamic and external sites also suppress name-only fallback. */
+bool cbm_pxc_apply_compiler_facts(const CBMCompilerFacts *facts, CBMFileResult *result,
+                                  const char *rel_path);
+bool cbm_pxc_apply_compiler_run(const cbm_pipeline_ctx_t *ctx, CBMFileResult *result,
+                                const cbm_file_info_t *file);
 
 /* Collect a project-wide CBMLSPDef[] from every cached file result.
  * def_modules[i] receives the module QN for files[i] (malloc'd; the
@@ -198,6 +204,8 @@ int cbm_pxc_build_calls_import_map(const cbm_gbuf_t *gbuf, const cbm_python_pack
 /* True when the file records an annotation-only import (the LSP map then
  * differs from the CALLS map and must be built separately). */
 bool cbm_pxc_result_has_type_only_import(const CBMFileResult *result);
+/* True when the file's imports can require a separate LSP map. */
+bool cbm_pxc_needs_lsp_import_map(CBMLanguage lang, const CBMFileResult *result);
 
 void cbm_pxc_free_import_map(const char **keys, const char **vals, int count);
 
@@ -254,6 +262,10 @@ void cbm_pxc_ts_barrels_resolve(CBMTsBarrels *barrels, const cbm_pipeline_ctx_t 
 /* Make `barrels` the registry the import-map builders read (takes ownership
  * and frees the previous one). */
 void cbm_pxc_ts_barrels_publish(CBMTsBarrels *barrels);
+
+/* Recheck legacy sequential call sites whose import resolves to an exact function. */
+int cbm_pipeline_replay_ts_import_calls(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files,
+                                        int count, CBMFileResult **cache);
 /* Complexity-gate telemetry: requests answered and walk steps, cumulative. */
 void cbm_pxc_ts_barrel_stats(uint64_t *requests, uint64_t *steps);
 
@@ -320,8 +332,8 @@ bool cbm_pxc_test_kt_package_value(const CBMModuleDefIndex *idx, const char *pac
 typedef struct {
     CBMTypeRegistry *by_engine[CBM_PXC_MAX_ENGINES]; /* indexed by engine row */
     /* The pipeline context the walks may read (the project registry, for the
-     * calling file's own identities: cbm_pxc_file_scope). Every driver sets
-     * it, also when it builds no registry; NULL in a harness without one. */
+     * calling file's own identities, and verified compiler facts). Every
+     * driver sets it, also when it builds no registry; NULL in a harness. */
     const cbm_pipeline_ctx_t *ctx;
     /* The run's package table (cbm_pxc_collect_all_defs_ex), sealed: the
      * walks build a calling file's import map over it. NULL: none. */
@@ -345,6 +357,10 @@ void cbm_pxc_reconcile_cpp_namespace_defs(const cbm_gbuf_t *gbuf, CBMLSPDef *def
 /* The pre-built registry of the engine serving `lang`, or NULL if none was
  * built (or the language has no engine; r may be NULL). */
 CBMTypeRegistry *cbm_pxc_registry_for_lang(const CBMCrossLspRegistries *r, CBMLanguage lang);
+
+/* Seal compiler overlays above the native bases before workers begin. */
+void cbm_pxc_merge_compiler_registries(CBMCrossLspRegistries *registries, CBMArena *arena,
+                                       CBMCompilerRun *run);
 
 /* Per-file registry-build cost (#1669): how many defs the per-file cross-LSP
  * path actually registered, and how often the module filter failed. */

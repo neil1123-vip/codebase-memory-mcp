@@ -269,8 +269,9 @@ TEST(doc_mentions_c_incremental_equals_full) {
     snprintf(repo, sizeof(repo), "%s/repo", tmp);
     snprintf(inc_db, sizeof(inc_db), "%s/inc.db", tmp);
     snprintf(full_db, sizeof(full_db), "%s/full.db", tmp);
-    th_write_file(TH_PATH(repo, "src/lib.c"),
-                  "int a(void) { return 0; }\nint b(void) { return 1; }\n");
+    th_write_file(
+        TH_PATH(repo, "src/lib.c"),
+        "/** Uses @ref b. */\nint a(void) { return 0; }\nstatic int b(void) { return 1; }\n");
     th_write_file(TH_PATH(repo, "src/use.c"),
                   "/** Uses @ref a. */\nint user(void) { return 0; }\n");
     ASSERT_EQ(dm_index(repo, inc_db, NULL), 0);
@@ -282,19 +283,24 @@ TEST(doc_mentions_c_incremental_equals_full) {
     ASSERT_EQ(dm_step(repo, inc_db, full_db, "doc edit", CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR), 0);
 
     /* a body edit in the target file: its scope is unchanged */
-    th_write_file(TH_PATH(repo, "src/lib.c"),
-                  "int a(void) { return 2; }\nint b(void) { return 1; }\n");
+    th_write_file(
+        TH_PATH(repo, "src/lib.c"),
+        "/** Uses @ref b. */\nint a(void) { return 2; }\nstatic int b(void) { return 1; }\n");
     ASSERT_EQ(dm_step(repo, inc_db, full_db, "body edit", CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR), 0);
     ASSERT_TRUE(c_edge(inc_db, "src.use.user", "src.lib.a"));
 
-    /* b goes: the files that name it are repaired, nothing else */
-    th_write_file(TH_PATH(repo, "src/lib.c"), "int a(void) { return 2; }\n");
+    /* Removing a file-local definition can be repaired without changing external linkage. */
+    ASSERT_TRUE(c_edge(inc_db, "src.lib.a", "src.lib.b"));
+    th_write_file(TH_PATH(repo, "src/lib.c"), "/** Uses @ref b. */\nint a(void) { return 2; }\n");
     ASSERT_EQ(dm_step(repo, inc_db, full_db, "b removed", CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR), 0);
     ASSERT_TRUE(c_edge(inc_db, "src.use.user", "src.lib.a"));
+    char reason[64];
+    dm_row(inc_db, "src/lib.c", "b", reason, sizeof(reason), NULL, 0);
+    ASSERT_STR_EQ(reason, "missing");
 
-    /* a becomes static (and b is back): changed records, a full run */
-    th_write_file(TH_PATH(repo, "src/lib.c"),
-                  "static int a(void) { return 0; }\nint b(void) { return 1; }\n");
+    /* A change in the external definition set must still force a full rebuild. */
+    th_write_file(TH_PATH(repo, "src/lib.c"), "/** Uses @ref b. */\nstatic int a(void) { return 0; "
+                                              "}\nstatic int b(void) { return 1; }\n");
     ASSERT_EQ(dm_step(repo, inc_db, full_db, "made static", CBM_INCREMENTAL_ROUTE_FORCED_FULL), 0);
     char props[512];
     int n = 0;

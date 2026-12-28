@@ -12,6 +12,7 @@
  */
 #include "foundation/constants.h"
 #include "ui/layout3d.h"
+#include "mcp/compact_out.h"
 #include "ui/layout_internal.h"
 #include "foundation/log.h"
 #include "foundation/json_writer.h"
@@ -846,6 +847,22 @@ void cbm_layout_free(cbm_layout_result_t *r) {
     cbm_free(CBM_MEM_CLASS_OTHER, r);
 }
 
+/* Large layouts already own the plain UTF-8 strings. Copy only encoded identities. */
+static bool layout_identity(yyjson_mut_doc *doc, yyjson_mut_val *node, const char *key,
+                            const char *value) {
+    if (!value)
+        return true;
+    char *encoded = NULL;
+    size_t len = strlen(value);
+    if (!cbm_output_encode_text_alloc(value, len, &encoded, &len, cbm_json_writer_malloc, NULL))
+        return false;
+    if (!encoded)
+        return yyjson_mut_obj_add_str(doc, node, key, value);
+    bool ok = yyjson_mut_obj_add_strncpy(doc, node, key, encoded, len);
+    cbm_free(CBM_MEM_CLASS_OTHER, encoded);
+    return ok;
+}
+
 char *cbm_layout_to_json(const cbm_layout_result_t *r) {
     if (!r)
         return NULL;
@@ -867,10 +884,11 @@ char *cbm_layout_to_json(const cbm_layout_result_t *r) {
             yyjson_mut_obj_add_str(doc, nd, "label", r->nodes[i].label);
         if (r->nodes[i].name)
             yyjson_mut_obj_add_str(doc, nd, "name", r->nodes[i].name);
-        if (r->nodes[i].file_path)
-            yyjson_mut_obj_add_str(doc, nd, "file_path", r->nodes[i].file_path);
-        if (r->nodes[i].qualified_name)
-            yyjson_mut_obj_add_str(doc, nd, "qualified_name", r->nodes[i].qualified_name);
+        if (!layout_identity(doc, nd, "file_path", r->nodes[i].file_path) ||
+            !layout_identity(doc, nd, "qualified_name", r->nodes[i].qualified_name)) {
+            yyjson_mut_doc_free(doc);
+            return NULL;
+        }
         if (r->nodes[i].start_line > 0)
             yyjson_mut_obj_add_int(doc, nd, "start_line", r->nodes[i].start_line);
         if (r->nodes[i].end_line > 0)

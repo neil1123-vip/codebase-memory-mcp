@@ -59,6 +59,13 @@ static uint32_t current_lexical_scope_id(const WalkState *state) {
     return state->root_lexical_scope_id;
 }
 
+#ifdef CBM_ENABLE_TEST_SEAMS
+static CBM_TLS bool fail_scope_growth;
+void cbm_extract_test_fail_scope_growth(bool fail) {
+    fail_scope_growth = fail;
+}
+#endif
+
 static bool ensure_lexical_scope_capacity(WalkState *state) {
     if (state->lexical_scope_count < state->lexical_scope_capacity) {
         return true;
@@ -68,8 +75,11 @@ static bool ensure_lexical_scope_capacity(WalkState *state) {
         return false;
     }
     int new_capacity = state->lexical_scope_capacity * PAIR_LEN;
-    CBMLexicalScope *grown =
-        (CBMLexicalScope *)cbm_arena_alloc(state->arena, (size_t)new_capacity * sizeof(*grown));
+    CBMLexicalScope *grown = NULL;
+#ifdef CBM_ENABLE_TEST_SEAMS
+    if (!fail_scope_growth)
+#endif
+        grown = cbm_arena_alloc(state->arena, (size_t)new_capacity * sizeof(*grown));
     if (!grown) {
         state->lexical_binding_tracking_failed = true;
         return false;
@@ -1425,6 +1435,9 @@ static const char *compute_func_qn(CBMExtractCtx *ctx, TSNode node, const CBMLan
      * extractor bakes it into the def QN. Compose it identically here — otherwise
      * an in-body call sources to a QN one or more segments short of the def, and
      * the edge is dropped at write. */
+    const char *object_owner = cbm_js_object_owner(&state->js_object_owners, name_node);
+    if (object_owner)
+        return object_owner;
     const char *qn_name = name;
     if (ctx->language == CBM_LANG_SWIFT) {
         const char *sig = cbm_callable_sig(ctx->arena, node, ctx->source, ctx->language);
@@ -2963,12 +2976,24 @@ static bool node_already_has_lexical_scope(const WalkState *state, TSNode node) 
     return false;
 }
 
-static void push_lexical_boundary(TSNode node, WalkState *state, uint32_t depth) {
+static void push_lexical_boundary(CBMExtractCtx *ctx, TSNode node, WalkState *state,
+                                  uint32_t depth) {
+    /* Go parameters and short declarations in the function body share a block. */
+    if (state->language == CBM_LANG_GO && strcmp(ts_node_type(node), "block") == 0) {
+        const CBMLexicalScope *parent = lexical_scope_by_id(state, current_lexical_scope_id(state));
+        if (parent && parent->kind == CBM_LEXICAL_SCOPE_FUNCTION &&
+            parent->end_byte == ts_node_end_byte(node))
+            return;
+    }
+    static const char *go_implicit_blocks[] = {
+        "if_statement", "expression_switch_statement", "type_switch_statement", "expression_case",
+        "type_case",    "communication_case",          "default_case",          NULL};
     CBMLexicalScopeKind kind;
-    /* VB6: a local (`Dim`, `Static`, `Const`) holds for the whole procedure,
-     * so a block (a With, For, Do, Select Case or If body) opens no scope. */
-    if (!node_already_has_lexical_scope(state, node) && lexical_boundary_kind(node, &kind) &&
-        !(state->language == CBM_LANG_VB6 && kind == CBM_LEXICAL_SCOPE_BLOCK)) {
+    if (state->language == CBM_LANG_GO && cbm_kind_in_set(node, go_implicit_blocks)) {
+        if (push_lexical_scope(state, SCOPE_LEXICAL, depth, NULL, node, CBM_LEXICAL_SCOPE_BLOCK))
+            cbm_record_go_type_switch_binding(ctx, node, state);
+    } else if (!node_already_has_lexical_scope(state, node) && lexical_boundary_kind(node, &kind) &&
+               !(state->language == CBM_LANG_VB6 && kind == CBM_LEXICAL_SCOPE_BLOCK)) {
         (void)push_lexical_scope(state, SCOPE_LEXICAL, depth, NULL, node, kind);
     }
 }
@@ -3209,6 +3234,130 @@ static void split_pending_consumed(WalkState *state) {
     state->split_function_qn = top->qn;
 }
 
+static bool c_iterator_call(CBMExtractCtx *ctx, TSNode call) {
+    if (strcmp(ts_node_type(call), "call_expression") || ts_node_has_error(call) ||
+        ts_node_start_byte(call) < ctx->c_iterator_loops->header_end)
+        return false;
+    TSNode fn = ts_node_child_by_field_name(call, TS_FIELD("function"));
+    TSNode args = ts_node_child_by_field_name(call, TS_FIELD("arguments"));
+    if (ts_node_is_null(fn) || ts_node_is_null(args) || strcmp(ts_node_type(fn), "identifier"))
+        return false;
+    const char *name = ctx->source + ts_node_start_byte(fn);
+    uint32_t len = ts_node_end_byte(fn) - ts_node_start_byte(fn);
+    if (len == 22 && !memcmp(name, "yyjson_mut_", 11)) {
+        name += 11;
+    } else if (len == 18 && !memcmp(name, "yyjson_", 7)) {
+        name += 7;
+    } else {
+        return false;
+    }
+    uint32_t arity = !memcmp(name, "arr_foreach", 11)   ? 4
+                     : !memcmp(name, "obj_foreach", 11) ? 5
+                                                        : 0;
+    if (!arity || ts_node_named_child_count(args) != arity ||
+        ts_node_child_count(args) != arity * 2 + 1)
+        return false;
+    for (uint32_t i = 1; i < arity; i++)
+        if (strcmp(ts_node_type(ts_node_named_child(args, i)), "identifier"))
+            return false;
+    return true;
+}
+
+static void c_find_iterator(CBMExtractCtx *ctx, TSNode body) {
+    CBMCIteratorLoops *loops = ctx->c_iterator_loops;
+    const char *kind = ts_node_type(body);
+    if (!strcmp(kind, "assignment_expression")) {
+        /* FOREACH(...) total += cost(v); parses as a call on the left and
+         * an ERROR containing just 'total'. Enter only at the RHS so the
+         * iterator call and its arguments stay at the enclosing depth. */
+        TSNode left = body;
+        if (ts_node_child_count(body) == 3) {
+            /* On obj->field[i] the extra identifier is under the field. */
+            left = ts_node_child(body, 0);
+            if (!strcmp(ts_node_type(left), "subscript_expression")) {
+                if (ts_node_child_count(left) != 4 ||
+                    strcmp(ts_node_type(ts_node_child(left, 2)), "identifier") ||
+                    ts_node_is_missing(ts_node_child(left, 3)))
+                    return;
+                left = ts_node_child(left, 0);
+            }
+            if (strcmp(ts_node_type(left), "field_expression"))
+                return;
+        }
+        if (ts_node_child_count(left) != 4 || !c_iterator_call(ctx, ts_node_child(left, 0)))
+            return;
+        TSNode error = ts_node_child(left, 1);
+        TSNode rhs = ts_node_child_by_field_name(body, TS_FIELD("right"));
+        TSNode stmt = ts_node_parent(body);
+        if (ts_node_is_error(error) && ts_node_child_count(error) == 1 &&
+            !strcmp(ts_node_type(ts_node_child(error, 0)), "identifier") && !ts_node_is_null(rhs) &&
+            !ts_node_has_error(rhs) && !ts_node_is_null(stmt) &&
+            !strcmp(ts_node_type(stmt), "expression_statement") && ts_node_child_count(stmt) == 2 &&
+            !ts_node_is_missing(ts_node_child(stmt, 1))) {
+            loops->pending_body = rhs;
+            loops->pending_error = error;
+        }
+        return;
+    }
+    TSNode next = cbm_c_iterator_body(ctx, body);
+    if (!ts_node_is_null(next)) {
+        loops->pending_body = next;
+        loops->pending_error = ts_node_child(body, ts_node_child_count(body) - SKIP_ONE);
+    }
+}
+
+static void c_enter_iterator(CBMExtractCtx *ctx, TSNode body, WalkState *state, uint32_t depth) {
+    CBMCIteratorLoops *loops = ctx->c_iterator_loops;
+    if (loops->count >= sizeof(loops->errors) / sizeof(loops->errors[0])) {
+        return;
+    }
+    if (loops->pending_body.id && ts_node_eq(loops->pending_body, body)) {
+        if (push_scope(state, SCOPE_LOOP, depth, NULL)) {
+            loops->errors[loops->count++] = loops->pending_error;
+        }
+        loops->pending_body = (TSNode){0};
+    } else if (ts_node_has_error(body)) {
+        c_find_iterator(ctx, body);
+    }
+}
+
+TSNode cbm_c_iterator_body(CBMExtractCtx *ctx, TSNode stmt) {
+    if (!ctx->c_iterator_loops || strcmp(ts_node_type(stmt), "expression_statement") != 0 ||
+        ts_node_child_count(stmt) < PAIR_LEN) {
+        return (TSNode){0};
+    }
+    uint32_t last = ts_node_child_count(stmt) - SKIP_ONE;
+    TSNode semi = ts_node_child(stmt, last);
+    if (!ts_node_is_missing(semi) || strcmp(ts_node_type(semi), ";") != 0 ||
+        !c_iterator_call(ctx, ts_node_child(stmt, 0))) {
+        return (TSNode){0};
+    }
+    for (uint32_t i = SKIP_ONE; i < last; i++) {
+        if (strcmp(ts_node_type(ts_node_child(stmt, i)), "comment") != 0) {
+            return (TSNode){0};
+        }
+    }
+    TSNode body = ts_node_next_named_sibling(stmt);
+    if (ts_node_is_null(body)) {
+        return body;
+    }
+    const char *kind = ts_node_type(body);
+    if (strcmp(kind, "compound_statement") == 0) {
+        uint32_t children = ts_node_child_count(body);
+        if (children < PAIR_LEN) {
+            return (TSNode){0};
+        }
+        TSNode close = ts_node_child(body, children - SKIP_ONE);
+        if (ts_node_is_missing(close) || strcmp(ts_node_type(close), "}") != 0) {
+            return (TSNode){0};
+        }
+    } else if ((strcmp(kind, "if_statement") != 0 && strcmp(kind, "expression_statement") != 0) ||
+               ts_node_has_error(body) || !ts_node_named_child_count(body)) {
+        return (TSNode){0};
+    }
+    return body;
+}
+
 // Push scope markers for function, class, call, and import boundary nodes.
 static void push_boundary_scopes(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec,
                                  WalkState *state, uint32_t depth,
@@ -3442,7 +3591,7 @@ static void push_boundary_scopes(CBMExtractCtx *ctx, TSNode node, const CBMLangS
         }
     }
 
-    push_lexical_boundary(node, state, depth);
+    push_lexical_boundary(ctx, node, state, depth);
     py_bind_scope_parameters(ctx, node, state);
     amd_track_bindings(ctx, node, state, depth);
     push_call_scope(state, depth, invocation);
@@ -3504,6 +3653,10 @@ void cbm_extract_unified_scoped(CBMExtractCtx *ctx, CBMScopeWalk *scope) {
     state.occurrence_cursor = &occurrence_cursor;
     state.arena = ctx->arena;
     state.language = ctx->language;
+    if (ctx->language == CBM_LANG_JAVASCRIPT || ctx->language == CBM_LANG_TYPESCRIPT ||
+        ctx->language == CBM_LANG_TSX)
+        state.js_object_owners =
+            cbm_js_object_owners(ctx->scratch ? ctx->scratch : ctx->arena, &ctx->result->defs);
     state.scopes = state.inline_scopes;
     state.scope_capacity = MAX_SCOPES;
     state.lexical_scopes = state.inline_lexical_scopes;
@@ -3518,6 +3671,7 @@ void cbm_extract_unified_scoped(CBMExtractCtx *ctx, CBMScopeWalk *scope) {
     state.py_param_tracking_failed = false;
     state.usage_start_index = ctx->result->usages.count;
     state.call_start_index = ctx->result->calls.count;
+    state.rw_start_index = ctx->result->rw.count;
     state.root_lexical_scope_id = add_lexical_scope(&state, ctx->root, CBM_LEXICAL_SCOPE_MODULE);
     /* Base walk-state tuple (previously established by the first
      * recompute_state call): module scope, nothing else active. */
@@ -3589,6 +3743,8 @@ void cbm_extract_unified_scoped(CBMExtractCtx *ctx, CBMScopeWalk *scope) {
             pop_expired_scopes(&state, depth);
         }
         if (!trivia && !typespec) {
+            if (ctx->c_iterator_loops)
+                c_enter_iterator(ctx, node, &state, depth);
             (void)push_pre_node_scope(ctx, node, spec, &state, depth);
 
             /* No handler may add or change a definition or an import: the

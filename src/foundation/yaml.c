@@ -11,12 +11,15 @@
  * Indentation determines nesting depth. Uses a stack of parent nodes.
  */
 #include "foundation/constants.h"
+#include "foundation/mem_core.h"
 
 enum { YAML_INIT_CAP = 8, YAML_LIST_PREFIX = 2, YAML_ROOT_INDENT = -1 };
 #include "foundation/yaml.h"
 
 #include <ctype.h>
+#include <limits.h>
 #include <stddef.h> // NULL
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -43,26 +46,27 @@ struct cbm_yaml_node {
 /* ── Node lifecycle ───────────────────────────────────────────── */
 
 static cbm_yaml_node_t *node_new(yaml_type_t type) {
-    cbm_yaml_node_t *n = calloc(CBM_ALLOC_ONE, sizeof(*n));
+    cbm_yaml_node_t *n = cbm_alloc(CBM_MEM_CLASS_OTHER, sizeof(*n));
     if (n) {
-        n->type = type;
+        *n = (cbm_yaml_node_t){.type = type};
     }
     return n;
 }
 
 static bool node_add_child(cbm_yaml_node_t *parent, cbm_yaml_node_t *child) {
-    if (!parent || !child) {
-        return false;
-    }
     if (parent->child_count >= parent->child_cap) {
-        int new_cap =
-            parent->child_cap < YAML_INIT_CAP ? YAML_INIT_CAP : parent->child_cap * PAIR_LEN;
-        cbm_yaml_node_t **new_arr = realloc(parent->children, (size_t)new_cap * sizeof(*new_arr));
+        size_t new_cap = parent->child_cap < YAML_INIT_CAP ? YAML_INIT_CAP
+                                                           : (size_t)parent->child_cap * PAIR_LEN;
+        if (new_cap > INT_MAX || new_cap > SIZE_MAX / sizeof(*parent->children)) {
+            return false;
+        }
+        cbm_yaml_node_t **new_arr =
+            cbm_realloc(CBM_MEM_CLASS_DYN_ARRAY, parent->children, new_cap * sizeof(*new_arr));
         if (!new_arr) {
             return false;
         }
         parent->children = new_arr;
-        parent->child_cap = new_cap;
+        parent->child_cap = (int)new_cap;
     }
     parent->children[parent->child_count++] = child;
     return true;
@@ -72,21 +76,22 @@ void cbm_yaml_free(cbm_yaml_node_t *root) {
     if (!root) {
         return;
     }
-    enum { YAML_FREE_STACK = 256 };
-    cbm_yaml_node_t *stack[YAML_FREE_STACK];
-    int top = 0;
-    stack[top++] = root;
-    while (top > 0) {
-        cbm_yaml_node_t *node = stack[--top];
-        for (int i = 0; i < node->child_count && top < YAML_FREE_STACK; i++) {
-            if (node->children[i]) {
-                stack[top++] = node->children[i];
-            }
+    /* Keep only ancestors: the parser can add a list item below its deepest map. */
+    cbm_yaml_node_t *parents[CBM_SZ_32 + SKIP_ONE];
+    int depth = 0;
+    for (;;) {
+        if (root->child_count) {
+            parents[depth++] = root;
+            root = root->children[--root->child_count];
+            continue;
         }
-        free(node->children);
-        free(node->key);
-        free(node->value);
-        free(node);
+        cbm_free(CBM_MEM_CLASS_DYN_ARRAY, root->children);
+        cbm_free(CBM_MEM_CLASS_OTHER, root->key);
+        cbm_free(CBM_MEM_CLASS_OTHER, root->value);
+        cbm_free(CBM_MEM_CLASS_OTHER, root);
+        if (!depth)
+            return;
+        root = parents[--depth];
     }
 }
 
@@ -100,11 +105,8 @@ static char *trim_dup(const char *start, const char *end) {
     while (start < end && isspace((unsigned char)*start)) {
         start++;
     }
-    if (start >= end) {
-        return strdup("");
-    }
     size_t len = (size_t)(end - start);
-    char *s = malloc(len + SKIP_ONE);
+    char *s = cbm_alloc(CBM_MEM_CLASS_OTHER, len + SKIP_ONE);
     if (!s) {
         return NULL;
     }
@@ -114,9 +116,9 @@ static char *trim_dup(const char *start, const char *end) {
 }
 
 /* Count leading spaces (not tabs). */
-static int leading_spaces(const char *line) {
+static int leading_spaces(const char *line, const char *end) {
     int n = 0;
-    while (line[n] == ' ') {
+    while (line + n < end && line[n] == ' ') {
         n++;
     }
     return n;
@@ -131,7 +133,7 @@ typedef struct {
 } stack_entry_t;
 
 /* Parse a list item "- value" and add to the correct parent. */
-static void parse_list_item(const char *content, int content_len, cbm_yaml_node_t *parent) {
+static bool parse_list_item(const char *content, int content_len, cbm_yaml_node_t *parent) {
     const char *item_start = content + YAML_LIST_PREFIX;
     int item_len = content_len - YAML_LIST_PREFIX;
     while (item_len > 0 && isspace((unsigned char)item_start[0])) {
@@ -149,12 +151,15 @@ static void parse_list_item(const char *content, int content_len, cbm_yaml_node_
     }
 
     cbm_yaml_node_t *item = node_new(YAML_SCALAR);
-    if (item) {
-        item->value = trim_dup(item_start, item_start + item_len);
-        if (!node_add_child(list_parent, item)) {
-            cbm_yaml_free(item);
-        }
+    if (!item) {
+        return false;
     }
+    item->value = trim_dup(item_start, item_start + item_len);
+    if (!item->value || !node_add_child(list_parent, item)) {
+        cbm_yaml_free(item);
+        return false;
+    }
+    return true;
 }
 
 /* Strip inline comments from a value string (not inside quotes).
@@ -182,7 +187,7 @@ static bool peek_is_list(const char *eol, const char *end) {
         if (!peek_eol) {
             peek_eol = end;
         }
-        int pi = leading_spaces(peek);
+        int pi = leading_spaces(peek, peek_eol);
         const char *pc = peek + pi;
         int pcl = (int)(peek_eol - pc);
         if (pcl > 0 && pc[pcl - SKIP_ONE] == '\r') {
@@ -198,17 +203,17 @@ static bool peek_is_list(const char *eol, const char *end) {
 }
 
 /* Parse a "key: value" or "key:" line. */
-static void parse_key_line(const char *content, int content_len, int indent,
+static bool parse_key_line(const char *content, int content_len, int indent,
                            cbm_yaml_node_t *parent, stack_entry_t *stack, int *stack_depth,
                            const char *eol, const char *end) {
     const char *colon = memchr(content, ':', (size_t)content_len);
     if (!colon) {
-        return;
+        return true;
     }
 
     char *key = trim_dup(content, colon);
     if (!key) {
-        return;
+        return false;
     }
 
     /* After colon: value or nothing */
@@ -221,33 +226,25 @@ static void parse_key_line(const char *content, int content_len, int indent,
 
     after_len = strip_inline_comment(after, after_len);
 
-    if (after_len > 0) {
-        /* "key: value" — scalar */
-        cbm_yaml_node_t *child = node_new(YAML_SCALAR);
-        if (child) {
-            child->key = key;
-            child->value = trim_dup(after, after + after_len);
-            if (!node_add_child(parent, child)) {
-                cbm_yaml_free(child);
-            }
-        } else {
-            free(key);
-        }
-    } else {
-        /* "key:" — could be map or list (determined by next lines) */
-        bool is_list = peek_is_list(eol, end);
-        cbm_yaml_node_t *child = node_new(is_list ? YAML_LIST : YAML_MAP);
-        if (child) {
-            child->key = key;
-            if (!node_add_child(parent, child)) {
-                cbm_yaml_free(child);
-            } else if (*stack_depth < CBM_SZ_32) {
-                stack[(*stack_depth)++] = (stack_entry_t){.node = child, .indent = indent};
-            }
-        } else {
-            free(key);
-        }
+    bool scalar = after_len > 0;
+    yaml_type_t type = scalar ? YAML_SCALAR : (peek_is_list(eol, end) ? YAML_LIST : YAML_MAP);
+    cbm_yaml_node_t *child = node_new(type);
+    if (!child) {
+        cbm_free(CBM_MEM_CLASS_OTHER, key);
+        return false;
     }
+    child->key = key;
+    if (scalar) {
+        child->value = trim_dup(after, after + after_len);
+    }
+    if ((scalar && !child->value) || !node_add_child(parent, child)) {
+        cbm_yaml_free(child);
+        return false;
+    }
+    if (!scalar && *stack_depth < CBM_SZ_32) {
+        stack[(*stack_depth)++] = (stack_entry_t){.node = child, .indent = indent};
+    }
+    return true;
 }
 
 cbm_yaml_node_t *cbm_yaml_parse(const char *text, int len) {
@@ -278,7 +275,7 @@ cbm_yaml_node_t *cbm_yaml_parse(const char *text, int len) {
         int line_len = (int)(eol - p);
 
         /* Skip empty lines and comments */
-        int indent = leading_spaces(p);
+        int indent = leading_spaces(p, eol);
         const char *content = p + indent;
         int content_len = line_len - indent;
 
@@ -298,10 +295,13 @@ cbm_yaml_node_t *cbm_yaml_parse(const char *text, int len) {
         }
         cbm_yaml_node_t *parent = stack[stack_depth - SKIP_ONE].node;
 
-        if (content[0] == '-' && content_len >= PAIR_LEN && content[SKIP_ONE] == ' ') {
-            parse_list_item(content, content_len, parent);
-        } else {
-            parse_key_line(content, content_len, indent, parent, stack, &stack_depth, eol, end);
+        bool list_item = content[0] == '-' && content_len >= PAIR_LEN && content[SKIP_ONE] == ' ';
+        bool parsed = list_item ? parse_list_item(content, content_len, parent)
+                                : parse_key_line(content, content_len, indent, parent, stack,
+                                                 &stack_depth, eol, end);
+        if (!parsed) {
+            cbm_yaml_free(root);
+            return NULL;
         }
 
         p = (eol < end) ? eol + SKIP_ONE : end;

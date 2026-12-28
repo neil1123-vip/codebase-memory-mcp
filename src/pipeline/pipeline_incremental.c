@@ -15,6 +15,7 @@ enum { INCR_RING_BUF = 4, INCR_RING_MASK = 3, INCR_TS_BUF = 24 };
 #include "pipeline/pipeline.h"
 #include <stdio.h>
 #include <time.h>
+#include "pipeline/cancellable_sort.h"
 #include "pipeline/include_path.h"
 #include "pipeline/lsp_surface.h"
 #include "foundation/mem_core.h"
@@ -30,17 +31,18 @@ enum { INCR_RING_BUF = 4, INCR_RING_MASK = 3, INCR_TS_BUF = 24 };
 #include "pipeline/site_bind.h"
 #include "store/store.h"
 #include "graph_buffer/graph_buffer.h"
+#include "discover/control_files.h"
 #include "discover/discover.h"
 #include "foundation/log.h"
 #include "foundation/dyn_array.h"
 #include "foundation/hash_table.h"
-#include "foundation/mem_core.h"
 #include "foundation/compat.h"
 #include "foundation/compat_fs.h"
 #include "foundation/compat_thread.h"
 #include "foundation/limits.h" /* cbm_max_file_bytes */
 #include "foundation/platform.h"
 #include "foundation/sha256.h"
+#include "foundation/str_util.h"
 #include "result_spill.h"
 
 #include <ctype.h>
@@ -51,6 +53,9 @@ enum { INCR_RING_BUF = 4, INCR_RING_MASK = 3, INCR_TS_BUF = 24 };
 #include <stdatomic.h>
 #include <stdint.h>
 #include <limits.h>
+#ifndef _WIN32
+#include <dirent.h>
+#endif
 
 /* ── Constants ───────────────────────────────────────────────────── */
 
@@ -59,14 +64,18 @@ enum { INCR_RING_BUF = 4, INCR_RING_MASK = 3, INCR_TS_BUF = 24 };
 #define CBM_NS_PER_SEC 1000000000LL
 
 #if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
-/* One-shot fault injection for the parallel incremental result cache. The
- * production build has no hook or branch at this allocation site. */
+/* One-shot allocation faults; production builds have no hooks or branches. */
 static atomic_bool g_incr_test_fail_result_cache_alloc = false;
+static atomic_bool g_incr_test_fail_deleted_set_alloc = false;
 static atomic_bool g_incr_test_force_legacy_partial = false;
 static atomic_int g_incr_test_last_route = CBM_INCREMENTAL_ROUTE_NONE;
 
 void cbm_pipeline_incremental_test_fail_result_cache_alloc_once(void) {
     atomic_store(&g_incr_test_fail_result_cache_alloc, true);
+}
+
+void cbm_pipeline_incremental_test_fail_deleted_set_alloc_once(void) {
+    atomic_store(&g_incr_test_fail_deleted_set_alloc, true);
 }
 
 void cbm_pipeline_incremental_test_force_legacy_partial_once(void) {
@@ -101,6 +110,7 @@ static void incr_test_note_plan(int files, int surface_changed, int dependents,
 
 void cbm_pipeline_incremental_test_reset_faults(void) {
     atomic_store(&g_incr_test_fail_result_cache_alloc, false);
+    atomic_store(&g_incr_test_fail_deleted_set_alloc, false);
     atomic_store(&g_incr_test_force_legacy_partial, false);
     atomic_store(&g_incr_test_last_route, CBM_INCREMENTAL_ROUTE_NONE);
     incr_test_note_plan(-1, -1, -1, NULL);
@@ -328,26 +338,18 @@ static int semantic_manifest_add_digest(semantic_manifest_builder_t *builder, co
     return 0;
 }
 
-/* A changed set of indexed include targets can affect unchanged importers.
- * Both manifest routes use the discovered list for this dependency. */
-static int semantic_manifest_add_include_listing(semantic_manifest_builder_t *builder,
-                                                 const char *project, const cbm_file_info_t *files,
-                                                 int file_count) {
-    for (int i = 0; i < file_count; i++) {
-        if (cbm_pipeline_frozen_checkpoint(builder->frozen)) {
-            return CBM_NOT_FOUND;
-        }
-        if (cbm_include_path_row(files[i].language)) {
-            char digest[CBM_SHA256_HEX_LEN + 1];
-            int rc = cbm_include_path_inventory_digest(files, file_count, digest);
-            if (rc != 0 || cbm_pipeline_frozen_checkpoint(builder->frozen)) {
-                return CBM_NOT_FOUND;
-            }
-            return semantic_manifest_add_digest(builder, project,
-                                                CBM_SEMANTIC_INPUT_INCLUDE_LISTING, digest, 0, 0);
-        }
-    }
-    return 0;
+static int semantic_manifest_add_cgo_preamble(semantic_manifest_builder_t *builder,
+                                              const char *project) {
+    if (!cbm_go_cgo_enabled())
+        return 0;
+#ifdef __APPLE__
+    static const char profile[] = CBM_SEMANTIC_INPUT_PREFIX "darwin-cgo-native-v1";
+#else
+    static const char profile[] = CBM_SEMANTIC_INPUT_PREFIX "linux-cgo-preamble-v1";
+#endif
+    char digest[CBM_SHA256_HEX_LEN + 1];
+    cbm_sha256_hex(profile, sizeof(profile) - 1, digest);
+    return semantic_manifest_add_digest(builder, project, profile, digest, 0, 0);
 }
 
 static int semantic_manifest_add(semantic_manifest_builder_t *builder, const char *project,
@@ -372,6 +374,24 @@ static int semantic_manifest_add(semantic_manifest_builder_t *builder, const cha
         return CBM_NOT_FOUND;
     }
     return semantic_manifest_add_digest(builder, project, rel_path, sha, mtime_ns, size);
+}
+
+static int semantic_manifest_add_control(semantic_manifest_builder_t *builder, const char *project,
+                                         const char *rel_path, const char *abs_path) {
+    if (!rel_path || !rel_path[0] || cbm_ht_has(builder->seen_paths, rel_path))
+        return 0;
+    int rc = semantic_manifest_add(builder, project, rel_path, abs_path);
+    if (rc != 0)
+        return rc;
+    /* Role changes must invalidate exact reuse even when control bytes are unchanged. */
+    char marker[CBM_SZ_4K + sizeof(CBM_SEMANTIC_INPUT_PREFIX "control-only/") - SKIP_ONE];
+    int n = snprintf(marker, sizeof(marker), CBM_SEMANTIC_INPUT_PREFIX "control-only/%s", rel_path);
+    if (n < 0 || (size_t)n >= sizeof(marker))
+        return CBM_NOT_FOUND;
+    static const char domain[] = "cbm-semantic-control-only-v1";
+    char digest[CBM_SHA256_HEX_LEN + 1];
+    cbm_sha256_hex(domain, sizeof(domain) - 1, digest);
+    return semantic_manifest_add_digest(builder, project, marker, digest, 0, 0);
 }
 
 static void semantic_manifest_git_digest(const cbm_git_context_t *git_ctx,
@@ -412,39 +432,10 @@ static void semantic_manifest_git_digest(const cbm_git_context_t *git_ctx,
     out[CBM_SHA256_HEX_LEN] = '\0';
 }
 
-static bool semantic_manifest_package_control(const char *name) {
-    if (!name) {
-        return false;
-    }
-    size_t len = strlen(name);
-    return strcmp(name, "package.json") == 0 || strcmp(name, "go.mod") == 0 ||
-           strcmp(name, "Cargo.toml") == 0 || strcmp(name, "pyproject.toml") == 0 ||
-           strcmp(name, "composer.json") == 0 || strcmp(name, "pubspec.yaml") == 0 ||
-           strcmp(name, "pom.xml") == 0 || strcmp(name, "build.gradle") == 0 ||
-           strcmp(name, "build.gradle.kts") == 0 || strcmp(name, "mix.exs") == 0 ||
-           strcmp(name, "Package.swift") == 0 ||
-           (len >= 8 && strcmp(name + len - 8, ".gemspec") == 0);
-}
-
-static int semantic_manifest_walk_controls(semantic_manifest_builder_t *builder,
-                                           const char *project, const char *abs_dir,
-                                           const char *rel_dir, int depth, char **excluded_dirs,
-                                           int excluded_count);
-
-/* Control files are the only regular files the walk records. */
-static bool semantic_manifest_control_name(const char *rel_dir, const char *name) {
-    bool root_control = (!rel_dir || !rel_dir[0]) && (strcmp(name, ".cbmignore") == 0 ||
-                                                      strcmp(name, ".codebase-memory.json") == 0);
-    /* A build context's ignore file (or BuildKit's <Dockerfile>.dockerignore)
-     * shapes which files an image holds (pass_docker.c image_ignore), and
-     * discovery indexes neither. */
-    static const char DOCKERIGNORE[] = ".dockerignore";
-    size_t nl = strlen(name);
-    bool dockerignore = nl >= sizeof(DOCKERIGNORE) - SKIP_ONE &&
-                        strcmp(name + nl - (sizeof(DOCKERIGNORE) - SKIP_ONE), DOCKERIGNORE) == 0;
-    return strcmp(name, ".gitignore") == 0 || root_control ||
-           semantic_manifest_package_control(name) || dockerignore;
-}
+typedef struct control_dir {
+    struct control_dir *next;
+    char path[];
+} control_dir_t;
 
 /* True when the directory listing alone shows that the entry is not a
  * directory. A Windows listing always carries the attributes; on POSIX a
@@ -459,66 +450,105 @@ static bool semantic_manifest_listed_non_directory(const cbm_dirent_t *entry) {
 
 static int semantic_manifest_control_entry(semantic_manifest_builder_t *builder,
                                            const char *project, const char *abs_dir,
-                                           const char *rel_dir, int depth, char **excluded_dirs,
-                                           int excluded_count, const cbm_dirent_t *entry) {
+                                           const char *rel_dir, control_dir_t **pending,
+                                           char **excluded_dirs, int excluded_count,
+                                           const cbm_dirent_t *entry) {
     const char *name = entry->name;
     if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
         return 0;
-    char abs_path[CBM_SZ_4K], rel_path[CBM_SZ_4K];
+    char abs_path[CBM_JOINED_PATH_CAP];
+    char rel_path[CBM_SZ_4K];
     int abs_n = snprintf(abs_path, sizeof(abs_path), "%s/%s", abs_dir, name);
     int rel_n = rel_dir && rel_dir[0] ? snprintf(rel_path, sizeof(rel_path), "%s/%s", rel_dir, name)
                                       : snprintf(rel_path, sizeof(rel_path), "%s", name);
     if (abs_n < 0 || (size_t)abs_n >= sizeof(abs_path) || rel_n < 0 ||
-        (size_t)rel_n >= sizeof(rel_path))
+        (size_t)rel_n >= sizeof(rel_path)) {
+        cbm_log_error("semantic_manifest.err", "phase", "control_path", "path", abs_dir, "entry",
+                      name);
         return CBM_NOT_FOUND;
+    }
     /* Only directories and control files contribute, so an entry the listing
      * already shows to be neither is skipped without reading its metadata.
      * That read can fail on such an entry: on Windows the plain path of a file
      * named nul names the NUL device (#2646), and the plain path of a name
      * ending in a dot or a space does not reach the file. */
-    bool control = semantic_manifest_control_name(rel_dir, name);
+    bool control = cbm_is_semantic_control_file(!rel_dir || !rel_dir[0], name);
     if (!control && semantic_manifest_listed_non_directory(entry)) {
         return 0;
     }
+    bool excluded_dir = cbm_should_skip_dir(name, CBM_MODE_FULL) ||
+                        cbm_pipeline_relpath_is_excluded(rel_path, excluded_dirs, excluded_count);
+    if (entry->is_dir && excluded_dir)
+        return 0;
     cbm_path_info_t info;
-    if (cbm_path_info_utf8(abs_path, &info) != 0)
+    if (cbm_path_info_utf8(abs_path, &info) != 0) {
+        cbm_log_error("semantic_manifest.err", "phase", "control_path_info", "path", abs_path);
         return CBM_NOT_FOUND;
+    }
     if (info.is_symlink)
         return 0;
     if (info.is_directory) {
-        if (cbm_should_skip_dir(name, CBM_MODE_FULL) ||
-            cbm_pipeline_relpath_is_excluded(rel_path, excluded_dirs, excluded_count))
+        if (excluded_dir)
             return 0;
-        return semantic_manifest_walk_controls(builder, project, abs_path, rel_path, depth + 1,
-                                               excluded_dirs, excluded_count);
+        control_dir_t *child = cbm_alloc(CBM_MEM_CLASS_OTHER, sizeof(*child) + (size_t)abs_n + 1);
+        if (!child)
+            return CBM_NOT_FOUND;
+        memcpy(child->path, abs_path, (size_t)abs_n + 1);
+        child->next = *pending;
+        *pending = child;
+        return 0;
     }
-    return info.is_regular && control ? semantic_manifest_add(builder, project, rel_path, abs_path)
-                                      : 0;
+    return info.is_regular && control
+               ? semantic_manifest_add_control(builder, project, rel_path, abs_path)
+               : 0;
 }
 
-static int semantic_manifest_walk_controls(semantic_manifest_builder_t *builder,
-                                           const char *project, const char *abs_dir,
-                                           const char *rel_dir, int depth, char **excluded_dirs,
-                                           int excluded_count) {
-    enum { MANIFEST_WALK_MAX_DEPTH = 64 };
-    if (depth >= MANIFEST_WALK_MAX_DEPTH)
-        return 0;
+static int semantic_manifest_control_dir(semantic_manifest_builder_t *builder, const char *project,
+                                         const char *abs_dir, const char *rel_dir,
+                                         control_dir_t **pending, char **excluded_dirs,
+                                         int excluded_count) {
     cbm_dir_t *dir = cbm_opendir(abs_dir);
     if (!dir) {
+        cbm_log_error("semantic_manifest.err", "phase", "control_opendir", "path", abs_dir);
         /* A nested directory we can't open has no control files to
-         * contribute; skip it like discover.c's walk_dir already does.
-         * The root call (depth 0) still fails closed. */
-        return depth == 0 ? CBM_NOT_FOUND : 0;
+         * contribute; the root call still fails closed. */
+        return rel_dir[0] ? 0 : CBM_NOT_FOUND;
     }
     int rc = 0;
     cbm_dirent_t *entry;
     while (rc == 0 && (entry = cbm_readdir(dir)) != NULL) {
         rc = cbm_pipeline_frozen_checkpoint(builder->frozen);
         if (rc == 0)
-            rc = semantic_manifest_control_entry(builder, project, abs_dir, rel_dir, depth,
+            rc = semantic_manifest_control_entry(builder, project, abs_dir, rel_dir, pending,
                                                  excluded_dirs, excluded_count, entry);
     }
     cbm_closedir(dir);
+    return rc;
+}
+
+/* Discovery can reach deep package boundaries. Keep one directory open at a time. */
+static int semantic_manifest_walk_controls(semantic_manifest_builder_t *builder,
+                                           const char *project, const char *root,
+                                           char **excluded_dirs, int excluded_count) {
+    control_dir_t *pending = NULL;
+    int rc = semantic_manifest_control_dir(builder, project, root, "", &pending, excluded_dirs,
+                                           excluded_count);
+    size_t prefix = strlen(root) + 1;
+    while (pending) {
+        control_dir_t *dir = pending;
+        pending = dir->next;
+        if (!rc)
+            rc = cbm_pipeline_frozen_checkpoint(builder->frozen);
+        if (!rc) {
+            cbm_path_info_t info;
+            if (cbm_path_info_utf8(dir->path, &info) || !info.is_directory || info.is_symlink)
+                rc = CBM_NOT_FOUND;
+            else
+                rc = semantic_manifest_control_dir(builder, project, dir->path, dir->path + prefix,
+                                                   &pending, excluded_dirs, excluded_count);
+        }
+        cbm_free(CBM_MEM_CLASS_OTHER, dir);
+    }
     return rc;
 }
 
@@ -555,6 +585,49 @@ static void *manifest_hash_worker(void *arg) {
 }
 
 enum { MANIFEST_PARALLEL_MIN_FILES = 64 };
+
+/* The cancellable sort and include inventory callbacks take void *. */
+// cppcheck-suppress constParameterCallback
+static bool frozen_manifest_cancelled(void *context) {
+    return cbm_pipeline_frozen_checkpoint(context) != 0;
+}
+
+/* Both live and frozen indexes must invalidate the old macro expansion,
+ * even when the source bytes and included headers have not changed. */
+static int semantic_manifest_add_include_inputs(semantic_manifest_builder_t *builder,
+                                                const char *project, const cbm_file_info_t *files,
+                                                int count) {
+    cbm_include_inventory_cancel_fn cancelled = builder->frozen ? frozen_manifest_cancelled : NULL;
+    bool preprocessed = false, listing = false;
+    for (int i = 0; i < count; i++) {
+        if (cancelled && cancelled(builder->frozen)) {
+            return CBM_NOT_FOUND;
+        }
+        CBMLanguage lang = files[i].language;
+        if (lang == CBM_LANG_C || lang == CBM_LANG_CPP || lang == CBM_LANG_CUDA)
+            preprocessed = true;
+        if (!listing && cbm_include_path_row(lang))
+            listing = true;
+        if (listing && preprocessed)
+            break;
+    }
+    char digest[CBM_SHA256_HEX_LEN + 1];
+    if (preprocessed) {
+        static const char profile[] = CBM_SEMANTIC_INPUT_PREFIX "c-preprocessor-v3";
+        cbm_sha256_hex(profile, sizeof(profile) - 1, digest);
+        int rc = semantic_manifest_add_digest(builder, project, profile, digest, 0, 0);
+        if (rc)
+            return rc;
+    }
+    if (listing) {
+        int rc = cbm_include_path_inventory_digest_checked(files, count, digest, cancelled,
+                                                           builder->frozen);
+        return rc ? rc
+                  : semantic_manifest_add_digest(builder, project,
+                                                 CBM_SEMANTIC_INPUT_INCLUDE_LISTING, digest, 0, 0);
+    }
+    return 0;
+}
 
 int cbm_pipeline_build_semantic_manifest(const cbm_pipeline_t *p, const char *project,
                                          const char *repo_path, const cbm_file_info_t *files,
@@ -598,8 +671,10 @@ int cbm_pipeline_build_semantic_manifest(const cbm_pipeline_t *p, const char *pr
                                           project_config_digest, 0, 0);
     }
     if (rc == 0) {
-        rc = semantic_manifest_add_include_listing(&builder, project, files, file_count);
+        rc = semantic_manifest_add_include_inputs(&builder, project, files, file_count);
     }
+    if (rc == 0)
+        rc = semantic_manifest_add_cgo_preamble(&builder, project);
     struct timespec t_hash;
     cbm_clock_gettime(CLOCK_MONOTONIC, &t_hash);
     int hash_workers = cbm_pipeline_worker_count(p);
@@ -641,7 +716,7 @@ int cbm_pipeline_build_semantic_manifest(const cbm_pipeline_t *p, const char *pr
                 (void)manifest_hash_worker(&workers[w]);
             }
             for (int w = 0; w < spawned; w++) {
-                cbm_thread_join(&threads[w]);
+                cbm_thread_join_required(&threads[w]);
             }
             for (int i = 0; rc == 0 && i < file_count; i++) {
                 if (rcs[i] == 1) {
@@ -678,7 +753,7 @@ int cbm_pipeline_build_semantic_manifest(const cbm_pipeline_t *p, const char *pr
                  "workers", itoa_buf(hash_workers), "elapsed_ms",
                  itoa_buf((int)elapsed_ms(t_hash)));
     if (rc == 0) {
-        rc = semantic_manifest_walk_controls(&builder, project, repo_path, "", 0, excluded_dirs,
+        rc = semantic_manifest_walk_controls(&builder, project, repo_path, excluded_dirs,
                                              excluded_count);
     }
     if (rc == 0) {
@@ -690,11 +765,11 @@ int cbm_pipeline_build_semantic_manifest(const cbm_pipeline_t *p, const char *pr
                 if (!rel) {
                     continue;
                 }
-                char abs_path[CBM_SZ_4K];
+                char abs_path[CBM_JOINED_PATH_CAP];
                 int n = snprintf(abs_path, sizeof(abs_path), "%s/%s", repo_path, rel);
                 rc = (n < 0 || n >= (int)sizeof(abs_path))
                          ? CBM_NOT_FOUND
-                         : semantic_manifest_add(&builder, project, rel, abs_path);
+                         : semantic_manifest_add_control(&builder, project, rel, abs_path);
             }
             cbm_path_alias_collection_free(aliases);
         }
@@ -711,12 +786,8 @@ int cbm_pipeline_build_semantic_manifest(const cbm_pipeline_t *p, const char *pr
     return 0;
 }
 
-bool cbm_pipeline_semantic_manifests_equal(const cbm_file_hash_t *left, int left_count,
-                                           const cbm_file_hash_t *right, int right_count) {
-    if (left_count < 0 || right_count < 0 || left_count != right_count ||
-        (left_count > 0 && (!left || !right))) {
-        return false;
-    }
+static bool unordered_manifests_equal(const cbm_file_hash_t *left, int left_count,
+                                      const cbm_file_hash_t *right, int right_count) {
     uint64_t reserve = (uint64_t)(right_count > 0 ? right_count : 0) * 2U + CBM_SZ_64;
     if (reserve > UINT32_MAX) {
         reserve = UINT32_MAX;
@@ -740,11 +811,33 @@ bool cbm_pipeline_semantic_manifests_equal(const cbm_file_hash_t *left, int left
             equal = false;
             break;
         }
-        const char *sha = cbm_ht_get(by_path, left[i].rel_path);
+        const char *sha = cbm_ht_delete(by_path, left[i].rel_path);
         equal = sha && strcmp(sha, left[i].sha256) == 0;
     }
     cbm_ht_free(by_path);
     return equal;
+}
+
+/* Fresh manifests are sorted by path. Stored rows supplied by the repair
+ * planner need not be, so retain the order-independent comparison for them. */
+bool cbm_pipeline_semantic_manifests_equal(const cbm_file_hash_t *left, int left_count,
+                                           const cbm_file_hash_t *right, int right_count) {
+    if (left_count < 0 || left_count != right_count || (left_count && (!left || !right))) {
+        return false;
+    }
+    for (int i = 0; i < left_count; i++) {
+        if (!left[i].rel_path || !right[i].rel_path || !left[i].sha256 || !right[i].sha256) {
+            return false;
+        }
+        if (strcmp(left[i].rel_path, right[i].rel_path) != 0 ||
+            (i && strcmp(left[i - SKIP_ONE].rel_path, left[i].rel_path) >= 0)) {
+            return unordered_manifests_equal(left, left_count, right, right_count);
+        }
+        if (strcmp(left[i].sha256, right[i].sha256) != 0) {
+            return false;
+        }
+    }
+    return true;
 }
 
 /* Frozen manifests use the same rows and source controls, but never ambient
@@ -762,6 +855,8 @@ static int frozen_manifest_seed(semantic_manifest_builder_t *builder, cbm_pipeli
     if (rc == 0)
         rc = semantic_manifest_add_digest(builder, project, CBM_SEMANTIC_INPUT_PROJECT_CONFIG,
                                           config->project_source_sha256, 0, 0);
+    if (rc == 0)
+        rc = semantic_manifest_add_cgo_preamble(builder, project);
     return rc;
 }
 
@@ -778,49 +873,15 @@ static int frozen_manifest_aliases(semantic_manifest_builder_t *builder, cbm_pip
         const char *rel = aliases->scopes[i].source_rel_path;
         if (rc != 0 || !rel)
             continue;
-        char abs_path[CBM_SZ_4K];
+        char abs_path[CBM_JOINED_PATH_CAP];
         int n = snprintf(abs_path, sizeof(abs_path), "%s/%s", root, rel);
         rc = n < 0 || (size_t)n >= sizeof(abs_path)
                  ? CBM_NOT_FOUND
-                 : semantic_manifest_add(builder, cbm_pipeline_project_name(p), rel, abs_path);
+                 : semantic_manifest_add_control(builder, cbm_pipeline_project_name(p), rel,
+                                                 abs_path);
     }
     cbm_path_alias_collection_free(aliases);
     return rc;
-}
-
-static int frozen_manifest_sift(cbm_pipeline_t *p, cbm_file_hash_t *items, size_t root,
-                                size_t count) {
-    while (root < count / 2) {
-        if (cbm_pipeline_frozen_checkpoint(p))
-            return CBM_NOT_FOUND;
-        size_t child = root * 2 + 1;
-        if (child + 1 < count && semantic_manifest_cmp(&items[child], &items[child + 1]) < 0)
-            child++;
-        if (semantic_manifest_cmp(&items[root], &items[child]) >= 0)
-            break;
-        cbm_file_hash_t saved = items[root];
-        items[root] = items[child];
-        items[child] = saved;
-        root = child;
-    }
-    return 0;
-}
-
-static int frozen_manifest_sort(cbm_pipeline_t *p, cbm_file_hash_t *items, int count) {
-    for (size_t i = (size_t)count / 2; i > 0; i--) {
-        if (frozen_manifest_sift(p, items, i - 1, (size_t)count))
-            return CBM_NOT_FOUND;
-    }
-    for (size_t end = (size_t)count; end > 1; end--) {
-        if (cbm_pipeline_frozen_checkpoint(p))
-            return CBM_NOT_FOUND;
-        cbm_file_hash_t saved = items[0];
-        items[0] = items[end - 1];
-        items[end - 1] = saved;
-        if (frozen_manifest_sift(p, items, 0, end - 1))
-            return CBM_NOT_FOUND;
-    }
-    return cbm_pipeline_frozen_checkpoint(p);
 }
 
 int cbm_pipeline_build_frozen_manifest(cbm_pipeline_t *p, const cbm_file_info_t *files,
@@ -839,11 +900,11 @@ int cbm_pipeline_build_frozen_manifest(cbm_pipeline_t *p, const cbm_file_info_t 
     int rc = cbm_pipeline_frozen_checkpoint(p);
     if (rc == 0)
         rc = frozen_manifest_seed(&builder, p);
-    if (rc == 0)
-        rc = semantic_manifest_add_include_listing(&builder, cbm_pipeline_project_name(p), files,
-                                                   file_count);
     if (rc == 0 && file_count > 0)
         cbm_pipeline_frozen_manifest_dispatch(p);
+    if (rc == 0)
+        rc = semantic_manifest_add_include_inputs(&builder, cbm_pipeline_project_name(p), files,
+                                                  file_count);
     for (int i = 0; rc == 0 && i < file_count; i++) {
         rc = cbm_pipeline_frozen_checkpoint(p);
         if (rc == 0)
@@ -852,12 +913,15 @@ int cbm_pipeline_build_frozen_manifest(cbm_pipeline_t *p, const cbm_file_info_t 
     }
     if (rc == 0)
         rc = semantic_manifest_walk_controls(&builder, cbm_pipeline_project_name(p),
-                                             cbm_pipeline_repo_path(p), "", 0, excluded,
-                                             excluded_count);
+                                             cbm_pipeline_repo_path(p), excluded, excluded_count);
     if (rc == 0)
         rc = frozen_manifest_aliases(&builder, p, excluded, excluded_count);
-    if (rc == 0)
-        rc = frozen_manifest_sort(p, builder.items, builder.count);
+    cbm_file_hash_t scratch;
+    if (rc == 0 &&
+        !cbm_cancellable_sort(builder.items, (size_t)builder.count, sizeof(*builder.items),
+                              semantic_manifest_cmp, frozen_manifest_cancelled, p, &scratch)) {
+        rc = CBM_NOT_FOUND;
+    }
     cbm_ht_free(builder.seen_paths);
     if (rc != 0) {
         cbm_pipeline_free_semantic_manifest(builder.items, builder.count);
@@ -887,15 +951,13 @@ static int frozen_fresh_manifest(cbm_pipeline_t *p, cbm_file_hash_t **out, int *
     if (cbm_pipeline_frozen_checkpoint(p))
         return CBM_NOT_FOUND;
     cbm_discover_opts_t opts = {.mode = CBM_MODE_FULL,
+                                .exclude_temporary_dirs = cbm_pipeline_is_automatic(p),
                                 .resource_policy = cbm_pipeline_resource_policy(p),
                                 .resource_violation = cbm_pipeline_resource_violation(p)};
     cbm_file_info_t *files = NULL;
     int count = 0;
     char **excluded = NULL;
     int excluded_count = 0;
-    cbm_ignored_file_t *ignored = NULL;
-    int ignored_count = 0;
-    int ignored_total = 0;
     const cbm_userconfig_t *previous = cbm_get_user_lang_config();
     cbm_set_user_lang_config(cbm_pipeline_frozen_config(p));
     /* With a classified file list the reconciliation re-hashes exactly the
@@ -903,15 +965,14 @@ static int frozen_fresh_manifest(cbm_pipeline_t *p, cbm_file_hash_t **out, int *
      * because it is not indexed either. */
     int rc = cbm_pipeline_frozen_has_file_list(p)
                  ? cbm_pipeline_frozen_listed_files(p, &files, &count)
-                 : cbm_discover_ex2(cbm_pipeline_repo_path(p), &opts, &files, &count, &excluded,
-                                    &excluded_count, &ignored, &ignored_count, &ignored_total);
+                 : cbm_discover_ex(cbm_pipeline_repo_path(p), &opts, &files, &count, &excluded,
+                                   &excluded_count);
     if (rc == 0)
         rc = cbm_pipeline_build_frozen_manifest(p, files, count, excluded, excluded_count, out,
                                                 out_count);
     cbm_set_user_lang_config(previous);
     cbm_discover_free(files, count);
     cbm_discover_free_excluded(excluded, excluded_count);
-    cbm_discover_free_ignored(ignored, ignored_count);
     return rc;
 }
 
@@ -927,6 +988,7 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
         return frozen_fresh_manifest(p, out, out_count);
     cbm_discover_opts_t opts = {
         .mode = (cbm_index_mode_t)cbm_pipeline_get_mode(p),
+        .exclude_temporary_dirs = cbm_pipeline_is_automatic(p),
         .ignore_file = NULL,
         .max_file_size = 0,
         .resource_policy = cbm_pipeline_resource_policy(p),
@@ -936,9 +998,6 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
     int fresh_file_count = 0;
     char **fresh_excluded = NULL;
     int fresh_excluded_count = 0;
-    cbm_ignored_file_t *fresh_ignored = NULL;
-    int fresh_ignored_count = 0;
-    int fresh_ignored_total = 0;
     cbm_userconfig_t *fresh_userconfig = cbm_userconfig_load_with_source(repo_path);
     cbm_git_context_t fresh_git_ctx = {0};
     const cbm_userconfig_t *previous_userconfig = cbm_get_user_lang_config();
@@ -947,9 +1006,8 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
                  : CBM_PIPELINE_ABORT_PRESERVE_DB;
     if (rc == 0) {
         cbm_set_user_lang_config(fresh_userconfig);
-        rc = cbm_discover_ex2(repo_path, &opts, &fresh_files, &fresh_file_count, &fresh_excluded,
-                              &fresh_excluded_count, &fresh_ignored, &fresh_ignored_count,
-                              &fresh_ignored_total);
+        rc = cbm_discover_ex(repo_path, &opts, &fresh_files, &fresh_file_count, &fresh_excluded,
+                             &fresh_excluded_count);
     }
     if (rc == 0) {
         rc = cbm_pipeline_build_semantic_manifest(
@@ -961,7 +1019,6 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
     cbm_userconfig_free(fresh_userconfig);
     cbm_discover_free(fresh_files, fresh_file_count);
     cbm_discover_free_excluded(fresh_excluded, fresh_excluded_count);
-    cbm_discover_free_ignored(fresh_ignored, fresh_ignored_count);
     return rc;
 }
 
@@ -1002,14 +1059,15 @@ static bool *classify_files(cbm_file_info_t *files, int file_count, cbm_file_has
          * internally inconsistent: on Windows stat() truncates mtime to
          * seconds while the recorded value carries FILETIME nanoseconds, which
          * made every file look changed on each incremental pass. */
-        cbm_path_info_t info;
-        if (cbm_path_info_utf8(files[i].path, &info) != 0) {
+        cbm_path_info_t path_info;
+        if (cbm_path_info_utf8(files[i].path, &path_info) != CBM_PATH_INFO_OK ||
+            !path_info.is_regular || path_info.is_symlink) {
             changed[i] = true;
             n_changed++;
             continue;
         }
 
-        if (info.mtime_ns != h->mtime_ns || info.size != h->size) {
+        if (path_info.mtime_ns != h->mtime_ns || path_info.size != h->size) {
             changed[i] = true;
             n_changed++;
         } else {
@@ -1028,10 +1086,12 @@ static bool *classify_files(cbm_file_info_t *files, int file_count, cbm_file_has
  * mode-skipped files into out_mode_skipped (caller frees both).
  *
  * A stored file is classified as:
- *   - "deleted"      — `stat()` returns ENOENT or ENOTDIR. Its nodes will
- *                       be purged and its hash row dropped.
- *   - "mode-skipped" — `stat()` succeeds. The file exists on disk but the
- *                       current discovery pass didn't visit it (e.g. excluded
+ *   - "deleted"      — `stat()` returns ENOENT or ENOTDIR, or the verified
+ *                       current manifest excludes the file. Its nodes
+ *                       will be purged and its hash row dropped.
+ *   - "mode-skipped" — no exact manifest was supplied and `stat()` succeeds.
+ *                       The file exists on disk but the current discovery
+ *                       pass didn't visit it (e.g. excluded
  *                       by FAST_SKIP_DIRS in fast/moderate mode). Its nodes
  *                       must be preserved AND its hash row must be carried
  *                       forward into the new DB so subsequent reindexes can
@@ -1050,11 +1110,8 @@ static bool *classify_files(cbm_file_info_t *files, int file_count, cbm_file_has
  * can correctly detect a real on-disk deletion of a mode-skipped file (as
  * opposed to seeing it as "never existed" → noop → orphaned graph nodes).
  *
- * Fail-safe rules (preserve nodes on uncertainty):
- *   - repo_path NULL → log error and preserve everything (return 0
- *     deletions, empty mode_skipped). The caller contract is that
- *     repo_path is required; a NULL means a misconfigured pipeline,
- *     not a deletion signal.
+ * A verified manifest is authoritative. Without one, legacy classification
+ * preserves nodes on filesystem uncertainty:
  *   - snprintf truncation (combined path ≥ CBM_SZ_4K) → preserve. We can't
  *     reliably stat a truncated path. Treat as mode-skipped.
  *   - stat() errno != ENOENT/ENOTDIR (EACCES, EIO, ELOOP, transient NFS,
@@ -1064,10 +1121,13 @@ static bool *classify_files(cbm_file_info_t *files, int file_count, cbm_file_has
  * Note: we use stat() (not lstat()) on purpose. A symlink whose target was
  * deleted should be classified as deleted from the indexer's perspective
  * because the indexer follows symlinks during discovery — a stale symlink
- * has no source to parse. */
+ * has no source to parse. Allocation failures return -1, never a partial set. */
+static void free_mode_skipped(cbm_file_hash_t *ms, int count);
+
 static int find_deleted_files(const char *repo_path, cbm_file_info_t *files, int file_count,
                               cbm_file_hash_t *stored, int stored_count, char ***out_deleted,
-                              cbm_file_hash_t **out_mode_skipped, int *out_mode_skipped_count) {
+                              cbm_file_hash_t **out_mode_skipped, int *out_mode_skipped_count,
+                              const cbm_file_hash_t *manifest, int manifest_count) {
     *out_deleted = NULL;
     *out_mode_skipped = NULL;
     *out_mode_skipped_count = 0;
@@ -1077,60 +1137,71 @@ static int find_deleted_files(const char *repo_path, cbm_file_info_t *files, int
          * silently re-introducing the destructive overwrite this function
          * was rewritten to prevent. */
         cbm_log_error("incremental.err", "msg", "find_deleted_files_null_repo_path");
-        return 0;
-    }
-
-    CBMHashTable *current = cbm_ht_create((size_t)file_count * PAIR_LEN);
-    for (int i = 0; i < file_count; i++) {
-        cbm_ht_set(current, files[i].rel_path, &files[i]);
+        return -1;
     }
 
     int del_count = 0;
     int del_cap = CBM_SZ_64;
-    char **deleted = malloc((size_t)del_cap * sizeof(char *));
-    if (!deleted) {
-        cbm_log_error("incremental.err", "msg", "find_deleted_files_oom");
-        cbm_ht_free(current);
-        return 0;
-    }
-
+    char **deleted = NULL;
     int ms_count = 0;
     int ms_cap = CBM_SZ_64;
-    cbm_file_hash_t *mode_skipped = malloc((size_t)ms_cap * sizeof(cbm_file_hash_t));
-    if (!mode_skipped) {
-        cbm_log_error("incremental.err", "msg", "find_deleted_files_oom_ms");
-        free(deleted);
-        cbm_ht_free(current);
-        return 0;
+    cbm_file_hash_t *mode_skipped = NULL;
+    CBMHashTable *current = NULL;
+#if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
+    if (atomic_exchange(&g_incr_test_fail_deleted_set_alloc, false))
+        goto fail;
+#endif
+    current = cbm_ht_create((size_t)file_count * PAIR_LEN);
+    if (!current)
+        goto fail;
+    for (int i = 0; i < file_count; i++) {
+        cbm_ht_set(current, files[i].rel_path, &files[i]);
+        if (!cbm_ht_get(current, files[i].rel_path))
+            goto fail;
     }
+    for (int i = 0; i < manifest_count; i++) {
+        cbm_ht_set(current, manifest[i].rel_path, (void *)&manifest[i]);
+        if (!cbm_ht_get(current, manifest[i].rel_path))
+            goto fail;
+    }
+
+    deleted = malloc((size_t)del_cap * sizeof(char *));
+    if (!deleted)
+        goto fail;
+
+    mode_skipped = malloc((size_t)ms_cap * sizeof(cbm_file_hash_t));
+    if (!mode_skipped)
+        goto fail;
 
     for (int i = 0; i < stored_count; i++) {
         if (semantic_manifest_is_virtual_path(stored[i].rel_path)) {
             continue; /* synthetic semantic inputs are not repository files */
         }
         if (cbm_ht_get(current, stored[i].rel_path)) {
-            continue; /* still visited by current pass */
+            continue; /* still present in the current scope */
         }
-        /* Not in current discovery — check if it's truly deleted or just
+        /* Not in the current scope — check if it's deleted/excluded or just
          * mode-skipped (excluded by FAST_SKIP_DIRS etc.). */
         bool preserve = false;
-        char abs_path[CBM_SZ_4K];
-        int n = snprintf(abs_path, sizeof(abs_path), "%s/%s", repo_path, stored[i].rel_path);
-        if (n < 0 || n >= (int)sizeof(abs_path)) {
-            /* Truncation or encoding error — can't reliably stat. Preserve. */
-            cbm_log_warn("incremental.path_truncated", "rel_path", stored[i].rel_path);
-            preserve = true;
-        } else {
-            struct stat st;
-            if (stat(abs_path, &st) == 0) {
-                /* File exists on disk — mode-skipped, not deleted. */
+        /* A verified manifest is authoritative even when the old path is unreadable. */
+        if (manifest == NULL) {
+            char abs_path[CBM_SZ_4K];
+            int n = snprintf(abs_path, sizeof(abs_path), "%s/%s", repo_path, stored[i].rel_path);
+            if (n < 0 || n >= (int)sizeof(abs_path)) {
+                /* Truncation or encoding error — can't reliably stat. Preserve. */
+                cbm_log_warn("incremental.path_truncated", "rel_path", stored[i].rel_path);
                 preserve = true;
-            } else if (errno != ENOENT && errno != ENOTDIR) {
-                /* Transient or permission error — fail safe by preserving.
-                 * EACCES, EIO, ELOOP, ENAMETOOLONG, etc. */
-                cbm_log_warn("incremental.stat_uncertain", "rel_path", stored[i].rel_path, "errno",
-                             itoa_buf(errno));
-                preserve = true;
+            } else {
+                struct stat st;
+                if (stat(abs_path, &st) == 0) {
+                    preserve = true;
+                } else if (errno != ENOENT && errno != ENOTDIR) {
+                    /* Transient or permission error — fail safe by preserving.
+                     * EACCES, EIO, ELOOP, ENAMETOOLONG, etc. */
+                    cbm_log_warn("incremental.stat_uncertain", "rel_path", stored[i].rel_path,
+                                 "errno", itoa_buf(errno));
+                    preserve = true;
+                }
             }
         }
 
@@ -1140,24 +1211,16 @@ static int find_deleted_files(const char *repo_path, cbm_file_info_t *files, int
             if (ms_count >= ms_cap) {
                 ms_cap *= PAIR_LEN;
                 cbm_file_hash_t *tmp = realloc(mode_skipped, (size_t)ms_cap * sizeof(*tmp));
-                if (!tmp) {
-                    cbm_log_error("incremental.err", "msg", "find_deleted_files_realloc_oom_ms");
-                    break;
-                }
+                if (!tmp)
+                    goto fail;
                 mode_skipped = tmp;
             }
             char *rp = strdup(stored[i].rel_path);
             char *sh = stored[i].sha256 ? strdup(stored[i].sha256) : NULL;
             if (!rp || (stored[i].sha256 && !sh)) {
-                /* OOM mid-record. Drop this entry rather than persist a
-                 * row with a NULL rel_path that would silently fail the
-                 * NOT NULL constraint in upsert and reintroduce the
-                 * orphaned-node bug. */
-                cbm_log_error("incremental.err", "msg", "find_deleted_files_strdup_oom", "rel_path",
-                              stored[i].rel_path);
                 free(rp);
                 free(sh);
-                break;
+                goto fail;
             }
             mode_skipped[ms_count].project = NULL; /* unused by upsert API */
             mode_skipped[ms_count].rel_path = rp;
@@ -1168,17 +1231,18 @@ static int find_deleted_files(const char *repo_path, cbm_file_info_t *files, int
             continue;
         }
 
-        /* File is truly gone — record for purge. */
+        /* File is gone or explicitly excluded — record for purge. */
         if (del_count >= del_cap) {
             del_cap *= PAIR_LEN;
             char **tmp = realloc(deleted, (size_t)del_cap * sizeof(char *));
-            if (!tmp) {
-                cbm_log_error("incremental.err", "msg", "find_deleted_files_realloc_oom");
-                break;
-            }
+            if (!tmp)
+                goto fail;
             deleted = tmp;
         }
-        deleted[del_count++] = strdup(stored[i].rel_path);
+        deleted[del_count] = strdup(stored[i].rel_path);
+        if (!deleted[del_count])
+            goto fail;
+        del_count++;
     }
 
     cbm_ht_free(current);
@@ -1186,6 +1250,15 @@ static int find_deleted_files(const char *repo_path, cbm_file_info_t *files, int
     *out_mode_skipped = mode_skipped;
     *out_mode_skipped_count = ms_count;
     return del_count;
+
+fail:
+    cbm_log_error("incremental.err", "msg", "find_deleted_files_oom");
+    cbm_ht_free(current);
+    for (int i = 0; i < del_count; i++)
+        free(deleted[i]);
+    free(deleted);
+    free_mode_skipped(mode_skipped, ms_count);
+    return -1;
 }
 
 /* Free a mode_skipped array allocated by find_deleted_files. */
@@ -1449,13 +1522,13 @@ static void registry_visitor(const cbm_gbuf_node_t *node, void *userdata) {
     if (!incr_label_is_registry_symbol(node->label)) {
         return;
     }
-    /* A generated member stays out of the short-name index here as in the
-     * full index (pass_definitions.c); its node carries the mark. */
     if (cbm_node_props_typed_only(node->properties_json)) {
         cbm_registry_add_typed_only(seed->registry, node->qualified_name, node->label);
         return;
     }
-    if (cbm_node_props_generated(node->properties_json)) {
+    /* Generated members and cgo preambles retain the full build's QN-only lookup. */
+    if (cbm_node_props_generated(node->properties_json) ||
+        cbm_cgo_preamble_qn(node->qualified_name)) {
         cbm_registry_add_qn_only(seed->registry, node->qualified_name, node->label);
         return;
     }
@@ -1666,22 +1739,26 @@ enum {
 };
 
 typedef struct {
-    /* Deserialized surfaces of the files NOT being re-parsed, registered
-     * into the cross registries exactly as a full build would register
-     * their fresh parses. Strings live in `arena`. */
-    CBMLSPDef *base_defs;
+    CBMLSPDef *defs;
+    int count;
+} rehydrated_row_t;
+
+typedef struct {
+    /* Keep the original row order until fresh definitions are available.
+     * Only the shallow arrays are temporary. */
+    cbm_store_t *staging;
+    int64_t max_db_id;
+    rehydrated_row_t *base_rows;
+    int base_row_count;
+    CBMArena *row_arenas;
     int base_def_count;
     CBMArena arena;
-    /* Filled by run_extract_resolve: the re-parsed files' new surface rows
-     * (heap; ownership passes to the publish merge) and the module strings
-     * resolve borrowed (freed after publish). */
+    /* The re-parsed files' new surface rows survive through publication. */
     cbm_lsp_surface_row_t *fresh_rows;
     int fresh_count;
+    /* The resolver borrows these module strings and rehydrated values. */
     char **def_modules;
     int def_module_count;
-    /* Parallel rehydration: per-worker arenas owning the deserialized
-     * def strings. The resolvers and the patch borrow those strings, so
-     * the arenas live exactly as long as cr.arena itself. */
     CBMArena *rehydrate_arenas;
     int rehydrate_arena_count;
     /* The shared layer's scope reads every discovered file: the re-parsed
@@ -1690,7 +1767,42 @@ typedef struct {
     int all_count;
     const cbm_lsp_surface_row_t *stored_rows;
     int stored_count;
+    const CBMCompilerRun *compiler_preflight;
+    const cbm_file_info_t *discovery;
+    int discovery_count;
+    CBMCompilerRun *compiler_run;
 } closure_resolve_t;
+
+static void release_rehydrated_rows(closure_resolve_t *cr) {
+    if (cr->row_arenas) {
+        for (int i = 0; i < cr->rehydrate_arena_count; i++) {
+            cbm_arena_destroy(&cr->row_arenas[i]);
+        }
+        free(cr->row_arenas);
+        cr->row_arenas = NULL;
+    }
+    free(cr->base_rows);
+    cr->base_rows = NULL;
+}
+
+static void closure_resolve_free_scratch(closure_resolve_t *cr) {
+    release_rehydrated_rows(cr);
+    for (int i = 0; i < cr->def_module_count; i++) {
+        free(cr->def_modules[i]);
+    }
+    free(cr->def_modules);
+    cr->def_modules = NULL;
+    cr->def_module_count = 0;
+    for (int i = 0; i < cr->rehydrate_arena_count; i++) {
+        cbm_arena_destroy(&cr->rehydrate_arenas[i]);
+    }
+    free(cr->rehydrate_arenas);
+    cr->rehydrate_arenas = NULL;
+    cr->rehydrate_arena_count = 0;
+    cbm_arena_destroy(&cr->arena);
+    cr->stored_rows = NULL;
+    cr->stored_count = 0;
+}
 
 typedef struct {
     cbm_file_info_t *files; /* heap array; entries borrow strings from the
@@ -1699,6 +1811,7 @@ typedef struct {
     int n_changed;
     int n_dependents;
     int fatal_rc; /* configured probe failures cannot decline to a full retry */
+    CBMCompilerRun *compiler_preflight;
     cbm_lsp_surface_row_t *stored_rows; /* whole previous generation */
     int stored_count;
     /* The previous generation's doc_link_unresolved rows: carried forward for
@@ -1712,9 +1825,16 @@ typedef struct {
     int include_count;
 } closure_plan_t;
 
+static void closure_plan_free_surfaces(closure_plan_t *plan) {
+    cbm_store_free_lsp_surfaces(plan->stored_rows, plan->stored_count);
+    plan->stored_rows = NULL;
+    plan->stored_count = 0;
+}
+
 static void closure_plan_free(closure_plan_t *plan) {
     free(plan->files);
-    cbm_store_free_lsp_surfaces(plan->stored_rows, plan->stored_count);
+    cbm_compiler_runner_free(plan->compiler_preflight);
+    closure_plan_free_surfaces(plan);
     cbm_store_free_doc_links(plan->doc_rows, plan->doc_row_count);
     cbm_arena_destroy(&plan->include_arena);
     memset(plan, 0, sizeof(*plan));
@@ -1727,17 +1847,23 @@ static bool surface_name_set_put(CBMHashTable *set, const char *name) {
     if (!name[0] || cbm_ht_get(set, name)) {
         return true;
     }
-    char *copy = strdup(name);
+    char *copy = cbm_mem_strdup(CBM_MEM_CLASS_OTHER, name);
     if (!copy) {
         return false;
     }
     cbm_ht_set(set, copy, copy);
+    if (!cbm_ht_get(set, copy)) {
+        cbm_free(CBM_MEM_CLASS_OTHER, copy);
+        return false;
+    }
     return true;
 }
 
+static void surface_name_set_free(CBMHashTable *set);
+
 /* Short names a surface JSON defines ("lsp"[].sn plus "reg"[].n), as a
- * heap-keyed set. Returns NULL on parse failure — callers decline to FULL. */
-static CBMHashTable *surface_name_set(const char *defs_json) {
+ * heap-keyed set, or just the qualified external C definitions. */
+static CBMHashTable *surface_name_set(const char *defs_json, bool c_externals) {
     yyjson_doc *doc = yyjson_read(defs_json, strlen(defs_json), 0);
     if (!doc) {
         return NULL;
@@ -1750,8 +1876,8 @@ static CBMHashTable *surface_name_set(const char *defs_json) {
         yyjson_doc_free(doc);
         return NULL;
     }
-    const char *arr_keys[] = {"sn", "n"};
-    yyjson_val *arrs[] = {lsp, reg};
+    const char *arr_keys[] = {c_externals ? "qn" : "sn", "n"};
+    yyjson_val *arrs[] = {lsp, c_externals ? NULL : reg};
     for (int a = 0; a < 2; a++) {
         if (!arrs[a] || !yyjson_is_arr(arrs[a])) {
             continue;
@@ -1759,9 +1885,14 @@ static CBMHashTable *surface_name_set(const char *defs_json) {
         size_t idx, max;
         yyjson_val *item;
         yyjson_arr_foreach(arrs[a], idx, max, item) {
+            if (c_externals && !yyjson_get_bool(yyjson_obj_get(item, "ce"))) {
+                continue;
+            }
             const char *name = yyjson_get_str(yyjson_obj_get(item, arr_keys[a]));
-            if (name) {
-                (void)surface_name_set_put(set, name);
+            if ((c_externals && !name) || (name && !surface_name_set_put(set, name))) {
+                surface_name_set_free(set);
+                yyjson_doc_free(doc);
+                return NULL;
             }
         }
     }
@@ -1772,7 +1903,7 @@ static CBMHashTable *surface_name_set(const char *defs_json) {
 static void surface_name_free_visitor(const char *key, void *value, void *userdata) {
     (void)key;
     (void)userdata;
-    free(value); /* value IS the heap key copy */
+    cbm_free(CBM_MEM_CLASS_OTHER, value); /* value IS the heap key copy */
 }
 
 static void surface_name_set_free(CBMHashTable *set) {
@@ -1802,8 +1933,8 @@ static void surface_added_visitor(const char *key, void *value, void *userdata) 
  * edge-derived dependent set cannot see — those cases go to FULL. */
 static int surface_added_names(const char *stored_json, const char *fresh_json, bool *out_added) {
     *out_added = true; /* fail closed */
-    CBMHashTable *stored_set = surface_name_set(stored_json);
-    CBMHashTable *fresh_set = surface_name_set(fresh_json);
+    CBMHashTable *stored_set = surface_name_set(stored_json, false);
+    CBMHashTable *fresh_set = surface_name_set(fresh_json, false);
     int rc = (stored_set && fresh_set) ? 0 : -1;
     if (rc == 0) {
         surface_added_check_t check = {.stored_set = stored_set, .added = false};
@@ -1813,6 +1944,30 @@ static int surface_added_names(const char *stored_json, const char *fresh_json, 
     surface_name_set_free(stored_set);
     surface_name_set_free(fresh_set);
     return rc;
+}
+
+/* Changing linkage can create or remove ambiguity for a caller with no
+ * existing edge to this file. Body-only edits never reach this check. */
+static bool surface_c_externals_changed(const char *stored, const char *fresh) {
+    /* A declaration can gain its matching C++ signature without changing the
+     * target QN. The caller may not have an existing edge to that file. */
+    if ((stored && strstr(stored, "\"cps\":")) || (fresh && strstr(fresh, "\"cps\":")))
+        return true;
+    bool before = stored && strstr(stored, "\"ce\":true");
+    bool after = fresh && strstr(fresh, "\"ce\":true");
+    if (!before || !after) {
+        return before != after;
+    }
+    CBMHashTable *old = surface_name_set(stored, true);
+    CBMHashTable *now = surface_name_set(fresh, true);
+    surface_added_check_t check = {.stored_set = old, .added = true};
+    if (old && now && cbm_ht_count(old) == cbm_ht_count(now)) {
+        check.added = false;
+        cbm_ht_foreach(now, surface_added_visitor, &check);
+    }
+    surface_name_set_free(old);
+    surface_name_set_free(now);
+    return check.added;
 }
 
 /* ── Doc-link closure rules ───────────────────────────────────────
@@ -1880,8 +2035,8 @@ static void removed_name_visitor(const char *key, void *value, void *userdata) {
  * fresh_json is NULL: a deleted file). */
 static int surface_removed_names(const char *stored_json, const char *fresh_json,
                                  CBMHashTable *removed) {
-    CBMHashTable *stored_set = surface_name_set(stored_json);
-    CBMHashTable *fresh_set = fresh_json ? surface_name_set(fresh_json) : NULL;
+    CBMHashTable *stored_set = surface_name_set(stored_json, false);
+    CBMHashTable *fresh_set = fresh_json ? surface_name_set(fresh_json, false) : NULL;
     if (!stored_set || (fresh_json && !fresh_set)) {
         surface_name_set_free(stored_set);
         surface_name_set_free(fresh_set);
@@ -2084,35 +2239,395 @@ static void legacy_doc_free(legacy_doc_t *d) {
     memset(d, 0, sizeof(*d));
 }
 
+/* A header declaration can name a definition outside every imported module. */
+static bool closure_needs_cpp_registry(CBMFileResult *const *cache, int count) {
+    for (int i = 0; i < count; i++) {
+        const CBMFileResult *file = cache[i];
+        if (!file || file->lsp_skipped || !file->c_callee_count)
+            continue;
+        for (int j = 0; j < file->resolved_calls.count; j++) {
+            const char *reason = file->resolved_calls.items[j].reason;
+            if (reason && strcmp(reason, "cpp_header_declaration") == 0)
+                return true;
+        }
+    }
+    return false;
+}
+
 /* The shared cross-LSP registries of the engines whose languages the closure
  * re-resolves, built over every definition (the kept files' surfaces and the
  * closure's fresh ones), as the full pipeline builds them. */
-static void closure_build_registries(CBMArena *arena, const cbm_file_info_t *files, int count,
-                                     CBMLSPDef *defs, int def_count, CBMCrossLspRegistries *out) {
+static bool closure_build_registries(CBMArena *arena, CBMLSPDef *defs, int def_count,
+                                     CBMFileResult *const *cache, int ci,
+                                     const cbm_file_info_t *files,
+                                     CBMCrossLspRegistries *registries) {
+    CBMCompilerRun *run = registries->ctx->compiler_run;
     int engines = cbm_pxc_engine_count();
     for (int engine = 0; engine < engines; engine++) {
         bool wanted = false;
-        for (int i = 0; i < count && !wanted; i++) {
+        for (int i = 0; i < ci && !wanted; i++) {
             wanted = cbm_pxc_engine_of_lang(files[i].language) == engine;
         }
-        if (wanted) {
-            (void)cbm_pxc_build_engine_registry(engine, arena, defs, def_count, out);
+        if (run && !wanted) {
+            const CBMLanguage langs[] = {CBM_LANG_GO, CBM_LANG_TYPESCRIPT};
+            for (size_t i = 0; i < sizeof(langs) / sizeof(langs[0]); i++) {
+                if (cbm_pxc_engine_of_lang(langs[i]) == engine &&
+                    cbm_compiler_runner_facts(run, langs[i])) {
+                    wanted = true;
+                }
+            }
+        }
+        if (wanted && !cbm_pxc_build_engine_registry(engine, arena, defs, def_count, registries) &&
+            engine == cbm_pxc_engine_of_lang(CBM_LANG_CPP) && closure_needs_cpp_registry(cache, ci))
+            return false;
+    }
+    cbm_pxc_merge_compiler_registries(registries, arena, run);
+    return true;
+}
+
+static int closure_collect_defs(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed_files, int ci,
+                                CBMFileResult **cache, closure_resolve_t *closure,
+                                bool owner_walk_required, CBMCrossLspRegistries *registries,
+                                CBMLSPDef **defs, int *def_count) {
+    /* Fresh surfaces for the re-parsed files, from the same collect
+     * path a full build uses; then registries over stored + fresh. */
+    char **def_modules = cbm_pipeline_test_force_def_modules_null(ctx)
+                             ? NULL
+                             : (char **)calloc((size_t)ci, sizeof(char *));
+    closure->def_modules = def_modules;
+    closure->def_module_count = def_modules ? ci : 0;
+    int *def_starts = (int *)cbm_calloc(CBM_MEM_CLASS_EXTRACT, ((size_t)ci + 1) * sizeof(int));
+    int fresh_count = 0;
+    CBMLSPDef *fresh_defs =
+        def_modules && def_starts
+            ? cbm_pxc_collect_all_defs_ex(ctx, &closure->arena, cache, changed_files, ci,
+                                          ctx->project_name, def_modules, &fresh_count, def_starts,
+                                          &registries->packages)
+            : NULL;
+    if (fresh_count < 0 || (owner_walk_required && (!fresh_defs || fresh_count <= 0))) {
+        /* Do not substitute the previous generation's definitions for
+         * configured owners that failed fresh preparation. */
+        cbm_free(CBM_MEM_CLASS_EXTRACT, def_starts);
+        free(fresh_defs);
+        if (fresh_count == CBM_PXC_DEFS_OVER_BUDGET)
+            return CBM_PIPELINE_ABORT_OVER_BUDGET;
+        atomic_store(&ctx->test_declarations_failed, 1);
+        return CBM_PIPELINE_ABORT_PRESERVE_DB;
+    }
+    if ((fresh_defs || fresh_count == 0) && def_starts &&
+        cbm_lsp_surface_build_rows(ctx, ctx->project_name, cache, changed_files, ci, fresh_defs,
+                                   def_starts, &closure->fresh_rows, &closure->fresh_count) != 0) {
+        closure->fresh_rows = NULL;
+        closure->fresh_count = 0;
+    }
+    cbm_free(CBM_MEM_CLASS_EXTRACT, def_starts);
+
+    CBMLSPDef *all_defs = NULL;
+    size_t total = (size_t)closure->base_def_count + (size_t)fresh_count;
+    if (total > 0 && total <= INT_MAX && total <= SIZE_MAX / sizeof(*all_defs)) {
+        all_defs = cbm_arena_alloc(&closure->arena, total * sizeof(*all_defs));
+    }
+    if (total && (!all_defs || (fresh_count && !fresh_defs))) {
+        free(fresh_defs);
+        return CBM_PIPELINE_FORCE_FULL_REINDEX;
+    }
+    if (all_defs) {
+        CBMLSPDef *next = all_defs;
+        for (int i = 0; i < closure->base_row_count; i++) {
+            const rehydrated_row_t *row = &closure->base_rows[i];
+            if (row->count > 0) {
+                memcpy(next, row->defs, (size_t)row->count * sizeof(*next));
+                next += row->count;
+            }
+        }
+        if (fresh_count > 0) {
+            memcpy(next, fresh_defs, (size_t)fresh_count * sizeof(*next));
         }
     }
+    release_rehydrated_rows(closure);
+    free(fresh_defs);
+    *defs = all_defs;
+    *def_count = (int)total;
+    return 0;
+}
+
+/* Resolve the prepared cache and release it after the last borrower. */
+static int incremental_resolve_cached(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed_files,
+                                      int ci, CBMFileResult **cache, closure_resolve_t *closure,
+                                      int worker_count, _Atomic int64_t *shared_ids) {
+    struct timespec t;
+    int rc = 0;
+    cbm_clock_gettime(CLOCK_MONOTONIC, &t);
+    CBMLSPDef *all_defs = NULL;
+    int all_def_count = 0;
+    char **def_modules = NULL;
+    CBMModuleDefIndex *module_def_index = NULL;
+    CBMCrossLspRegistries cross_registries = {.ctx = ctx};
+    CBMArena legacy_cross_arena;
+    bool legacy_cross_arena_live = false;
+    bool owner_walk_required = atomic_load(&ctx->test_definition_owners_seen) != 0;
+    char cross_disabled[CBM_SZ_16];
+    if (owner_walk_required && cbm_safe_getenv("CBM_DISABLE_LSP_CROSS", cross_disabled,
+                                               sizeof(cross_disabled), NULL) != NULL) {
+        atomic_store(&ctx->test_declarations_failed, 1);
+        rc = CBM_PIPELINE_ABORT_PRESERVE_DB;
+        goto cross_resolve_cleanup;
+    }
+    if (closure) {
+        rc = closure_collect_defs(ctx, changed_files, ci, cache, closure, owner_walk_required,
+                                  &cross_registries, &all_defs, &all_def_count);
+        if (rc != 0)
+            goto cross_resolve_cleanup;
+        def_modules = closure->def_modules;
+        cbm_pxc_reconcile_cpp_namespace_defs(ctx->gbuf, all_defs, all_def_count);
+        module_def_index = cbm_pxc_build_module_def_index(all_defs, all_def_count);
+        if (all_defs && !closure_build_registries(&closure->arena, all_defs, all_def_count, cache,
+                                                  ci, changed_files, &cross_registries)) {
+            rc = CBM_PIPELINE_FORCE_FULL_REINDEX;
+            goto cross_resolve_cleanup;
+        }
+        cbm_log_info("incremental.closure_registries", "base", itoa_buf(closure->base_def_count),
+                     "fresh", itoa_buf(all_def_count - closure->base_def_count), "elapsed_ms",
+                     itoa_buf((int)elapsed_ms(t)));
+    } else if (owner_walk_required) {
+        /* The legacy route formerly passed no cross inputs. Prepare its
+         * changed-file definitions with the same helper as the full path;
+         * CALLS resolution still uses the loaded project-wide registry.
+         * Only configured owners require this additional cross walk. */
+        cbm_arena_init(&legacy_cross_arena);
+        legacy_cross_arena_live = true;
+        def_modules = cbm_arena_alloc(&legacy_cross_arena, (size_t)ci * sizeof(*def_modules));
+        if (def_modules) {
+            memset(def_modules, 0, (size_t)ci * sizeof(*def_modules));
+            all_defs = cbm_pxc_collect_all_defs_ex(
+                ctx, &legacy_cross_arena, cache, changed_files, ci, ctx->project_name, def_modules,
+                &all_def_count, NULL, &cross_registries.packages);
+        }
+        if (all_def_count == CBM_PXC_DEFS_OVER_BUDGET) {
+            rc = CBM_PIPELINE_ABORT_OVER_BUDGET;
+            goto cross_resolve_cleanup;
+        }
+        if (!all_defs || all_def_count <= 0) {
+            atomic_store(&ctx->test_declarations_failed, 1);
+            rc = CBM_PIPELINE_ABORT_PRESERVE_DB;
+            goto cross_resolve_cleanup;
+        }
+        cbm_pxc_reconcile_cpp_namespace_defs(ctx->gbuf, all_defs, all_def_count);
+        module_def_index = cbm_pxc_build_module_def_index(all_defs, all_def_count);
+    }
+    cbm_clock_gettime(CLOCK_MONOTONIC, &t);
+    cbm_doclinks_begin(ctx, changed_files, ci, cache);
+    rc = cbm_parallel_resolve(ctx, changed_files, ci, cache, shared_ids, worker_count, all_defs,
+                              all_def_count, def_modules, module_def_index, &cross_registries);
+    cbm_doclinks_end(ctx);
+
+cross_resolve_cleanup:
+    cbm_pipeline_site_scope_free(ctx->site_scope);
+    ctx->site_scope = NULL;
+    if (module_def_index) {
+        cbm_pxc_free_module_def_index(module_def_index);
+    }
+    if (rc == 0) {
+        rc = cbm_pipeline_check_cancel(ctx);
+    }
+    cbm_log_info("pass.timing", "pass", "incr_resolve", "elapsed_ms", itoa_buf((int)elapsed_ms(t)));
+    cbm_pipeline_sync_next_id(ctx->gbuf, shared_ids);
+    if (rc == 0) {
+        CBMFileResult **prior_cache = ctx->result_cache;
+        ctx->result_cache = cache;
+        cbm_pipeline_post_resolve_calls(ctx, changed_files, ci);
+        ctx->result_cache = prior_cache;
+    }
+    free_incremental_result_cache(cache, ci);
+    if (legacy_cross_arena_live) {
+        free(all_defs); /* array returned by the existing collect helper */
+        for (int i = 0; def_modules && i < ci; i++) {
+            free(def_modules[i]); /* existing module-QN helper ownership */
+        }
+        cbm_arena_destroy(&legacy_cross_arena);
+    }
+    return rc;
+}
+
+/* The interface pass needs the method sets of unmodified Go declarations.
+ * A receiver declared in a repaired file has a new id, so bind its surviving
+ * methods by their stored parent only after the fresh registry is ready. */
+static bool closure_go_methods(cbm_pipeline_ctx_t *ctx, const closure_resolve_t *closure) {
+    sqlite3 *db = cbm_store_get_db(closure->staging);
+    sqlite3_stmt *stmt = NULL;
+    const char *sql = "SELECT m.id,e.source_id,CASE WHEN e.source_id IS NULL THEN"
+                      " json_extract(m.properties,'$.parent_class') END FROM nodes m"
+                      " LEFT JOIN edges e ON e.target_id=m.id AND e.type='DEFINES_METHOD'"
+                      " WHERE m.project=?1 AND m.label='Method'";
+    if (sqlite3_prepare_v2(db, sql, CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK ||
+        sqlite3_bind_text(stmt, 1, ctx->project_name, CBM_NOT_FOUND, SQLITE_STATIC) != SQLITE_OK) {
+        sqlite3_finalize(stmt);
+        return false;
+    }
+    int rc;
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        const cbm_gbuf_node_t *method =
+            cbm_gbuf_find_by_id(ctx->gbuf, sqlite3_column_int64(stmt, 0));
+        if (!method || !cbm_pipeline_go_file(ctx, method->file_path))
+            continue;
+        int64_t id = sqlite3_column_int64(stmt, 1);
+        const cbm_gbuf_node_t *owner = cbm_gbuf_find_by_id(ctx->gbuf, id);
+        if (!id) {
+            const char *qn = (const char *)sqlite3_column_text(stmt, 2);
+            owner = qn ? cbm_gbuf_find_by_qn(ctx->gbuf, qn) : NULL;
+            if (!owner || owner->id <= closure->max_db_id)
+                continue;
+        }
+        if (cbm_pipeline_go_method_owned_by(ctx, owner, method) &&
+            cbm_gbuf_insert_edge(ctx->gbuf, owner->id, method->id, "DEFINES_METHOD", "{}") <= 0)
+            break;
+    }
+    sqlite3_finalize(stmt);
+    return rc == SQLITE_DONE;
+}
+
+static int incremental_extract_parallel(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed_files,
+                                        int ci, closure_resolve_t *closure, int worker_count) {
+    struct timespec t;
+    cbm_log_info("incremental.mode", "mode", "parallel", "workers", itoa_buf(worker_count),
+                 "changed", itoa_buf(ci));
+
+    _Atomic int64_t shared_ids;
+    atomic_init(&shared_ids, cbm_gbuf_next_id(ctx->gbuf));
+
+    CBMFileResult **cache;
+#if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
+    if (incr_test_take_result_cache_alloc_failure()) {
+        cache = NULL;
+    } else
+#endif
+    {
+        cache = (CBMFileResult **)calloc((size_t)ci, sizeof(CBMFileResult *));
+    }
+    if (!cache) {
+        cbm_log_error("incremental.err", "phase", "result_cache_alloc");
+        return CBM_NOT_FOUND;
+    }
+
+    cbm_clock_gettime(CLOCK_MONOTONIC, &t);
+    int rc = cbm_parallel_extract(ctx, changed_files, ci, cache, &shared_ids, worker_count);
+    if (rc == 0) {
+        rc = cbm_pipeline_check_cancel(ctx);
+    }
+    cbm_log_info("pass.timing", "pass", "incr_extract", "elapsed_ms", itoa_buf((int)elapsed_ms(t)));
+    if (rc != 0) {
+        free_incremental_result_cache(cache, ci);
+        return rc;
+    }
+    cbm_pipeline_sync_next_id(ctx->gbuf, &shared_ids);
+
+    cbm_clock_gettime(CLOCK_MONOTONIC, &t);
+    cbm_rust_scope_begin(ctx, changed_files, ci, cache);
+    rc = cbm_build_registry_from_cache(ctx, changed_files, ci, cache);
+    if (rc == 0 && closure && !closure_go_methods(ctx, closure))
+        rc = CBM_PIPELINE_ABORT_PRESERVE_DB;
+    if (rc == 0) {
+        rc = cbm_pipeline_check_cancel(ctx);
+    }
+    cbm_log_info("pass.timing", "pass", "incr_registry", "elapsed_ms",
+                 itoa_buf((int)elapsed_ms(t)));
+    if (rc != 0) {
+        free_incremental_result_cache(cache, ci);
+        return rc;
+    }
+    if (closure && closure->compiler_preflight) {
+        char error[256] = {0};
+        closure->compiler_run = cbm_compiler_runner_rebind(
+            closure->compiler_preflight, ctx->repo_path, closure->discovery,
+            closure->discovery_count, ctx->gbuf, ctx->cancelled, error, sizeof(error));
+        if (!closure->compiler_run) {
+            cbm_log_warn("incremental.compiler_rebind", "reason", error);
+            free_incremental_result_cache(cache, ci);
+            return cbm_compiler_runner_has_chunk_index(closure->compiler_preflight)
+                       ? CBM_PIPELINE_ABORT_PRESERVE_DB
+                       : CBM_NOT_FOUND;
+        }
+        ctx->compiler_run = closure->compiler_run;
+    }
+
+    /* Registry construction can materialize serial resource nodes after
+     * extraction established the workers' shared allocator. Hand the main
+     * buffer's monotonic watermark back to the workers before resolve-time
+     * synthetic nodes are created. */
+    int64_t registry_next_id = cbm_gbuf_next_id(ctx->gbuf);
+    if (registry_next_id > atomic_load(&shared_ids)) {
+        atomic_store(&shared_ids, registry_next_id);
+    }
+
+    /* The shared layer's scope (site_bind.h), sealed before the resolve
+     * workers start: the re-parsed files fresh, every other discovered
+     * file of a row language from its stored facts (closure repair). */
+    cbm_clock_gettime(CLOCK_MONOTONIC, &t);
+    ctx->site_scope = cbm_pipeline_site_scope_build(
+        ctx, changed_files, ci, cache, closure ? closure->all_files : NULL,
+        closure ? closure->all_count : 0, closure ? closure->stored_rows : NULL,
+        closure ? closure->stored_count : 0);
+    if (ctx->site_scope) {
+        cbm_log_info("pass.timing", "pass", "incr_site_scope", "elapsed_ms",
+                     itoa_buf((int)elapsed_ms(t)));
+    }
+    return incremental_resolve_cached(ctx, changed_files, ci, cache, closure, worker_count,
+                                      &shared_ids);
+}
+
+static bool incremental_needs_js_runtime(const cbm_file_info_t *changed, int count,
+                                         bool use_closure) {
+    if (!use_closure) {
+        return count > 0;
+    }
+    for (int i = 0; i < count; i++) {
+        if (cbm_pipeline_js_runtime_language(changed[i].language)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static int prepare_incremental_files(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *changed,
+                                     int count, const closure_resolve_t *closure,
+                                     const cbm_file_info_t *files, int file_count) {
+    if (incremental_needs_js_runtime(changed, count, closure != NULL)) {
+        int rc = cbm_pipeline_prepare_js_runtime(ctx, files, file_count);
+        if (rc) {
+            return rc;
+        }
+    }
+    for (int i = 0; i < count; i++) {
+        if (!cbm_pipeline_upsert_file(ctx->gbuf, ctx->project_name, changed[i].rel_path))
+            return CBM_PIPELINE_ABORT_PRESERVE_DB;
+    }
+    if (!closure)
+        return 0;
+    /* A dotted filename and a nested path can share a File QN. The missing
+     * path then has no stored package clause; rebuild from source. */
+    for (int i = 0; i < closure->all_count; i++) {
+        if (closure->all_files[i].language != CBM_LANG_GO)
+            continue;
+        const char *path = closure->all_files[i].rel_path;
+        const cbm_gbuf_node_t *file = cbm_pipeline_file_node(ctx->gbuf, ctx->project_name, path);
+        if (!file || !file->file_path || strcmp(file->file_path, path) != 0) {
+            cbm_log_info("delta.fallback", "reason", "go_file_path_collision");
+            return CBM_PIPELINE_FORCE_FULL_REINDEX;
+        }
+    }
+    return 0;
 }
 
 /* Run parallel or sequential extract+resolve for changed files. Any failure
  * aborts before persistence: the caller discards this in-memory graph and
  * preserves the old on-disk database and its retryable hashes. */
 static int run_extract_resolve(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed_files, int ci,
-                               closure_resolve_t *closure) {
-    struct timespec t;
-
-    /* Per-file LSP always runs (every mode). Cross-file LSP: the legacy
-     * partial route still skips it (NULL cross_registries below); the
-     * closure-repair route rebuilds the registries from persisted surfaces +
-     * this run's fresh parses and resolves with them — the same Tier-2 path
-     * a full build takes, which is what makes its output converge. */
+                               closure_resolve_t *closure, const cbm_file_info_t *files,
+                               int file_count) {
+    ctx->incremental_declarations = true;
+    int files_rc = prepare_incremental_files(ctx, changed_files, ci, closure, files, file_count);
+    if (files_rc)
+        return files_rc;
 
 #define MIN_FILES_FOR_PARALLEL_INCR 50
     int worker_count =
@@ -2121,326 +2636,132 @@ static int run_extract_resolve(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed
         closure != NULL || (worker_count > SKIP_ONE && ci > MIN_FILES_FOR_PARALLEL_INCR);
 
     if (use_parallel) {
-        cbm_log_info("incremental.mode", "mode", "parallel", "workers", itoa_buf(worker_count),
-                     "changed", itoa_buf(ci));
+        int rc = incremental_extract_parallel(ctx, changed_files, ci, closure, worker_count);
+        cbm_rust_scope_end(ctx);
+        return rc;
+    }
 
-        _Atomic int64_t shared_ids;
-        atomic_init(&shared_ids, cbm_gbuf_next_id(ctx->gbuf));
+    cbm_log_info("incremental.mode", "mode", "sequential", "changed", itoa_buf(ci));
 
-        CBMFileResult **cache;
-#if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
-        if (incr_test_take_result_cache_alloc_failure()) {
-            cache = NULL;
-        } else
-#endif
-        {
-            cache = (CBMFileResult **)calloc((size_t)ci, sizeof(CBMFileResult *));
-        }
+    /* Keep the definition pass's transformed/extracted result alive for
+     * the following resolution passes. This mirrors the full sequential
+     * pipeline and is required for transform-only inputs such as
+     * ObjectScript Studio Export XML, whose original source cannot be
+     * re-extracted directly by the call/usage/semantic passes. */
+    CBMFileResult **prior_cache = ctx->result_cache;
+    CBMFileResult **cache = prior_cache;
+    bool owns_cache = false;
+    if (!cache && ci > 0) {
+        cache = (CBMFileResult **)calloc((size_t)ci, sizeof(CBMFileResult *));
         if (!cache) {
             cbm_log_error("incremental.err", "phase", "result_cache_alloc");
             return CBM_NOT_FOUND;
         }
-
-        cbm_clock_gettime(CLOCK_MONOTONIC, &t);
-        int rc = cbm_parallel_extract(ctx, changed_files, ci, cache, &shared_ids, worker_count);
-        if (rc == 0) {
-            rc = cbm_pipeline_check_cancel(ctx);
-        }
-        cbm_log_info("pass.timing", "pass", "incr_extract", "elapsed_ms",
-                     itoa_buf((int)elapsed_ms(t)));
-        if (rc != 0) {
-            free_incremental_result_cache(cache, ci);
-            return rc;
-        }
-        cbm_pipeline_sync_next_id(ctx->gbuf, &shared_ids);
-
-        cbm_rust_scope_begin(ctx, changed_files, ci, cache);
-        cbm_clock_gettime(CLOCK_MONOTONIC, &t);
-        rc = cbm_build_registry_from_cache(ctx, changed_files, ci, cache);
-        if (rc == 0) {
-            rc = cbm_pipeline_check_cancel(ctx);
-        }
-        cbm_log_info("pass.timing", "pass", "incr_registry", "elapsed_ms",
-                     itoa_buf((int)elapsed_ms(t)));
-        if (rc != 0) {
-            cbm_rust_scope_end(ctx);
-            free_incremental_result_cache(cache, ci);
-            return rc;
-        }
-
-        /* Registry construction can materialize serial resource nodes after
-         * extraction established the workers' shared allocator. Hand the main
-         * buffer's monotonic watermark back to the workers before resolve-time
-         * synthetic nodes are created. */
-        int64_t registry_next_id = cbm_gbuf_next_id(ctx->gbuf);
-        if (registry_next_id > atomic_load(&shared_ids)) {
-            atomic_store(&shared_ids, registry_next_id);
-        }
-
-        /* The shared layer's scope (site_bind.h), sealed before the resolve
-         * workers start: the re-parsed files fresh, every other discovered
-         * file of a row language from its stored facts (closure repair). */
-        cbm_clock_gettime(CLOCK_MONOTONIC, &t);
-        ctx->site_scope = cbm_pipeline_site_scope_build(
-            ctx, changed_files, ci, cache, closure ? closure->all_files : NULL,
-            closure ? closure->all_count : 0, closure ? closure->stored_rows : NULL,
-            closure ? closure->stored_count : 0);
-        if (ctx->site_scope) {
-            cbm_log_info("pass.timing", "pass", "incr_site_scope", "elapsed_ms",
-                         itoa_buf((int)elapsed_ms(t)));
-        }
-
-        cbm_clock_gettime(CLOCK_MONOTONIC, &t);
-        CBMLSPDef *all_defs = NULL;
-        int all_def_count = 0;
-        char **def_modules = NULL;
-        CBMModuleDefIndex *module_def_index = NULL;
-        /* Every route hands the walks the context; only a closure above the
-         * floor builds shared registries into it. */
-        CBMCrossLspRegistries cross_registries;
-        memset(&cross_registries, 0, sizeof(cross_registries));
-        cross_registries.ctx = ctx;
-        CBMArena legacy_cross_arena;
-        bool legacy_cross_arena_live = false;
-        bool owner_walk_required = atomic_load(&ctx->test_definition_owners_seen) != 0;
-        char cross_disabled[CBM_SZ_16];
-        if (owner_walk_required && cbm_safe_getenv("CBM_DISABLE_LSP_CROSS", cross_disabled,
-                                                   sizeof(cross_disabled), NULL) != NULL) {
-            atomic_store(&ctx->test_declarations_failed, 1);
-            rc = CBM_PIPELINE_ABORT_PRESERVE_DB;
-            goto cross_resolve_cleanup;
-        }
-        if (closure) {
-            /* Fresh surfaces for the re-parsed files, from the same collect
-             * path a full build uses; then registries over stored + fresh. */
-            def_modules = cbm_pipeline_test_force_def_modules_null(ctx)
-                              ? NULL
-                              : (char **)calloc((size_t)ci, sizeof(char *));
-            int *def_starts =
-                (int *)cbm_calloc(CBM_MEM_CLASS_EXTRACT, ((size_t)ci + 1) * sizeof(int));
-            int fresh_count = 0;
-            CBMLSPDef *fresh_defs =
-                def_modules && def_starts
-                    ? cbm_pxc_collect_all_defs_ex(ctx, &closure->arena, cache, changed_files, ci,
-                                                  ctx->project_name, def_modules, &fresh_count,
-                                                  def_starts, &cross_registries.packages)
-                    : NULL;
-            if (fresh_count < 0 || (owner_walk_required && (!fresh_defs || fresh_count <= 0))) {
-                /* Do not substitute the previous generation's definitions for
-                 * configured owners that failed fresh preparation. */
-                cbm_free(CBM_MEM_CLASS_EXTRACT, def_starts);
-                free(fresh_defs);
-                closure->def_modules = def_modules;
-                closure->def_module_count = def_modules ? ci : 0;
-                def_modules = NULL;
-                if (fresh_count == CBM_PXC_DEFS_OVER_BUDGET) {
-                    rc = CBM_PIPELINE_ABORT_OVER_BUDGET;
-                } else {
-                    atomic_store(&ctx->test_declarations_failed, 1);
-                    rc = CBM_PIPELINE_ABORT_PRESERVE_DB;
-                }
-                goto cross_resolve_cleanup;
-            }
-            if ((fresh_defs || fresh_count == 0) && def_starts &&
-                cbm_lsp_surface_build_rows(ctx, ctx->project_name, cache, changed_files, ci,
-                                           fresh_defs, def_starts, &closure->fresh_rows,
-                                           &closure->fresh_count) != 0) {
-                closure->fresh_rows = NULL;
-                closure->fresh_count = 0;
-            }
-            cbm_free(CBM_MEM_CLASS_EXTRACT, def_starts);
-            all_def_count = closure->base_def_count + fresh_count;
-            if (all_def_count > 0) {
-                all_defs = (CBMLSPDef *)cbm_arena_alloc(&closure->arena,
-                                                        (size_t)all_def_count * sizeof(CBMLSPDef));
-            }
-            if (all_defs) {
-                if (closure->base_def_count > 0) {
-                    memcpy(all_defs, closure->base_defs,
-                           (size_t)closure->base_def_count * sizeof(CBMLSPDef));
-                }
-                if (fresh_count > 0) {
-                    memcpy(all_defs + closure->base_def_count, fresh_defs,
-                           (size_t)fresh_count * sizeof(CBMLSPDef));
-                }
-                cbm_pxc_reconcile_cpp_namespace_defs(ctx->gbuf, all_defs, all_def_count);
-                /* Every closure resolves against the shared registries a full
-                 * build uses: a per-file view holds only the file's own
-                 * module and imports, so a member typed through a sibling
-                 * file's import (etcd: s.read.X in v3_server.go, the field
-                 * and its import in server.go) found no type. Only the
-                 * engines of the closure's languages are built. */
-                closure_build_registries(&closure->arena, changed_files, ci, all_defs,
-                                         all_def_count, &cross_registries);
-                module_def_index = cbm_pxc_build_module_def_index(all_defs, all_def_count);
-            } else {
-                all_def_count = 0;
-            }
-            free(fresh_defs);
-            /* The resolve workers borrow def_modules strings; ownership moves
-             * to the closure ctx so they outlive resolve + calls. */
-            closure->def_modules = def_modules;
-            closure->def_module_count = def_modules ? ci : 0;
-            def_modules = NULL;
-            cbm_log_info("incremental.closure_registries", "base",
-                         itoa_buf(closure->base_def_count), "fresh", itoa_buf(fresh_count),
-                         "elapsed_ms", itoa_buf((int)elapsed_ms(t)));
-        } else if (owner_walk_required) {
-            /* The legacy route formerly passed no cross inputs. Prepare its
-             * changed-file definitions with the same helper as the full path;
-             * CALLS resolution still uses the loaded project-wide registry.
-             * Only configured owners require this additional cross walk. */
-            cbm_arena_init(&legacy_cross_arena);
-            legacy_cross_arena_live = true;
-            def_modules = cbm_arena_alloc(&legacy_cross_arena, (size_t)ci * sizeof(*def_modules));
-            if (def_modules) {
-                memset(def_modules, 0, (size_t)ci * sizeof(*def_modules));
-                all_defs = cbm_pxc_collect_all_defs_ex(
-                    ctx, &legacy_cross_arena, cache, changed_files, ci, ctx->project_name,
-                    def_modules, &all_def_count, NULL, &cross_registries.packages);
-            }
-            if (!all_defs || all_def_count <= 0) {
-                if (all_def_count == CBM_PXC_DEFS_OVER_BUDGET) {
-                    rc = CBM_PIPELINE_ABORT_OVER_BUDGET;
-                } else {
-                    atomic_store(&ctx->test_declarations_failed, 1);
-                    rc = CBM_PIPELINE_ABORT_PRESERVE_DB;
-                }
-                goto cross_resolve_cleanup;
-            }
-            cbm_pxc_reconcile_cpp_namespace_defs(ctx->gbuf, all_defs, all_def_count);
-            module_def_index = cbm_pxc_build_module_def_index(all_defs, all_def_count);
-        }
-        cbm_clock_gettime(CLOCK_MONOTONIC, &t);
-        cbm_doclinks_begin(ctx, changed_files, ci, cache);
-        rc = cbm_parallel_resolve(
-            ctx, changed_files, ci, cache, &shared_ids, worker_count, all_defs, all_def_count,
-            closure ? closure->def_modules : def_modules, module_def_index, &cross_registries);
-        cbm_doclinks_end(ctx);
-
-    cross_resolve_cleanup:
-        cbm_pipeline_site_scope_free(ctx->site_scope);
-        ctx->site_scope = NULL;
-        cbm_rust_scope_end(ctx);
-        if (module_def_index) {
-            cbm_pxc_free_module_def_index(module_def_index);
-        }
-        if (rc == 0) {
-            rc = cbm_pipeline_check_cancel(ctx);
-        }
-        cbm_log_info("pass.timing", "pass", "incr_resolve", "elapsed_ms",
-                     itoa_buf((int)elapsed_ms(t)));
-        cbm_pipeline_sync_next_id(ctx->gbuf, &shared_ids);
-        /* The post-resolve step's calls slot for the re-parsed files, as both
-         * full builds run it after resolve (pass_calls.c, pipeline.c): FastAPI
-         * Depends() edges. The repair purged every edge out of these files, so
-         * without this step an edit dropped them until the next full build.
-         * Edges out of the other files are not touched, and those into the
-         * re-parsed files come back with the inbound snapshot (sources outside
-         * the repaired set only), so no edge is doubled; an edge the edit
-         * removed is simply not emitted again. */
-        if (rc == 0) {
-            CBMFileResult **prior_cache = ctx->result_cache;
-            ctx->result_cache = cache;
-            cbm_pipeline_post_resolve_calls(ctx, changed_files, ci);
-            ctx->result_cache = prior_cache;
-        }
-        free_incremental_result_cache(cache, ci);
-        if (legacy_cross_arena_live) {
-            free(all_defs); /* array returned by the existing collect helper */
-            if (def_modules) {
-                for (int i = 0; i < ci; i++) {
-                    free(def_modules[i]); /* existing module-QN helper ownership */
-                }
-            }
-            cbm_arena_destroy(&legacy_cross_arena);
-        }
-        return rc;
-    } else {
-        cbm_log_info("incremental.mode", "mode", "sequential", "changed", itoa_buf(ci));
-
-        /* Keep the definition pass's transformed/extracted result alive for
-         * the following resolution passes. This mirrors the full sequential
-         * pipeline and is required for transform-only inputs such as
-         * ObjectScript Studio Export XML, whose original source cannot be
-         * re-extracted directly by the call/usage/semantic passes. */
-        CBMFileResult **prior_cache = ctx->result_cache;
-        CBMFileResult **cache = prior_cache;
-        bool owns_cache = false;
-        if (!cache && ci > 0) {
-            cache = (CBMFileResult **)calloc((size_t)ci, sizeof(CBMFileResult *));
-            if (!cache) {
-                cbm_log_error("incremental.err", "phase", "result_cache_alloc");
-                return CBM_NOT_FOUND;
-            }
-            ctx->result_cache = cache;
-            owns_cache = true;
-        }
-        int rc = cbm_pipeline_pass_definitions(ctx, changed_files, ci);
-        if (rc == 0) {
-            rc = cbm_pipeline_check_cancel(ctx);
-        }
-        /* Keep ordinary legacy routing unchanged; configured owners require
-         * the same origin-aware cross pass as a full sequential run. */
-        if (rc == 0 && atomic_load(&ctx->test_definition_owners_seen)) {
-            rc = cbm_pipeline_pass_lsp_cross(ctx, changed_files, ci, cache);
-        }
-        if (rc == 0) {
-            rc = cbm_pipeline_pass_calls(ctx, changed_files, ci);
-        }
-        if (rc == 0) {
-            rc = cbm_pipeline_check_cancel(ctx);
-        }
-        if (rc == 0) {
-            rc = cbm_pipeline_pass_usages(ctx, changed_files, ci);
-        }
-        if (rc == 0) {
-            rc = cbm_pipeline_check_cancel(ctx);
-        }
-        if (rc == 0) {
-            rc = cbm_pipeline_pass_semantic(ctx, changed_files, ci);
-        }
-        if (rc == 0) {
-            rc = cbm_pipeline_check_cancel(ctx);
-        }
-        if (rc == 0) {
-            (void)cbm_pipeline_pass_doc_links(ctx, changed_files, ci);
-        }
-        /* the definitions pass built the shared layer's scope */
-        cbm_pipeline_site_scope_free(ctx->site_scope);
-        ctx->site_scope = NULL;
-        cbm_rust_scope_end(ctx);
-        if (owns_cache) {
-            free_incremental_result_cache(cache, ci);
-            ctx->result_cache = prior_cache;
-        }
-        /* Cross results borrow these registries/module strings through the
-         * last consumer above, exactly as in the full sequential driver. */
-        if (ctx->seq_cross_arena_live) {
-            cbm_arena_destroy(&ctx->seq_cross_arena);
-            ctx->seq_cross_arena_live = false;
-        }
-        if (ctx->seq_cross_def_modules) {
-            for (int i = 0; i < ctx->seq_cross_def_module_count; i++) {
-                free(ctx->seq_cross_def_modules[i]);
-            }
-            free(ctx->seq_cross_def_modules);
-            ctx->seq_cross_def_modules = NULL;
-            ctx->seq_cross_def_module_count = 0;
-        }
-        return rc;
+        ctx->result_cache = cache;
+        owns_cache = true;
     }
+    int rc = cbm_pipeline_pass_definitions(ctx, changed_files, ci);
+    if (rc == 0) {
+        rc = cbm_pipeline_check_cancel(ctx);
+    }
+    if (rc == 0) {
+        /* Configured owners require the full origin-aware cross pass. The
+         * legacy partial scan can replay exact TS exports from graph evidence. */
+        if (atomic_load(&ctx->test_definition_owners_seen))
+            rc = cbm_pipeline_pass_lsp_cross(ctx, changed_files, ci, cache);
+        else
+            rc = cbm_pipeline_replay_ts_import_calls(ctx, changed_files, ci, cache);
+    }
+    if (rc == 0) {
+        rc = cbm_pipeline_pass_calls(ctx, changed_files, ci);
+    }
+    if (rc == 0) {
+        rc = cbm_pipeline_check_cancel(ctx);
+    }
+    if (rc == 0) {
+        rc = cbm_pipeline_pass_usages(ctx, changed_files, ci);
+    }
+    if (rc == 0) {
+        rc = cbm_pipeline_check_cancel(ctx);
+    }
+    if (rc == 0) {
+        rc = cbm_pipeline_pass_semantic(ctx, changed_files, ci);
+    }
+    if (rc == 0) {
+        rc = cbm_pipeline_check_cancel(ctx);
+    }
+    if (rc == 0) {
+        (void)cbm_pipeline_pass_doc_links(ctx, changed_files, ci);
+    }
+    /* the definitions pass built the shared layer's scope */
+    cbm_pipeline_site_scope_free(ctx->site_scope);
+    ctx->site_scope = NULL;
+    cbm_rust_scope_end(ctx);
+    if (owns_cache) {
+        free_incremental_result_cache(cache, ci);
+        ctx->result_cache = prior_cache;
+    }
+    /* Cross results borrow these registries/module strings through the
+     * last consumer above, exactly as in the full sequential driver. */
+    if (ctx->seq_cross_arena_live) {
+        cbm_arena_destroy(&ctx->seq_cross_arena);
+        ctx->seq_cross_arena_live = false;
+    }
+    if (ctx->seq_cross_def_modules) {
+        for (int i = 0; i < ctx->seq_cross_def_module_count; i++) {
+            free(ctx->seq_cross_def_modules[i]);
+        }
+        free(ctx->seq_cross_def_modules);
+        ctx->seq_cross_def_modules = NULL;
+        ctx->seq_cross_def_module_count = 0;
+    }
+    return rc;
 }
 
-/* Run post-extraction passes (tests, decorator tags, configlink).
- *
- * score_importance: false on the closure-delta route, whose ctx->gbuf is a
- * PROXY buffer — cbm_delta_preseed fills it with id/label/name/qn/file_path
- * and no project-wide edges, so an in-memory score there would read a
- * near-zero in-degree and cbm_delta_patch would persist it. That route scores
- * in SQL instead, after the patch; see cbm_pipeline_importance_recompute_store. */
+/* Closure proxies carry fingerprints but lack project-wide edges. Compute
+ * semantics and importance from the patched store on that route. */
+static int run_graph_postpasses(cbm_pipeline_ctx_t *ctx, bool complete_graph) {
+    struct timespec t;
+    int rc;
+
+    /* SIMILAR_TO + SEMANTICALLY_RELATED edges only in moderate/full modes.
+     * Fast mode runs the semantic pass only for doc -> code candidates
+     * (doc_candidates explicitly on), doc-only: no edges. */
+    if (ctx->mode <= CBM_MODE_MODERATE) {
+        cbm_clock_gettime(CLOCK_MONOTONIC, &t);
+        rc = cbm_pipeline_pass_similarity(ctx);
+        cbm_log_info("pass.timing", "pass", "incr_similarity", "elapsed_ms",
+                     itoa_buf((int)elapsed_ms(t)));
+        if (rc < 0 || cbm_pipeline_check_cancel(ctx)) {
+            return rc < 0 ? rc : CBM_NOT_FOUND;
+        }
+    }
+    if (complete_graph &&
+        (ctx->mode <= CBM_MODE_MODERATE || cbm_pipeline_doc_candidates_enabled(ctx->pipeline))) {
+        cbm_clock_gettime(CLOCK_MONOTONIC, &t);
+        rc = cbm_pipeline_pass_semantic_edges(ctx);
+        cbm_log_info("pass.timing", "pass", "incr_semantic_edges", "elapsed_ms",
+                     itoa_buf((int)elapsed_ms(t)));
+        if (rc < 0 || cbm_pipeline_check_cancel(ctx)) {
+            return rc < 0 ? rc : CBM_NOT_FOUND;
+        }
+    }
+
+    /* Closure repair scores importance on the patched store. */
+    if (complete_graph) {
+        cbm_clock_gettime(CLOCK_MONOTONIC, &t);
+        cbm_pipeline_pass_importance(ctx);
+        cbm_log_info("pass.timing", "pass", "incr_importance", "elapsed_ms",
+                     itoa_buf((int)elapsed_ms(t)));
+    }
+    if (cbm_pipeline_check_cancel(ctx)) {
+        return CBM_NOT_FOUND;
+    }
+    return 0;
+}
+
 static int run_postpasses(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed_files, int ci,
-                          const char *project, bool score_importance) {
+                          const char *project, bool complete_graph) {
     struct timespec t;
 
     cbm_clock_gettime(CLOCK_MONOTONIC, &t);
@@ -2500,49 +2821,48 @@ static int run_postpasses(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed_file
         return rc < 0 ? rc : CBM_NOT_FOUND;
     }
 
-    /* SIMILAR_TO + SEMANTICALLY_RELATED edges only in moderate/full modes.
-     * Fast mode runs the semantic pass only for doc -> code candidates
-     * (doc_candidates explicitly on), doc-only: no edges. */
-    if (ctx->mode <= CBM_MODE_MODERATE) {
-        cbm_clock_gettime(CLOCK_MONOTONIC, &t);
-        rc = cbm_pipeline_pass_similarity(ctx);
-        cbm_log_info("pass.timing", "pass", "incr_similarity", "elapsed_ms",
-                     itoa_buf((int)elapsed_ms(t)));
-        if (rc < 0 || cbm_pipeline_check_cancel(ctx)) {
-            return rc < 0 ? rc : CBM_NOT_FOUND;
-        }
-    }
-    if (ctx->mode <= CBM_MODE_MODERATE || cbm_pipeline_doc_candidates_enabled(ctx->pipeline)) {
-        cbm_clock_gettime(CLOCK_MONOTONIC, &t);
-        rc = cbm_pipeline_pass_semantic_edges(ctx);
-        cbm_log_info("pass.timing", "pass", "incr_semantic_edges", "elapsed_ms",
-                     itoa_buf((int)elapsed_ms(t)));
-        if (rc < 0 || cbm_pipeline_check_cancel(ctx)) {
-            return rc < 0 ? rc : CBM_NOT_FOUND;
-        }
-    }
+    return run_graph_postpasses(ctx, complete_graph);
+}
 
-    /* Importance last, in EVERY mode — same ordering rule as the full path: it
-     * reads CALLS/USAGE (re-extraction, above) and TESTS (pass_tests, first in
-     * this function).
-     *
-     * ONLY on the legacy-partial route, where ctx->gbuf really is the whole
-     * project rehydrated by cbm_gbuf_load_from_db — those nodes already carry
-     * an "importance" key from the previous run, and the write-back overwrites
-     * it in place rather than appending a duplicate. The closure-delta route
-     * passes score_importance = false and rescores in SQL after its patch,
-     * because its buffer holds proxies without project-wide edges. */
-    if (score_importance) {
-        cbm_clock_gettime(CLOCK_MONOTONIC, &t);
-        cbm_pipeline_pass_importance(ctx);
-        cbm_log_info("pass.timing", "pass", "incr_importance", "elapsed_ms",
-                     itoa_buf((int)elapsed_ms(t)));
+static bool rebuild_delta_semantics(cbm_store_t *stage, cbm_pipeline_ctx_t *ctx) {
+    cbm_gbuf_t *gbuf = cbm_gbuf_new(ctx->project_name, ctx->repo_path);
+    if (!gbuf)
+        return false;
+    ctx->gbuf = gbuf;
+    /* The patched store has the complete CALLS set and function metadata.
+     * Keep the delta route's existing policy for retained doc candidates. */
+    bool run = ctx->mode <= CBM_MODE_MODERATE || cbm_pipeline_doc_candidates_enabled(ctx->pipeline);
+    bool ok = !run || (cbm_gbuf_load_semantic_corpus(gbuf, stage) == 0 &&
+                       cbm_pipeline_pass_semantic_edges(ctx) == 0);
+    ok = ok && !cbm_pipeline_check_cancel(ctx) && cbm_gbuf_replace_semantic_rows(gbuf, stage) == 0;
+    cbm_gbuf_free(gbuf);
+    ctx->gbuf = NULL;
+    return ok;
+}
+
+static int patch_delta_graph(cbm_store_t *staging, cbm_pipeline_ctx_t *ctx, int64_t max_db_id,
+                             const cbm_delta_saved_edge_t *snapshot, int snapshot_count) {
+    struct timespec t;
+    cbm_clock_gettime(CLOCK_MONOTONIC, &t);
+    int rc =
+        cbm_delta_patch(staging, ctx->project_name, ctx->gbuf, max_db_id, snapshot, snapshot_count);
+    cbm_registry_free(ctx->registry);
+    ctx->registry = NULL;
+    cbm_gbuf_free(ctx->gbuf);
+    ctx->gbuf = NULL;
+    if (rc != 0)
+        return CBM_PIPELINE_FORCE_FULL_REINDEX;
+    cbm_log_info("delta.patch_done", "elapsed_ms", itoa_buf((int)elapsed_ms(t)));
+    cbm_clock_gettime(CLOCK_MONOTONIC, &t);
+    if (!rebuild_delta_semantics(staging, ctx)) {
+        cbm_log_error("delta.err", "phase", "semantic_rebuild");
+        return CBM_PIPELINE_ABORT_PRESERVE_DB;
     }
-    if (cbm_pipeline_check_cancel(ctx)) {
-        return CBM_NOT_FOUND;
-    }
+    cbm_log_info("pass.timing", "pass", "delta_semantic_edges", "elapsed_ms",
+                 itoa_buf((int)elapsed_ms(t)));
     return 0;
 }
+
 /* Publish the test-only legacy partial result through the same atomic
  * generation boundary as full indexing. */
 typedef struct {
@@ -2551,17 +2871,19 @@ typedef struct {
     bool failed;
 } legacy_doc_rows_t;
 
-static int dump_and_persist(cbm_gbuf_t *gbuf, const char *db_path, const char *project,
-                            atomic_int *cancelled, const cbm_file_hash_t *manifest,
-                            int manifest_count, const cbm_coverage_row_t *cov, int cov_count,
+static int dump_and_persist(cbm_pipeline_t *p, cbm_gbuf_t *gbuf, const char *db_path,
+                            const char *project, atomic_int *cancelled,
+                            const cbm_file_hash_t *manifest, int manifest_count,
+                            const cbm_coverage_row_t *cov, int cov_count,
                             const cbm_coverage_meta_t *meta_template,
                             const cbm_lsp_surface_row_t *surface_rows, int surface_row_count,
                             legacy_doc_rows_t doc, const cbm_doc_candidate_t *doc_candidates,
-                            int doc_candidate_count) {
+                            int doc_candidate_count, cbm_call_site_spool_t *call_site_spool) {
     struct timespec t;
     cbm_clock_gettime(CLOCK_MONOTONIC, &t);
     cbm_pipeline_generation_t generation = {
         .gbuf = gbuf,
+        .pipeline = p,
         .final_db_path = db_path,
         .project = project,
         .cancelled = cancelled,
@@ -2569,6 +2891,8 @@ static int dump_and_persist(cbm_gbuf_t *gbuf, const char *db_path, const char *p
         .manifest_count = manifest_count,
         .coverage = cov,
         .coverage_count = cov_count,
+        .call_site_spool = call_site_spool,
+        .call_site_baseline = db_path,
         .coverage_meta = meta_template ? *meta_template : (cbm_coverage_meta_t){0},
         .surface_rows = surface_rows,
         .surface_row_count = surface_row_count,
@@ -2597,18 +2921,17 @@ typedef struct {
     int row_count;
     int worker_id;
     int worker_count;
-    CBMArena *arena;      /* this worker's arena (owned by cr) */
-    CBMLSPDef **row_defs; /* per-row result pointers */
-    int *row_counts;      /* per-row def counts; -1 = decode failure */
+    CBMArena *arena; /* this worker's arena (owned by cr) */
+    CBMArena *arrays;
+    rehydrated_row_t *decoded;
 } rehydrate_worker_t;
 
 static void *rehydrate_worker(void *arg) {
     rehydrate_worker_t *w = (rehydrate_worker_t *)arg;
     for (int i = w->worker_id; i < w->row_count; i += w->worker_count) {
-        CBMLSPDef *defs = NULL;
-        int count = cbm_lsp_surface_defs_from_json(w->arena, w->rows[i]->defs_json, &defs);
-        w->row_defs[i] = defs;
-        w->row_counts[i] = count;
+        rehydrated_row_t *row = &w->decoded[i];
+        row->count =
+            cbm_lsp_surface_decode_row(w->arena, w->arrays, w->rows[i]->defs_json, &row->defs);
     }
     return NULL;
 }
@@ -2637,6 +2960,8 @@ static int closure_probe_surfaces(cbm_pipeline_t *p, const char *project,
         .project_name = project,
         .repo_path = cbm_pipeline_repo_path(p),
         .indexed_files = indexed_files,
+        .js_package_modes = cbm_pipeline_js_package_modes(p),
+        .js_package_entries = cbm_pipeline_js_package_entries(p),
         .gbuf = probe_gbuf,
         .registry = NULL,
         .cancelled = cbm_pipeline_cancelled_ptr(p),
@@ -3569,16 +3894,56 @@ static bool closure_vb_types_decline(const char *rel_path, const char *stored_js
     return cbm_lsp_surface_key_changed(stored_json, fresh_json, "vb") != 0;
 }
 
-static bool closure_is_swift_manifest(const char *path) {
-    const char *slash = strrchr(path, '/');
-    return strcmp(slash ? slash + SKIP_ONE : path, "Package.swift") == 0;
+static bool closure_go_package_variables(const char *json) {
+    if (!json || !strstr(json, "\"Variable\""))
+        return false;
+    yyjson_doc *doc = yyjson_read(json, strlen(json), 0);
+    if (!doc)
+        return true;
+    yyjson_val *defs = yyjson_obj_get(yyjson_doc_get_root(doc), "lsp");
+    yyjson_arr_iter iter = yyjson_arr_iter_with(defs);
+    yyjson_val *def;
+    bool found = false;
+    while ((def = yyjson_arr_iter_next(&iter))) {
+        if (yyjson_equals_str(yyjson_obj_get(def, "lb"), "Variable") &&
+            yyjson_is_str(yyjson_obj_get(def, "ret"))) {
+            found = true;
+            break;
+        }
+    }
+    yyjson_doc_free(doc);
+    return found;
 }
 
-static const cbm_file_hash_t *closure_next_swift_manifest(const cbm_file_hash_t *rows, int count,
-                                                          int *cursor) {
+/* A new declaration can make an unresolved selector bind in an untouched file. */
+static bool closure_go_package_surface_changed(const closure_plan_t *plan, const char *path,
+                                               const char *fresh_json) {
+    if (!cbm_pipeline_go_file(NULL, path))
+        return false;
+    if (closure_go_package_variables(fresh_json))
+        return true;
+    const char *slash = strrchr(path, '/');
+    size_t prefix = slash ? (size_t)(slash - path + 1) : 0;
+    for (int i = 0; i < plan->stored_count; i++) {
+        const cbm_lsp_surface_row_t *row = &plan->stored_rows[i];
+        if (strncmp(row->rel_path, path, prefix) == 0 && !strchr(row->rel_path + prefix, '/') &&
+            closure_go_package_variables(row->defs_json))
+            return true;
+    }
+    return false;
+}
+
+static bool closure_is_package_manifest(const char *path) {
+    const char *slash = strrchr(path, '/');
+    return strcmp(slash ? slash + SKIP_ONE : path, "Package.swift") == 0 ||
+           cbm_pipeline_is_js_package(path);
+}
+
+static const cbm_file_hash_t *closure_next_package_manifest(const cbm_file_hash_t *rows, int count,
+                                                            int *cursor) {
     while (*cursor < count) {
         const cbm_file_hash_t *row = &rows[(*cursor)++];
-        if (closure_is_swift_manifest(row->rel_path)) {
+        if (closure_is_package_manifest(row->rel_path)) {
             return row;
         }
     }
@@ -3610,21 +3975,21 @@ static bool closure_metadata_current(bool metadata_current, const cbm_file_hash_
     }
     int new_cursor = 0;
     int new_count = 0;
-    const cbm_file_hash_t *row = closure_next_swift_manifest(fresh, fresh_count, &new_cursor);
+    const cbm_file_hash_t *row = closure_next_package_manifest(fresh, fresh_count, &new_cursor);
     while (row) {
         cbm_ht_set(by_path, row->rel_path, (void *)row->sha256);
         new_count++;
-        row = closure_next_swift_manifest(fresh, fresh_count, &new_cursor);
+        row = closure_next_package_manifest(fresh, fresh_count, &new_cursor);
     }
     bool current = cbm_ht_count(by_path) == (uint32_t)new_count;
     int old_cursor = 0;
     int old_count = 0;
-    row = closure_next_swift_manifest(stored, stored_count, &old_cursor);
+    row = closure_next_package_manifest(stored, stored_count, &old_cursor);
     while (current && row) {
         const char *sha = cbm_ht_get(by_path, row->rel_path);
         current = sha && strcmp(sha, row->sha256) == 0;
         old_count++;
-        row = closure_next_swift_manifest(stored, stored_count, &old_cursor);
+        row = closure_next_package_manifest(stored, stored_count, &old_cursor);
     }
     cbm_ht_free(by_path);
     return current && old_count == new_count;
@@ -4097,11 +4462,28 @@ done:
     return why;
 }
 
+static const char *closure_source_decline(char *const *paths, int count) {
+    for (int i = 0; i < count; i++) {
+        /* GRPC_CALLS points to a synthetic route, so a changed generated
+         * method constant may leave no recorded dependency to its file. */
+        if (cbm_str_ends_with(paths[i], "_grpc.pb.go")) {
+            return "go_grpc_declarations_changed";
+        }
+        /* A doc-link scope input affects other files outside its surface. */
+        if (cbm_doclinks_is_scope_input(paths[i])) {
+            return "doc_scope_input_changed";
+        }
+    }
+    return NULL;
+}
+
 static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *project,
                             cbm_file_info_t *files, int file_count, const cbm_file_hash_t *stored,
                             int stored_count, const cbm_file_hash_t *fresh, int fresh_count,
-                            closure_plan_t *plan) {
+                            closure_plan_t *plan, const CBMHashTable *compiler_seeds) {
+    CBMCompilerRun *preflight = plan->compiler_preflight;
     memset(plan, 0, sizeof(*plan));
+    plan->compiler_preflight = preflight;
     struct timespec t;
     cbm_clock_gettime(CLOCK_MONOTONIC, &t);
     const char *decline = NULL;
@@ -4145,6 +4527,10 @@ static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *p
     for (int i = 0; i < stored_count; i++) {
         cbm_ht_set(stored_by_path, stored[i].rel_path, (void *)&stored[i]);
     }
+    for (int i = 0; i < file_count; i++) {
+        if (compiler_seeds && cbm_ht_get(compiler_seeds, files[i].rel_path))
+            cbm_ht_set(closure_set, files[i].rel_path, files[i].rel_path);
+    }
 
     /* Delta classification straight from the semantic manifests (content
      * hashes, not mtimes). Virtual entries are config/lockfile digests —
@@ -4156,12 +4542,17 @@ static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *p
         decline = "alloc";
         goto done;
     }
-    plan_aliases = cbm_load_path_aliases_excluded(cbm_pipeline_repo_path(p), NULL, 0);
-    bool governed_seeded = false;
+    char **excluded_dirs = NULL;
+    int excluded_count = 0;
+    cbm_pipeline_get_excluded(p, &excluded_dirs, &excluded_count);
+    plan_aliases =
+        cbm_load_path_aliases_excluded(cbm_pipeline_repo_path(p), excluded_dirs, excluded_count);
+    bool governed_seeded = cbm_ht_count(closure_set) != 0;
+    bool js_runtime_changed = false;
     for (int i = 0; i < fresh_count; i++) {
         const cbm_file_hash_t *old_row = cbm_ht_get(stored_by_path, fresh[i].rel_path);
         bool synthetic = semantic_manifest_is_virtual_path(fresh[i].rel_path);
-        bool discovered = cbm_ht_get(files_by_path, fresh[i].rel_path) != NULL;
+        const cbm_file_info_t *discovered = cbm_ht_get(files_by_path, fresh[i].rel_path);
         bool delta = !old_row || strcmp(old_row->sha256, fresh[i].sha256) != 0;
         if (!delta) {
             continue;
@@ -4183,6 +4574,8 @@ static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *p
                 goto done;
             }
             changed_paths[n_changed++] = (char *)fresh[i].rel_path;
+            js_runtime_changed |= cbm_pipeline_js_runtime_language(discovered->language) ||
+                                  closure_is_alias_config(plan_aliases, fresh[i].rel_path);
             /* A sibling tsconfig a solution config references is also a
              * discovered file; the sources it governs still re-resolve. */
             closure_seed_alias_config(plan_aliases, closure_set, files, file_count,
@@ -4195,6 +4588,7 @@ static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *p
              * the closure directly and propagate nowhere. */
             closure_seed_governed(closure_set, files, file_count, fresh[i].rel_path);
             governed_seeded = true;
+            js_runtime_changed = true;
             continue;
         }
         decline = "control_file_changed";
@@ -4202,12 +4596,20 @@ static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *p
     }
     for (int i = 0; i < stored_count; i++) {
         if (!cbm_ht_get(fresh_by_path, stored[i].rel_path)) {
+            if (semantic_manifest_is_virtual_path(stored[i].rel_path)) {
+                decline = "semantic_input_changed";
+                goto done;
+            }
+            js_runtime_changed |=
+                cbm_pipeline_js_runtime_language(cbm_language_for_filename(stored[i].rel_path)) ||
+                cbm_str_ends_with(stored[i].rel_path, ".json");
             if (!cbm_ht_get(files_by_path, stored[i].rel_path) &&
                 closure_is_alias_config(plan_aliases, stored[i].rel_path)) {
                 /* Removed alias config: its governed files resolve without
                  * it now; the config's own manifest row simply disappears. */
                 closure_seed_governed(closure_set, files, file_count, stored[i].rel_path);
                 governed_seeded = true;
+                js_runtime_changed = true;
                 continue;
             }
             /* Gone from the manifest: deleted or newly ignored. Its nodes
@@ -4220,13 +4622,15 @@ static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *p
         decline = "no_file_delta";
         goto done;
     }
-    /* A doc-link scope input scopes files other than itself and has no scope
-     * blob the surface comparison below could judge. */
-    for (int i = 0; i < n_changed + n_deleted; i++) {
-        if (cbm_doclinks_is_scope_input(changed_paths[i])) {
-            decline = "doc_scope_input_changed";
-            goto done;
-        }
+    /* shortcut: a runtime module change can alter an untouched consumer, use full
+     * indexing until the old and new Promise trust states can be compared per module. */
+    if (js_runtime_changed && cbm_pipeline_js_promise_sensitive(files, file_count, p)) {
+        decline = "js_promise_runtime_changed";
+        goto done;
+    }
+    decline = closure_source_decline(changed_paths, n_changed + n_deleted);
+    if (decline) {
+        goto done;
     }
     decline = closure_k8s_decline(store, project, cbm_pipeline_repo_path(p), changed_paths,
                                   n_changed, n_deleted);
@@ -4326,7 +4730,8 @@ static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *p
                                  : 0;
     if (probe_rc != 0) {
         cbm_ht_free(rows_by_path);
-        if (probe_rc == CBM_PIPELINE_ABORT_PRESERVE_DB) {
+        if (probe_rc == CBM_PIPELINE_ABORT_PRESERVE_DB ||
+            probe_rc == CBM_PIPELINE_ABORT_OVER_BUDGET) {
             plan->fatal_rc = probe_rc;
         }
         decline = "probe_failed";
@@ -4393,6 +4798,14 @@ static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *p
             body_targets[body_target_count++] = changed_paths[i];
             continue;
         }
+        if (surface_c_externals_changed(stored_row->defs_json, fresh_row->defs_json)) {
+            why = "c_external_definitions_changed";
+            break;
+        }
+        if (closure_go_package_surface_changed(plan, changed_paths[i], fresh_row->defs_json)) {
+            why = "go_package_variable_surface_changed";
+            break;
+        }
         bool added = false;
         if (surface_added_names(stored_row->defs_json, fresh_row->defs_json, &added) != 0 ||
             added) {
@@ -4429,8 +4842,15 @@ static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *p
     }
     bool gone_scope_changed = false; /* a deleted file takes its declarations along */
     for (int i = 0; i < n_deleted && !why; i++) {
+        if (closure_go_package_surface_changed(plan, changed_paths[n_changed + i], NULL)) {
+            why = "go_package_variable_surface_changed";
+            break;
+        }
         const cbm_lsp_surface_row_t *gone = cbm_ht_get(rows_by_path, changed_paths[n_changed + i]);
         why = closure_python_namespace_decline(gone ? gone->defs_json : NULL, NULL);
+        if (!why && gone && surface_c_externals_changed(gone->defs_json, NULL)) {
+            why = "c_external_definitions_changed";
+        }
         if (why) {
             break;
         }
@@ -4590,11 +5010,8 @@ done:
 #if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
         incr_test_note_plan(-1, -1, -1, decline);
 #endif
-        cbm_store_free_lsp_surfaces(plan->stored_rows, plan->stored_count);
         int fatal_rc = plan->fatal_rc;
-        cbm_store_free_doc_links(plan->doc_rows, plan->doc_row_count);
-        cbm_arena_destroy(&plan->include_arena);
-        memset(plan, 0, sizeof(*plan));
+        closure_plan_free(plan);
         plan->fatal_rc = fatal_rc;
         return 0;
     }
@@ -4710,12 +5127,9 @@ static bool incremental_capture_complete(bool rows_available, bool run_complete,
 
 /* ── Delta-repair orchestration (closure route) ──────────────────
  *
- * The closure route's executor: clone the live generation, repair the
- * closure against proxy nodes carrying real database ids, patch the clone
- * transactionally, publish through the shared staged tail. No full graph
- * load, no full dump. EVERY failure discards the stage and returns
- * CBM_PIPELINE_FORCE_FULL_REINDEX: the live database is never touched, so
- * a full rebuild always self-heals whatever the delta could not do.
+ * Repair the run's private backup against proxy nodes with real database
+ * ids. The outer run retains the lock and either publishes, discards or
+ * rebuilds this stage. Neither a live database nor a frozen base is edited.
  *
  * Takes ownership of changed_files/deleted/mode_skipped/old_cov/plan and
  * closes `store` (the routing read connection). */
@@ -4730,7 +5144,6 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
     cbm_store_close(route_store);
 
     int result = CBM_PIPELINE_FORCE_FULL_REINDEX;
-    char *stage = NULL;
     cbm_store_t *staging = NULL;
     cbm_delta_saved_edge_t *snapshot = NULL;
     int snapshot_count = 0;
@@ -4743,7 +5156,6 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
     CBMHashTable *indexed_files = NULL;
     CBMHashTable *stale_surface_set = NULL;
     closure_resolve_t cr = {0};
-    bool cr_arena_live = false;
     const char **purge_paths = NULL;
     cbm_file_hash_t *manifest = NULL;
     int manifest_count = 0;
@@ -4770,12 +5182,7 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
     struct CBMTsBarrelStore *barrel_store = NULL; /* the barrel walk's stored edges */
 
     cbm_clock_gettime(CLOCK_MONOTONIC, &t);
-    if (cbm_delta_stage_clone(db_path, &stage) != 0) {
-        goto out;
-    }
-    cbm_log_info("delta.clone", "elapsed_ms", itoa_buf((int)elapsed_ms(t)));
-    cbm_clock_gettime(CLOCK_MONOTONIC, &t);
-    staging = cbm_store_open_path(stage);
+    staging = cbm_store_open_path(db_path);
     if (!staging) {
         goto out;
     }
@@ -4838,18 +5245,20 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
         goto out;
     }
     for (int i = 0; i < purge_count; i++) {
-        char *key = strdup(purge_paths[i]);
-        if (!key) {
+        if (!surface_name_set_put(stale_surface_set, purge_paths[i])) {
             goto out;
         }
-        cbm_ht_set(stale_surface_set, key, key);
     }
     cbm_arena_init(&cr.arena);
-    cr_arena_live = true;
+    cr.staging = staging;
+    cr.max_db_id = max_db_id;
     cr.all_files = files;
     cr.all_count = file_count;
     cr.stored_rows = plan->stored_rows;
     cr.stored_count = plan->stored_count;
+    cr.compiler_preflight = plan->compiler_preflight;
+    cr.discovery = files;
+    cr.discovery_count = file_count;
     cbm_clock_gettime(CLOCK_MONOTONIC, &t);
     {
         /* Eligible rows first (skip everything being re-parsed or deleted),
@@ -4873,16 +5282,14 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
         if (workers > elig_count) {
             workers = elig_count ? elig_count : 1;
         }
-        CBMLSPDef **row_defs =
-            (CBMLSPDef **)calloc((size_t)(elig_count ? elig_count : 1), sizeof(*row_defs));
-        int *row_counts = (int *)calloc((size_t)(elig_count ? elig_count : 1), sizeof(int));
+        cr.base_row_count = elig_count;
+        cr.base_rows = calloc((size_t)(elig_count ? elig_count : 1), sizeof(*cr.base_rows));
+        cr.row_arenas = calloc((size_t)workers, sizeof(*cr.row_arenas));
         cr.rehydrate_arenas = (CBMArena *)calloc((size_t)workers, sizeof(CBMArena));
         cbm_thread_t *threads = (cbm_thread_t *)calloc((size_t)workers, sizeof(cbm_thread_t));
         rehydrate_worker_t *wargs = (rehydrate_worker_t *)calloc((size_t)workers, sizeof(*wargs));
-        if (!row_defs || !row_counts || !cr.rehydrate_arenas || !threads || !wargs) {
+        if (!cr.base_rows || !cr.row_arenas || !cr.rehydrate_arenas || !threads || !wargs) {
             free(elig);
-            free(row_defs);
-            free(row_counts);
             free(threads);
             free(wargs);
             goto out;
@@ -4890,16 +5297,18 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
         cr.rehydrate_arena_count = workers;
         for (int w = 0; w < workers; w++) {
             cbm_arena_init(&cr.rehydrate_arenas[w]);
-        }
-        int spawned = 0;
-        for (int w = 0; w < workers; w++) {
+            cbm_arena_init_lazy(&cr.row_arenas[w], CBM_SZ_4K);
             wargs[w] = (rehydrate_worker_t){.rows = elig,
                                             .row_count = elig_count,
                                             .worker_id = w,
                                             .worker_count = workers,
                                             .arena = &cr.rehydrate_arenas[w],
-                                            .row_defs = row_defs,
-                                            .row_counts = row_counts};
+                                            .arrays = &cr.row_arenas[w],
+                                            .decoded = cr.base_rows};
+        }
+        /* Every unstarted stride must be ready for synchronous fallback. */
+        int spawned = 0;
+        for (int w = 0; w < workers; w++) {
             if (cbm_thread_create(&threads[w], 0, rehydrate_worker, &wargs[w]) != 0) {
                 break;
             }
@@ -4909,41 +5318,20 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
             (void)rehydrate_worker(&wargs[w]);
         }
         for (int w = 0; w < spawned; w++) {
-            cbm_thread_join(&threads[w]);
+            cbm_thread_join_required(&threads[w]);
         }
         free(threads);
         free(wargs);
-        bool decode_ok = true;
-        int64_t total = 0;
         for (int i = 0; i < elig_count; i++) {
-            if (row_counts[i] < 0) {
+            int count = cr.base_rows[i].count;
+            if (count < 0 || count > INT_MAX - cr.base_def_count) {
                 cbm_log_error("delta.rehydrate_failed", "path", elig[i]->rel_path);
-                decode_ok = false;
-                break;
+                free(elig);
+                goto out;
             }
-            total += row_counts[i];
-        }
-        if (decode_ok && total > 0) {
-            cr.base_defs =
-                (CBMLSPDef *)cbm_arena_alloc(&cr.arena, (size_t)total * sizeof(CBMLSPDef));
-            if (!cr.base_defs) {
-                decode_ok = false;
-            } else {
-                for (int i = 0; i < elig_count; i++) {
-                    if (row_counts[i] > 0) {
-                        memcpy(cr.base_defs + cr.base_def_count, row_defs[i],
-                               (size_t)row_counts[i] * sizeof(CBMLSPDef));
-                        cr.base_def_count += row_counts[i];
-                    }
-                }
-            }
+            cr.base_def_count += count;
         }
         free(elig);
-        free(row_defs);
-        free(row_counts);
-        if (!decode_ok) {
-            goto out;
-        }
     }
     cbm_log_info("delta.rehydrate", "defs", itoa_buf(cr.base_def_count), "elapsed_ms",
                  itoa_buf((int)elapsed_ms(t)));
@@ -4992,6 +5380,8 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
         .project_name = project,
         .repo_path = cbm_pipeline_repo_path(p),
         .indexed_files = indexed_files,
+        .js_package_modes = cbm_pipeline_js_package_modes(p),
+        .js_package_entries = cbm_pipeline_js_package_entries(p),
         .gbuf = gbuf,
         .registry = registry,
         .cancelled = cbm_pipeline_cancelled_ptr(p),
@@ -5021,22 +5411,13 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
         .standin_ud = &standin_src,
         .standin_max_id = max_db_id,
     };
-    for (int i = 0; i < ci; i++) {
-        char *file_qn = cbm_pipeline_fqn_compute(project, changed_files[i].rel_path, "__file__");
-        if (file_qn) {
-            const char *rel = changed_files[i].rel_path;
-            const char *slash = strrchr(rel, '/');
-            const char *basename = slash ? slash + SKIP_ONE : rel;
-            char props[CBM_SZ_256];
-            const char *ext = strrchr(basename, '.');
-            snprintf(props, sizeof(props), "{\"extension\":\"%s\"}", ext ? ext : "");
-            cbm_gbuf_upsert_node(gbuf, "File", basename, file_qn, rel, 0, 0, props);
-            free(file_qn);
-        }
-    }
-
     cbm_clock_gettime(CLOCK_MONOTONIC, &t);
-    int phase_rc = run_extract_resolve(&ctx, changed_files, ci, &cr);
+    int phase_rc = run_extract_resolve(&ctx, changed_files, ci, &cr, files, file_count);
+    /* The resolver has joined its workers, copied its graph output, and
+     * released the site and doc-link scopes. Drop its project-wide inputs
+     * before the semantic pass builds another project-wide working set. */
+    closure_resolve_free_scratch(&cr);
+    closure_plan_free_surfaces(plan);
     /* Its only reader, the barrel walk, ran inside the resolve. */
     cbm_delta_barrel_store_free(barrel_store);
     barrel_store = NULL;
@@ -5050,6 +5431,7 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
     if (phase_rc == 0) {
         phase_rc = run_postpasses(&ctx, changed_files, ci, project, false);
     }
+    cbm_ht_free(ctx.js_promise_unsafe_paths);
     if (ctx.return_type_table) {
         for (int i = 0; i < ctx.return_type_table->count; i++) {
             free((void *)ctx.return_type_table->entries[i].return_type);
@@ -5065,9 +5447,12 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
     cbm_pipeline_namespace_map_free(cbm_pipeline_get_nsmap());
     cbm_pipeline_set_nsmap(NULL);
     cbm_pxc_ts_barrels_publish(NULL);
+    if (phase_rc == CBM_PIPELINE_FORCE_FULL_REINDEX)
+        goto out; /* The common exit reports the fallback. */
     if (phase_rc != 0) {
         cbm_log_error("delta.err", "phase", "extract_resolve", "rc", itoa_buf(phase_rc));
-        if (phase_rc == CBM_PIPELINE_ABORT_PRESERVE_DB) {
+        if (phase_rc == CBM_PIPELINE_ABORT_PRESERVE_DB ||
+            phase_rc == CBM_PIPELINE_ABORT_OVER_BUDGET) {
             result = phase_rc;
         }
         goto out;
@@ -5111,8 +5496,11 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
                                         CBM_ENVJOIN_EDGE_SOURCE) < 0) {
         goto out;
     }
-    cbm_clock_gettime(CLOCK_MONOTONIC, &t);
-    if (cbm_delta_patch(staging, project, gbuf, max_db_id, snapshot, snapshot_count) != 0) {
+    int patch_rc = patch_delta_graph(staging, &ctx, max_db_id, snapshot, snapshot_count);
+    registry = NULL;
+    gbuf = NULL;
+    if (patch_rc != 0) {
+        result = patch_rc;
         goto out;
     }
     cbm_log_info("delta.patch_done", "elapsed_ms", itoa_buf((int)elapsed_ms(t)));
@@ -5192,17 +5580,23 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
     bool unresolved_complete = false;
     cbm_pipeline_get_unresolved_calls(p, &run_unresolved, &run_unresolved_count,
                                       &unresolved_complete);
+    cbm_coverage_row_t *run_summaries = NULL;
+    int run_summary_count = 0;
+    cbm_pipeline_get_call_summaries(p, &run_summaries, &run_summary_count);
+    const char *compiler_status = cbm_compiler_runner_status(cr.compiler_run);
     int cov_cap = old_cov_count + run_err_count + run_excluded_count + run_ignored_count +
-                  run_unresolved_count;
+                  run_unresolved_count + run_summary_count + (compiler_status ? 1 : 0);
     bool coverage_rows_available = cov_cap == 0;
     if (cov_cap > 0) {
-        cov = (cbm_coverage_row_t *)malloc((size_t)cov_cap * sizeof(*cov));
+        cov = cbm_calloc_array(CBM_MEM_CLASS_RESOLVE, (size_t)cov_cap, sizeof(*cov));
         coverage_rows_available = cov != NULL;
     }
     if (cov) {
         for (int i = 0; i < old_cov_count; i++) {
             bool by_design = old_cov[i].kind && strncmp(old_cov[i].kind, "not_indexed", 11) == 0;
-            if (!by_design && old_cov[i].rel_path &&
+            bool compiler = compiler_status && old_cov[i].kind &&
+                            strcmp(old_cov[i].kind, "compiler_facts") == 0;
+            if (!by_design && !compiler && old_cov[i].rel_path &&
                 !cbm_ht_get(stale_surface_set, old_cov[i].rel_path)) {
                 cov[cov_n++] = old_cov[i];
             }
@@ -5216,6 +5610,13 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
         for (int i = 0; i < run_unresolved_count; i++) {
             cov[cov_n++] = run_unresolved[i];
         }
+        for (int i = 0; i < run_summary_count; i++) {
+            cov[cov_n++] = run_summaries[i];
+        }
+        if (compiler_status)
+            cov[cov_n++] = (cbm_coverage_row_t){.rel_path = CBM_COMPILER_FACTS_COVERAGE_PATH,
+                                                .kind = "compiler_facts",
+                                                .detail = compiler_status};
         for (int i = 0; i < run_excluded_count; i++) {
             cov[cov_n].rel_path = run_excluded[i];
             cov[cov_n].kind = "not_indexed_dir";
@@ -5246,7 +5647,7 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
 
     /* Surfaces in place: delete the purged files' rows and upsert only
      * the repaired files' fresh ones inside the staging store. The other
-     * ~all rows are already correct in the clone; rewriting them was the
+     * ~all rows are already correct in the backup; rewriting them was the
      * largest single block of a kernel-scale delta publish. */
     {
         sqlite3 *sdb = cbm_store_get_db(staging);
@@ -5278,8 +5679,7 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
                                       cbm_store_count_edges(staging, project));
     cbm_log_info("delta.committed_counts", "elapsed_ms", itoa_buf((int)elapsed_ms(t)));
 
-    /* The staging file started as a byte-for-byte clone of the previous
-     * generation (cbm_delta_stage_clone above), so its `projects` row still
+    /* The stage is a backup of the previous generation. Its `projects` row still
      * carries whichever root_path/indexed_at the LAST full rebuild wrote.
      * Every other write in this function patches nodes/edges/hashes/surfaces
      * for the CURRENT run's repo_path, so the project row must be refreshed
@@ -5293,6 +5693,7 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
         int index_mode = cbm_pipeline_get_mode(p);
         cbm_pipeline_generation_t generation = {
             .gbuf = NULL,
+            .pipeline = p,
             .final_db_path = db_path,
             .project = project,
             .cancelled = cbm_pipeline_cancelled_ptr(p),
@@ -5300,6 +5701,10 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
             .manifest_count = manifest_count,
             .coverage = cov,
             .coverage_count = cov_n,
+            .call_site_spool = cbm_pipeline_get_call_site_spool(p),
+            /* The patch leaves call-site rows intact. The publisher takes
+             * a read snapshot before replacing them on this same file. */
+            .call_site_baseline = db_path,
             .coverage_meta =
                 {
                     .index_mode = incr_mode_name(index_mode),
@@ -5321,16 +5726,13 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
             .doc_link_rows = doc_rows,
             .doc_link_row_count = doc_row_count,
             .doc_links_failed = doc_failed,
-            /* The clone keeps the previous rows; with doc_candidates off they
+            /* The backup keeps the previous rows; with doc_candidates off they
              * are replaced by none, so turning it off leaves no stale rows. */
             .doc_candidates_in_place = cbm_pipeline_doc_candidates_enabled(p),
         };
-        cbm_store_close(staging);
-        staging = NULL;
         cbm_clock_gettime(CLOCK_MONOTONIC, &t);
-        result = cbm_pipeline_publish_staged(stage, &generation, false, true);
+        result = cbm_pipeline_complete_stage(staging, &generation, false);
         cbm_log_info("delta.publish_total", "elapsed_ms", itoa_buf((int)elapsed_ms(t)));
-        stage = NULL; /* publish_staged owns and frees it on every path */
     }
     cbm_log_info("incremental.done_delta", "elapsed_ms", itoa_buf((int)elapsed_ms(t0)));
 
@@ -5338,10 +5740,6 @@ out:
     cbm_delta_barrel_store_free(barrel_store); /* before the store it reads closes */
     if (staging) {
         cbm_store_close(staging);
-    }
-    if (stage) {
-        cbm_pipeline_discard_stage(stage);
-        free(stage);
     }
     if (result == CBM_PIPELINE_FORCE_FULL_REINDEX) {
         cbm_log_warn("delta.fallback", "reason", "delta_failed_full_rebuild");
@@ -5358,22 +5756,16 @@ out:
     cbm_doclinks_free_scopes(doc_base, doc_base_count);
     cbm_doclinks_free_rows(doc_fresh, doc_fresh_count);
     cbm_doclinks_free_rows(doc_rows, doc_row_count);
-    if (cr_arena_live) {
-        cbm_store_free_lsp_surfaces(cr.fresh_rows, cr.fresh_count);
-        if (cr.def_modules) {
-            for (int i = 0; i < cr.def_module_count; i++) {
-                free(cr.def_modules[i]);
-            }
-        }
-        free(cr.def_modules);
-        for (int i = 0; i < cr.rehydrate_arena_count; i++) {
-            cbm_arena_destroy(&cr.rehydrate_arenas[i]);
-        }
-        free(cr.rehydrate_arenas);
-        cbm_arena_destroy(&cr.arena);
+    closure_resolve_free_scratch(&cr);
+    cbm_store_free_lsp_surfaces(cr.fresh_rows, cr.fresh_count);
+    if (result == 0 && cbm_compiler_runner_has_chunk_index(cr.compiler_run)) {
+        /* The outer publication guard still needs the immutable chunk transport. */
+        cbm_pipeline_set_compiler_preflight(p, cr.compiler_run);
+        cr.compiler_run = NULL;
     }
+    cbm_compiler_runner_free(cr.compiler_run);
     cbm_pipeline_free_semantic_manifest(manifest, manifest_count);
-    free(cov);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, cov);
     free(purge_paths);
     if (registry) {
         cbm_registry_free(registry);
@@ -5386,7 +5778,7 @@ out:
         cbm_gbuf_free(gbuf);
     }
     closure_plan_free(plan);
-    free(changed_files);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, changed_files);
     for (int i = 0; i < deleted_count; i++) {
         free(deleted[i]);
     }
@@ -5397,6 +5789,24 @@ out:
 }
 
 /* ── Incremental pipeline entry point ────────────────────────────── */
+
+static bool incr_declarations_unambiguous(cbm_store_t *store, const char *project) {
+    sqlite3 *db = cbm_store_get_db(store);
+    sqlite3_stmt *stmt = NULL;
+    if (!db || sqlite3_prepare_v2(db,
+                                  "SELECT 1 FROM nodes WHERE project = ?1"
+                                  " AND instr(properties, '\"decl_ambiguous\"') > 0"
+                                  " AND json_type(properties, '$.decl_ambiguous') = 'true' LIMIT 1",
+                                  CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK) {
+        sqlite3_finalize(stmt);
+        return false;
+    }
+    bool reusable =
+        sqlite3_bind_text(stmt, 1, project, CBM_NOT_FOUND, SQLITE_STATIC) == SQLITE_OK &&
+        sqlite3_step(stmt) == SQLITE_DONE;
+    int close_rc = sqlite3_finalize(stmt);
+    return reusable && close_rc == SQLITE_OK;
+}
 
 /* The stored generation's doc-link layer is usable: its doc_link_unresolved
  * table exists and records no failure of the layer. */
@@ -5417,33 +5827,420 @@ static bool incr_doc_links_current(cbm_store_t *store, const char *project) {
     return current;
 }
 
-/* The exact no-op test: the stored generation's metadata is current for this
- * mode, its doc-link layer is usable, and its recorded semantic manifest
- * equals the baseline byte for byte. Read-only. The two out flags report the
- * halves the staged route also needs for its own routing. */
-static bool incr_generation_exact(cbm_pipeline_t *p, cbm_store_t *store, const char *project,
-                                  const cbm_file_hash_t *stored, int stored_count,
-                                  const cbm_file_hash_t *baseline_manifest, int baseline_count,
-                                  bool *metadata_current_out, bool *doc_links_current_out) {
+static bool incr_metadata_current(cbm_pipeline_t *p, cbm_store_t *store, const char *project) {
     cbm_coverage_meta_t meta = {0};
     int meta_rc = cbm_store_coverage_meta_get(store, project, &meta);
     const char *mode_name = incr_mode_name(cbm_pipeline_get_mode(p));
     bool metadata_current = incremental_metadata_current(meta_rc, &meta, mode_name);
-    /* A generation whose doc-link layer is missing or failed is not
-     * current even with identical inputs: index_status tells the user to
-     * re-run, and the re-run has to rebuild. */
-    bool doc_links_current = metadata_current && incr_doc_links_current(store, project);
-    bool exact = doc_links_current && cbm_pipeline_semantic_manifests_equal(
-                                          stored, stored_count, baseline_manifest, baseline_count);
     cbm_store_coverage_meta_clear(&meta);
-    *metadata_current_out = metadata_current;
-    *doc_links_current_out = doc_links_current;
-    return exact;
+    return metadata_current;
+}
+
+static bool incr_generation_exact(cbm_pipeline_t *p, cbm_store_t *store, const char *project,
+                                  const cbm_file_hash_t *stored, int stored_count,
+                                  const cbm_file_hash_t *baseline_manifest, int baseline_count,
+                                  bool *metadata_current_out, bool *doc_links_current_out) {
+    *metadata_current_out = incr_metadata_current(p, store, project);
+    *doc_links_current_out = *metadata_current_out && incr_doc_links_current(store, project);
+    return *doc_links_current_out && cbm_pipeline_semantic_manifests_equal(
+                                         stored, stored_count, baseline_manifest, baseline_count);
+}
+
+/* The primary key walks one project's paths in the same byte order as
+ * semantic_manifest_cmp. Only a staged repair needs to own the old rows. */
+static bool live_manifest_matches(cbm_store_t *store, const char *project,
+                                  const cbm_file_hash_t *baseline, int count) {
+    static const char sql[] = "SELECT rel_path, sha256 FROM file_hashes "
+                              "WHERE project = ?1 ORDER BY rel_path COLLATE BINARY";
+    sqlite3_stmt *stmt = NULL;
+    bool match =
+        sqlite3_prepare_v2(cbm_store_get_db(store), sql, CBM_NOT_FOUND, &stmt, NULL) == SQLITE_OK &&
+        sqlite3_bind_text(stmt, SKIP_ONE, project, CBM_NOT_FOUND, SQLITE_STATIC) == SQLITE_OK;
+    for (int i = 0; match && i < count; i++) {
+        if (sqlite3_step(stmt) != SQLITE_ROW) {
+            match = false;
+            break;
+        }
+        const char *path = (const char *)sqlite3_column_text(stmt, 0);
+        const char *sha = (const char *)sqlite3_column_text(stmt, SKIP_ONE);
+        match = path && sha && baseline[i].rel_path && baseline[i].sha256 &&
+                strcmp(path, baseline[i].rel_path) == 0 && strcmp(sha, baseline[i].sha256) == 0;
+    }
+    match = match && sqlite3_step(stmt) == SQLITE_DONE;
+    return sqlite3_finalize(stmt) == SQLITE_OK && match;
+}
+
+static bool incr_compiler_selection_current(yyjson_val *old, yyjson_val *now) {
+    yyjson_val *previous = yyjson_obj_get(old, "selection_evidence_sha256");
+    yyjson_val *next = yyjson_obj_get(now, "selection_evidence_sha256");
+    return (!previous && !next) || yyjson_equals(previous, next);
+}
+
+static bool incr_compiler_language_current(yyjson_val *old, yyjson_val *now) {
+    if (yyjson_equals_str(yyjson_obj_get(old, "profile"), "proof_index_v1") ||
+        yyjson_equals_str(yyjson_obj_get(now, "profile"), "proof_index_v1"))
+        return false;
+    const char *status = yyjson_get_str(yyjson_obj_get(now, "status"));
+    if (!status || !yyjson_equals(yyjson_obj_get(old, "status"), yyjson_obj_get(now, "status")) ||
+        !yyjson_equals(yyjson_obj_get(old, "files"), yyjson_obj_get(now, "files")) ||
+        !yyjson_equals(yyjson_obj_get(old, "sites"), yyjson_obj_get(now, "sites")) ||
+        !incr_compiler_selection_current(old, now) ||
+        yyjson_get_uint(yyjson_obj_get(old, "facts_schema")) !=
+            yyjson_get_uint(yyjson_obj_get(now, "facts_schema")))
+        return false;
+    if (strcmp(status, "complete") == 0) {
+        yyjson_val *old_key = yyjson_obj_get(yyjson_obj_get(old, "cache"), "key");
+        yyjson_val *new_key = yyjson_obj_get(yyjson_obj_get(now, "cache"), "key");
+        return yyjson_is_str(old_key) && yyjson_equals(old_key, new_key) &&
+               yyjson_is_obj(yyjson_obj_get(old, "context")) &&
+               yyjson_equals(yyjson_obj_get(old, "context"), yyjson_obj_get(now, "context"));
+    }
+    return strcmp(status, "disabled") == 0 || strcmp(status, "no_files") == 0;
+}
+
+static bool incr_go_base_context_current(yyjson_val *old, yyjson_val *now) {
+    if (!yyjson_is_obj(old) || !yyjson_is_obj(now))
+        return false;
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *a = doc ? yyjson_val_mut_copy(doc, old) : NULL;
+    yyjson_mut_val *b = doc ? yyjson_val_mut_copy(doc, now) : NULL;
+    const char *digests[] = {"manifest_sha256", "source_sha256", "exports_sha256",
+                             "dependencies_sha256"};
+    for (size_t i = 0; a && b && i < sizeof(digests) / sizeof(*digests); i++) {
+        yyjson_mut_obj_remove_key(a, digests[i]);
+        yyjson_mut_obj_remove_key(b, digests[i]);
+    }
+    bool equal = a && b && yyjson_mut_equals(a, b);
+    yyjson_mut_doc_free(doc);
+    return equal;
+}
+
+/* Keys include recursively resolved imports, so their difference includes
+ * consumers absent from yesterday's CALLS graph, including test variants. */
+static const char *incr_compiler_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *project,
+                                      const cbm_file_info_t *files, int file_count,
+                                      const cbm_file_hash_t *stored, int stored_count,
+                                      closure_plan_t *plan, CBMHashTable **seeds, bool *current) {
+    cbm_coverage_row_t *rows = NULL;
+    int count = 0;
+    const char *reason = "compiler_context_recheck";
+    yyjson_doc *previous = NULL, *fresh = NULL;
+    CBMCompilerInput *inputs = NULL;
+    cbm_gbuf_t *empty = NULL;
+    bool enabled = cbm_compiler_runner_enabled();
+    if (cbm_store_coverage_get_path(store, project, CBM_COMPILER_FACTS_COVERAGE_PATH, &rows,
+                                    &count) != CBM_STORE_OK)
+        goto done;
+    if (!enabled && !count) {
+        reason = NULL;
+        goto done;
+    }
+    if (!enabled || count != 1 || !rows[0].kind || strcmp(rows[0].kind, "compiler_facts") != 0 ||
+        !rows[0].detail)
+        goto done;
+    previous = yyjson_read(rows[0].detail, strlen(rows[0].detail), 0);
+    yyjson_val *old_root = yyjson_doc_get_root(previous);
+    if (yyjson_get_uint(yyjson_obj_get(old_root, "schema")) != 1)
+        goto done;
+    yyjson_val *old_ts = yyjson_obj_get(old_root, "typescript");
+    /* A proof index requires a full rebuild regardless of the fresh facts. */
+    if (yyjson_equals_str(yyjson_obj_get(old_ts, "profile"), "proof_index_v1")) {
+        reason = "typescript_compiler_context_changed";
+        goto done;
+    }
+    plan->compiler_preflight = cbm_pipeline_take_compiler_preflight(p);
+    if (!plan->compiler_preflight) {
+        empty = cbm_gbuf_new(project, cbm_pipeline_repo_path(p));
+        char error[256] = {0};
+        if (empty)
+            plan->compiler_preflight = cbm_compiler_runner_prepare_with_workers(
+                cbm_pipeline_repo_path(p), files, file_count, empty, cbm_pipeline_cancelled_ptr(p),
+                error, sizeof(error), false,
+                cbm_pipeline_is_frozen(p) ? 1 : cbm_pipeline_worker_count(p));
+        if (!plan->compiler_preflight || error[0])
+            goto done;
+    }
+    const char *status = cbm_compiler_runner_status(plan->compiler_preflight);
+    fresh = status ? yyjson_read(status, strlen(status), 0) : NULL;
+    yyjson_val *new_root = yyjson_doc_get_root(fresh);
+    if (!fresh || !incr_compiler_language_current(old_ts, yyjson_obj_get(new_root, "typescript"))) {
+        reason = "typescript_compiler_context_changed";
+        goto done;
+    }
+    yyjson_val *old_go = yyjson_obj_get(old_root, "go");
+    yyjson_val *new_go = yyjson_obj_get(new_root, "go");
+    *current = incr_compiler_language_current(old_go, new_go);
+    if (yyjson_equals_str(yyjson_obj_get(old_go, "status"), "partial") ||
+        yyjson_equals_str(yyjson_obj_get(new_go, "status"), "partial")) {
+        reason = "go_compiler_partial_coverage";
+        goto done;
+    }
+    if (!yyjson_equals_str(yyjson_obj_get(old_go, "status"), "complete") ||
+        !yyjson_equals_str(yyjson_obj_get(new_go, "status"), "complete")) {
+        reason = *current ? NULL : "go_compiler_status_changed";
+        goto done;
+    }
+    if (yyjson_get_uint(yyjson_obj_get(old_go, "facts_schema")) !=
+        yyjson_get_uint(yyjson_obj_get(new_go, "facts_schema"))) {
+        reason = "go_compiler_protocol_changed";
+        goto done;
+    }
+    if (!incr_go_base_context_current(yyjson_obj_get(old_go, "context"),
+                                      yyjson_obj_get(new_go, "context"))) {
+        reason = "go_build_context_changed";
+        goto done;
+    }
+    if (!incr_compiler_selection_current(old_go, new_go)) {
+        reason = "go_selection_evidence_changed";
+        goto done;
+    }
+    inputs = cbm_calloc_array(CBM_MEM_CLASS_RESOLVE, (size_t)(stored_count ? stored_count : 1),
+                              sizeof(*inputs));
+    if (!inputs)
+        goto done;
+    size_t n = 0;
+    for (int i = 0; i < stored_count; i++) {
+        const char *path = stored[i].rel_path;
+        size_t length = path ? strlen(path) : 0;
+        if (length >= 3 && strcmp(path + length - 3, ".go") == 0)
+            inputs[n++] = (CBMCompilerInput){.path = path};
+    }
+    yyjson_val *old_cache = yyjson_obj_get(old_go, "cache");
+    yyjson_val *new_cache = yyjson_obj_get(new_go, "cache");
+    if (!cbm_compiler_facts_go_package_manifest_valid(old_cache, inputs, n)) {
+        reason = "go_package_manifest_missing_or_invalid";
+        goto done;
+    }
+    yyjson_val *old_members = yyjson_obj_get(old_cache, "package_files");
+    yyjson_val *new_members = yyjson_obj_get(new_cache, "package_files");
+    if (!yyjson_equals(old_members, new_members)) {
+        reason = "go_package_membership_changed";
+        goto done;
+    }
+    *seeds = cbm_ht_create(CBM_SZ_64);
+    if (!*seeds)
+        goto done;
+    yyjson_val *old_keys = yyjson_obj_get(old_cache, "package_keys");
+    yyjson_val *new_keys = yyjson_obj_get(new_cache, "package_keys");
+    yyjson_obj_iter iter = yyjson_obj_iter_with(old_keys);
+    yyjson_val *key;
+    int changed_packages = 0;
+    while ((key = yyjson_obj_iter_next(&iter))) {
+        const char *id = yyjson_get_str(key);
+        if (yyjson_equals(yyjson_obj_iter_get_val(key), yyjson_obj_get(new_keys, id)))
+            continue;
+        changed_packages++;
+        yyjson_val *paths = yyjson_obj_get(new_members, id);
+        for (size_t i = 0; i < yyjson_arr_size(paths); i++) {
+            const char *path = yyjson_get_str(yyjson_arr_get(paths, i));
+            if (!surface_name_set_put(*seeds, path))
+                goto done;
+        }
+    }
+    cbm_log_info("incremental.go_packages", "changed", itoa_buf(changed_packages), "seed_files",
+                 itoa_buf((int)cbm_ht_count(*seeds)));
+    reason = NULL;
+done:
+    cbm_gbuf_free(empty);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, inputs);
+    yyjson_doc_free(previous);
+    yyjson_doc_free(fresh);
+    cbm_store_free_coverage(rows, count);
+    return reason;
+}
+
+/* Fresh helpers validate dependency and resolution inputs, including files
+ * outside discovery. A source-manifest match alone cannot establish a no-op. */
+static bool incr_compiler_context_current(cbm_pipeline_t *p, cbm_store_t *store,
+                                          const char *project, const cbm_file_info_t *files,
+                                          int file_count, yyjson_doc **ts_noop_evidence) {
+    cbm_coverage_row_t *rows = NULL;
+    int count = 0;
+    bool ok = cbm_store_coverage_get_path(store, project, CBM_COMPILER_FACTS_COVERAGE_PATH, &rows,
+                                          &count) == CBM_STORE_OK;
+    bool enabled = cbm_compiler_runner_enabled();
+    if (!ok || !enabled || count != 1) {
+        cbm_store_free_coverage(rows, count);
+        return ok && !enabled && count == 0;
+    }
+    yyjson_doc *previous =
+        rows[0].detail ? yyjson_read(rows[0].detail, strlen(rows[0].detail), 0) : NULL;
+    yyjson_val *old_root = yyjson_doc_get_root(previous);
+    ok = rows[0].kind && strcmp(rows[0].kind, "compiler_facts") == 0 &&
+         yyjson_get_uint(yyjson_obj_get(old_root, "schema")) == 1;
+    yyjson_val *old_ts = yyjson_obj_get(old_root, "typescript");
+    bool proof_index = ok && yyjson_equals_str(yyjson_obj_get(old_ts, "profile"), "proof_index_v1");
+    const char *repo_path = cbm_pipeline_repo_path(p);
+    atomic_int *cancel = cbm_pipeline_cancelled_ptr(p);
+    int workers = cbm_pipeline_is_frozen(p) ? 1 : cbm_pipeline_worker_count(p);
+    bool helper_changed = false;
+    if (proof_index && ts_noop_evidence &&
+        cbm_compiler_runner_ts_noop_current(repo_path, files, file_count, old_ts, cancel,
+                                            &helper_changed)) {
+        cbm_gbuf_t *empty = cbm_gbuf_new(project, repo_path);
+        char error[256] = {0};
+        CBMCompilerRun *go = empty ? cbm_compiler_runner_prepare_with_workers(
+                                         repo_path, files, file_count, empty, cancel, error,
+                                         sizeof(error), true, workers)
+                                   : NULL;
+        const char *status = cbm_compiler_runner_status(go);
+        yyjson_doc *fresh = status ? yyjson_read(status, strlen(status), 0) : NULL;
+        bool current =
+            fresh && !error[0] &&
+            incr_compiler_language_current(yyjson_obj_get(old_root, "go"),
+                                           yyjson_obj_get(yyjson_doc_get_root(fresh), "go"));
+        yyjson_doc_free(fresh);
+        cbm_gbuf_free(empty);
+        cbm_store_free_coverage(rows, count);
+        if (current) {
+            cbm_pipeline_set_compiler_preflight(p, go);
+            *ts_noop_evidence = previous;
+            cbm_log_info("compiler_facts.preflight", "language", "typescript", "status",
+                         "revalidated");
+        } else {
+            cbm_compiler_runner_free(go);
+            yyjson_doc_free(previous);
+        }
+        return current;
+    }
+    if (proof_index) {
+        char path[CBM_SZ_4K];
+        const char *reason = helper_changed ? "stored_helper_not_current" : NULL;
+        if (!reason && cbm_safe_getenv("CBM_TYPESCRIPT_PATH", path, sizeof(path), NULL)) {
+            cbm_normalize_path_sep(path);
+            if (!cbm_compiler_facts_ts_dependencies_current(yyjson_obj_get(old_ts, "context"),
+                                                            path))
+                reason = "stored_dependencies_not_current";
+        }
+        if (reason) {
+            /* The staged route already requires a full rebuild for proof indexes. */
+            cbm_log_info("compiler_facts.preflight", "language", "typescript", "status", "skipped",
+                         "reason", reason);
+            yyjson_doc_free(previous);
+            cbm_store_free_coverage(rows, count);
+            return false;
+        }
+        if (ts_noop_evidence)
+            cbm_log_info("compiler_facts.preflight", "language", "typescript", "status",
+                         "collector", "reason", "stored_inputs_unverified");
+    }
+    cbm_gbuf_t *empty = ok ? cbm_gbuf_new(project, repo_path) : NULL;
+    char error[256] = {0};
+    CBMCompilerRun *run =
+        empty
+            ? cbm_compiler_runner_prepare_with_workers(repo_path, files, file_count, empty, cancel,
+                                                       error, sizeof(error), false, workers)
+            : NULL;
+    const char *status = cbm_compiler_runner_status(run);
+    yyjson_doc *fresh = status ? yyjson_read(status, strlen(status), 0) : NULL;
+    yyjson_val *new_root = yyjson_doc_get_root(fresh);
+    const char *languages[] = {"go", "typescript"};
+    ok = ok && fresh && !error[0];
+    for (size_t i = 0; ok && i < sizeof(languages) / sizeof(*languages); i++) {
+        yyjson_val *old = yyjson_obj_get(old_root, languages[i]);
+        yyjson_val *now = yyjson_obj_get(new_root, languages[i]);
+        const char *old_status = yyjson_get_str(yyjson_obj_get(old, "status"));
+        const char *new_status = yyjson_get_str(yyjson_obj_get(now, "status"));
+        yyjson_val *old_sites = yyjson_obj_get(old, "sites");
+        yyjson_val *new_sites = yyjson_obj_get(now, "sites");
+        bool retain_proofs = i == 1 && yyjson_is_uint(old_sites) && yyjson_is_uint(new_sites) &&
+                             yyjson_get_uint(old_sites) > yyjson_get_uint(new_sites) &&
+                             yyjson_is_true(yyjson_obj_get(now, "deferred_time_limit")) &&
+                             yyjson_equals_str(yyjson_obj_get(now, "profile"), "proof_index_v1");
+        ok = old_status && new_status && strcmp(old_status, new_status) == 0 &&
+             yyjson_equals(yyjson_obj_get(old, "files"), yyjson_obj_get(now, "files")) &&
+             (retain_proofs || yyjson_equals(old_sites, new_sites)) &&
+             incr_compiler_selection_current(old, now) &&
+             yyjson_get_uint(yyjson_obj_get(old, "facts_schema")) ==
+                 yyjson_get_uint(yyjson_obj_get(now, "facts_schema"));
+        if (ok && strcmp(new_status, "complete") == 0) {
+            yyjson_val *old_key = yyjson_obj_get(yyjson_obj_get(old, "cache"), "key");
+            yyjson_val *new_key = yyjson_obj_get(yyjson_obj_get(now, "cache"), "key");
+            yyjson_val *old_context = yyjson_obj_get(old, "context");
+            yyjson_val *new_context = yyjson_obj_get(now, "context");
+            ok = yyjson_is_str(old_key) && yyjson_equals(old_key, new_key) &&
+                 yyjson_is_obj(old_context) && yyjson_equals(old_context, new_context);
+        } else if (ok && strcmp(languages[i], "typescript") == 0 &&
+                   strcmp(new_status, "partial") == 0) {
+            /* This gate runs only after the whole semantic manifest matched. */
+            yyjson_val *old_key = yyjson_obj_get(yyjson_obj_get(old, "cache"), "key");
+            yyjson_val *new_key = yyjson_obj_get(yyjson_obj_get(now, "cache"), "key");
+            yyjson_val *old_context = yyjson_obj_get(old, "context");
+            yyjson_val *new_context = yyjson_obj_get(now, "context");
+            yyjson_val *old_evidence = yyjson_obj_get(old, "evidence");
+            yyjson_val *new_evidence = yyjson_obj_get(now, "evidence");
+            const char *key = yyjson_get_str(new_key);
+            const char *digest = yyjson_get_str(yyjson_obj_get(new_evidence, "sha256"));
+            bool proof = yyjson_equals_str(yyjson_obj_get(now, "profile"), "proof_index_v1");
+            if (proof) {
+                yyjson_val *diagnostics = yyjson_obj_get(now, "diagnostics");
+                ok = yyjson_get_uint(yyjson_obj_get(now, "facts_schema")) == 3 &&
+                     yyjson_equals_str(yyjson_obj_get(now, "kind"), "typescript_chunk_index") &&
+                     yyjson_equals_str(yyjson_obj_get(now, "reason"), "proof_index_partial") &&
+                     yyjson_is_false(yyjson_obj_get(now, "complete")) &&
+                     yyjson_is_false(yyjson_obj_get(old, "complete")) &&
+                     yyjson_is_arr(diagnostics) &&
+                     yyjson_equals(yyjson_obj_get(old, "diagnostics"), diagnostics);
+            } else {
+                ok = yyjson_get_uint(yyjson_obj_get(now, "facts_schema")) == 2 &&
+                     yyjson_equals_str(yyjson_obj_get(now, "kind"),
+                                       "typescript_local_target_index") &&
+                     yyjson_equals_str(yyjson_obj_get(now, "profile"), "lexical_target_v1") &&
+                     yyjson_equals_str(yyjson_obj_get(now, "reason"),
+                                       "project_errors_local_targets_only");
+            }
+            ok = ok && key && strlen(key) == CBM_SHA256_HEX_LEN &&
+                 strspn(key, "0123456789abcdef") == CBM_SHA256_HEX_LEN &&
+                 yyjson_equals(old_key, new_key) && yyjson_is_obj(old_context) &&
+                 yyjson_equals(old_context, new_context) &&
+                 yyjson_is_obj(yyjson_obj_get(now, "coverage")) &&
+                 yyjson_get_uint(yyjson_obj_get(new_evidence, "version")) == 1 && digest &&
+                 strlen(digest) == CBM_SHA256_HEX_LEN &&
+                 strspn(digest, "0123456789abcdef") == CBM_SHA256_HEX_LEN;
+            const char *fields[] = {"kind", "profile", "reason"};
+            for (size_t f = 0; ok && f < sizeof(fields) / sizeof(*fields); f++)
+                ok = yyjson_equals(yyjson_obj_get(old, fields[f]), yyjson_obj_get(now, fields[f]));
+            yyjson_val *old_coverage = yyjson_obj_get(old, "coverage");
+            yyjson_val *new_coverage = yyjson_obj_get(now, "coverage");
+            if (ok && retain_proofs) {
+                /* The verified input context is identical, but the new scan stopped early. */
+                const char *previous_digest =
+                    yyjson_get_str(yyjson_obj_get(old_evidence, "sha256"));
+                yyjson_val *observed = yyjson_obj_get(new_coverage, "observed_calls");
+                ok = yyjson_get_uint(yyjson_obj_get(old_evidence, "version")) == 1 &&
+                     previous_digest && strlen(previous_digest) == CBM_SHA256_HEX_LEN &&
+                     strspn(previous_digest, "0123456789abcdef") == CBM_SHA256_HEX_LEN &&
+                     yyjson_equals(old_sites, yyjson_obj_get(old_coverage, "sites")) &&
+                     yyjson_equals(new_sites, yyjson_obj_get(new_coverage, "sites")) &&
+                     yyjson_is_uint(observed) &&
+                     yyjson_equals(yyjson_obj_get(old_coverage, "observed_calls"), observed);
+                if (ok)
+                    cbm_log_info("compiler_facts.preflight", "language", "typescript", "status",
+                                 "kept_previous", "reason", "deferred_time_limit");
+            } else {
+                ok = ok && yyjson_equals(old_evidence, new_evidence) &&
+                     yyjson_equals(old_coverage, new_coverage);
+            }
+        } else if (ok) {
+            ok = strcmp(new_status, "disabled") == 0 || strcmp(new_status, "no_files") == 0;
+        }
+    }
+    yyjson_doc_free(fresh);
+    if (run && (!ok || cbm_compiler_runner_has_chunk_index(run))) {
+        cbm_pipeline_set_compiler_preflight(p, run);
+        run = NULL;
+    }
+    cbm_compiler_runner_free(run);
+    cbm_gbuf_free(empty);
+    yyjson_doc_free(previous);
+    cbm_store_free_coverage(rows, count);
+    return ok;
 }
 
 bool cbm_pipeline_incremental_generation_exact(cbm_pipeline_t *p, cbm_store_t *store,
+                                               const cbm_file_info_t *files, int file_count,
                                                const cbm_file_hash_t *baseline_manifest,
-                                               int baseline_count) {
+                                               int baseline_count, yyjson_doc **ts_noop_evidence) {
 #if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
     /* A forced legacy-partial run must reach the staged route that takes
      * the one-shot flag; answering here would consume the run without it. */
@@ -5452,17 +6249,13 @@ bool cbm_pipeline_incremental_generation_exact(cbm_pipeline_t *p, cbm_store_t *s
     }
 #endif
     const char *project = cbm_pipeline_project_name(p);
-    cbm_file_hash_t *stored = NULL;
-    int stored_count = 0;
-    if (!store ||
-        cbm_store_get_file_hashes(store, project, &stored, &stored_count) != CBM_STORE_OK) {
+    if (!store || baseline_count < 0 || (baseline_count && !baseline_manifest)) {
         return false;
     }
-    bool metadata_current = false;
-    bool doc_links_current = false;
-    bool exact = incr_generation_exact(p, store, project, stored, stored_count, baseline_manifest,
-                                       baseline_count, &metadata_current, &doc_links_current);
-    cbm_store_free_file_hashes(stored, stored_count);
+    bool exact =
+        incr_metadata_current(p, store, project) && incr_doc_links_current(store, project) &&
+        live_manifest_matches(store, project, baseline_manifest, baseline_count) &&
+        incr_compiler_context_current(p, store, project, files, file_count, ts_noop_evidence);
 #if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
     if (exact) {
         incr_test_set_last_route(CBM_INCREMENTAL_ROUTE_NOOP);
@@ -5471,19 +6264,20 @@ bool cbm_pipeline_incremental_generation_exact(cbm_pipeline_t *p, cbm_store_t *s
     return exact;
 }
 
-int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_file_info_t *files,
-                                 int file_count, const cbm_file_hash_t *baseline_manifest,
-                                 int baseline_count, bool force_full_on_mismatch) {
+int cbm_pipeline_run_incremental(cbm_pipeline_t *p, cbm_file_info_t *files, int file_count,
+                                 const cbm_file_hash_t *baseline_manifest, int baseline_count,
+                                 bool force_full_on_mismatch) {
+    const char *db_path = cbm_pipeline_incremental_stage(p);
+    if (!db_path)
+        return CBM_PIPELINE_ABORT_PRESERVE_DB;
     struct timespec t0;
     cbm_clock_gettime(CLOCK_MONOTONIC, &t0);
     closure_plan_t closure_plan = {0};
-    bool closure_active = false;
 
     const char *project = cbm_pipeline_project_name(p);
 
-    bool force_legacy_partial = false;
 #if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
-    force_legacy_partial = incr_test_take_force_legacy_partial();
+    bool force_legacy_partial = incr_test_take_force_legacy_partial();
     incr_test_set_last_route(CBM_INCREMENTAL_ROUTE_NONE);
 #endif
 
@@ -5510,20 +6304,47 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
         cbm_store_close(store);
         return CBM_PIPELINE_ABORT_PRESERVE_DB;
     }
+    CBMHashTable *compiler_seeds = NULL;
+    bool compiler_current = true;
+    const char *compiler_decline =
+        incr_compiler_plan(p, store, project, files, file_count, stored, stored_count,
+                           &closure_plan, &compiler_seeds, &compiler_current);
+#if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
+    if (!compiler_decline && force_legacy_partial && closure_plan.compiler_preflight)
+        compiler_decline = "compiler_legacy_partial_unsupported";
+#endif
+    if (compiler_decline) {
+        cbm_store_free_file_hashes(stored, stored_count);
+        cbm_store_close(store);
+        surface_name_set_free(compiler_seeds);
+        closure_plan_free(&closure_plan);
+#if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
+        incr_test_set_last_route(CBM_INCREMENTAL_ROUTE_FORCED_FULL);
+#endif
+        cbm_log_info("incremental.force_full", "reason", compiler_decline);
+        return CBM_PIPELINE_FORCE_FULL_REINDEX;
+    }
 
-    /* Production incremental routing is deliberately binary: an exact
-     * semantic-manifest match is a no-op; any byte/set/mode/migration delta
-     * rebuilds the complete graph. This avoids partial LSP/package/config
-     * convergence gaps while retaining the common unchanged-repo fast path. */
-    if (!force_legacy_partial) {
+    /* A current semantic and compiler snapshot can no-op. Otherwise the
+     * planner proves a bounded repair or declines to a complete rebuild. */
+#if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
+    if (!force_legacy_partial)
+#endif
+    {
         bool metadata_current = false;
         bool doc_links_current = false;
         bool exact =
             incr_generation_exact(p, store, project, stored, stored_count, baseline_manifest,
                                   baseline_count, &metadata_current, &doc_links_current);
-        if (exact) {
+        if (exact && compiler_current) {
             cbm_store_free_file_hashes(stored, stored_count);
             cbm_store_close(store);
+            surface_name_set_free(compiler_seeds);
+            if (cbm_compiler_runner_has_chunk_index(closure_plan.compiler_preflight)) {
+                cbm_pipeline_set_compiler_preflight(p, closure_plan.compiler_preflight);
+                closure_plan.compiler_preflight = NULL;
+            }
+            closure_plan_free(&closure_plan);
 #if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
             incr_test_set_last_route(CBM_INCREMENTAL_ROUTE_NOOP);
 #endif
@@ -5533,6 +6354,8 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
         if (force_full_on_mismatch) {
             cbm_store_free_file_hashes(stored, stored_count);
             cbm_store_close(store);
+            surface_name_set_free(compiler_seeds);
+            closure_plan_free(&closure_plan);
 #if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
             incr_test_set_last_route(CBM_INCREMENTAL_ROUTE_FORCED_FULL);
 #endif
@@ -5543,16 +6366,21 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
          * files plus the recorded consumers of any changed SURFACE; every
          * uncertain case declines inside the planner, making the pre-plan
          * behaviour (full rebuild) the unconditional fallback. */
-        /* Package.swift is also discovered source, but its target paths are
-         * global resolution inputs, not a file-local declaration surface.
-         * Compare their SwiftPM subsets before allowing any source-only
-         * closure repair, independently of database row order. */
+        /* Package.swift target paths and package.json modes affect other files
+         * even when those files have no recorded edges to the manifest. */
         metadata_current = closure_metadata_current(metadata_current, stored, stored_count,
                                                     baseline_manifest, baseline_count);
-        if (metadata_current &&
+        int package_rc = metadata_current
+                             ? cbm_pipeline_prepare_js_packages(p, files, file_count,
+                                                                baseline_manifest, baseline_count)
+                             : 0;
+        bool planned =
+            package_rc == 0 && metadata_current &&
             closure_try_plan(p, store, project, files, file_count, stored, stored_count,
-                             baseline_manifest, baseline_count, &closure_plan)) {
-            closure_active = true;
+                             baseline_manifest, baseline_count, &closure_plan, compiler_seeds);
+        surface_name_set_free(compiler_seeds);
+        compiler_seeds = NULL;
+        if (planned) {
 #if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
             incr_test_set_last_route(CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
 #endif
@@ -5562,12 +6390,13 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
         } else {
             cbm_store_free_file_hashes(stored, stored_count);
             cbm_store_close(store);
+            int fatal_rc = package_rc ? package_rc : closure_plan.fatal_rc;
+            closure_plan_free(&closure_plan);
+            if (fatal_rc)
+                return fatal_rc;
 #if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
             incr_test_set_last_route(CBM_INCREMENTAL_ROUTE_FORCED_FULL);
 #endif
-            if (closure_plan.fatal_rc) {
-                return closure_plan.fatal_rc;
-            }
             cbm_log_info("incremental.force_full", "reason",
                          metadata_current && !doc_links_current ? "doc_links_not_current"
                                                                 : "semantic_manifest_changed");
@@ -5577,6 +6406,7 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
 
     /* Classify files. The closure route already knows its re-parse set (the
      * plan); the legacy test route keeps its historical mtime+size classify. */
+    bool closure_active = closure_plan.files != NULL;
     int n_changed = 0;
     int n_unchanged = 0;
     bool *is_changed = NULL;
@@ -5592,9 +6422,17 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
     char **deleted = NULL;
     cbm_file_hash_t *mode_skipped = NULL;
     int mode_skipped_count = 0;
-    int deleted_count =
-        find_deleted_files(cbm_pipeline_repo_path(p), files, file_count, stored, stored_count,
-                           &deleted, &mode_skipped, &mode_skipped_count);
+    int deleted_count = find_deleted_files(
+        cbm_pipeline_repo_path(p), files, file_count, stored, stored_count, &deleted, &mode_skipped,
+        &mode_skipped_count, closure_active ? baseline_manifest : NULL,
+        closure_active ? baseline_count : 0);
+    if (deleted_count < 0) {
+        free(is_changed);
+        cbm_store_free_file_hashes(stored, stored_count);
+        cbm_store_close(store);
+        closure_plan_free(&closure_plan);
+        return CBM_PIPELINE_ABORT_PRESERVE_DB;
+    }
 
     cbm_log_info("incremental.classify", "changed", itoa_buf(n_changed), "unchanged",
                  itoa_buf(n_unchanged), "deleted", itoa_buf(deleted_count), "mode_skipped",
@@ -5614,6 +6452,28 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
         cbm_store_free_file_hashes(stored, stored_count);
         cbm_store_close(store);
         return 0;
+    }
+
+    /* Source changes can leave a non-winning declaration behind. A compiler
+     * dependency repair also purges physical Go declarations, whose catalogue
+     * requires the full raw inventory rather than this closure's subset. */
+    if ((!compiler_current || !cbm_pipeline_semantic_manifests_equal(
+                                  stored, stored_count, baseline_manifest, baseline_count)) &&
+        !incr_declarations_unambiguous(store, project)) {
+        free(is_changed);
+        for (int i = 0; i < deleted_count; i++) {
+            free(deleted[i]);
+        }
+        free(deleted);
+        free_mode_skipped(mode_skipped, mode_skipped_count);
+        cbm_store_free_file_hashes(stored, stored_count);
+        cbm_store_close(store);
+        closure_plan_free(&closure_plan);
+#if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
+        incr_test_set_last_route(CBM_INCREMENTAL_ROUTE_FORCED_FULL);
+#endif
+        cbm_log_info("incremental.force_full", "reason", "declaration_identity_ambiguous");
+        return CBM_PIPELINE_FORCE_FULL_REINDEX;
     }
 
 #if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
@@ -5650,7 +6510,20 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
 
     /* Build list of changed files */
     cbm_file_info_t *changed_files =
-        (n_changed > 0) ? malloc((size_t)n_changed * sizeof(cbm_file_info_t)) : NULL;
+        n_changed > 0
+            ? cbm_calloc_array(CBM_MEM_CLASS_RESOLVE, (size_t)n_changed, sizeof(*changed_files))
+            : NULL;
+    if (n_changed > 0 && !changed_files) {
+        free(is_changed);
+        for (int i = 0; i < deleted_count; i++)
+            free(deleted[i]);
+        free(deleted);
+        free_mode_skipped(mode_skipped, mode_skipped_count);
+        cbm_store_free_coverage(old_cov, old_cov_count);
+        cbm_store_close(store);
+        closure_plan_free(&closure_plan);
+        return CBM_PIPELINE_ABORT_PRESERVE_DB;
+    }
     int ci = 0;
     if (closure_active) {
         for (int i = 0; i < closure_plan.count; i++) {
@@ -5681,7 +6554,11 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
     /* Step 1: Load existing graph into RAM */
     cbm_clock_gettime(CLOCK_MONOTONIC, &t);
     cbm_gbuf_t *existing = cbm_gbuf_new(project, cbm_pipeline_repo_path(p));
-    int load_rc = cbm_gbuf_load_from_db(existing, db_path, project);
+    int package_rc =
+        cbm_pipeline_prepare_js_packages(p, files, file_count, baseline_manifest, baseline_count);
+    int load_rc = package_rc;
+    if (load_rc == 0)
+        load_rc = cbm_gbuf_load_from_db(existing, db_path, project);
     cbm_log_info("incremental.load_db", "rc", itoa_buf(load_rc), "nodes",
                  itoa_buf(cbm_gbuf_node_count(existing)), "edges",
                  itoa_buf(cbm_gbuf_edge_count(existing)), "elapsed_ms",
@@ -5711,7 +6588,7 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
         cbm_log_error("incremental.err", "msg",
                       load_rc != 0 ? "load_db_failed" : "stored_namespaces_failed");
         cbm_gbuf_free(existing);
-        free(changed_files);
+        cbm_free(CBM_MEM_CLASS_RESOLVE, changed_files);
         for (int i = 0; i < deleted_count; i++) {
             free(deleted[i]);
         }
@@ -5720,10 +6597,12 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
         cbm_store_free_coverage(old_cov, old_cov_count);
         cbm_store_close(store);
         closure_plan_free(&closure_plan);
+        if (package_rc != 0)
+            return package_rc;
         return load_rc != 0 ? CBM_NOT_FOUND : CBM_PIPELINE_ABORT_PRESERVE_DB;
     }
 
-    /* ADRs live in the "<db>.adr.db" sidecar, which the delta clone/patch/rename
+    /* ADRs live in the "<db>.adr.db" sidecar, which incremental publication
      * never touches, so there is nothing to capture or re-apply here. */
     legacy_doc_t legacy_doc;
     legacy_doc_load(&legacy_doc, store, project, changed_files, ci, deleted, deleted_count);
@@ -5827,6 +6706,8 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
         .project_name = project,
         .repo_path = cbm_pipeline_repo_path(p),
         .indexed_files = indexed_files,
+        .js_package_modes = cbm_pipeline_js_package_modes(p),
+        .js_package_entries = cbm_pipeline_js_package_entries(p),
         .gbuf = existing,
         .registry = registry,
         .cancelled = cbm_pipeline_cancelled_ptr(p),
@@ -5845,24 +6726,6 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
         .doc_link_base_count = legacy_doc.scope_count,
     };
 
-    for (int i = 0; i < ci; i++) {
-        char *file_qn = cbm_pipeline_fqn_compute(project, changed_files[i].rel_path, "__file__");
-        if (file_qn) {
-            /* #994: the name must be the BASENAME with extension props,
-             * mirroring the full build's File node (pipeline.c) — upserts
-             * match by QN, so any other name here renames the node in place
-             * and the incremental graph diverges from a full build. */
-            const char *rel = changed_files[i].rel_path;
-            const char *slash = strrchr(rel, '/');
-            const char *basename = slash ? slash + SKIP_ONE : rel;
-            char props[CBM_SZ_256];
-            const char *ext = strrchr(basename, '.');
-            snprintf(props, sizeof(props), "{\"extension\":\"%s\"}", ext ? ext : "");
-            cbm_gbuf_upsert_node(existing, "File", basename, file_qn, rel, 0, 0, props);
-            free(file_qn);
-        }
-    }
-
     ctx.build_decl_files = decl_files;
     ctx.build_decl_count = decl_count;
     /* The purge took the re-exports of unchanged barrels into re-parsed files
@@ -5871,8 +6734,9 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
     struct CBMTsBarrelStore *barrel_store =
         cbm_delta_barrel_store_new(NULL, project, existing, edge_cap.items, edge_cap.count);
     ctx.ts_barrel_store = barrel_store;
-    int phase_rc =
-        barrel_store ? run_extract_resolve(&ctx, changed_files, ci, NULL) : CBM_NOT_FOUND;
+    int phase_rc = barrel_store
+                       ? run_extract_resolve(&ctx, changed_files, ci, NULL, files, file_count)
+                       : CBM_NOT_FOUND;
     cbm_delta_barrel_store_free(barrel_store);
     ctx.ts_barrel_store = NULL;
     if (phase_rc == 0) {
@@ -5896,6 +6760,7 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
         phase_rc = run_postpasses(&ctx, changed_files, ci, project, true);
         cbm_pipeline_link_grpc_short_routes(existing);
     }
+    cbm_ht_free(ctx.js_promise_unsafe_paths);
 
     /* Free ObjectScript tables built by pass_calls during run_extract_resolve. */
     if (ctx.return_type_table) {
@@ -5923,7 +6788,7 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
 
     if (phase_rc != 0) {
         cbm_log_error("incremental.err", "phase", "extract_resolve", "rc", itoa_buf(phase_rc));
-        free(changed_files);
+        cbm_free(CBM_MEM_CLASS_RESOLVE, changed_files);
         cbm_registry_free(registry);
         cbm_path_alias_collection_free(path_aliases);
         cbm_include_universe_free(include_universe);
@@ -5935,7 +6800,14 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
         cbm_gbuf_free(existing);
         cbm_arena_destroy(&decl_arena);
         legacy_doc_free(&legacy_doc);
-        return CBM_PIPELINE_ABORT_PRESERVE_DB;
+        if (phase_rc == CBM_PIPELINE_FORCE_FULL_REINDEX) {
+#if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
+            incr_test_set_last_route(CBM_INCREMENTAL_ROUTE_FORCED_FULL);
+#endif
+            return phase_rc;
+        }
+        return phase_rc == CBM_PIPELINE_ABORT_OVER_BUDGET ? phase_rc
+                                                          : CBM_PIPELINE_ABORT_PRESERVE_DB;
     }
 
     /* Doc-link rows: previous rows of the files not re-extracted, then this
@@ -5983,10 +6855,13 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
     bool unresolved_complete = false;
     cbm_pipeline_get_unresolved_calls(p, &run_unresolved, &run_unresolved_count,
                                       &unresolved_complete);
+    cbm_coverage_row_t *run_summaries = NULL;
+    int run_summary_count = 0;
+    cbm_pipeline_get_call_summaries(p, &run_summaries, &run_summary_count);
     int cov_cap = old_cov_count + run_err_count + run_excluded_count + run_ignored_count +
-                  run_unresolved_count;
+                  run_unresolved_count + run_summary_count;
     if (cov_cap > 0) {
-        cov = (cbm_coverage_row_t *)malloc((size_t)cov_cap * sizeof(*cov));
+        cov = cbm_calloc_array(CBM_MEM_CLASS_RESOLVE, (size_t)cov_cap, sizeof(*cov));
     }
     bool coverage_rows_available = incremental_coverage_rows_available(cov_cap, cov);
     if (cov) {
@@ -6010,6 +6885,9 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
         }
         for (int i = 0; i < run_unresolved_count; i++) {
             cov[cov_n++] = run_unresolved[i];
+        }
+        for (int i = 0; i < run_summary_count; i++) {
+            cov[cov_n++] = run_summaries[i];
         }
         for (int i = 0; i < run_excluded_count; i++) {
             cov[cov_n].rel_path = run_excluded[i];
@@ -6058,7 +6936,7 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
     } else {
         cbm_log_error("incremental.err", "phase", "data_flows");
     }
-    free(changed_files);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, changed_files);
 
     cbm_file_hash_t *manifest = NULL;
     int manifest_count = 0;
@@ -6074,7 +6952,7 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
         cbm_log_warn("incremental.abort", "reason",
                      flows_ok ? "semantic_inputs_changed" : "data_flows");
         cbm_pipeline_free_semantic_manifest(manifest, manifest_count);
-        free(cov);
+        cbm_free(CBM_MEM_CLASS_RESOLVE, cov);
         cbm_store_free_coverage(old_cov, old_cov_count);
         free_mode_skipped(mode_skipped, mode_skipped_count);
         cbm_gbuf_free(existing);
@@ -6116,12 +6994,13 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
     int doc_cand_n = 0;
     const cbm_doc_candidate_t *doc_cands = cbm_pipeline_doc_candidates(p, &doc_cand_n);
     /* ADRs are not captured/re-applied here (sidecar store), so no adr argument. */
-    int persist_rc = dump_and_persist(existing, db_path, project, cbm_pipeline_cancelled_ptr(p),
-                                      manifest, manifest_count, cov, cov_n, &coverage_meta, NULL, 0,
-                                      doc_out, doc_cands, doc_cand_n);
+    int persist_rc =
+        dump_and_persist(p, existing, db_path, project, cbm_pipeline_cancelled_ptr(p), manifest,
+                         manifest_count, cov, cov_n, &coverage_meta, NULL, 0, doc_out, doc_cands,
+                         doc_cand_n, cbm_pipeline_get_call_site_spool(p));
     cbm_doclinks_free_rows(doc_rows, doc_row_count);
     cbm_pipeline_free_semantic_manifest(manifest, manifest_count);
-    free(cov);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, cov);
     cbm_store_free_coverage(old_cov, old_cov_count);
     free_mode_skipped(mode_skipped, mode_skipped_count);
     cbm_gbuf_free(existing);

@@ -1287,8 +1287,23 @@ const char *cbm_registry_lookup_export(const CBMTypeRegistry *reg, const char *m
         if (!r->export_keys)
             continue;
         int i = registry_bsearch_qn(r->export_keys, r->export_count, module_qn, name);
-        if (i >= 0)
+        if (i >= 0 && r->export_targets[i])
             return r->export_targets[i];
+    }
+    return NULL;
+}
+
+const char *cbm_registry_lookup_runtime_class(const CBMTypeRegistry *reg, const char *module_qn,
+                                              const char *name) {
+    if (!module_qn || !name)
+        return NULL;
+    for (const CBMTypeRegistry *r = reg; r; r = r->fallback) {
+        CBM_LSP_WORK(1);
+        if (!r->export_keys)
+            continue;
+        int i = registry_bsearch_qn(r->export_keys, r->export_count, module_qn, name);
+        if (i >= 0 && r->export_runtime_classes)
+            return r->export_runtime_classes[i];
     }
     return NULL;
 }

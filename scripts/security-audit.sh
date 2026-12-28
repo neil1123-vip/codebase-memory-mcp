@@ -133,6 +133,11 @@ while IFS= read -r file; do
         if echo "$line_content" | grep -qE '^\s*/[/*]'; then
             continue
         fi
+        # A reviewed source fixture grants no URL prefix to other code.
+        literal="${line_content#"${line_content%%[![:space:]]*}"}"
+        if grep -Fqx "URL_LITERAL:$relfile:$literal" "$ALLOWLIST"; then
+            continue
+        fi
 
         # Extract URLs using grep -oE (POSIX-compatible)
         while IFS= read -r url; do
@@ -238,42 +243,86 @@ if ! $TIMEBOMB_FOUND; then
     echo "OK: No suspicious time-bomb patterns found."
 fi
 
-# ── 5. MCP tool handler file read audit ──────────────────────────
-# The MCP server (mcp.c) handles tool calls that return data to the
-# client. A malicious PR could add file reads that exfiltrate sensitive
-# data (e.g., ~/.ssh/id_rsa) through the normal tool response channel.
-# Track all file-reading functions in mcp.c against an allow-list.
+# ── 5. MCP tool handler file I/O audit ──────────────────────────
+# These reviewed uses are bounded per helper to catch growth outside the
+# original context. This lexical check does not prove path containment.
 
 echo ""
 echo "--- Scanning MCP tool handlers for file reads ---"
 
 MCP_FILE="$ROOT/src/mcp/mcp.c"
-MCP_READS_OK=true
-if [ -f "$MCP_FILE" ]; then
-    # Known safe file reads in mcp.c (with line-range context)
-    # - search_code: writes pattern to tmpfile, reads grep output
-    # - get_code_snippet: reads source via read_file_lines (path-contained)
-    # - manage_adr: reads/writes ADR files
-    # - detect_changes: reads git diff output
-    # - update check: reads the version-check HTTP response (fixed buffer)
-    # - HTTP transport: reads the incoming request body (content-length bound)
-    # Count fopen/fread calls and compare against expected
-    FOPEN_COUNT=$(grep -c 'fopen\|fread\|read_file' "$MCP_FILE" 2>/dev/null || echo "0")
-    # Current main inventory: 26 matching source lines (previous 15 + 14 added
-    # - 3 removed). Reviewed additions: 3 comments, 1 bounded grep-output read,
-    # 1 path-contained Git first-line read, 3 changed-file hash branches, and
-    # 6 revision/merge-base/path/status/hunk reads. This lexical count remains
-    # a growth tripwire: newly matching lines require review before raising it.
-    EXPECTED_MAX=26
-    if [ "$FOPEN_COUNT" -gt "$EXPECTED_MAX" ]; then
-        echo "REVIEW: src/mcp/mcp.c has $FOPEN_COUNT file read operations (expected max $EXPECTED_MAX)"
-        echo "  New file reads in MCP tool handlers must be reviewed for data exfiltration risk."
-        MCP_READS_OK=false
-    fi
-fi
+if [ -f "$MCP_FILE" ] &&
+    ! python3 - "$MCP_FILE" "$ROOT/scripts/security-network-source-audit.py" <<'PY'
+from collections import Counter
+from pathlib import Path
+import re
+import runpy
+import sys
 
-if $MCP_READS_OK; then
-    echo "OK: MCP tool handler file reads within expected count."
+reviewed = {
+    # Declarations and reads of source and coverage evidence.
+    "<file scope>": "mcp_read_file_bytes read_file_lines search_scan_read_file",
+    "mcp_source_sha256_hex": "fread",
+    "mcp_file_sha256_hex": "cbm_fopen",
+    "mcp_read_file_bytes": "fread",
+    "coverage_path_freshness_capture": "mcp_read_file_bytes",
+    "coverage_source_frame_matches": "cbm_fopen_indexed_source",
+    "coverage_source_matches": "cbm_fopen_indexed_source",
+    "read_file_lines": "cbm_fopen fread",
+    "resolve_snippet_source": "read_file_lines",
+    "mcp_count_file_lines": "cbm_fopen fread",
+    "attach_result_source": "read_file_lines",
+    # Supervised index records and search file lists, reads and staging output.
+    "write_skip_logfile": "cbm_fopen",
+    "supervisor_read_suspects": "cbm_fopen",
+    "supervisor_append_quarantine": "cbm_fopen",
+    "index_run_supervised": "cbm_fopen",
+    "search_scan_read_file": "cbm_fopen fread",
+    "search_scan_in_process": "search_scan_read_file search_scan_read_file",
+    "cbm_mcp_search_scan_for_test": "cbm_fopen",
+    "handle_search_code": "cbm_fopen",
+    "mcp_run_search_scan_argv": "cbm_fopen",
+    # Git command captures, changed-file hashing, legacy ADR and MCP framing.
+    "detect_git_first_line": "cbm_fopen",
+    "detect_snapshot_add_changed_file": "cbm_fopen cbm_fopen fread",
+    "detect_git_open": "cbm_fopen",  # Open the temporary Git command output.
+    "detect_read_patch": "fread",  # Read the diff from that stream.
+    "adr_read_legacy_file": "cbm_fopen_indexed_source fread",
+    "cbm_mcp_read_message": "fread",
+}
+remaining = {scope: Counter(uses.split()) for scope, uses in reviewed.items()}
+scanner = runpy.run_path(sys.argv[2])
+code = scanner["_mask_non_code"](Path(sys.argv[1]).read_text(encoding="utf-8"))
+scopes = scanner["_function_ranges"](code)
+# Allow both openers only as alternatives in the same assignment.
+for scope in scopes:
+    if scope.name == "coverage_path_freshness_capture" and re.search(
+        r"\b\w+\s*=\s*indexed\s*\?\s*cbm_fopen_indexed_source\s*\([^();]*\)\s*:"
+        r"\s*cbm_fopen\s*\([^();]*\)\s*;",
+        code[scope.body_start:scope.body_end],
+    ):
+        remaining[scope.name].update(("cbm_fopen_indexed_source", "cbm_fopen"))
+        break
+blocked = False
+for token in re.finditer(r"\b\w*(?:fopen|fread|read_file)\w*\b", code):
+    scope = next(
+        (scope.name for scope in scopes if scope.body_start < token.start() < scope.body_end),
+        "<file scope>",
+    )
+    name = token.group()
+    allowance = remaining.get(scope)
+    if allowance is not None and allowance[name] > 0:
+        allowance[name] -= 1
+    else:
+        line = code.count("\n", 0, token.start()) + 1
+        print(f"BLOCKED: src/mcp/mcp.c:{line}: unreviewed file I/O use of {name} in {scope}")
+        blocked = True
+sys.exit(1 if blocked else 0)
+PY
+then
+    fail
+else
+    echo "OK: MCP tool handler file I/O is within reviewed counts."
 fi
 
 # ── 6. GitHub Actions pinned to SHA ───────────────────────────────

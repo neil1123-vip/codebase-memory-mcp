@@ -1,5 +1,6 @@
 /* Independent R2 frozen-input candidate tests. No registry/admission claims. */
 #include "test_framework.h"
+#include "sqlite3.h"
 #include "test_helpers.h"
 #include "yyjson/yyjson.h"
 #include <discover/test_conventions.h>
@@ -938,6 +939,29 @@ TEST(pipeline_frozen_cancel_rename_and_busy_retry) {
     PASS();
 }
 
+TEST(pipeline_frozen_expired_deadline_does_not_stage) {
+    ASSERT_EQ(pf_init_status, 0);
+    pf_fixture_t f = {0};
+    bool setup = pf_open(&f) && pf_real_control(&f);
+    cbm_git_context_t git = pf_git(&f);
+    cbm_pipeline_frozen_inputs_t in = pf_inputs(&f, "{}", &git, NULL);
+    in.deadline_ms = 1;
+    cbm_pipeline_frozen_t *owner = NULL;
+    bool ready = setup && cbm_pipeline_frozen_create(&in, &owner) == CBM_PIPELINE_FROZEN_OK;
+    cbm_pipeline_frozen_status_t status =
+        ready ? cbm_pipeline_frozen_build(owner) : CBM_PIPELINE_FROZEN_INVALID;
+    bool cancelled = status == CBM_PIPELINE_FROZEN_CANCELLED &&
+                     !cbm_pipeline_frozen_candidate_path(owner) && pf_absent(f.db) &&
+                     pf_directory_only(f.destination, NULL) && pf_files_equal(f.control, f.saved);
+    cbm_pipeline_frozen_free(owner);
+    bool cleanup = pf_close(&f);
+    ASSERT_TRUE(setup);
+    ASSERT_TRUE(ready);
+    ASSERT_TRUE(cancelled);
+    ASSERT_TRUE(cleanup);
+    PASS();
+}
+
 typedef struct {
     bool extraction, manifest, history, invalid;
 } pf_route_t;
@@ -1637,19 +1661,22 @@ static bool pf_digest(const char *db, unsigned char out[32]) {
     return ok;
 }
 
-/* Builds the source tree into `keep` (renamed from the candidate); base may be
- * NULL. *route receives the route that built it. */
+/* Builds into `keep` (renamed from the candidate) and reports the route. */
+static bool pf_build_inputs_into(const cbm_pipeline_frozen_inputs_t *in, const char *keep,
+                                 cbm_pipeline_frozen_route_t *route) {
+    cbm_pipeline_frozen_t *owner = NULL;
+    bool ok = cbm_pipeline_frozen_create(in, &owner) == CBM_PIPELINE_FROZEN_OK &&
+              pf_build_expected_ok(owner) == CBM_PIPELINE_FROZEN_OK;
+    *route = cbm_pipeline_frozen_route(owner);
+    cbm_pipeline_frozen_free(owner);
+    return ok && rename(in->candidate_db_path, keep) == 0;
+}
 static bool pf_build_into(pf_fixture_t *f, const char *base, const char *keep,
                           cbm_pipeline_frozen_route_t *route) {
     cbm_git_context_t git = pf_git(f);
     cbm_pipeline_frozen_inputs_t in = pf_inputs(f, NULL, &git, NULL);
     in.base_db_path = base;
-    cbm_pipeline_frozen_t *owner = NULL;
-    bool ok = cbm_pipeline_frozen_create(&in, &owner) == CBM_PIPELINE_FROZEN_OK &&
-              pf_build_expected_ok(owner) == CBM_PIPELINE_FROZEN_OK;
-    *route = cbm_pipeline_frozen_route(owner);
-    cbm_pipeline_frozen_free(owner);
-    return ok && rename(f->db, keep) == 0;
+    return pf_build_inputs_into(&in, keep, route);
 }
 
 TEST(pipeline_frozen_base_repairs_or_rebuilds_to_the_full_graph) {
@@ -1732,6 +1759,295 @@ TEST(pipeline_frozen_cfml_include_inventory_invalidates_base) {
     PASS();
 }
 
+static bool pf_proto_imports_are(const char *db, int expected) {
+    cbm_store_t *store = cbm_store_open_path_query(db);
+    if (!store)
+        return false;
+    cbm_node_t from = {0}, to = {0};
+    cbm_edge_t *edges = NULL;
+    int count = 0;
+    bool ok =
+        cbm_store_find_node_by_qn(store, PF_PROJECT, PF_PROJECT ".api.consumer.proto.__file__",
+                                  &from) == CBM_STORE_OK &&
+        pf_text(from.label, "File") && pf_text(from.file_path, "api/consumer.proto") &&
+        cbm_store_find_edges_by_type(store, PF_PROJECT, "IMPORTS", &edges, &count) ==
+            CBM_STORE_OK &&
+        count == expected;
+    if (ok && expected == 1) {
+        ok = edges[0].source_id == from.id &&
+             cbm_store_find_node_by_id(store, edges[0].target_id, &to) == CBM_STORE_OK &&
+             pf_text(to.qualified_name, PF_PROJECT ".active.schema") &&
+             pf_text(to.label, "Module") && pf_text(to.file_path, "active/schema.proto");
+    }
+    cbm_store_free_edges(edges, count);
+    cbm_node_free_fields(&from);
+    cbm_node_free_fields(&to);
+    cbm_store_close(store);
+    return ok;
+}
+
+static bool pf_remove_manifest_input(const char *db, const char *key) {
+    cbm_store_t *store = cbm_store_open_path(db);
+    if (!store)
+        return false;
+    cbm_file_hash_t hash = {0};
+    bool ok = cbm_store_get_file_hash(store, PF_PROJECT, key, &hash) == CBM_STORE_OK &&
+              cbm_store_delete_file_hash(store, PF_PROJECT, key) == CBM_STORE_OK;
+    cbm_store_clear_file_hash(&hash);
+    ok = ok && cbm_store_get_file_hash(store, PF_PROJECT, key, &hash) == CBM_STORE_NOT_FOUND;
+    cbm_store_clear_file_hash(&hash);
+    cbm_store_close(store);
+    return ok;
+}
+
+static void pf_cancel_include_manifest(const cbm_pipeline_frozen_route_event_t *event,
+                                       void *context) {
+    if (event->kind == CBM_PIPELINE_FROZEN_ROUTE_MANIFEST_WORKERS) {
+        atomic_int *cancelled = context;
+        atomic_store(cancelled, 1);
+    }
+}
+
+TEST(pipeline_frozen_proto_include_listing_rebuilds) {
+    ASSERT_EQ(pf_init_status, 0);
+    pf_fixture_t f = {0};
+    ASSERT_TRUE(pf_open(&f));
+    static const cbm_pipeline_frozen_file_t files[] = {
+        {"api/consumer.proto", CBM_LANG_PROTOBUF},
+        {"active/schema.proto", CBM_LANG_PROTOBUF},
+        {"archive/schema.proto", CBM_LANG_PROTOBUF},
+    };
+    char base[1024], rebuilt[1024], fresh[1024], upgraded[1024], noop[1024];
+    bool paths = pf_path(base, sizeof(base), f.home, "base.db") &&
+                 pf_path(rebuilt, sizeof(rebuilt), f.home, "rebuilt.db") &&
+                 pf_path(fresh, sizeof(fresh), f.home, "fresh.db") &&
+                 pf_path(upgraded, sizeof(upgraded), f.home, "upgraded.db") &&
+                 pf_path(noop, sizeof(noop), f.home, "noop.db");
+    bool sources =
+        paths &&
+        th_write_file(TH_PATH(f.source, files[0].rel_path),
+                      "syntax = \"proto3\";\npackage api;\nimport \"schema.proto\";\n"
+                      "message Consumer {}\n") == 0 &&
+        th_write_file(TH_PATH(f.source, files[1].rel_path),
+                      "syntax = \"proto3\";\npackage active;\nmessage ActiveRow {}\n") == 0 &&
+        th_write_file(TH_PATH(f.source, files[2].rel_path),
+                      "syntax = \"proto3\";\npackage archive;\nmessage ArchivedRow {}\n") == 0;
+    cbm_git_context_t git = pf_git(&f);
+    cbm_pipeline_frozen_inputs_t in = pf_inputs(&f, NULL, &git, NULL);
+    in.files = files;
+    in.file_count = sizeof(files) / sizeof(files[0]);
+    cbm_pipeline_frozen_route_t route;
+    bool seeded = sources && pf_build_inputs_into(&in, base, &route) &&
+                  route == CBM_PIPELINE_FROZEN_ROUTE_FULL && pf_proto_imports_are(base, 0);
+
+    /* Remove the competitor from the explicit list while leaving it on disk. */
+    in.file_count--;
+    in.base_db_path = base;
+    atomic_int cancelled;
+    atomic_init(&cancelled, 0);
+    in.cancelled = &cancelled;
+    cbm_pipeline_frozen_t *owner = NULL;
+    bool abort_ready = seeded && cbm_clone_or_copy_file(base, f.saved) == 0 &&
+                       cbm_pipeline_frozen_create(&in, &owner) == CBM_PIPELINE_FROZEN_OK &&
+                       cbm_pipeline_frozen_set_route_observer_for_tests(
+                           owner, pf_cancel_include_manifest, &cancelled) == CBM_PIPELINE_FROZEN_OK;
+    bool aborted = abort_ready && cbm_pipeline_frozen_build(owner) == CBM_PIPELINE_FROZEN_CANCELLED &&
+                   atomic_load(&cancelled) && !cbm_pipeline_frozen_candidate_path(owner) &&
+                   pf_directory_only(f.destination, NULL) && pf_files_equal(base, f.saved);
+    cbm_pipeline_frozen_free(owner);
+    in.cancelled = NULL;
+    bool base_backed = seeded && pf_build_inputs_into(&in, rebuilt, &route);
+    bool full_route = base_backed && route == CBM_PIPELINE_FROZEN_ROUTE_FULL;
+    in.base_db_path = NULL;
+    unsigned char want[32], got[32];
+    bool fresh_ok = seeded && pf_build_inputs_into(&in, fresh, &route) &&
+                    route == CBM_PIPELINE_FROZEN_ROUTE_FULL && pf_proto_imports_are(fresh, 1) &&
+                    pf_digest(fresh, want);
+    bool exact = fresh_ok && base_backed && pf_proto_imports_are(rebuilt, 1) &&
+                 pf_digest(rebuilt, got) && memcmp(want, got, sizeof(want)) == 0;
+
+    /* Mimic a previous frozen graph with the same input and no listing hash. */
+    bool legacy = exact && cbm_clone_or_copy_file(fresh, f.control) == 0 &&
+                  pf_remove_manifest_input(f.control, CBM_SEMANTIC_INPUT_INCLUDE_LISTING) &&
+                  cbm_clone_or_copy_file(f.control, f.saved) == 0;
+    in.base_db_path = f.control;
+    bool upgraded_ok = legacy && pf_build_inputs_into(&in, upgraded, &route) &&
+                       route == CBM_PIPELINE_FROZEN_ROUTE_FULL &&
+                       pf_files_equal(f.control, f.saved) && pf_digest(upgraded, got) &&
+                       memcmp(want, got, sizeof(want)) == 0;
+    in.base_db_path = upgraded;
+    bool reused = upgraded_ok && pf_build_inputs_into(&in, noop, &route) &&
+                  route == CBM_PIPELINE_FROZEN_ROUTE_INCREMENTAL && pf_digest(noop, got) &&
+                  memcmp(want, got, sizeof(want)) == 0;
+#if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
+    reused = reused && cbm_pipeline_incremental_test_last_route() == CBM_INCREMENTAL_ROUTE_NOOP;
+#endif
+    ASSERT_TRUE(pf_close(&f));
+    ASSERT_TRUE(seeded);
+    ASSERT_TRUE(aborted);
+    ASSERT_TRUE(fresh_ok);
+    ASSERT_TRUE(exact);
+    ASSERT_TRUE(full_route);
+    ASSERT_TRUE(legacy);
+    ASSERT_TRUE(upgraded_ok);
+    ASSERT_TRUE(reused);
+    PASS();
+}
+
+TEST(pipeline_cpp_summary_uses_observed_method_in_both_orders) {
+    pf_fixture_t f = {0};
+    ASSERT_TRUE(pf_open(&f));
+    cbm_pipeline_t *p = cbm_pipeline_new(f.source, f.control, CBM_MODE_FULL);
+    cbm_gbuf_t *gb = cbm_gbuf_new(PF_PROJECT, f.source);
+    cbm_store_t *store = cbm_store_open_memory();
+    const char *full = PF_PROJECT ".unit.Block.run";
+    const char *names[] = {"Block.run", full, full, "Block.run", "Block.run"};
+    CBMCall calls[5] = {0};
+    for (uint32_t i = 0; i < 5; i++) {
+        calls[i] = (CBMCall){.callee_name = "Value",
+                             .enclosing_func_qn = names[i],
+                             .site_start_byte = 1 + (i / 2) * 10,
+                             .site_end_byte = 8 + (i / 2) * 10};
+    }
+    CBMFileResult result = {.module_qn = PF_PROJECT ".unit", .calls = {.items = calls, .count = 5}};
+    bool ok = p && gb && store &&
+              cbm_gbuf_upsert_node(gb, "Method", "run", full, "unit.cpp", 1, 8, "{}") > 0 &&
+              cbm_store_upsert_project(store, PF_PROJECT, f.source) == CBM_STORE_OK;
+    if (ok) {
+        cbm_pipeline_record_unresolved_calls(p, gb, "unit.cpp", &result, NULL, NULL);
+        ok = cbm_store_call_sites_publish(store, PF_PROJECT, cbm_pipeline_get_call_site_spool(p),
+                                          NULL) == CBM_STORE_OK;
+    }
+    sqlite3_stmt *stmt = NULL;
+    ok = ok && sqlite3_prepare_v2(cbm_store_get_db(store),
+                                  "SELECT caller_qn FROM call_sites WHERE category='unclassified'"
+                                  " ORDER BY start_byte",
+                                  -1, &stmt, NULL) == SQLITE_OK;
+    for (int i = 0; ok && i < 3; ++i)
+        ok = sqlite3_step(stmt) == SQLITE_ROW &&
+             pf_text((const char *)sqlite3_column_text(stmt, 0), i == 2 ? "Block.run" : full);
+    ok = ok && sqlite3_step(stmt) == SQLITE_DONE;
+    sqlite3_finalize(stmt);
+    if (store)
+        cbm_store_close(store);
+    if (gb)
+        cbm_gbuf_free(gb);
+    if (p)
+        cbm_pipeline_free(p);
+    ASSERT_TRUE(pf_close(&f));
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+TEST(pipeline_frozen_calls_bind_only_the_expanded_macro) {
+    ASSERT_EQ(pf_init_status, 0);
+    pf_fixture_t f = {0};
+    ASSERT_TRUE(pf_open(&f));
+    static const cbm_pipeline_frozen_file_t files[] = {
+        {"unit.cpp", CBM_LANG_CPP},
+        {"active.h", CBM_LANG_C},
+        {"other.h", CBM_LANG_C},
+        {"other.cpp", CBM_LANG_CPP},
+    };
+    cbm_git_context_t git = pf_git(&f);
+    cbm_pipeline_frozen_inputs_t in = pf_inputs(&f, NULL, &git, NULL);
+    in.files = files;
+    in.file_count = sizeof(files) / sizeof(files[0]);
+    cbm_pipeline_frozen_route_t route;
+    bool built = pf_write(TH_PATH(f.source, "active.h"), "#define CHECK_ARG(x)\n") &&
+                 pf_write(TH_PATH(f.source, "other.h"), "#define CHECK_ARG(x) unrelated(x)\n") &&
+                 /* A prototype may fall back to other.h's same-module macro.
+                  * Only active.h is included, with no local #define to trigger
+                  * the usual expanded AST pass. */
+                 pf_write(TH_PATH(f.source, "other.cpp"),
+                          "extern void CHECK_ARG(int);\n#include \"active.h\"\n"
+                          "void direct() { CHECK_ARG(3); }\n") &&
+                 pf_write(TH_PATH(f.source, "unit.cpp"),
+                          "#include \"active.h\"\n"
+                          "int leaf() { return 3; }\n"
+                          "void run() {\n#define WRAP(x) x\n"
+                          "    CHECK_ARG(0); WRAP(leaf());\n#undef WRAP\n}\n"
+                          "#undef CHECK_ARG\nvoid later() { CHECK_ARG(2); WRAP(3); }\n") &&
+                 pf_build_inputs_into(&in, f.control, &route);
+    cbm_store_t *store = built ? cbm_store_open_path_query(f.control) : NULL;
+    cbm_node_t run = {0}, later = {0}, check = {0}, other = {0}, wrap = {0}, leaf = {0};
+    cbm_node_t direct = {0};
+    bool nodes =
+        store && pf_node(store, PF_PROJECT ".unit.run", "run", "unit.cpp", NULL, &run) &&
+        pf_node(store, PF_PROJECT ".other.direct", "direct", "other.cpp", NULL, &direct) &&
+        pf_node(store, PF_PROJECT ".unit.later", "later", "unit.cpp", NULL, &later) &&
+        pf_node(store, PF_PROJECT ".unit.leaf", "leaf", "unit.cpp", NULL, &leaf) &&
+        pf_node(store, PF_PROJECT ".unit.WRAP#macro", "WRAP", "unit.cpp", NULL, &wrap) &&
+        pf_node(store, PF_PROJECT ".active.CHECK_ARG#macro", "CHECK_ARG", "active.h", NULL,
+                &check) &&
+        pf_node(store, PF_PROJECT ".other.CHECK_ARG#macro", "CHECK_ARG", "other.h", NULL, &other);
+    bool linked = nodes && pf_call(store, run.id, check.id) && pf_call(store, run.id, wrap.id) &&
+                  pf_call(store, run.id, leaf.id) && pf_call(store, direct.id, check.id);
+    bool isolated = nodes && !pf_call(store, run.id, other.id) &&
+                    !pf_call(store, direct.id, other.id) && !pf_call(store, later.id, check.id) &&
+                    !pf_call(store, later.id, wrap.id);
+    cbm_node_free_fields(&direct);
+    cbm_node_free_fields(&run);
+    cbm_node_free_fields(&later);
+    cbm_node_free_fields(&leaf);
+    cbm_node_free_fields(&wrap);
+    cbm_node_free_fields(&check);
+    cbm_node_free_fields(&other);
+    if (store)
+        cbm_store_close(store);
+    ASSERT_TRUE(pf_close(&f));
+    ASSERT_TRUE(built);
+    ASSERT_TRUE(nodes);
+    ASSERT_TRUE(linked);
+    ASSERT_TRUE(isolated);
+    PASS();
+}
+
+TEST(pipeline_frozen_macro_expansion_upgrade_rebuilds_once) {
+    ASSERT_EQ(pf_init_status, 0);
+    pf_fixture_t f = {0};
+    ASSERT_TRUE(pf_open(&f));
+    static const cbm_pipeline_frozen_file_t files[] = {
+        {"main.cpp", CBM_LANG_CPP}, {"bits.h", CBM_LANG_C},
+    };
+    cbm_git_context_t git = pf_git(&f);
+    cbm_pipeline_frozen_inputs_t in = pf_inputs(&f, NULL, &git, NULL);
+    in.files = files;
+    in.file_count = sizeof(files) / sizeof(files[0]);
+    char noop[1024];
+    cbm_pipeline_frozen_route_t route;
+    bool legacy =
+        pf_path(noop, sizeof(noop), f.home, "noop.db") &&
+        pf_write(TH_PATH(f.source, "bits.h"), "#define BITS 14 // precision\n") &&
+        pf_write(TH_PATH(f.source, "main.cpp"),
+                 "#include \"bits.h\"\nint run() { return (BITS - 1); }\n") &&
+        pf_build_inputs_into(&in, f.control, &route) &&
+        pf_remove_manifest_input(f.control, CBM_SEMANTIC_INPUT_PREFIX "c-preprocessor-v3");
+    /* Keep the semantic version and source unchanged, but restore the
+     * previous preprocessing profile in place of the current one. */
+    cbm_store_t *old = legacy ? cbm_store_open_path(f.control) : NULL;
+    legacy = old && cbm_store_upsert_file_hash(
+                        old, PF_PROJECT, CBM_SEMANTIC_INPUT_PREFIX "c-preprocessor-v2",
+                        "0d772cb444d9abe0d2d602775124eaa385a53b6ca93d8e5d2b9b0d732bf69289", 0,
+                        0) == CBM_STORE_OK;
+    if (old)
+        cbm_store_close(old);
+    in.base_db_path = f.control;
+    bool rebuilt = legacy && pf_build_inputs_into(&in, f.saved, &route) &&
+                   route == CBM_PIPELINE_FROZEN_ROUTE_FULL;
+    in.base_db_path = f.saved;
+    bool reused = rebuilt && pf_build_inputs_into(&in, noop, &route) &&
+                  route == CBM_PIPELINE_FROZEN_ROUTE_INCREMENTAL;
+#if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
+    reused = reused && cbm_pipeline_incremental_test_last_route() == CBM_INCREMENTAL_ROUTE_NOOP;
+#endif
+    ASSERT_TRUE(pf_close(&f));
+    ASSERT_TRUE(legacy);
+    ASSERT_TRUE(rebuilt);
+    ASSERT_TRUE(reused);
+    PASS();
+}
+
 SUITE(pipeline_frozen) {
     RUN_TEST(pipeline_frozen_real_parse_gap_is_recorded_not_refused);
     pf_init_status = cbm_init();
@@ -1740,6 +2056,7 @@ SUITE(pipeline_frozen) {
     RUN_TEST(pipeline_frozen_final_reconciliation_and_explicit_override);
     RUN_TEST(pipeline_frozen_preserves_artifacts_and_destination_namespace);
     RUN_TEST(pipeline_frozen_cancel_rename_and_busy_retry);
+    RUN_TEST(pipeline_frozen_expired_deadline_does_not_stage);
     RUN_TEST(pipeline_frozen_actual_serial_dispatch_and_history_skip);
     RUN_TEST(pipeline_frozen_owner_isolation_state_and_global_restoration);
     RUN_TEST(pipeline_frozen_late_diagnostic_blocks_publication);
@@ -1751,5 +2068,9 @@ SUITE(pipeline_frozen) {
     RUN_TEST(pipeline_frozen_rejects_malformed_file_lists);
     RUN_TEST(pipeline_frozen_base_repairs_or_rebuilds_to_the_full_graph);
     RUN_TEST(pipeline_frozen_cfml_include_inventory_invalidates_base);
+    RUN_TEST(pipeline_frozen_proto_include_listing_rebuilds);
+    RUN_TEST(pipeline_frozen_macro_expansion_upgrade_rebuilds_once);
+    RUN_TEST(pipeline_cpp_summary_uses_observed_method_in_both_orders);
+    RUN_TEST(pipeline_frozen_calls_bind_only_the_expanded_macro);
     cbm_work_arena_release();
 }

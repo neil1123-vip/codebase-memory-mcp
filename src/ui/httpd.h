@@ -16,8 +16,8 @@
  *     aggressive UI polling accumulates TIME_WAIT sockets against the ~16K
  *     dynamic-port ceiling — revisit only if real users report it.
  *   - Strict parsing: CRLF line endings only (bare LF rejected), request
- *     head capped at 16 KB (real requests here are < 1 KB; the cap exists
- *     to bound memory, not to accommodate growth), bodies read only via
+ *     head capped at 16 KiB (32 KiB for Atlas symbol and selection impact
+ *     queries carrying escaped identities), bodies read only via
  *     Content-Length (capped), Transfer-Encoding: chunked rejected with 411.
  *   - The request path is matched RAW — never percent-decoded before
  *     routing ("/api%2Fbrowse" must not match "/api/browse"). "%00" or a
@@ -33,7 +33,8 @@
 #include "../foundation/constants.h"
 
 /* Maximum request head (request line + headers + terminating CRLFCRLF). */
-#define CBM_HTTP_MAX_HEAD (16 * 1024)
+#define CBM_HTTP_DEFAULT_HEAD (16 * 1024)
+#define CBM_HTTP_MAX_HEAD (32 * 1024)
 /* Maximum request body accepted via Content-Length. */
 #define CBM_HTTP_MAX_BODY (1024 * 1024)
 /* Default per-connection receive deadline. */
@@ -54,7 +55,7 @@ typedef enum {
 typedef struct {
     char method[CBM_SZ_16];
     char path[CBM_SZ_2K];
-    char query[CBM_SZ_2K];
+    char query[CBM_HTTP_MAX_HEAD];
     unsigned char http_minor; /* 0 for HTTP/1.0, 1 for HTTP/1.1 */
     char origin[CBM_SZ_256];
     char host[CBM_SZ_256];
@@ -92,6 +93,11 @@ cbm_httpd_activity_t cbm_httpd_activity_for_test(cbm_httpd_t *d);
  * produces a deterministic backpressure point on every platform. */
 void cbm_httpd_set_send_buffer_for_test(cbm_httpd_t *d, int bytes);
 void cbm_httpd_set_send_deadline_for_test(cbm_httpd_t *d, int ms);
+
+#if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS && !defined(_WIN32)
+/* Check close-on-exec and nonblocking while the test owns both sockets. */
+bool cbm_httpd_socket_flags_for_test(const cbm_httpd_t *d, const cbm_http_conn_t *c);
+#endif
 
 /* Large, bounded responses can opt into up to five seconds of send time.
  * Per-connection only; the default deadline and interrupt behavior stay intact. */
@@ -149,5 +155,8 @@ bool cbm_http_path_match(const char *str, const char *pattern);
  * Returns true only for a present, non-empty value that fits buf and
  * contains no NUL after decoding. */
 bool cbm_http_query_param(const char *query, const char *name, char *buf, int bufsz);
+
+/* As above, with decoded length: 0 if absent or empty, -1 if invalid. */
+int cbm_http_query_param_size(const char *query, const char *name, char *buf, int bufsz);
 
 #endif /* CBM_UI_HTTPD_H */

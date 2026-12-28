@@ -6,6 +6,7 @@
  */
 #include "test_framework.h"
 #include <store/store.h>
+#include <sqlite3.h>
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -58,6 +59,32 @@ TEST(store_edge_insert_find) {
     int ecnt = cbm_store_count_edges(s, "test");
     ASSERT_EQ(ecnt, 1);
 
+    cbm_store_close(s);
+    PASS();
+}
+
+TEST(store_edge_binding_failure_does_not_write_null_or_report_success) {
+    int64_t ids[2];
+    cbm_store_t *s = setup_store_with_nodes(2, ids);
+    ASSERT_NOT_NULL(s);
+    sqlite3 *db = cbm_store_get_db(s);
+    char props[1024];
+    snprintf(props, sizeof(props), "{\"text\":\"%0900d\"}", 1);
+    cbm_edge_t edge = {.project = "test",
+                       .source_id = ids[0],
+                       .target_id = ids[1],
+                       .type = "SEMANTICALLY_RELATED",
+                       .properties_json = props};
+    int prior = sqlite3_limit(db, SQLITE_LIMIT_LENGTH, 512);
+    int64_t insert = cbm_store_insert_edge(s, &edge);
+    int deletion = cbm_store_delete_edges_by_type(s, "test", props);
+    sqlite3_limit(db, SQLITE_LIMIT_LENGTH, prior);
+    ASSERT_EQ(insert, CBM_STORE_ERR);
+    ASSERT_EQ(deletion, CBM_STORE_ERR);
+    ASSERT_EQ(cbm_store_count_edges(s, "test"), 0);
+    ASSERT_GT(cbm_store_insert_edge(s, &edge), 0);
+    ASSERT_EQ(cbm_store_delete_edges_by_type(s, "test", edge.type), CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_count_edges(s, "test"), 0);
     cbm_store_close(s);
     PASS();
 }
@@ -636,6 +663,7 @@ TEST(store_edge_find_source_type_nonexistent) {
 
 SUITE(store_edges) {
     RUN_TEST(store_edge_insert_find);
+    RUN_TEST(store_edge_binding_failure_does_not_write_null_or_report_success);
     RUN_TEST(store_edge_dedup);
     RUN_TEST(store_imports_edge_local_name_coexist);
     RUN_TEST(store_edge_find_by_source_type);

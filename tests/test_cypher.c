@@ -8,6 +8,8 @@
 #include "../src/foundation/compat.h"
 #include "../src/foundation/compat_thread.h"
 #include <cypher/cypher.h>
+#include <foundation/mem.h>
+#include <foundation/mem_core.h>
 #include <store/store.h>
 #include <limits.h>
 #include <stdatomic.h>
@@ -825,9 +827,8 @@ TEST(cypher_exec_optional_rel_saturated_no_overflow) {
         cbm_store_insert_edge(s, &e);
     }
 
-    /* max_rows below the Function count (21) so bind_cap tracks scan_count (21)
-     * rather than the 100000 result ceiling — the same regime a large repo
-     * (> ceiling functions) or an agent-supplied small limit hits. */
+    /* Use a result limit below the Function count (21). Expansion still sees
+     * all 21 bindings before RETURN caps the output. */
     cbm_cypher_result_t r = {0};
     int rc = cbm_cypher_execute(
         s, "MATCH (a:Function) OPTIONAL MATCH (a)-[:CALLS]->(b) RETURN a.name", "test", 5, &r);
@@ -968,11 +969,8 @@ TEST(cypher_exec_optional_rel_leaf_fallback_survives) {
     cbm_store_t *s = cbm_store_open_memory();
     cbm_store_upsert_project(s, "test", "/tmp/test");
 
-    /* 1 hub (2 CALLS edges) + 3 leaves (no edges). max_rows 0 is defaulted to
-     * CYPHER_RESULT_CEILING (100000) in cbm_cypher_execute before bind_cap is
-     * computed, so bind_cap = max(scan_count, 100000) = 100000 and the buffer is
-     * far larger than needed here — this exercises the fallback rows, not the
-     * saturation edge. */
+    /* 1 hub (2 CALLS edges) and 3 leaves with no edges. The small fixture tests
+     * OPTIONAL fallback rows below the expansion budget. */
     cbm_node_t hub = {
         .project = "test", .label = "Function", .name = "hub", .qualified_name = "test.hub"};
     int64_t hub_id = cbm_store_upsert_node(s, &hub);
@@ -1065,8 +1063,7 @@ TEST(cypher_exec_bound_terminal_optional_fallback_survives) {
         cbm_store_insert_edge(s, &e);
     }
 
-    /* max_rows 0 → the 100000 result ceiling, so the output LIMIT does not hide
-     * the leaf row; we are testing the hop buffer, not the output cap. */
+    /* Leave the output row count unlimited so the leaf row stays visible. */
     cbm_cypher_result_t r = {0};
     int rc = cbm_cypher_execute(
         s, "MATCH (f:Function) OPTIONAL MATCH (c)-[:CALLS]->(f) RETURN f.name, c.name", "test", 0,
@@ -5382,6 +5379,35 @@ TEST(cypher_exec_union_all) {
     PASS();
 }
 
+TEST(cypher_exec_union_projection_width) {
+    cbm_store_t *s = setup_cypher_store();
+    cbm_cypher_result_t r = {0};
+    int rc = cbm_cypher_execute(s,
+                                "MATCH (f:Function) RETURN f.name AS name ORDER BY name LIMIT 1 "
+                                "UNION ALL MATCH (m:Module) RETURN m.name, m.qualified_name "
+                                "UNION ALL MATCH (:Missing)",
+                                "test", 0, &r);
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ(r.col_count, 1);
+    ASSERT_EQ(r.row_count, 2);
+    ASSERT_STR_EQ(r.columns[0], "name");
+    ASSERT_STR_EQ(r.rows[0][0], "HandleOrder");
+    ASSERT_STR_EQ(r.rows[1][0], "main");
+    cbm_cypher_result_free(&r);
+
+    rc = cbm_cypher_execute(s,
+                            "MATCH (f:Function) RETURN f.name, f.qualified_name "
+                            "UNION ALL MATCH (m:Module) RETURN m.name",
+                            "test", 0, &r);
+    ASSERT(rc != 0);
+    ASSERT_NOT_NULL(r.error);
+    ASSERT(strstr(r.error, "UNION branch returns fewer columns") != NULL);
+    ASSERT_EQ(r.row_count, 0);
+    cbm_cypher_result_free(&r);
+    cbm_store_close(s);
+    PASS();
+}
+
 TEST(cypher_parse_union) {
     cbm_query_t *q = NULL;
     char *err = NULL;
@@ -6878,6 +6904,96 @@ TEST(cypher_stream_limit_and_max_rows_across_chunks) {
     PASS();
 }
 
+#if defined(CBM_MEM_TEST_API) && CBM_MEM_TEST_API
+TEST(cypher_result_row_table_oom_fails_query) {
+    enum { ROWS = 40, CHUNK = 64 };
+    const char *query = "MATCH (f:Function) RETURN f.name";
+    cbm_store_t *s = cbm_store_open_memory();
+    ASSERT_NOT_NULL(s);
+    cbm_store_upsert_project(s, "test", "/tmp/test");
+    for (int i = 0; i < ROWS; i++) {
+        char name[32];
+        snprintf(name, sizeof(name), "test.fn%d", i);
+        cbm_node_t node = {.project = "test",
+                           .label = "Function",
+                           .name = name,
+                           .qualified_name = name,
+                           .file_path = "fixture.c"};
+        ASSERT_GT(cbm_store_upsert_node(s, &node), 0);
+    }
+
+    /* One start-node chunk fits without growing. The result row table grows
+     * when the 33rd row is projected. */
+    cbm_cypher_result_t r;
+    cbm_mem_test_fail_next_realloc(CBM_MEM_CLASS_OTHER);
+    int failed = stream_run(s, query, 0, CHUNK, &r);
+    bool injected = cbm_mem_test_reset_realloc_failure();
+    bool reported_oom = r.error && strstr(r.error, "out of memory");
+    bool empty = !r.rows && r.row_count == 0 && !r.columns && r.col_count == 0;
+    cbm_cypher_result_free(&r);
+
+    int retry = stream_run(s, query, 0, CHUNK, &r);
+    int recovered_rows = r.row_count;
+    bool complete = !r.truncated && !r.error;
+    cbm_cypher_result_free(&r);
+    cbm_store_close(s);
+
+    ASSERT_TRUE(injected);
+    ASSERT_TRUE(failed < 0);
+    ASSERT_TRUE(reported_oom);
+    ASSERT_TRUE(empty);
+    ASSERT_EQ(retry, 0);
+    ASSERT_EQ(recovered_rows, ROWS);
+    ASSERT_TRUE(complete);
+    PASS();
+}
+#endif
+
+TEST(cypher_result_budget_is_shared_and_released) {
+    cbm_store_t *s = cbm_store_open_memory();
+    ASSERT_NOT_NULL(s);
+    cbm_store_upsert_project(s, "test", "/tmp/test");
+    char name[1025];
+    memset(name, 'a', sizeof(name) - 1);
+    name[sizeof(name) - 1] = '\0';
+    cbm_node_t node = {.project = "test",
+                       .label = "Function",
+                       .name = name,
+                       .qualified_name = "test.oversized",
+                       .file_path = "fixture.c"};
+    ASSERT_GT(cbm_store_upsert_node(s, &node), 0);
+
+    const char *both = "MATCH (f:Function) RETURN f.name AS name UNION ALL "
+                       "MATCH (f:Function) RETURN f.name AS name";
+    const char *skip_first = "MATCH (f:Function) RETURN f.name AS name SKIP 1 UNION ALL "
+                             "MATCH (f:Function) RETURN f.name AS name";
+    size_t saved = cbm_mem_budget();
+    cbm_mem_set_budget_for_tests(2048);
+    cbm_cypher_result_t r;
+    int failed = stream_run(s, both, 0, 64, &r);
+    bool exceeded = r.error && strstr(r.error, "result memory budget");
+    bool empty = !r.rows && r.row_count == 0 && !r.columns && !r.truncated;
+    cbm_cypher_result_free(&r);
+    int skipped = stream_run(s, skip_first, 0, 64, &r);
+    bool released = r.row_count == 1 && !r.error && !r.truncated && strcmp(r.rows[0][0], name) == 0;
+    cbm_cypher_result_free(&r);
+
+    cbm_mem_set_budget_for_tests(saved);
+    int retry = stream_run(s, both, 0, 64, &r);
+    bool complete = r.row_count == 2 && !r.error && !r.truncated;
+    cbm_cypher_result_free(&r);
+    cbm_store_close(s);
+
+    ASSERT_TRUE(failed < 0);
+    ASSERT_TRUE(exceeded);
+    ASSERT_TRUE(empty);
+    ASSERT_EQ(skipped, 0);
+    ASSERT_TRUE(released);
+    ASSERT_EQ(retry, 0);
+    ASSERT_TRUE(complete);
+    PASS();
+}
+
 /* A start-node scan that fails part-way fails the whole query: the rows read
  * before the failure must not answer it as if they were all of them. Pages
  * hold 7 rows at chunk 7; the store seam fails a page after earlier pages
@@ -7220,6 +7336,7 @@ SUITE(cypher) {
     /* Phase 8: UNION */
     RUN_TEST(cypher_exec_union);
     RUN_TEST(cypher_exec_union_all);
+    RUN_TEST(cypher_exec_union_projection_width);
     RUN_TEST(cypher_parse_union);
     /* Phase 9: UNWIND */
     RUN_TEST(cypher_parse_unwind);
@@ -7250,5 +7367,9 @@ SUITE(cypher) {
     RUN_TEST(cypher_stream_optional_across_chunks);
     RUN_TEST(cypher_stream_limit_and_max_rows_across_chunks);
     RUN_TEST(cypher_stream_default_chunk_boundary);
+#if defined(CBM_MEM_TEST_API) && CBM_MEM_TEST_API
+    RUN_TEST(cypher_result_row_table_oom_fails_query);
+#endif
+    RUN_TEST(cypher_result_budget_is_shared_and_released);
     RUN_TEST(cypher_stream_scan_failure_fails_query);
 }

@@ -81,6 +81,50 @@ TEST(store_search_by_label) {
     PASS();
 }
 
+TEST(store_search_relationship_pagination) {
+    int64_t ids[3];
+    cbm_store_t *s = setup_search_store(ids);
+    ASSERT_NOT_NULL(s);
+
+    cbm_node_t target = {.project = "test",
+                         .label = "Function",
+                         .name = "ProcessOrder",
+                         .qualified_name = "test.worker.ProcessOrder",
+                         .file_path = "worker.go"};
+    int64_t target_id = cbm_store_upsert_node(s, &target);
+    ASSERT_GT(target_id, 0);
+
+    cbm_edge_t edge = {
+        .project = "test", .source_id = ids[1], .target_id = target_id, .type = "CALLS"};
+    ASSERT_GT(cbm_store_insert_edge(s, &edge), 0);
+    edge.source_id = ids[2];
+    edge.target_id = ids[0];
+    edge.type = "USES";
+    ASSERT_GT(cbm_store_insert_edge(s, &edge), 0);
+
+    cbm_search_params_t params = {
+        .project = "test", .relationship = "CALLS", .min_degree = -1, .max_degree = -1, .limit = 1};
+    const int64_t expected_ids[] = {ids[1], target_id, ids[0]};
+    cbm_search_output_t out = {0};
+    for (int i = 0; i < 3; i++) {
+        params.offset = i;
+        ASSERT_EQ(cbm_store_search(s, &params, &out), CBM_STORE_OK);
+        ASSERT_EQ(out.total, 3);
+        ASSERT_EQ(out.count, 1);
+        ASSERT_EQ(out.results[0].node.id, expected_ids[i]);
+        cbm_store_search_free(&out);
+    }
+
+    params.label = "Class";
+    params.offset = 0;
+    ASSERT_EQ(cbm_store_search(s, &params, &out), CBM_STORE_OK);
+    ASSERT_EQ(out.total, 0);
+    ASSERT_EQ(out.count, 0);
+    cbm_store_search_free(&out);
+    cbm_store_close(s);
+    PASS();
+}
+
 /* ── Search by name pattern ─────────────────────────────────────── */
 
 TEST(store_search_by_name_pattern) {
@@ -95,6 +139,19 @@ TEST(store_search_by_name_pattern) {
     ASSERT_EQ(out.count, 1);
     ASSERT_STR_EQ(out.results[0].node.name, "SubmitOrder");
     cbm_store_search_free(&out);
+
+    /* A LIKE hint cannot require an optional group or a whole character class. */
+    const char *patterns[] = {"^(create)?SubmitOrder$", "^[PSX]ubmitOrder$", "^Submitt*Order$",
+                              "^SubmiX{0,1}tOrder$"};
+    for (size_t i = 0; i < sizeof(patterns) / sizeof(*patterns); i++) {
+        params.name_pattern = patterns[i];
+        params.case_sensitive = i % 2 == 0;
+        ASSERT_EQ(cbm_store_search(s, &params, &out), CBM_STORE_OK);
+        ASSERT_EQ(out.total, 1);
+        ASSERT_EQ(out.count, 1);
+        ASSERT_EQ(out.results[0].node.id, ids[0]);
+        cbm_store_search_free(&out);
+    }
 
     cbm_store_close(s);
     PASS();
@@ -692,6 +749,96 @@ TEST(store_search_file_pattern_substring_issue200) {
     PASS();
 }
 
+TEST(store_search_file_pattern_escapes_like_metacharacters) {
+    cbm_store_t *s = cbm_store_open_memory();
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(cbm_store_upsert_project(s, "test", "/tmp/test"), CBM_STORE_OK);
+    static const char *const paths[] = {
+        "src/deep/test_%\\tag.c", "src/deep/testX%\\tag.c", "src/deep/test_x\\tag.c",
+        "src/deep/test_%tag.c",   "src/deep/test_%\\tg.c",
+    };
+    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+        char qn[32];
+        snprintf(qn, sizeof(qn), "test.evaluate%zu", i);
+        cbm_node_t node = {.project = "test",
+                           .label = "Function",
+                           .name = "evaluate",
+                           .qualified_name = qn,
+                           .file_path = paths[i]};
+        ASSERT_GT(cbm_store_upsert_node(s, &node), 0);
+    }
+
+    static const char *const patterns[] = {"test_%\\tag", "**/test_%\\t?g.*"};
+    for (size_t i = 0; i < sizeof(patterns) / sizeof(patterns[0]); i++) {
+        cbm_search_params_t params = {
+            .project = "test", .file_pattern = patterns[i], .min_degree = -1, .max_degree = -1};
+        cbm_search_output_t out = {0};
+        ASSERT_EQ(cbm_store_search(s, &params, &out), CBM_STORE_OK);
+        ASSERT_EQ(out.total, 1);
+        ASSERT_EQ(out.count, 1);
+        ASSERT_STR_EQ(out.results[0].node.file_path, paths[0]);
+        cbm_store_search_free(&out);
+    }
+    cbm_store_close(s);
+    PASS();
+}
+
+TEST(store_search_long_file_pattern) {
+    cbm_store_t *s = cbm_store_open_memory();
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(cbm_store_upsert_project(s, "test", "/tmp/test"), CBM_STORE_OK);
+    /* Escaping 25,000 underscores plus the substring wildcards exceeds SQLite's default. */
+    enum { RUN = 25000 };
+    char path[RUN + 32] = "src/";
+    memset(path + 4, '_', RUN);
+    strcpy(path + 4 + RUN, "A猫.c");
+    cbm_node_t node = {.project = "test",
+                       .label = "Function",
+                       .name = "test",
+                       .qualified_name = "test.match",
+                       .file_path = path};
+    ASSERT_GT(cbm_store_upsert_node(s, &node), 0);
+    path[4] = 'x';
+    node.qualified_name = "test.decoy";
+    ASSERT_GT(cbm_store_upsert_node(s, &node), 0);
+
+    char pattern[RUN + 16];
+    memset(pattern, '_', RUN);
+    pattern[RUN] = '\0';
+    cbm_search_params_t params = {
+        .project = "test", .file_pattern = pattern, .min_degree = -1, .max_degree = -1};
+    const char *suffixes[] = {"", "a?.c", "a??.c"};
+    for (int i = 0; i < 3; i++) {
+        if (i > 0) {
+            pattern[0] = '*';
+            memset(pattern + 1, '_', RUN);
+            strcpy(pattern + 1 + RUN, suffixes[i]);
+        }
+        cbm_search_output_t out = {0};
+        ASSERT_EQ(cbm_store_search(s, &params, &out), CBM_STORE_OK);
+        ASSERT_EQ(out.total, i == 2 ? 0 : 1);
+        if (out.total) {
+            ASSERT_EQ(out.count, 1);
+            ASSERT_STR_EQ(out.results[0].node.qualified_name, "test.match");
+        }
+        cbm_store_search_free(&out);
+    }
+    /* LIKE counts a stray continuation byte separately and folds U+FFFE to U+FFFD. */
+    path[4] = '_';
+    strcpy(path + 4 + RUN, "A\x80\xef\xbf\xbe.c");
+    node.qualified_name = "test.unix";
+    ASSERT_GT(cbm_store_upsert_node(s, &node), 0);
+    strcpy(pattern + 1 + RUN, "??\xef\xbf\xbd.c");
+    cbm_search_output_t out = {0};
+    ASSERT_EQ(cbm_store_search(s, &params, &out), CBM_STORE_OK);
+    ASSERT_EQ(out.total, 1);
+    ASSERT_EQ(out.count, 1);
+    ASSERT_STR_EQ(out.results[0].node.qualified_name, "test.unix");
+    cbm_store_search_free(&out);
+    cbm_store_close(s);
+    PASS();
+}
+
 /* ── Search pagination ──────────────────────────────────────────── */
 
 TEST(store_search_pagination) {
@@ -764,6 +911,34 @@ TEST(store_search_degree_filter) {
     ASSERT_EQ(out.count, 0);
     cbm_store_search_free(&out);
 
+    cbm_store_close(s);
+    PASS();
+}
+
+TEST(store_search_ids_keep_order_paths_and_degree_filters) {
+    int64_t ids[3];
+    cbm_store_t *s = setup_search_store(ids);
+    cbm_search_params_t params = {.project = "test",
+                                  .name_pattern = "^(SubmitOrder|ProcessOrder)$",
+                                  .min_degree = -1,
+                                  .max_degree = -1,
+                                  .ids_only = true};
+    cbm_search_output_t out = {0};
+    ASSERT_EQ(cbm_store_search(s, &params, &out), CBM_STORE_OK);
+    ASSERT_EQ(out.count, 2);
+    ASSERT_EQ(out.results[0].node.id, ids[1]);
+    ASSERT_STR_EQ(out.results[0].node.qualified_name, "test.service.ProcessOrder");
+    ASSERT_STR_EQ(out.results[0].node.file_path, "service.go");
+    ASSERT_NULL(out.results[0].node.properties_json);
+    cbm_store_search_free(&out);
+
+    params.name_pattern = NULL;
+    params.max_degree = 0;
+    ASSERT_EQ(cbm_store_search(s, &params, &out), CBM_STORE_OK);
+    ASSERT_EQ(out.total, 1);
+    ASSERT_EQ(out.count, 1);
+    ASSERT_EQ(out.results[0].node.id, ids[2]);
+    cbm_store_search_free(&out);
     cbm_store_close(s);
     PASS();
 }
@@ -1028,6 +1203,91 @@ TEST(store_bfs_inbound) {
     PASS();
 }
 
+static int bfs_edge_test_progress(void *context) {
+    int *remaining = context;
+    return --*remaining <= 0;
+}
+
+TEST(store_bfs_sparse_edges_skip_unvisited_targets) {
+    enum { LEAVES = 128, VM_STEPS_PER_POLL = 100, MAX_POLLS = 500 };
+    cbm_store_t *s = cbm_store_open_memory();
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(cbm_store_upsert_project(s, "test", "/tmp/test"), CBM_STORE_OK);
+
+    cbm_node_t node = {
+        .project = "test", .label = "Function", .name = "root", .qualified_name = "test.root"};
+    int64_t root_id = cbm_store_upsert_node(s, &node);
+    ASSERT_GT(root_id, 0);
+    node.name = "outside";
+    node.qualified_name = "test.outside";
+    int64_t outside_id = cbm_store_upsert_node(s, &node);
+    ASSERT_GT(outside_id, 0);
+
+    for (int i = 0; i < LEAVES; i++) {
+        char name[24];
+        char qn[32];
+        snprintf(name, sizeof(name), "leaf_%d", i);
+        snprintf(qn, sizeof(qn), "test.%s", name);
+        node.name = name;
+        node.qualified_name = qn;
+        int64_t leaf_id = cbm_store_upsert_node(s, &node);
+        ASSERT_GT(leaf_id, 0);
+        cbm_edge_t edge = {
+            .project = "test", .source_id = root_id, .target_id = leaf_id, .type = "CALLS"};
+        ASSERT_GT(cbm_store_insert_edge(s, &edge), 0);
+        edge.source_id = leaf_id;
+        edge.target_id = outside_id;
+        ASSERT_GT(cbm_store_insert_edge(s, &edge), 0);
+    }
+
+    /* With exactly LEAVES induced edges, the limit's extra probe must exhaust
+     * the query. A plan that probes every visited source/target pair runs out
+     * of VM steps. Checking only actual edge targets fits the same budget. */
+    sqlite3 *db = cbm_store_get_db(s);
+    int remaining = MAX_POLLS;
+    sqlite3_progress_handler(db, VM_STEPS_PER_POLL, bfs_edge_test_progress, &remaining);
+    const char *types[] = {"CALLS"};
+    cbm_traverse_result_t result = {0};
+    int rc =
+        cbm_store_bfs_with_edge_limit(s, root_id, "outbound", types, 1, 1, LEAVES, LEAVES, &result);
+    sqlite3_progress_handler(db, 0, NULL, NULL);
+    ASSERT_EQ(rc, CBM_STORE_OK);
+    ASSERT_EQ(result.visited_count, LEAVES);
+    ASSERT_EQ(result.edge_count, LEAVES);
+    ASSERT_FALSE(result.edges_truncated);
+    for (int i = 0; i < LEAVES; i++) {
+        ASSERT_EQ(result.edges[i].source_id, root_id);
+        ASSERT_EQ(result.edges[i].target_id, result.visited[i].node.id);
+        ASSERT_NEQ(result.edges[i].target_id, outside_id);
+    }
+
+    /* Switch plans with the same first target and a budget that keeps only
+     * one of its two aliases. Insertion order must not decide which one. */
+    cbm_edge_t alias = {.project = "test",
+                        .source_id = root_id,
+                        .target_id = result.visited[0].node.id,
+                        .type = "IMPORTS",
+                        .properties_json = "{\"local_name\":\"z\"}"};
+    cbm_store_traverse_free(&result);
+    ASSERT_GT(cbm_store_insert_edge(s, &alias), 0);
+    alias.properties_json = "{\"local_name\":\"a\"}";
+    ASSERT_GT(cbm_store_insert_edge(s, &alias), 0);
+    const char *mixed[] = {"CALLS", "IMPORTS"};
+    const int limits[] = {1, LEAVES};
+    for (size_t i = 0; i < sizeof(limits) / sizeof(limits[0]); i++) {
+        int limit = limits[i];
+        rc = cbm_store_bfs_with_edge_limit(s, root_id, "outbound", mixed, 2, 1, limit, 2, &result);
+        ASSERT_EQ(rc, CBM_STORE_OK);
+        ASSERT_EQ(result.visited_count, limit);
+        ASSERT_EQ(result.edge_count, 2);
+        ASSERT_TRUE(result.edges_truncated);
+        ASSERT_STR_EQ(result.edges[1].properties_json, alias.properties_json);
+        cbm_store_traverse_free(&result);
+    }
+    cbm_store_close(s);
+    PASS();
+}
+
 /* ── Transaction ────────────────────────────────────────────────── */
 
 TEST(store_transaction_commit) {
@@ -1221,6 +1481,18 @@ TEST(store_search_exclude_labels) {
     for (int i = 0; i < out2.count; i++) {
         ASSERT_FALSE(strcmp(out2.results[i].node.label, "Route") == 0);
     }
+    cbm_store_search_free(&out2);
+
+    /* Range parameters do not expand the filter budget. Never drop exclusions. */
+    const char *many[49] = {0};
+    for (int i = 0; i < 48; i++)
+        many[i] = "Route";
+    params2.exclude_labels = many;
+    ASSERT_EQ(cbm_store_search(s, &params2, &out2), CBM_STORE_ERR);
+    ASSERT_NULL(out2.results);
+    many[47] = NULL;
+    ASSERT_EQ(cbm_store_search(s, &params2, &out2), CBM_STORE_OK);
+    ASSERT_TRUE(out2.total < total);
     cbm_store_search_free(&out2);
 
     cbm_store_close(s);
@@ -1510,12 +1782,24 @@ TEST(store_search_anchored_name_matches_plain_scan) {
         int offset;
         int want_total;
     } cases[] = {
-        {"^schedule$", NULL, false, 0, 0, 6},   {"^sched", NULL, false, 0, 0, 10},
-        {"^sched", "Function", false, 0, 0, 4}, {"^SCHED", NULL, true, 0, 0, 1},
-        {"^Sched", NULL, true, 0, 0, 2},        {"^sche+dule$", NULL, false, 0, 0, 6},
-        {"^s.hedule$", NULL, false, 0, 0, 6},   {"^get_", NULL, false, 0, 0, 2},
-        {"^o'n", NULL, false, 0, 0, 1},         {"^zzz", NULL, false, 0, 0, 0},
-        {"^sched", NULL, false, 3, 2, 10},      {"^sched", NULL, false, 4, 8, 10},
+        {"^schedule$", NULL, false, 0, 0, 6},
+        {"^sched", NULL, false, 0, 0, 10},
+        {"^sched", "Function", false, 0, 0, 4},
+        {"^SCHED", NULL, true, 0, 0, 1},
+        {"^Sched", NULL, true, 0, 0, 2},
+        {"^sche+dule$", NULL, false, 0, 0, 6},
+        {"^s.hedule$", NULL, false, 0, 0, 6},
+        {"^get_", NULL, false, 0, 0, 2},
+        {"^o'n", NULL, false, 0, 0, 1},
+        {"^zzz", NULL, false, 0, 0, 0},
+        {"^sched", NULL, false, 3, 2, 10},
+        {"^sched", NULL, false, 4, 8, 10},
+        {"^sched", NULL, false, 10, 0, 10},
+        {"^sched", NULL, false, 4, 13, 10},
+        {"^sched", NULL, false, 11, -1, 10},
+        {"^(schedule|SCHEDULE|scheduler|get_name)$", NULL, false, 3, 1, 9},
+        {"^(schedule|SCHEDULE|getname)$", NULL, true, 0, 0, 4},
+        {"^(schedule|getname|reschedule|zabc)$", "Function", false, 0, 0, 5},
     };
     char fast[4096];
     char plain[4096];
@@ -1536,7 +1820,11 @@ TEST(store_search_anchored_name_matches_plain_scan) {
             int rc_plain = 0;
             int before = ranged;
             anchored_search_rows(s, &p, &rc_fast, fast, sizeof(fast));
-            ASSERT_EQ(ranged - before, 2); /* count + page both took the range path */
+            /* Only full pages and empty pages at a positive offset need COUNT. */
+            int offset = p.offset > 0 ? p.offset : 0;
+            bool full = p.limit > 0 && cases[c].want_total >= offset + p.limit;
+            bool past_end = p.offset > 0 && p.offset >= cases[c].want_total;
+            ASSERT_EQ(ranged - before, full || past_end ? 2 : 1);
             snprintf(twin, sizeof(twin), "(%s)", cases[c].pattern);
             p.name_pattern = twin;
             before = ranged;
@@ -1550,7 +1838,49 @@ TEST(store_search_anchored_name_matches_plain_scan) {
             ASSERT_EQ(strncmp(fast, want_total, strlen(want_total)), 0);
         }
     }
+    const char *fallbacks[] = {"^(schedule|ge.*)$", "^(schedule|(getname))$", "^(schedule|x)$",
+                               "^(schedule|getname)$|zabc", "^(aaa|bbb|ccc|ddd|schedule)$"};
+    for (size_t i = 0; i < sizeof(fallbacks) / sizeof(fallbacks[0]); i++) {
+        cbm_search_params_t p = {
+            .project = "p", .name_pattern = fallbacks[i], .min_degree = -1, .max_degree = -1};
+        int rc = 0;
+        int before = ranged;
+        anchored_search_rows(s, &p, &rc, fast, sizeof(fast));
+        ASSERT_EQ(rc, CBM_STORE_OK);
+        ASSERT_EQ(ranged, before);
+        ASSERT_NOT_NULL(strstr(fast, "schedule#"));
+    }
     sqlite3_trace_v2(cbm_store_get_db(s), 0, NULL, NULL);
+    cbm_store_close(s);
+    PASS();
+}
+
+static int deny_nodes_count(void *ctx, int op, const char *table, const char *column,
+                            const char *db, const char *trigger) {
+    return op == SQLITE_READ && table && strcmp(table, "nodes") == 0 && column && !*column
+               ? SQLITE_DENY
+               : SQLITE_OK;
+}
+
+TEST(store_search_count_failure_discards_page) {
+    cbm_store_t *s = cbm_store_open_memory();
+    ASSERT_NOT_NULL(s);
+    cbm_store_upsert_project(s, "p", "/tmp/p");
+    cbm_node_t node = {
+        .project = "p", .label = "Function", .name = "abc", .qualified_name = "p.abc"};
+    ASSERT_TRUE(cbm_store_upsert_node(s, &node) > 0);
+    /* Only SELECT COUNT(*) FROM nodes reads no named column. */
+    ASSERT_EQ(sqlite3_set_authorizer(cbm_store_get_db(s), deny_nodes_count, NULL), SQLITE_OK);
+    cbm_search_params_t p = {.limit = 2, .min_degree = -1, .max_degree = -1};
+    cbm_search_output_t out = {0};
+    ASSERT_EQ(cbm_store_search(s, &p, &out), CBM_STORE_OK);
+    ASSERT_EQ(out.total, 1);
+    cbm_store_search_free(&out);
+    p.limit = 1;
+    ASSERT_EQ(cbm_store_search(s, &p, &out), CBM_STORE_ERR);
+    ASSERT_NOT_NULL(strstr(cbm_store_error(s), "search count"));
+    ASSERT_NULL(out.results);
+    ASSERT_EQ(out.count, 0);
     cbm_store_close(s);
     PASS();
 }
@@ -1889,13 +2219,14 @@ TEST(store_glob_to_like) {
         {"**/dir/**", "%dir%"},
         {"*.go", "%.go"},
         {"src/**", "src%"},
-        {"**/test_*.py", "%test_%.py"},
+        {"**/test_*.py", "%test\\_%.py"},
+        {"src/test_%\\?.py", "src/test\\_\\%\\\\_.py"},
         {"file?.txt", "file_.txt"},
         {"exact.go", "exact.go"},
         {"**/custom-pip-package/**", "%custom-pip-package%"},
     };
 
-    for (int i = 0; i < 8; i++) {
+    for (size_t i = 0; i < sizeof(tests) / sizeof(tests[0]); i++) {
         char *got = cbm_glob_to_like(tests[i].pattern);
         ASSERT_NOT_NULL(got);
         ASSERT_STR_EQ(got, tests[i].want);
@@ -2575,6 +2906,7 @@ TEST(store_fts_macro_qn_fence_adds_no_token_c1) {
 
 SUITE(store_search) {
     RUN_TEST(store_search_by_label);
+    RUN_TEST(store_search_relationship_pagination);
     RUN_TEST(store_search_by_name_pattern);
     RUN_TEST(store_search_prefer_definitions_ranks_definitions);
     RUN_TEST(store_search_prefer_definitions_offset_is_stable);
@@ -2588,8 +2920,11 @@ SUITE(store_search) {
     RUN_TEST(store_search_empty_label_ignored);
     RUN_TEST(store_search_by_file_pattern);
     RUN_TEST(store_search_file_pattern_substring_issue200);
+    RUN_TEST(store_search_file_pattern_escapes_like_metacharacters);
+    RUN_TEST(store_search_long_file_pattern);
     RUN_TEST(store_search_pagination);
     RUN_TEST(store_search_degree_filter);
+    RUN_TEST(store_search_ids_keep_order_paths_and_degree_filters);
     RUN_TEST(store_search_degree_counts_inherits);
     RUN_TEST(store_search_degree_calls_plus_inherits_no_double_count);
     RUN_TEST(store_search_min_degree_includes_inherits_only);
@@ -2599,9 +2934,11 @@ SUITE(store_search) {
     RUN_TEST(store_search_case_insensitive);
     RUN_TEST(store_regex_anchored_prefix);
     RUN_TEST(store_search_anchored_name_matches_plain_scan);
+    RUN_TEST(store_search_count_failure_discards_page);
     RUN_TEST(store_search_anchored_invalid_regex_keeps_error);
     RUN_TEST(store_bfs_outbound);
     RUN_TEST(store_bfs_inbound);
+    RUN_TEST(store_bfs_sparse_edges_skip_unvisited_targets);
     RUN_TEST(store_bfs_cross_service);
     RUN_TEST(store_bfs_depth_chain);
     RUN_TEST(store_transaction_commit);

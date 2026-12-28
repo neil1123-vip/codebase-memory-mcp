@@ -1362,6 +1362,9 @@ static void dk_go_builds(dk_t *d, const char **w, int n) {
         const char *pkg = NULL;
         for (int k = j + PAIR_LEN; k < n; k++) {
             const char *a = w[k];
+            if (!a) {
+                return;
+            }
             if (strcmp(a, "-o") == 0 && k + SKIP_ONE < n) {
                 out = w[++k];
             } else if (strncmp(a, "-o=", strlen("-o=")) == 0) {

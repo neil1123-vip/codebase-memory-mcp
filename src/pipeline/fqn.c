@@ -5,9 +5,13 @@
  * Handles Python __init__.py, JS/TS index.{js,ts}, path separators.
  */
 #include "pipeline/pipeline.h"
+#include "discover/discover.h"
+#include "discover/userconfig.h"
 #include "foundation/compat_fs.h"
 #include "foundation/constants.h"
+#include "foundation/mem_core.h"
 #include "foundation/platform.h"
+#include "foundation/str_util.h"
 
 #include <stdbool.h>
 #include <stddef.h> // NULL
@@ -20,10 +24,6 @@
 #include <io.h>
 #endif
 
-/* Maximum path segments in a FQN (CBM_SZ_256 slots total, -2 for project + name) */
-#define FQN_MAX_PATH_SEGS 254
-#define FQN_MAX_DIR_SEGS 255
-
 /* Max bytes for a derived project name. The name becomes a filename component
  * ("<cache>/<name>.db" and sidecars ".db-wal"/".db.corrupt"), so it must stay
  * under the filesystem's 255-byte component limit. 200 leaves headroom for the
@@ -33,36 +33,6 @@
 
 /* ── Internal helpers ─────────────────────────────────────────────── */
 
-/* Build a dot-joined string from segments. Returns heap-allocated string. */
-static char *join_segments(const char **segments, int count) {
-    if (count == 0) {
-        return strdup("");
-    }
-    size_t total = 0;
-    for (int i = 0; i < count; i++) {
-        total += strlen(segments[i]);
-        if (i > 0) {
-            total++; /* dot separator */
-        }
-    }
-    char *result = malloc(total + SKIP_ONE);
-    if (!result) {
-        return NULL;
-    }
-    char *p = result;
-    for (int i = 0; i < count; i++) {
-        if (i > 0) {
-            *p++ = '.';
-        }
-        size_t len = strlen(segments[i]);
-        memcpy(p, segments[i], len);
-        p += len;
-    }
-    *p = '\0';
-    return result;
-}
-
-/* Strip file extension from the last path component. */
 /* A container build file named for its variant ("Dockerfile.debug") keeps
  * the suffix: it is no language extension, and dropping it would give the
  * variant the QN of the plain Dockerfile beside it. Mirrors strip_ext_len in
@@ -72,95 +42,208 @@ static bool fqn_build_file_variant(const char *base) {
            strncmp(base, "Containerfile.", strlen("Containerfile.")) == 0;
 }
 
-static void strip_file_extension(char *path) {
-    char *last_slash = strrchr(path, '/');
-    char *start = last_slash ? last_slash + SKIP_ONE : path;
-    if (fqn_build_file_variant(start)) {
-        return;
-    }
-    char *ext = strrchr(start, '.');
-    if (ext) {
-        *ext = '\0';
-    }
+static bool path_separator(char c) {
+    return c == '/' || c == '\\';
 }
 
-/* Tokenize path by '/' into segments array. Returns number of segments added. */
-static int tokenize_path(char *path, const char **segments, int max_segs) {
-    int count = 0;
-    if (path[0] == '\0') {
-        return 0;
+static size_t basename_offset(const char *path, size_t end) {
+    while (end && !path_separator(path[end - 1]))
+        end--;
+    return end;
+}
+
+/* Only the basename can lose its extension. A symbol also drops a final
+ * index or __init__, while the module and File nodes keep their identities. */
+static size_t fqn_stem_length(const char *path, size_t end, bool symbol) {
+    size_t base = basename_offset(path, end);
+    if (!fqn_build_file_variant(path + base)) {
+        const char *dot = strrchr(path + base, '.');
+        if (dot)
+            end = (size_t)(dot - path);
     }
-    char *tok = path;
-    while (tok && *tok && count < max_segs) {
-        char *slash = strchr(tok, '/');
-        if (slash) {
-            *slash = '\0';
+    if (!symbol)
+        return end;
+    while (end && path_separator(path[end - 1]))
+        end--;
+    base = basename_offset(path, end);
+    size_t len = end - base;
+    if (cbm_fqn_stem_left_out(path + base, len))
+        return base;
+    return end;
+}
+
+typedef enum {
+    FQN_DOTTED,
+    FQN_SLASH,
+    FQN_LITERAL,
+    FQN_LITERAL_MODULE,
+    FQN_LITERAL_DIR_MODULE,
+} FqnPath;
+
+/* Count the separated path or compact it in place, including the leading separator. */
+static size_t fqn_path(char *out, const char *path, size_t len, FqnPath form) {
+    size_t written = 0;
+    char delimiter = form == FQN_SLASH ? '/' : '.';
+    bool literal = form == FQN_LITERAL_MODULE || form == FQN_LITERAL_DIR_MODULE;
+    bool separator = true;
+    for (size_t i = 0; i < len; i++) {
+        char c = path[i];
+        if (c == '/' || (!literal && c == '\\')) {
+            separator = true;
+            continue;
         }
-        if (tok[0] != '\0') {
-            segments[count++] = tok;
+        /* The extractor strips a leading dot in file modules only. */
+        if (form == FQN_LITERAL_MODULE && separator && c == '.') {
+            if (++i == len || path[i] == '/')
+                continue;
+            c = path[i];
         }
-        tok = slash ? slash + SKIP_ONE : NULL;
+        if (separator) {
+            if (out)
+                out[written] = delimiter;
+            written++;
+            separator = false;
+        }
+        if (out)
+            out[written] = c;
+        written++;
     }
-    return count;
+    return written;
 }
 
-/* Strip __init__ (Python) / index (JS/TS) from the last segment when a
- * symbol name is provided. Keeps it when no name is given to avoid QN
- * collision with Folder nodes for the same directory. */
-static void strip_init_or_index(const char **segments, int *seg_count, const char *name) {
-    if (*seg_count <= SKIP_ONE) {
-        return;
-    }
-    const char *last = segments[*seg_count - SKIP_ONE];
-    if (!cbm_fqn_stem_left_out(last, strlen(last))) {
-        return;
-    }
-    if (name && name[0] != '\0') {
-        (*seg_count)--;
-    }
+/* Check the suffix as an extension (.env is also a special filename).
+ * Content-probed suffixes like .m take precedence over Go overrides. */
+static bool fqn_go_extension(const char *ext) {
+    return cbm_language_for_extension(ext) == CBM_LANG_GO && cbm_language_probe_bytes(ext) == 0;
 }
 
-/* ── Public API ──────────────────────────────────────────────────── */
+/* A literal dot in a Go path can flatten to the same File QN as a directory separator. */
+static bool fqn_go_file_path(const char *path, size_t len) {
+    static const char extension[] = ".go";
+    size_t suffix = sizeof(extension) - 1;
+    if (len >= suffix && strcmp(path + len - suffix, extension) == 0)
+        return memchr(path, '.', len - suffix) != NULL;
+    /* A nested extensionless "go" can also collide with a plain .go file. */
+    if (len > suffix && path_separator(path[len - suffix]) &&
+        strcmp(path + len - suffix + 1, extension + 1) == 0)
+        return true;
+    const cbm_userconfig_t *config = cbm_get_user_lang_config();
+    if (!config || !config->count)
+        return false;
+    const char *leaf = path + basename_offset(path, len);
+    const char *dot = strrchr(leaf, '.');
+    /* A compound override can give a.b.ext a different language from a/b.ext. */
+    if (dot)
+        return memchr(path, '.', (size_t)(dot - path)) &&
+               (fqn_go_extension(dot) ||
+                cbm_language_classify(leaf, NULL, 0, false, false) == CBM_LANG_GO);
+    for (int i = 0; leaf != path && i < config->count; i++) {
+        const cbm_userext_t *entry = &config->entries[i];
+        if (entry->lang == CBM_LANG_GO && entry->ext && entry->ext[0] == '.' &&
+            !strcmp(leaf, entry->ext + 1))
+            return fqn_go_extension(entry->ext);
+    }
+    return false;
+}
+
+static char *fqn_join(const char *project, const char *path, size_t len, const char *name,
+                      FqnPath form) {
+    if (!project)
+        return strdup("");
+    size_t proj_len = strlen(project);
+    size_t name_len = name ? strlen(name) : 0;
+    size_t overhead = form == FQN_DOTTED ? 3 : 4;
+    if (proj_len > SIZE_MAX - overhead || len > SIZE_MAX - overhead - proj_len ||
+        name_len > SIZE_MAX - overhead - proj_len - len)
+        return NULL;
+    char *qn = malloc(proj_len + len + name_len + overhead);
+    if (!qn)
+        return NULL;
+    memcpy(qn, project, proj_len);
+    char *out = qn + proj_len;
+    if (form == FQN_LITERAL_MODULE || form == FQN_LITERAL_DIR_MODULE) {
+        out[fqn_path(out, path, len, form)] = '\0';
+        return qn;
+    }
+    if (form != FQN_DOTTED)
+        *out++ = '.';
+    memcpy(out + 1, path, len);
+    out[len + 1] = '\0';
+    if (form == FQN_LITERAL) {
+        *out = '/';
+        out += len + 1;
+        if (!name)
+            *out++ = '/';
+    } else {
+        /* Removing an extension must not turn a POSIX filename like a:.py into a drive. */
+        if (len != 2 || path[len] != '.')
+            cbm_normalize_path_sep(out + 1);
+        out += fqn_path(out, out + 1, len, form);
+    }
+    if (name_len) {
+        *out++ = '.';
+        memcpy(out, name, name_len);
+        out += name_len;
+    }
+    *out = '\0';
+    return qn;
+}
 
 char *cbm_pipeline_fqn_compute(const char *project, const char *rel_path, const char *name) {
-    if (!project) {
-        return strdup("");
-    }
+    const char *path = rel_path ? rel_path : "";
+    size_t len = strlen(path);
+    /* #1077/#964: File nodes retain .env variants and same-stem C/C++ siblings. */
+    bool file = name && strcmp(name, "__file__") == 0;
+    if (!file)
+        len = fqn_stem_length(path, len, name && name[0]);
+    FqnPath form = file && fqn_go_file_path(path, len) ? FQN_SLASH : FQN_DOTTED;
+    return fqn_join(project, path, len, name, form);
+}
 
-    char *path = strdup(rel_path ? rel_path : "");
-    cbm_normalize_path_sep(path);
-    /* #1077/#964: File-node QNs (name=="__file__") must preserve the full
-     * filename so sibling files sharing a stem get DISTINCT nodes — e.g.
-     * .env / .env.local / .env.production (which all strip to ".env" and
-     * collide, so only one survives per directory), and a C/C++ header vs
-     * its same-stem .cpp. Extension stripping stays for MODULE/symbol QNs
-     * (name==NULL or a symbol): that stem unification is load-bearing for
-     * C/C++ declaration↔definition cross-file resolution. All 26 __file__
-     * QN sites route through here, so creation and every lookup stay
-     * consistent. */
-    bool is_file_qn = name && strcmp(name, "__file__") == 0;
-    if (!is_file_qn) {
-        strip_file_extension(path);
-    }
+/* Discovery already separates components with '/'. POSIX backslashes are filename bytes. */
+char *cbm_pipeline_fqn_file(const char *project, const char *path) {
+#ifndef _WIN32
+    if (path && strchr(path, '\\'))
+        return fqn_join(project, path, strlen(path), "__file__", FQN_LITERAL);
+#endif
+    return cbm_pipeline_fqn_compute(project, path, "__file__");
+}
 
-    const char *segments[CBM_SZ_256];
-    int seg_count = 0;
-    segments[seg_count++] = project;
-    seg_count += tokenize_path(path, segments + seg_count, FQN_MAX_PATH_SEGS);
-
-    strip_init_or_index(segments, &seg_count, name);
-
-    if (name && name[0] != '\0') {
-        segments[seg_count++] = name;
-    }
-
-    char *result = join_segments(segments, seg_count);
-    free(path);
-    return result;
+char *cbm_pipeline_fqn_repo_folder(const char *project, const char *path) {
+#ifndef _WIN32
+    if (path && strchr(path, '\\'))
+        return fqn_join(project, path, strlen(path), NULL, FQN_LITERAL);
+#endif
+    return cbm_pipeline_fqn_folder(project, path);
 }
 
 char *cbm_pipeline_fqn_module(const char *project, const char *rel_path) {
     return cbm_pipeline_fqn_compute(project, rel_path, NULL);
+}
+
+char *cbm_pipeline_fqn_repo_module(const char *project, const char *path, bool module_is_dir) {
+#ifndef _WIN32
+    if (path && strchr(path, '\\')) {
+        const char *slash = strrchr(path, '/');
+        if (module_is_dir)
+            return fqn_join(project, path, slash ? (size_t)(slash - path) : 0, NULL,
+                            FQN_LITERAL_DIR_MODULE);
+        const char *base = slash ? slash + 1 : path;
+        const char *dot = strrchr(base, '.');
+        size_t len = dot && dot != base && !fqn_build_file_variant(base) ? (size_t)(dot - path)
+                                                                         : strlen(path);
+        return fqn_join(project, path, len, NULL, FQN_LITERAL_MODULE);
+    }
+#endif
+    return cbm_pipeline_fqn_module_dir(project, path, module_is_dir);
+}
+
+char *cbm_pipeline_fqn_repo_module_stem(const char *project, const char *path) {
+#ifndef _WIN32
+    if (path && strchr(path, '\\'))
+        return fqn_join(project, path, strlen(path), NULL, FQN_LITERAL_MODULE);
+#endif
+    return cbm_pipeline_fqn_folder(project, path);
 }
 
 char *cbm_pipeline_fqn_module_dir(const char *project, const char *rel_path, bool module_is_dir) {
@@ -168,130 +251,20 @@ char *cbm_pipeline_fqn_module_dir(const char *project, const char *rel_path, boo
         /* Filename-stem module (default for all but Java/Go). */
         return cbm_pipeline_fqn_module(project, rel_path);
     }
-    /* Directory-module languages (Java package, Go package): the module is the
-     * CONTAINING DIRECTORY — strip the basename so a sibling file in the same
-     * dir shares the module QN. This MUST agree with the extraction-side
-     * cbm_fqn_module_source_lang() (internal/cbm/helpers.c) so the cross-file
-     * LSP caller_qn matches the def-node QN. */
-    const char *src = rel_path ? rel_path : "";
-    /* Strip the last path segment using either separator (the extraction side
-     * normalizes too); look for the rightmost '/' or '\\'. */
-    const char *last_fwd = strrchr(src, '/');
-    const char *last_bwd = strrchr(src, '\\');
-    const char *last_sep = last_fwd > last_bwd ? last_fwd : last_bwd;
-    if (!last_sep) {
-        /* Root file: empty directory → module is just the project. */
-        return cbm_pipeline_fqn_folder(project, "");
-    }
-    size_t dir_len = (size_t)(last_sep - src);
-    char *dir = (char *)malloc(dir_len + 1); /* +1 for NUL */
-    if (!dir) {
-        return NULL;
-    }
-    memcpy(dir, src, dir_len);
-    dir[dir_len] = '\0';
-    char *res = cbm_pipeline_fqn_folder(project, dir);
-    free(dir);
-    return res;
+    const char *path = rel_path ? rel_path : "";
+    size_t base = basename_offset(path, strlen(path));
+    return fqn_join(project, path, base, NULL, FQN_DOTTED);
 }
 
-enum {
-    FQN_PATH_BUF = 1024,
-    FQN_SEP_LEN = 1, /* one byte for the '/' separator */
-    FQN_NUL_LEN = 1, /* one byte for the terminating NUL */
-    FQN_DOTDOT_LEN = 2,
-    FQN_MIN_PY_DOTS = 1, /* first leading dot is "current package", not a pop */
-    FQN_REL_KIND_NONE = 0,
-    FQN_REL_KIND_PYTHON = 1,
-    FQN_REL_KIND_JS = 2,
-};
-
-/* Append a single path segment to a mutable buffer that already holds a
- * normalized slash-separated path.  Adds a '/' separator when needed,
- * returns false if the buffer would overflow. */
-static bool path_append_segment(char *buf, size_t buf_size, const char *seg, size_t seg_len) {
-    size_t cur = strlen(buf);
-    size_t need = cur + (cur > 0 ? FQN_SEP_LEN : 0) + seg_len + FQN_NUL_LEN;
-    if (need > buf_size) {
-        return false;
-    }
-    if (cur > 0) {
-        buf[cur++] = '/';
-    }
-    memcpy(buf + cur, seg, seg_len);
-    buf[cur + seg_len] = '\0';
-    return true;
-}
-
-/* Pop the last segment from a mutable slash-separated path. */
-static void path_pop_segment(char *buf) {
-    char *last = strrchr(buf, '/');
-    if (last) {
-        *last = '\0';
-    } else {
-        buf[0] = '\0';
-    }
-}
-
-/* Seed `buf` with the source file's directory (strip the basename) and
- * normalize backslashes. */
-static void seed_source_dir(char *buf, size_t buf_size, const char *source_rel) {
-    snprintf(buf, buf_size, "%s", source_rel ? source_rel : "");
-    for (char *p = buf; *p; p++) {
-        if (*p == '\\') {
-            *p = '/';
-        }
-    }
-    char *last = strrchr(buf, '/');
-    if (last) {
-        *last = '\0';
-    } else {
-        buf[0] = '\0';
-    }
-}
-
-/* Detect the flavor of relative import based on the leading characters.
- * Returns 1 for Python dotted form (e.g. ".foo" or "..bar.baz"),
- *         2 for JS/TS slash form (e.g. "./foo" or "../bar/baz"),
- *         0 for anything not relative (caller should skip). */
-static int classify_relative_import(const char *module_path) {
-    if (!module_path || module_path[0] != '.') {
-        return FQN_REL_KIND_NONE;
-    }
-    bool has_slash = strchr(module_path, '/') != NULL;
-    bool js_like = module_path[FQN_SEP_LEN] == '/' ||
-                   (module_path[FQN_SEP_LEN] == '.' && module_path[FQN_DOTDOT_LEN] == '/');
-    if (has_slash || js_like) {
-        return FQN_REL_KIND_JS;
-    }
-    return FQN_REL_KIND_PYTHON;
-}
-
-/* Python relative import: ".foo", "..bar.baz" → resolve against source dir. */
-static char *resolve_python_relative(char *buf, size_t buf_size, const char *module_path) {
-    const char *p = module_path;
-    int dot_count = 0;
-    while (*p == '.') {
-        dot_count++;
-        p++;
-    }
-    for (int i = FQN_MIN_PY_DOTS; i < dot_count; i++) {
-        path_pop_segment(buf);
-    }
-    while (*p) {
-        const char *seg_start = p;
-        while (*p && *p != '.') {
-            p++;
-        }
-        size_t seg_len = (size_t)(p - seg_start);
-        if (seg_len > 0 && !path_append_segment(buf, buf_size, seg_start, seg_len)) {
-            return NULL;
-        }
-        if (*p == '.') {
-            p++;
-        }
-    }
-    return strdup(buf);
+static size_t parent_length(const char *path, size_t len) {
+#ifdef _WIN32
+    size_t base = basename_offset(path, len);
+#else
+    size_t base = len;
+    while (base && path[base - 1] != '/')
+        base--;
+#endif
+    return base ? base - 1 : 0;
 }
 
 /* Strip an explicit JS/TS module file extension while preserving dots that are
@@ -310,108 +283,79 @@ static size_t strip_js_module_ext(const char *seg_start, size_t seg_len) {
     return seg_len;
 }
 
-/* JS/TS relative import: "./foo", "../bar/baz" → resolve against source dir. */
-static char *resolve_js_relative(char *buf, size_t buf_size, const char *module_path) {
-    const char *p = module_path;
+static bool append_relative_import(char *path, size_t used, const char *p, bool js) {
+    const char *sep = js ? "/" : ".";
     while (*p) {
-        while (*p == '/') {
+        const char *part = p;
+        size_t len = strcspn(p, sep);
+        p += len;
+        if (*p)
             p++;
-        }
-        if (!*p) {
-            break;
-        }
-        const char *seg_start = p;
-        while (*p && *p != '/') {
-            p++;
-        }
-        size_t seg_len = (size_t)(p - seg_start);
-        if (seg_len == FQN_SEP_LEN && seg_start[0] == '.') {
+        if (!len || (len == 1 && *part == '.'))
+            continue;
+        if (len == 2 && !memcmp(part, "..", 2)) {
+            if (!used)
+                return false;
+            used = parent_length(path, used);
             continue;
         }
-        if (seg_len == FQN_DOTDOT_LEN && seg_start[0] == '.' && seg_start[FQN_SEP_LEN] == '.') {
-            if (!buf[0]) {
-                return NULL;
-            }
-            path_pop_segment(buf);
-            continue;
-        }
-        if (*p == '\0') {
-            seg_len = strip_js_module_ext(seg_start, seg_len);
-        }
-        if (seg_len > 0 && !path_append_segment(buf, buf_size, seg_start, seg_len)) {
-            return NULL;
-        }
+        if (js && !part[len])
+            len = strip_js_module_ext(part, len);
+        if (used)
+            path[used++] = '/';
+        memcpy(path + used, part, len);
+        used += len;
     }
-    return strdup(buf);
+    path[used] = '\0';
+    return true;
 }
 
 char *cbm_pipeline_resolve_relative_import(const char *source_rel, const char *module_path) {
-    int kind = classify_relative_import(module_path);
-    if (kind == FQN_REL_KIND_NONE) {
+    if (!module_path || *module_path != '.')
         return NULL;
-    }
-    char buf[FQN_PATH_BUF];
-    seed_source_dir(buf, sizeof(buf), source_rel);
-    if (kind == FQN_REL_KIND_PYTHON) {
-        return resolve_python_relative(buf, sizeof(buf), module_path);
-    }
-    return resolve_js_relative(buf, sizeof(buf), module_path);
-}
-
-size_t cbm_pipeline_fqn_symbol_prefix_len(const char *project, const char *rel_path) {
-    if (!project) {
-        return 0;
-    }
-    char path[FQN_PATH_BUF];
-    int n = snprintf(path, sizeof(path), "%s", rel_path ? rel_path : "");
-    if (n < 0 || (size_t)n >= sizeof(path)) {
-        return 0;
-    }
-    cbm_normalize_path_sep(path);
-    strip_file_extension(path);
-    const char *segments[CBM_SZ_256];
-    int seg_count = 0;
-    segments[seg_count++] = project;
-    seg_count += tokenize_path(path, segments + seg_count, FQN_MAX_PATH_SEGS);
-    /* Any symbol name: the prefix cbm_pipeline_fqn_compute puts before it. */
-    strip_init_or_index(segments, &seg_count, "symbol");
-    size_t total = 0;
-    for (int i = 0; i < seg_count; i++) {
-        total += strlen(segments[i]) + (i > 0 ? FQN_SEP_LEN : 0);
-    }
-    return total;
-}
-
-char *cbm_pipeline_fqn_folder(const char *project, const char *rel_dir) {
-    if (!project) {
-        return strdup("");
-    }
-
-    /* Work on mutable copy */
-    char *dir = strdup(rel_dir ? rel_dir : "");
-    cbm_normalize_path_sep(dir);
-
-    const char *segments[CBM_SZ_256];
-    int seg_count = 0;
-    segments[seg_count++] = project;
-
-    if (dir[0] != '\0') {
-        char *tok = dir;
-        while (tok && *tok && seg_count < FQN_MAX_DIR_SEGS) {
-            char *slash = strchr(tok, '/');
-            if (slash) {
-                *slash = '\0';
-            }
-            if (tok[0] != '\0') {
-                segments[seg_count++] = tok;
-            }
-            tok = slash ? slash + SKIP_ONE : NULL;
+    const char *source = source_rel ? source_rel : "";
+    size_t used = parent_length(source, strlen(source));
+    bool js = strchr(module_path, '/') != NULL;
+    if (!js) {
+        /* Python's first dot names the current package. */
+        module_path++;
+        while (*module_path == '.') {
+            used = parent_length(source, used);
+            module_path++;
         }
     }
 
-    char *result = join_segments(segments, seg_count);
-    free(dir);
-    return result;
+    /* At most one new separator: all others replace input separators. */
+    size_t len = strlen(module_path);
+    if (used > SIZE_MAX - 2 || len > SIZE_MAX - used - 2)
+        return NULL;
+    char *path = malloc(used + len + 2);
+    if (!path)
+        return NULL;
+#ifdef _WIN32
+    for (size_t i = 0; i < used; i++)
+        path[i] = source[i] == '\\' ? '/' : source[i];
+#else
+    memcpy(path, source, used);
+#endif
+    if (!append_relative_import(path, used, module_path, js)) {
+        free(path);
+        return NULL;
+    }
+    return path;
+}
+
+size_t cbm_pipeline_fqn_symbol_prefix_len(const char *project, const char *rel_path) {
+    if (!project)
+        return 0;
+    const char *path = rel_path ? rel_path : "";
+    size_t len = fqn_stem_length(path, strlen(path), true);
+    return strlen(project) + fqn_path(NULL, path, len, FQN_DOTTED);
+}
+
+char *cbm_pipeline_fqn_folder(const char *project, const char *rel_dir) {
+    const char *path = rel_dir ? rel_dir : "";
+    return fqn_join(project, path, strlen(path), NULL, FQN_DOTTED);
 }
 
 /* Bound a derived project name to FQN_MAX_NAME_LEN bytes so "<cache>/<name>.db"
@@ -470,10 +414,24 @@ char *cbm_project_name_from_path(const char *abs_path) {
     return cbm_project_name_sanitize(name_path);
 }
 
+char *cbm_project_name_for_index(const char *repo_path, const char *name_override) {
+    char *key = name_override && name_override[0] ? cbm_project_name_sanitize(name_override)
+                                                  : cbm_project_name_from_path(repo_path);
+    if (!cbm_validate_project_name(key)) {
+        cbm_project_name_free(key);
+        return NULL;
+    }
+    return key;
+}
+
+void cbm_project_name_free(char *name) {
+    free(name);
+}
+
 char *cbm_project_name_sanitize(const char *name_path) {
     /* Work on mutable copy. NULL and "" map to "" and fall through to the
      * empty-after-trim "root" return below. */
-    char *path = strdup(name_path ? name_path : "");
+    char *path = cbm_mem_strdup(CBM_MEM_CLASS_OTHER, name_path ? name_path : "");
     if (!path) {
         return NULL;
     }
@@ -498,7 +456,7 @@ char *cbm_project_name_sanitize(const char *name_path) {
     static const char hex_digits[] = "0123456789abcdef";
     char *mapped = malloc(len * 2 + 1); /* worst case: every byte → 2 hex chars */
     if (!mapped) {
-        free(path);
+        cbm_free(CBM_MEM_CLASS_OTHER, path);
         return strdup("root");
     }
     size_t mlen = 0;
@@ -516,16 +474,20 @@ char *cbm_project_name_sanitize(const char *name_path) {
         }
     }
     mapped[mlen] = '\0';
-    free(path);
+    cbm_free(CBM_MEM_CLASS_OTHER, path);
     path = mapped;
     len = mlen;
 
-    /* Collapse consecutive dashes, and consecutive dots (the validator also
-     * rejects any ".." sequence). */
+    /* Collapse repeated dashes and dots, preserving the hash separator of a
+     * capped key whose retained prefix already ends in a dash. */
+    const size_t separator = FQN_MAX_NAME_LEN - CBM_SZ_8 - SKIP_ONE;
+    bool capped = len == FQN_MAX_NAME_LEN && path[separator] == '-' &&
+                  strspn(path + separator + SKIP_ONE, hex_digits) == CBM_SZ_8;
     char *dst = path;
     char prev = 0;
     for (size_t i = 0; i < len; i++) {
-        if ((path[i] == '-' && prev == '-') || (path[i] == '.' && prev == '.')) {
+        if ((path[i] == '-' && prev == '-' && !(capped && i == separator)) ||
+            (path[i] == '.' && prev == '.')) {
             continue;
         }
         *dst++ = path[i];

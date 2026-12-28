@@ -74,7 +74,7 @@ fi
 rc=0
 out=""
 for _attempt in $(seq 1 40); do
-  rm -f "${tmpdir}/cache/.hook-daemon-absent-notice"
+  rm -f "${tmpdir}/cache/.hook-daemon-conflict-notice"
   set +e
   out="$(printf '%s' "${payload}" | CBM_CACHE_DIR="${tmpdir}/cache" \
     CBM_TEST_HOOK_CLIENT_BUILD="${forced_build}" \

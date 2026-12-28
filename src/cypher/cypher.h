@@ -346,8 +346,13 @@ typedef struct {
 } cbm_cypher_result_t;
 
 /* Execute a Cypher query against a store.
- * max_rows: limit on output rows; 0 or any value above the 100k ceiling uses
- *   the ceiling.
+ * max_rows: positive values retain the legacy output limit of at most 100k
+ * rows. Non-positive values use the result memory budget without a row limit.
+ * The result budget is 128 MiB or the smaller process budget. It covers live
+ * result cells, row pointer tables and column names across branches, as well
+ * as result sorting, DISTINCT keys and RETURN aggregation storage. Hash
+ * buckets, traversal and intermediate MATCH/WITH allocations are outside
+ * this budget.
  * project: project name filter (NULL = all projects).
  * Returns -1 on error (check out->error for message). */
 int cbm_cypher_execute(cbm_store_t *store, const char *query, const char *project, int max_rows,

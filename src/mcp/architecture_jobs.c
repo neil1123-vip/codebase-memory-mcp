@@ -181,7 +181,7 @@ void cbm_architecture_jobs_free(cbm_architecture_jobs_t *jobs) {
     }
     atomic_store(&jobs->cancelled, true);
     if (jobs->started) {
-        cbm_thread_join(&jobs->thread);
+        cbm_thread_join_required(&jobs->thread);
     }
     clear_job(&jobs->active);
     for (int i = 0; i < ARCH_CACHE_ENTRIES; i++) {
@@ -256,7 +256,7 @@ char *cbm_architecture_jobs_request_query(cbm_architecture_jobs_t *jobs, cbm_sto
     }
     cbm_mutex_lock(&jobs->mutex);
     if (jobs->started && jobs->done) {
-        cbm_thread_join(&jobs->thread);
+        cbm_thread_join_required(&jobs->thread);
         jobs->started = false;
         int oldest = 0;
         for (int i = 1; i < ARCH_CACHE_ENTRIES; i++) {

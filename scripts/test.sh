@@ -321,6 +321,7 @@ CONTRACTS = [
     ("Step 0a: build directory safety contract", "tests/test_build_dir_safety.sh", 10),
     ("Step 0b: Windows VM worktree sync contract", "tests/test_vm_worktree_manifest.sh", 2),
     ("Step 0c: UI development proxy security contract", "tests/test_ui_dev_proxy_security.sh", 1),
+    ("Step 0c2: embedded UI reuse", "tests/test_embed_frontend.sh", 2),
     ("Step 0d: daemon soak recovery contract", "tests/test_soak_daemon_recovery_contract.sh", 1),
     ("Step 0d2: soak harness runtime isolation contract (#1696)", "tests/test_soak_runtime_isolation_contract.sh", 8),
     ("Step 0e: Windows launcher bundle contract", "tests/test_windows_bundle_contract.sh", 1),
@@ -533,7 +534,7 @@ echo "=== Step 5: parent-death watchdog regression (#406/#407) ==="
 make -j"$NPROC" -f Makefile.cbm cbm TEST_SEAMS=1 ${MAKE_ARGS[@]+"${MAKE_ARGS[@]}"}
 WATCHDOG_BINARY="$ROOT/$BUILD_DIR/codebase-memory-mcp"
 
-# Steps 5, 5-alloc, 5a, 5b, 5c, 5c2, 5e, 5f, 5g, 6 are independent read-only-binary
+# Steps 5, 5-alloc, 5a, 5b, 5c, 5c2, 5e, 5f, 5f2, 5g, 5h, 6 are independent read-only-binary
 # regression guards (each isolates its cache/runtime via cbm_test_runtime_init
 # or mktemp). Running them concurrently across $NPROC workers (LPT-ordered,
 # Step 5e first) cuts ~1m of serial tail on macOS/LSan/Intel while preserving
@@ -584,13 +585,23 @@ GUARDS = [
     # CBM_IN_PROCESS (#2072) is a read-only, daemon-free stdio session. Next to
     # a live private daemon it must write no shared state: no rendezvous,
     # cohort or lifetime lock, and no byte of the daemon's index.
-    ("Step 5g: CBM_IN_PROCESS writes no shared state (#2072)",
+    ("Step 5f2: CBM_IN_PROCESS writes no shared state (#2072)",
      [bash_bin, f"{root}/tests/test_in_process_mcp.sh"], {"CBM_TEST_BINARY": binary}, 20),
-    ("Step 6: security-strings allow-list regression",
-     [bash_bin, "-ec",
-      'bash "$1/tests/test_security_strings_allowlist.sh" && bash "$1/tests/test_destructive_ordering_contract.sh"',
-      "_", root], {}, 11),
 ]
+
+# Native Windows runs both guards under test-windows.ps1's private profile root.
+if sys.platform in ("darwin", "linux"):
+    GUARDS += [
+        ("Step 5g: supervisor recovery and cancellation",
+         [sys.executable, "-B", f"{root}/tests/windows/test_cbm_supervisor.py"], {}, 3),
+        ("Step 5h: supervised executable handoff and new session",
+         [sys.executable, "-B", f"{root}/tests/windows/test_supervisor_handoff.py", binary], {}, 8),
+    ]
+
+GUARDS.append(("Step 6: security-strings allow-list regression",
+               [bash_bin, "-ec",
+                'bash "$1/tests/test_security_strings_allowlist.sh" && bash "$1/tests/test_destructive_ordering_contract.sh"',
+                "_", root], {}, 11))
 
 # Redirect each guard to a temp file rather than a PIPE: on Windows,
 # test_parent_watchdog.sh spawns an orphaned `sleep 3600` pipe-holder by design

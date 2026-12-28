@@ -2510,12 +2510,22 @@ static const char *cx_line_go_types(char *out, size_t cap, int i) {
              i, i, i, i, i);
     return out;
 }
+static const char *cx_line_go_returns(char *out, size_t cap, int i) {
+    snprintf(out, cap, "func F%d() []int { return nil }\n", i);
+    return out;
+}
 TEST(complexity_go_pass_registration_is_linear) {
-    uint64_t base = 0;
-    double ratio =
-        cx_pass_ratio(CBM_LANG_GO, "types.go", "package p\n", cx_line_go_types, "", &base);
-    ASSERT_GTE(base, (uint64_t)CX_BINDING_LINES);
-    ASSERT_TRUE(ratio >= CX_RATIO_LO && ratio <= CX_RATIO_HI);
+    uint64_t types_base = 0;
+    uint64_t returns_base = 0;
+    double types_ratio =
+        cx_pass_ratio(CBM_LANG_GO, "types.go", "package p\n", cx_line_go_types, "", &types_base);
+    double returns_ratio =
+        cx_pass_ratio(CBM_LANG_GO, "returns.go", "package p\n", cx_line_go_returns, "",
+                       &returns_base);
+    ASSERT_GTE(types_base, (uint64_t)CX_BINDING_LINES);
+    ASSERT_GTE(returns_base, (uint64_t)CX_BINDING_LINES);
+    ASSERT_TRUE(types_ratio >= CX_RATIO_LO && types_ratio <= CX_RATIO_HI &&
+                returns_ratio >= CX_RATIO_LO && returns_ratio <= CX_RATIO_HI);
     PASS();
 }
 
@@ -2730,6 +2740,20 @@ TEST(complexity_js_pass_registry_lookups_are_linear) {
     PASS();
 }
 
+static const char *cx_line_js_binding(char *out, size_t cap, int i) {
+    snprintf(out, cap, "p%d,\n", i);
+    return out;
+}
+
+TEST(complexity_js_child_process_destructuring_is_linear) {
+    uint64_t base = 0;
+    double ratio = cx_pass_ratio(CBM_LANG_JAVASCRIPT, "launch.js", "const { spawn,\n",
+                                 cx_line_js_binding, "} = require('child_process');\n", &base);
+    ASSERT_GTE(base, (uint64_t)CX_BINDING_LINES);
+    ASSERT_TRUE(ratio >= CX_RATIO_LO && ratio <= CX_RATIO_HI);
+    PASS();
+}
+
 TEST(complexity_rust_import_uses_are_linear) {
     static const CxImportShape shape = {
         CBM_LANG_RUST,  "uses.rs",      "",   "use crate::m%d::f%d;\n",
@@ -2897,6 +2921,7 @@ SUITE(complexity_b) {
     RUN_TEST(complexity_ts_import_uses_are_linear);
     RUN_TEST(complexity_ts_class_registration_is_linear);
     RUN_TEST(complexity_js_pass_registry_lookups_are_linear);
+    RUN_TEST(complexity_js_child_process_destructuring_is_linear);
     RUN_TEST(complexity_rust_import_uses_are_linear);
     RUN_TEST(complexity_rust_pass_registration_is_linear);
     RUN_TEST(complexity_rust_derive_registration_is_linear);

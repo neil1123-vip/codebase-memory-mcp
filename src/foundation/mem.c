@@ -84,9 +84,10 @@ extern void _mi_auto_process_init(void);
 
 /* ── Static state ─────────────────────────────────────────────── */
 
-static size_t g_budget;          /* budget in bytes */
-static atomic_int g_initialized; /* init guard */
-static atomic_int g_was_over;    /* pressure hysteresis */
+static size_t g_dispatch_ceiling; /* derived budget before the startup free-memory clamp */
+static size_t g_budget;           /* budget in bytes */
+static atomic_int g_initialized;  /* init guard */
+static atomic_int g_was_over;     /* pressure hysteresis */
 
 #define MB_DIVISOR ((size_t)(CBM_SZ_1K * CBM_SZ_1K))
 
@@ -304,16 +305,7 @@ cbm_mem_budget_t cbm_mem_resolve_budget_capped(size_t total_ram, double ram_frac
     return result;
 }
 
-void cbm_mem_init_with_cap(double ram_fraction, size_t hard_cap_bytes) {
-    int expected = 0;
-    if (!atomic_compare_exchange_strong(&g_initialized, &expected, 1)) {
-        return;
-    }
-
-    if (ram_fraction <= 0.0 || ram_fraction > MAX_RAM_FRACTION) {
-        ram_fraction = DEFAULT_RAM_FRACTION;
-    }
-
+static void mem_configure_allocator(void) {
     /* Reduce upfront memory: don't eagerly commit arenas.
      * Force decommit on purge (MADV_FREE_REUSABLE on macOS) so RSS
      * drops immediately instead of staying high until memory pressure. */
@@ -380,7 +372,9 @@ void cbm_mem_init_with_cap(double ram_fraction, size_t hard_cap_bytes) {
      * in-process fallback for any path that stays in-process (kill switch,
      * spawn-fail degrade, embedders). */
     mem_option_set_verified(mi_option_page_reclaim_on_free, 1, "page_reclaim_on_free");
+}
 
+static void mem_log_allocator_ownership(void) {
     /* Every option above is inert unless ordinary malloc actually reaches this
      * allocator. That silently stopped being true on Windows — mimalloc's
      * static override is gated on _MSC_VER, which clang/MinGW never defines —
@@ -439,6 +433,20 @@ void cbm_mem_init_with_cap(double ram_fraction, size_t hard_cap_bytes) {
     } else {
         cbm_log_info("mem.allocator.owned", "classes", "all");
     }
+}
+
+void cbm_mem_init_with_cap(double ram_fraction, size_t hard_cap_bytes) {
+    int expected = 0;
+    if (!atomic_compare_exchange_strong(&g_initialized, &expected, 1)) {
+        return;
+    }
+
+    if (ram_fraction <= 0.0 || ram_fraction > MAX_RAM_FRACTION) {
+        ram_fraction = DEFAULT_RAM_FRACTION;
+    }
+
+    mem_configure_allocator();
+    mem_log_allocator_ownership();
 
     /* CBM_MEM_BUDGET_MB env override (memory analogue of CBM_WORKERS).
      * Lets users cap the budget directly without an enclosing cgroup —
@@ -464,6 +472,7 @@ void cbm_mem_init_with_cap(double ram_fraction, size_t hard_cap_bytes) {
     bool explicit_budget =
         resolved.source != NULL && strcmp(resolved.source, "CBM_MEM_BUDGET_MB") == 0;
     if (!explicit_budget) {
+        g_dispatch_ceiling = resolved.budget;
         size_t clamped = cbm_mem_clamp_to_available(resolved.budget, available);
         if (clamped < resolved.budget) {
             char want_mb[CBM_SZ_32];
@@ -572,6 +581,34 @@ size_t cbm_mem_peak_rss(void) {
 
 size_t cbm_mem_budget(void) {
     return g_budget;
+}
+
+#if defined(CBM_MEM_TEST_API)
+static size_t g_test_ceiling;
+static size_t g_test_available;
+
+void cbm_mem_set_dispatch_sample_for_tests(size_t ceiling, size_t available) {
+    g_test_ceiling = ceiling;
+    g_test_available = available;
+}
+#endif
+
+size_t cbm_mem_dispatch_budget(size_t previous, size_t cached) {
+    size_t ceiling = g_dispatch_ceiling;
+    size_t available = ceiling ? cbm_system_available_ram() : 0;
+#if defined(CBM_MEM_TEST_API)
+    if (g_test_ceiling) {
+        ceiling = g_test_ceiling;
+        available = g_test_available;
+    }
+#endif
+    if (!available) {
+        return previous;
+    }
+    /* Free RAM already excludes resident layers. Count them in the aggregate
+     * so subtracting the live cache at spawn charges them only once. */
+    size_t spare = cbm_mem_clamp_to_available(ceiling, available);
+    return cached >= ceiling - spare ? ceiling : spare + cached;
 }
 
 void cbm_mem_set_budget_for_tests(size_t bytes) {

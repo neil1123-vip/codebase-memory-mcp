@@ -3,12 +3,8 @@
  *
  * The dedicated incremental subsystem: instead of loading the whole previous
  * graph into RAM and dumping a complete new generation, the closure route
- * CLONES the live database (copy-on-write where the filesystem offers it),
- * PATCHES exactly the repaired node/edge set into the clone inside one
- * transaction, and publishes through the same sealed-staging finalize leg as
- * the dump path. The general indexing pipeline is untouched; these
- * primitives exist only for the closure orchestration in
- * pipeline_incremental.c.
+ * patches exactly the repaired node/edge set in the pipeline's private
+ * SQLite backup. The pipeline owns the lock and publishes the sealed file.
  *
  * Id discipline carries the design: node ids are AUTOINCREMENT and never
  * reused, the small in-RAM gbuf is pre-seeded with PROXY nodes carrying
@@ -104,21 +100,6 @@ static void delta_placeholders(char *buf, int count) {
     buf[pos] = '\0';
 }
 
-int cbm_delta_stage_clone(const char *final_db_path, char **out_stage_path) {
-    *out_stage_path = NULL;
-    char *stage = cbm_pipeline_create_staging_path(final_db_path);
-    if (!stage) {
-        return CBM_NOT_FOUND;
-    }
-    if (cbm_clone_or_copy_file(final_db_path, stage) != 0) {
-        cbm_pipeline_discard_stage(stage);
-        free(stage);
-        return CBM_NOT_FOUND;
-    }
-    *out_stage_path = stage;
-    return 0;
-}
-
 /* Snapshot inbound cross-file edges into the given files from OUTSIDE them,
  * keyed by endpoint qualified names — the same semantics as the gbuf-based
  * capture, expressed as one indexed query per chunk. Edge types a full
@@ -127,6 +108,22 @@ int cbm_delta_stage_clone(const char *final_db_path, char **out_stage_path) {
 static bool delta_edge_type_is_recomputed(const char *type) {
     return type && (strcmp(type, "SIMILAR_TO") == 0 || strcmp(type, "SEMANTICALLY_RELATED") == 0 ||
                     strcmp(type, "FILE_CHANGES_WITH") == 0 || strcmp(type, "DATA_FLOWS") == 0);
+}
+
+static bool delta_go_implicit(const char *type, const char *props) {
+    return props && strcmp(props, CBM_GO_IMPLICIT_PROPS) == 0 && type &&
+           (strcmp(type, "IMPLEMENTS") == 0 || strcmp(type, "OVERRIDE") == 0);
+}
+
+static bool delta_skip_inbound(const char *type, const char *props, const char *target_path) {
+    if (delta_edge_type_is_recomputed(type) || delta_go_implicit(type, props))
+        return true;
+    /* A fresh Go method must pass the owner check again. */
+    if (type && strcmp(type, "DEFINES_METHOD") == 0)
+        return cbm_pipeline_go_file(NULL, target_path);
+    /* The env join recomputes edges from file-owned EnvVars. */
+    return type && strcmp(type, CBM_ENVJOIN_EDGE_TYPE) == 0 && props &&
+           strstr(props, "\"strategy\":\"env_read\"");
 }
 
 typedef struct {
@@ -138,6 +135,9 @@ typedef struct {
 /* Append the current row (source QN, target QN, type, properties); 0 or -1. */
 static int delta_snapshot_add(delta_snapshot_t *snap, sqlite3_stmt *stmt) {
     if (snap->count >= snap->cap) {
+        if (snap->cap > INT_MAX / 2) {
+            return CBM_NOT_FOUND;
+        }
         int ncap = snap->cap ? snap->cap * 2 : 64;
         cbm_delta_saved_edge_t *grown = realloc(snap->items, (size_t)ncap * sizeof(*snap->items));
         if (!grown) {
@@ -178,7 +178,7 @@ static int delta_snapshot_chunk(sqlite3 *db, const char *project, const char *co
                       * EVERY project edge through the url_path index prefix
                       * (measured 14.6s vs 4ms at kernel scale). */
                      "SELECT src.qualified_name, tgt.qualified_name, e.type, e.properties,"
-                     " src.file_path"
+                     " src.file_path, tgt.file_path"
                      " FROM nodes tgt"
                      " CROSS JOIN edges e ON e.target_id = tgt.id"
                      " CROSS JOIN nodes src ON e.source_id = src.id"
@@ -192,20 +192,22 @@ static int delta_snapshot_chunk(sqlite3 *db, const char *project, const char *co
     if (sqlite3_prepare_v2(db, sql, CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK) {
         return CBM_NOT_FOUND;
     }
-    sqlite3_bind_text(stmt, 1, project, CBM_NOT_FOUND, SQLITE_TRANSIENT);
-    for (int i = 0; i < chunk; i++) {
-        sqlite3_bind_text(stmt, 2 + i, paths[i], CBM_NOT_FOUND, SQLITE_TRANSIENT);
+    bool bound = sqlite3_bind_text(stmt, 1, project, CBM_NOT_FOUND, SQLITE_TRANSIENT) == SQLITE_OK;
+    for (int i = 0; i < chunk && bound; i++) {
+        bound =
+            sqlite3_bind_text(stmt, 2 + i, paths[i], CBM_NOT_FOUND, SQLITE_TRANSIENT) == SQLITE_OK;
+    }
+    if (!bound) {
+        sqlite3_finalize(stmt);
+        return CBM_NOT_FOUND;
     }
     int step_rc;
     while ((step_rc = sqlite3_step(stmt)) == SQLITE_ROW) {
         const char *type = (const char *)sqlite3_column_text(stmt, 2);
         const char *eprops = (const char *)sqlite3_column_text(stmt, 3);
         const char *src_file = (const char *)sqlite3_column_text(stmt, 4);
-        /* the env join's edges come from file-owned EnvVars, but every
-         * run recomputes them whole (pass_envjoin.c) */
-        bool joined = type && strcmp(type, CBM_ENVJOIN_EDGE_TYPE) == 0 && eprops &&
-                      strstr(eprops, "\"strategy\":\"env_read\"");
-        if (delta_edge_type_is_recomputed(type) || joined || !src_file ||
+        const char *tgt_file = (const char *)sqlite3_column_text(stmt, 5);
+        if (delta_skip_inbound(type, eprops, tgt_file) || !src_file ||
             cbm_ht_get(repaired, src_file)) {
             continue;
         }
@@ -223,6 +225,10 @@ static CBMHashTable *delta_path_set(const char *const *paths, int path_count) {
     CBMHashTable *set = cbm_ht_create((uint32_t)path_count * 2);
     for (int i = 0; set && i < path_count; i++) {
         cbm_ht_set(set, paths[i], (void *)paths[i]);
+        if (!cbm_ht_has(set, paths[i])) {
+            cbm_ht_free(set);
+            return NULL;
+        }
     }
     return set;
 }
@@ -1387,7 +1393,8 @@ static char *delta_owner_props(const char *project, const char *name, const char
     const char *prel = delta_rel(project, parent);
     size_t pl = strlen(prel);
     size_t nl = name ? strlen(name) : 0;
-    if (strlen(rel) == pl + 1 + nl && strncmp(rel, prel, pl) == 0 && rel[pl] == '.' &&
+    size_t rl = strlen(rel);
+    if (pl < rl && rl - pl - 1 == nl && strncmp(rel, prel, pl) == 0 && rel[pl] == '.' &&
         (nl == 0 || memcmp(rel + pl + 1, name, nl) == 0)) {
         return NULL;
     }
@@ -1543,6 +1550,14 @@ int64_t cbm_delta_preseed(cbm_store_t *store, const char *project, cbm_gbuf_t *g
      * its owner (doc_links_pdf.c), so a re-resolved document needs it too.
      * Only where owner + name differs from the QN (delta_owner_props).
      *
+     * Exact declaration identity also survives on Go/JS/TS proxies. A
+     * compiler target must match the final node, including after an
+     * incremental repair; keeping just its QN would lose that proof.
+     * Declaration coordinates are independent of the language-specific
+     * properties needed by resolution, so a proxy can carry both.
+     * Preserve Go identity values verbatim: true is not integer 1, and
+     * an absent field is not an explicit null.
+     *
      * And a generated member's mark (a Java record's implicit accessor, a
      * Method node): the registry seed reads it to register the member by
      * qualified name only, as the full build does (cbm_node_props_generated);
@@ -1577,12 +1592,39 @@ int64_t cbm_delta_preseed(cbm_store_t *store, const char *project, cbm_gbuf_t *g
      * file's methods get their HANDLES by it (create_grpc_handles).
      *
      * And the type of a Go field that may hold an HTTP handler: a re-resolved
-     * route finds its handler by it (go_handler_field). */
+     * route finds its handler by it (go_handler_field).
+     *
+     * Function/Method fingerprints let the similarity post-pass rebuild over
+     * the complete corpus, including pairs with unchanged files. */
     sqlite3_stmt *stmt = NULL;
     if (sqlite3_prepare_v2(
             db,
             "SELECT id, label, name, qualified_name, file_path,"
-            " CASE WHEN label IN ('Module','Variable')"
+            " CASE WHEN physical_decl IS NULL AND logical_qn IS NULL THEN proxy_props"
+            " WHEN physical_decl IS NULL"
+            " THEN json_set(proxy_props, '$.go_logical_qn', json(logical_qn))"
+            " WHEN logical_qn IS NULL"
+            " THEN json_set(proxy_props, '$.go_physical_decl', json(physical_decl))"
+            " ELSE json_set(proxy_props, '$.go_physical_decl', json(physical_decl),"
+            " '$.go_logical_qn', json(logical_qn)) END,"
+            " start_line, end_line, parent_class, generated, is_test, typed_only,"
+            " vb6_kind, cpp_marks"
+            " FROM (SELECT id, label, name, qualified_name, file_path,"
+            " json_patch(json_patch(CASE WHEN instr(properties, '\"name_start_byte\"') > 0"
+            " OR instr(properties, '\"decl_ambiguous\"') > 0"
+            " THEN json_object("
+            " 'name_start_byte', json_extract(properties, '$.name_start_byte'),"
+            " 'name_end_byte', json_extract(properties, '$.name_end_byte'),"
+            " 'name_source_origin', json_extract(properties, '$.name_source_origin'),"
+            " 'source_sha256', json_extract(properties, '$.source_sha256'),"
+            " 'decl_ambiguous', json(CASE WHEN"
+            " json_extract(properties, '$.decl_ambiguous') = 1 THEN 'true' ELSE 'false' END),"
+            " 'http_client', json_extract(properties, '$.http_client'),"
+            " 'http_base_url', json_extract(properties, '$.http_base_url'))"
+            " ELSE '{}' END,"
+            " CASE WHEN label = 'File' AND instr(properties, '\"package\"') > 0"
+            " THEN json_object('package', json_extract(properties, '$.package'))"
+            " WHEN label IN ('Module','Variable')"
             " AND instr(properties, '\"http_client\"') > 0"
             " THEN json_object('http_client', json_extract(properties, '$.http_client'),"
             " 'http_base_url', json_extract(properties, '$.http_base_url'))"
@@ -1617,30 +1659,42 @@ int64_t cbm_delta_preseed(cbm_store_t *store, const char *project, cbm_gbuf_t *g
             " WHEN label = 'Field' AND file_path LIKE '%.go'"
             " AND (instr(properties, '\"return_type\":\"http.Handler') > 0"
             " OR instr(properties, 'http.ResponseWriter') > 0)"
-            " THEN json_object('return_type', json_extract(properties, '$.return_type')) END,"
+            " THEN json_object('return_type', json_extract(properties, '$.return_type'))"
+            " ELSE '{}' END),"
+            " CASE WHEN label = 'Function' AND json_type(properties, '$.cgo_preamble') = 'text'"
+            " THEN json_object('cgo_preamble', json_extract(properties, '$.cgo_preamble'),"
+            " 'fp', json_extract(properties, '$.fp'))"
+            " WHEN label IN ('Function','Method')"
+            " AND json_type(properties, '$.fp') = 'text'"
+            " THEN json_object('fp', json_extract(properties, '$.fp')) ELSE '{}' END) AS "
+            "proxy_props,"
             " start_line, end_line,"
             " CASE WHEN label IN ('Method','Variable')"
             " AND instr(properties, '\"parent_class\"') > 0"
-            " THEN json_extract(properties, '$.parent_class') END,"
+            " THEN json_extract(properties, '$.parent_class') END AS parent_class,"
             " CASE WHEN label = 'Method'"
             " AND instr(properties, '\"" CBM_PROP_GENERATED "\"') > 0"
-            " THEN json_extract(properties, '$." CBM_PROP_GENERATED "') END,"
-            " instr(properties, '\"is_test\":true') > 0,"
-            " instr(properties, '\"" CBM_PROP_TYPED_ONLY "\":\"" CBM_TYPED_ONLY_TRUE "\"') > 0,"
+            " THEN json_extract(properties, '$." CBM_PROP_GENERATED "') END AS generated,"
+            " instr(properties, '\"is_test\":true') > 0 AS is_test,"
+            " instr(properties, '\"" CBM_PROP_TYPED_ONLY "\":\"" CBM_TYPED_ONLY_TRUE
+            "\"') > 0 AS typed_only,"
             " CASE WHEN instr(properties, '\"" CBM_PROP_VB6_MEMBER "\"') > 0"
-            " THEN json_extract(properties, '$." CBM_PROP_VB6_MEMBER "') END,"
+            " THEN json_extract(properties, '$." CBM_PROP_VB6_MEMBER "') END AS vb6_kind,"
             " CASE WHEN instr(properties, '\"" CBM_PROP_PARSE_UNCERTAIN "\"') > 0"
             " THEN CASE WHEN instr(properties, '\"" CBM_PROP_BASES_UNREAD "\"') > 0"
             " THEN '\"" CBM_PROP_PARSE_UNCERTAIN "\":\"true\",\"" CBM_PROP_BASES_UNREAD
             "\":\"true\"'"
             " ELSE '\"" CBM_PROP_PARSE_UNCERTAIN "\":\"true\"' END"
             " WHEN instr(properties, '\"" CBM_PROP_BASES_UNREAD "\"') > 0"
-            " THEN '\"" CBM_PROP_BASES_UNREAD "\":\"true\"' END"
+            " THEN '\"" CBM_PROP_BASES_UNREAD "\":\"true\"' END AS cpp_marks,"
+            " properties -> '$.go_physical_decl' AS physical_decl,"
+            " properties -> '$.go_logical_qn' AS logical_qn"
             " FROM nodes"
             " WHERE project = ?1 AND label NOT IN"
-            " ('Macro','Comment','Section','Branch','Commit','Tag')"
+            " ('Macro','Comment','Section','Branch','Commit','Tag'))"
             " ORDER BY id",
             CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK) {
+        cbm_log_error("delta.preseed_prepare_failed", "error", sqlite3_errmsg(db));
         return -1;
     }
     sqlite3_bind_text(stmt, 1, project, CBM_NOT_FOUND, SQLITE_TRANSIENT);
@@ -1715,10 +1769,12 @@ int64_t cbm_delta_preseed(cbm_store_t *store, const char *project, cbm_gbuf_t *g
         }
         seeded++;
     }
-    sqlite3_finalize(stmt);
     if (step_rc != SQLITE_DONE) {
+        cbm_log_error("delta.preseed_read_failed", "error", sqlite3_errmsg(db));
+        sqlite3_finalize(stmt);
         return -1;
     }
+    sqlite3_finalize(stmt);
     cbm_gbuf_set_next_id(gbuf, max_id + 1);
     char seeded_buf[32];
     snprintf(seeded_buf, sizeof(seeded_buf), "%lld", (long long)seeded);
@@ -1948,6 +2004,10 @@ static bool delta_edge_recomputed(const delta_patch_ctx_t *ctx, const cbm_gbuf_e
         return edge->properties_json &&
                strncmp(edge->properties_json, registered, sizeof(registered) - SKIP_ONE) == 0;
     }
+    if (strcmp(edge->type, "SIMILAR_TO") == 0 ||
+        delta_go_implicit(edge->type, edge->properties_json)) {
+        return true;
+    }
     const char *want = strcmp(edge->type, CBM_BUILD_EDGE_TYPE) == 0     ? CBM_BUILD_EDGE_SOURCE
                        : strcmp(edge->type, CBM_ENVJOIN_EDGE_TYPE) == 0 ? CBM_ENVJOIN_EDGE_SOURCE
                                                                         : NULL;
@@ -2002,18 +2062,24 @@ static bool delta_relink_saved(sqlite3 *db, const char *sql, const char *project
                                const cbm_delta_saved_edge_t *snapshot, int snapshot_count) {
     sqlite3_stmt *relink = NULL;
     bool ok = sqlite3_prepare_v2(db, sql, CBM_NOT_FOUND, &relink, NULL) == SQLITE_OK;
+    int implicit = ok ? sqlite3_bind_parameter_index(relink, ":go_implicit") : 0;
+    if (implicit) {
+        ok = sqlite3_bind_text(relink, implicit, CBM_GO_IMPLICIT_PROPS, CBM_NOT_FOUND,
+                               SQLITE_STATIC) == SQLITE_OK;
+    }
     for (int i = 0; i < snapshot_count && ok; i++) {
         sqlite3_reset(relink);
-        sqlite3_bind_text(relink, DELTA_BIND_1, project, CBM_NOT_FOUND, DELTA_SQLITE_TRANSIENT);
-        sqlite3_bind_text(relink, DELTA_BIND_2, snapshot[i].type, CBM_NOT_FOUND,
-                          DELTA_SQLITE_TRANSIENT);
-        sqlite3_bind_text(relink, DELTA_BIND_3, snapshot[i].props, CBM_NOT_FOUND,
-                          DELTA_SQLITE_TRANSIENT);
-        sqlite3_bind_text(relink, DELTA_BIND_4, snapshot[i].source_qn, CBM_NOT_FOUND,
-                          DELTA_SQLITE_TRANSIENT);
-        sqlite3_bind_text(relink, DELTA_BIND_5, snapshot[i].target_qn, CBM_NOT_FOUND,
-                          DELTA_SQLITE_TRANSIENT);
-        ok = sqlite3_step(relink) == SQLITE_DONE;
+        ok = sqlite3_bind_text(relink, DELTA_BIND_1, project, CBM_NOT_FOUND,
+                               DELTA_SQLITE_TRANSIENT) == SQLITE_OK &&
+             sqlite3_bind_text(relink, DELTA_BIND_2, snapshot[i].type, CBM_NOT_FOUND,
+                               DELTA_SQLITE_TRANSIENT) == SQLITE_OK &&
+             sqlite3_bind_text(relink, DELTA_BIND_3, snapshot[i].props, CBM_NOT_FOUND,
+                               DELTA_SQLITE_TRANSIENT) == SQLITE_OK &&
+             sqlite3_bind_text(relink, DELTA_BIND_4, snapshot[i].source_qn, CBM_NOT_FOUND,
+                               DELTA_SQLITE_TRANSIENT) == SQLITE_OK &&
+             sqlite3_bind_text(relink, DELTA_BIND_5, snapshot[i].target_qn, CBM_NOT_FOUND,
+                               DELTA_SQLITE_TRANSIENT) == SQLITE_OK &&
+             sqlite3_step(relink) == SQLITE_DONE;
     }
     sqlite3_finalize(relink);
     return ok;
@@ -2142,6 +2208,21 @@ static bool delta_each_id(delta_flows_t *q, const char *sql, const delta_ids_t *
         delta_flows_bind_id(q, stmt, ids->items[i]);
         ok = sqlite3_step(stmt) == SQLITE_DONE;
     }
+    sqlite3_finalize(stmt);
+    return ok;
+}
+
+/* A method in a third file can change satisfaction between two untouched
+ * types. Explicit embeddings and non-Go edges share these edge types. */
+static bool delta_clear_go_implicit(sqlite3 *db, const char *project) {
+    sqlite3_stmt *stmt = NULL;
+    const char *sql = "DELETE FROM edges WHERE project=?1 AND type IN ('IMPLEMENTS','OVERRIDE')"
+                      " AND properties=?2";
+    bool ok = sqlite3_prepare_v2(db, sql, CBM_NOT_FOUND, &stmt, NULL) == SQLITE_OK &&
+              sqlite3_bind_text(stmt, 1, project, CBM_NOT_FOUND, SQLITE_STATIC) == SQLITE_OK &&
+              sqlite3_bind_text(stmt, 2, CBM_GO_IMPLICIT_PROPS, CBM_NOT_FOUND, SQLITE_STATIC) ==
+                  SQLITE_OK &&
+              sqlite3_step(stmt) == SQLITE_DONE;
     sqlite3_finalize(stmt);
     return ok;
 }
@@ -2310,15 +2391,21 @@ int cbm_delta_relink_handlers(cbm_store_t *store, const char *project, const cha
 int cbm_delta_patch(cbm_store_t *store, const char *project, cbm_gbuf_t *gbuf, int64_t max_db_id,
                     const cbm_delta_saved_edge_t *snapshot, int snapshot_count) {
     sqlite3 *db = cbm_store_get_db(store);
-    if (!db) {
+    /* Check the candidate before opening a write transaction. */
+    if (!db || !cbm_gbuf_settle_variants(gbuf)) {
         return CBM_NOT_FOUND;
     }
     if (cbm_store_begin(store) != CBM_STORE_OK) {
         return CBM_NOT_FOUND;
     }
-    /* This writes the buffer's nodes itself: settle the collision spans first,
-     * as the buffer's own dump and flush do. */
-    cbm_gbuf_settle_variants(gbuf);
+    /* The post-pass rebuilt similarity over fresh nodes and all proxies.
+     * Replace the whole set even when it produced no edges; fast mode's set
+     * remains empty. Snapshot capture excludes this edge type. */
+    if (cbm_store_delete_edges_by_type(store, project, "SIMILAR_TO") != CBM_STORE_OK ||
+        !delta_clear_go_implicit(db, project)) {
+        cbm_store_rollback(store);
+        return CBM_NOT_FOUND;
+    }
     delta_patch_ctx_t ctx = {.db = db, .project = project, .max_db_id = max_db_id, .gbuf = gbuf};
     if (sqlite3_prepare_v2(db,
                            "SELECT id FROM nodes WHERE project = ?1"
@@ -2351,8 +2438,11 @@ int cbm_delta_patch(cbm_store_t *store, const char *project, cbm_gbuf_t *gbuf, i
     sqlite3_finalize(ctx.edge_stmt);
     sqlite3_finalize(ctx.qn_lookup);
 
+    static const char snapshot_sql[] =
+        DELTA_RELINK_SQL " ON CONFLICT DO UPDATE SET properties=excluded.properties"
+                         " WHERE edges.type='IMPLEMENTS' AND edges.properties=:go_implicit";
     if (!ctx.failed && snapshot_count > 0 &&
-        !delta_relink_saved(db, DELTA_RELINK_SQL, project, snapshot, snapshot_count)) {
+        !delta_relink_saved(db, snapshot_sql, project, snapshot, snapshot_count)) {
         ctx.failed = true;
     }
 

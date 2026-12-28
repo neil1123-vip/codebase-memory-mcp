@@ -2,7 +2,7 @@
 # lint-tidy-diff.sh — clang-tidy scoped to the lines this commit changes.
 #
 # `make lint-tidy` (the full sweep) checks the entire LINT_SRCS tree, which
-# currently surfaces ~5,100 pre-existing findings unrelated to any given
+# surfaces thousands of pre-existing findings unrelated to any given
 # commit (see Makefile.cbm's `lint-tidy` target). That is fine for a manual
 # deep audit but makes the pre-commit hook unusable: it blocks every commit,
 # including ones that touch files with zero findings on the touched lines.
@@ -27,7 +27,7 @@
 
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 cd "$ROOT"
 
 if [ "$#" -lt 1 ]; then
@@ -77,6 +77,22 @@ fi
 LINE_FILTER='['
 FILTER_SEP=''
 TARGETS=()
+WINDOWS_ROOT=''
+case "$OSTYPE" in
+    msys* | cygwin*) WINDOWS_ROOT="$(cygpath -aw "$ROOT")" ;;
+esac
+
+append_filter() {
+    local path="$1" ranges="$2"
+    path="${path//\\/\\\\}"
+    path="${path//\"/\\\"}"
+    path="${path//$'\t'/\\t}"
+    path="${path//$'\n'/\\n}"
+    path="${path//$'\r'/\\r}"
+    LINE_FILTER+="${FILTER_SEP}{\"name\":\"${path}\",\"lines\":[${ranges}]}"
+    FILTER_SEP=','
+}
+
 for f in "${CHANGED[@]}"; do
     [ -f "$f" ] || continue # renamed away / not present in the working tree
     ranges=''
@@ -93,8 +109,12 @@ for f in "${CHANGED[@]}"; do
     done < <(git diff --cached -U0 --diff-filter=ACMR -- "$f" | grep -E '^@@ ')
     [ -z "$ranges" ] && continue
 
-    LINE_FILTER+="${FILTER_SEP}{\"name\":\"${f}\",\"lines\":[${ranges}]}"
-    FILTER_SEP=','
+    # clang-tidy uses the first matching suffix. Absolute paths prevent an
+    # outer file's ranges from shadowing a nested file with the same suffix.
+    append_filter "$ROOT/$f" "$ranges"
+    if [ -n "$WINDOWS_ROOT" ]; then
+        append_filter "$WINDOWS_ROOT\\${f//\//\\}" "$ranges"
+    fi
     TARGETS+=("$f")
 done
 LINE_FILTER+=']'

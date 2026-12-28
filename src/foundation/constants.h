@@ -91,6 +91,13 @@ enum {
     CBM_LINE_BUF = 512,  /* line read buffer */
 };
 
+/* A Windows root and repository-relative name can each occupy 4095 UTF-8 bytes. */
+#ifdef _WIN32
+enum { CBM_JOINED_PATH_CAP = 2 * CBM_SZ_4K };
+#else
+enum { CBM_JOINED_PATH_CAP = CBM_SZ_4K };
+#endif
+
 /* Common offset constants (used across many files). */
 enum { SKIP_ONE = 1, PAIR_LEN = 2 };
 
