@@ -23,6 +23,7 @@
 #include "foundation/log.h"
 #include "foundation/compat.h"
 #include "foundation/compat_fs.h" /* cbm_fopen for the pair dump */
+#include "yyjson/yyjson.h"
 #define XXH_INLINE_ALL
 #include "xxhash/xxhash.h"
 
@@ -358,27 +359,31 @@ static int json_str_array(const char *json, const char *key, char **out, int max
     if (!start) {
         return 0;
     }
-    start += strlen(search);
-    int count = 0;
-    while (*start && *start != ']' && count < max_out) {
-        if (*start == '"') {
-            start++;
-            const char *end = strchr(start, '"');
-            if (!end) {
-                break;
-            }
-            size_t len = (size_t)(end - start);
-            out[count] = cbm_alloc(CBM_MEM_CLASS_SEMANTIC, len + SKIP_ONE);
-            if (!out[count])
-                return discard_tokens(out, count);
-            memcpy(out[count], start, len);
-            out[count][len] = '\0';
-            count++;
-            start = end + SKIP_ONE;
-        } else {
-            start++;
-        }
+    /* A quoted type can contain escaped quotes. Stop at the actual array
+     * boundary, before any complexity fields added by a previous build. */
+    start += strlen(search) - SKIP_ONE;
+    yyjson_doc *doc = yyjson_read(start, strlen(start),
+                                  YYJSON_READ_STOP_WHEN_DONE | YYJSON_READ_ALLOW_INVALID_UNICODE);
+    if (!doc) {
+        return CBM_NOT_FOUND;
     }
+    int count = 0;
+    size_t i;
+    size_t n;
+    yyjson_val *item;
+    yyjson_arr_foreach(yyjson_doc_get_root(doc), i, n, item) {
+        if (count >= max_out) {
+            break;
+        }
+        const char *value = yyjson_get_str(item);
+        out[count] = value ? cbm_mem_strdup(CBM_MEM_CLASS_SEMANTIC, value) : NULL;
+        if (!out[count]) {
+            count = discard_tokens(out, count);
+            break;
+        }
+        count++;
+    }
+    yyjson_doc_free(doc);
     return count;
 }
 

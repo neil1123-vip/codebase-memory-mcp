@@ -1224,6 +1224,67 @@ done:
     return pt_finish(&fx, result);
 }
 
+static bool pt_prefixes_match(const cbm_pinned_tree_view_t *view, const pt_row *rows,
+                              size_t count) {
+    if (!view || view->directory_count != 5 || view->file_count != count)
+        return false;
+    for (size_t i = 0; i < count; i++) {
+        char path[PT_PATH];
+        if (strcmp((const char *)view->files[i].path, rows[i].path) != 0 ||
+            !pt_join(path, view->root, rows[i].path) ||
+            !pt_equal_file(path, rows[i].bytes, rows[i].length))
+            return false;
+    }
+    return true;
+}
+
+TEST(tree_c_native_identity_collision_chain) {
+    tpt_object objects[3] = {0};
+    cbm_pinned_tree_t tree = {.objects = objects, .object_count = 3};
+    tpt_context ctx = {.tree = &tree};
+    tpt_identity first = {0}, second = {0};
+#ifdef _WIN32
+    second.file[15] = 1;
+#else
+    second.device = 1;
+#endif
+    ASSERT_TRUE(tpt_record_identity(&ctx, &objects[0], first));
+    ASSERT_TRUE(tpt_record_identity(&ctx, &objects[1], second));
+    ASSERT_FALSE(tpt_record_identity(&ctx, &objects[2], first));
+    ASSERT_EQ(ctx.error.status, CBM_PINNED_TREE_COLLISION);
+    ASSERT_TRUE(objects[2].identified && tpt_native_id_equal(objects[2].identity, first));
+    PASS();
+}
+
+TEST(tree_c_directory_and_file_prefixes) {
+    pt_fixture fx = {0};
+    int result = 1;
+    PT_CHECK(pt_init(&fx, 40) && pt_populate(&fx));
+    const char *paths[] = {"a-b/x", "a.b/x", "a/deep/x", "a/deep/y", "a/x", "aa"};
+    pt_row rows[sizeof(paths) / sizeof(paths[0])];
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        rows[i] = fx.rows[i];
+        rows[i].path = paths[i];
+    }
+    char tree[65];
+    PT_CHECK(pt_index_tree(&fx, rows, sizeof(rows) / sizeof(rows[0]), tree) &&
+             pt_commit(&fx, tree, fx.p, fx.q, "directory prefixes", fx.head) &&
+             pt_ref(&fx, "refs/heads/topic", fx.head) && pt_open_facts(&fx));
+    cbm_pinned_tree_options_t options = pt_options(&fx, CBM_GIT_REV_HEAD);
+    cbm_pinned_tree_error_t error;
+    PT_CHECK(
+        cbm_pinned_tree_create(&options, &fx.tree, &error) == CBM_PINNED_TREE_OK &&
+        pt_prefixes_match(cbm_pinned_tree_view(fx.tree), rows, sizeof(rows) / sizeof(rows[0])));
+    tpt_context duplicate = {.tree = fx.tree, .control = &options.control};
+    PT_CHECK(!tpt_entry(&duplicate, 0, "a", 1) &&
+             duplicate.error.status == CBM_PINNED_TREE_CHANGED &&
+             strcmp(duplicate.error.diagnostic, "duplicate directory entry") == 0);
+    PT_CHECK(cbm_pinned_tree_verify(fx.tree, &options.control, &error) == CBM_PINNED_TREE_OK);
+    result = 0;
+done:
+    return pt_finish(&fx, result);
+}
+
 /* 0: both exact names; 1: native alias; 2: spelling changed; -1: setup error.
  */
 static int pt_native_pair(pt_fixture *fx, const char *first, const char *second) {
@@ -2654,6 +2715,8 @@ SUITE(test_impact_tree) {
     RUN_TEST(tree_a_pinned_head_merge_base_and_owned_lifetime);
     RUN_TEST(tree_b_manifest_golden_and_empty_inventory);
     RUN_TEST(tree_c_complete_inventory_and_native_names);
+    RUN_TEST(tree_c_native_identity_collision_chain);
+    RUN_TEST(tree_c_directory_and_file_prefixes);
     RUN_TEST(tree_d_native_collision_and_exact_spelling);
     RUN_TEST(tree_e_native_permissions_and_acl_policy);
     RUN_TEST(tree_e_windows_split_owner_dacl_is_owner_only);

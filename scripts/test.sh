@@ -370,6 +370,7 @@ CONTRACTS = [
     ("Step 0z7: incremental coverage map merge contract", "tests/test_coverage_merge.sh", 1),
     ("Step 0z8: test selection (answer -> runner filter) contract", "tests/test_test_impact_selection.sh", 4),
     ("Step 0z9: Windows crash dumps (x64 test job, PR and main)", "tests/test_windows_crash_dumps_contract.sh", 1),
+    ("Step 0z10: trusted host test-impact bundle cache", "tests/test_test_impact_bundle.sh", 1),
 ]
 
 # Redirect each child to a temp file rather than a PIPE so an orphaned

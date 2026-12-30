@@ -71,12 +71,12 @@ src/pipeline/pass_parallel.c	26
 src/pipeline/pass_pkgmap.c	29
 src/pipeline/pass_semantic.c	3
 src/pipeline/pass_tests.c	3
-src/pipeline/pass_usages.c	3
+src/pipeline/pass_usages.c	2
 src/pipeline/path_alias.c	1
 src/pipeline/pipeline.c	108
 src/pipeline/pipeline_delta.c	18
 src/pipeline/pipeline_incremental.c	122
-src/pipeline/registry.c	15
+src/pipeline/registry.c	10
 src/pipeline/worker_pool.c	2
 src/store/store.c	258
 src/ui/config.c	12

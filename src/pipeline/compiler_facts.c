@@ -9043,9 +9043,7 @@ static bool cf_commonjs_dictionary_syntax_matches(TSNode actual, const char *byt
 }
 
 static bool cf_commonjs_dictionary_function(TSNode function, const char *bytes) {
-    static const char grammar[] =
 #include "compiler_facts_dictionary_function.inc"
-        ;
     if (!cf_equal(ts_node_type(function), "function_declaration") || ts_node_has_error(function))
         return false;
 

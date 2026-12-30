@@ -179,7 +179,7 @@ bool cbm_daemon_application_register_project_watch(cbm_daemon_application_t *app
 /* 从缓存项目记录恢复 watcher；root 暂缺时保留内存中的待恢复意图。 */
 bool cbm_daemon_application_restore_project_watch(cbm_daemon_application_t *application,
                                                   const char *project_name, const char *root_path,
-                                                  bool *pending_out);
+                                                  const char *index_mode, bool *pending_out);
 
 /* 定期回收已完成的索引线程（包括未启用监视时），再重试待恢复项目。
  * 仅返回成功恢复的项目数，并为这些项目安排一次后台强制刷新。 */

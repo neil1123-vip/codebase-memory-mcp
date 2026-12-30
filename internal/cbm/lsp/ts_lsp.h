@@ -35,6 +35,8 @@ struct TsHoistedIndependentPrefixState {
     unsigned nodes;
 };
 
+struct TsHoistBodyMemo;
+
 // TSLSPContext holds state for TypeScript / JavaScript / JSX / TSX expression type
 // evaluation within a single file. One context per cbm_run_ts_lsp invocation.
 //
@@ -130,6 +132,7 @@ typedef struct {
     struct TSLibCallbackFacts *callback_facts;
     const struct TsLexicalLoop *lexical_loop;
     TSNode file_root;
+    struct TsHoistBodyMemo *hoist_body_memo;
     bool collecting_callback_facts;
     bool has_library_facts;
     bool isolated_page_context;

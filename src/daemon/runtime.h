@@ -104,6 +104,8 @@ typedef enum {
     /* Authenticated read-only STATUS plus a NUL-terminated canonical cache
      * path in a fixed 4096-byte suffix. Empty means unavailable. */
     CBM_DAEMON_RUNTIME_OP_STATUS_DETAILS = 14,
+    /* A regular authenticated HELLO that cannot evict an admitted client. */
+    CBM_DAEMON_RUNTIME_OP_HELLO_OPTIONAL = 15,
 } cbm_daemon_runtime_operation_t;
 
 typedef enum {
@@ -225,6 +227,9 @@ typedef struct {
     bool reserve_control_connection;
     /* Use that extra connection to admit a client after evicting an idle one. */
     bool evict_idle_on_capacity;
+    /* Add one slot for an authenticated HELLO_OPTIONAL after it releases the
+     * control slot. Requires reserve_control_connection. */
+    bool reserve_optional_connection;
 } cbm_daemon_runtime_service_config_t;
 
 typedef enum {
@@ -378,8 +383,8 @@ size_t cbm_daemon_runtime_service_active_clients(cbm_daemon_runtime_service_t *s
  * Use for "has any client ever connected" decisions — the live count above
  * can read zero between two short-lived sessions. */
 uint64_t cbm_daemon_runtime_service_clients_admitted_total(cbm_daemon_runtime_service_t *service);
-/* Includes connections still waiting for their first frame and the optional
- * control connection (in addition to max_clients). */
+/* Includes connections waiting for their first frame, plus control and
+ * optional connections in addition to max_clients when reserved. */
 size_t cbm_daemon_runtime_service_active_connections(cbm_daemon_runtime_service_t *service);
 
 /* Re-evaluate an ephemeral generation that is lingering after its last committed
@@ -430,6 +435,15 @@ bool cbm_daemon_runtime_service_free(cbm_daemon_runtime_service_t *service);
 cbm_daemon_runtime_client_t *cbm_daemon_runtime_client_connect(
     const cbm_daemon_ipc_endpoint_t *endpoint, const cbm_daemon_build_identity_t *identity,
     uint32_t timeout_ms, cbm_daemon_runtime_connect_result_t *result_out);
+
+/* Authenticate as for cbm_daemon_runtime_client_connect. Use a free ordinary
+ * or reserved optional slot without evicting an admitted client. */
+cbm_daemon_runtime_client_t *cbm_daemon_runtime_client_connect_optional(
+    const cbm_daemon_ipc_endpoint_t *endpoint, const cbm_daemon_build_identity_t *identity,
+    uint32_t timeout_ms, cbm_daemon_runtime_connect_result_t *result_out);
+
+/* Shared rejection reason on the fixed rendezvous wire format. */
+#define CBM_DAEMON_CONNECTION_CAPACITY_MESSAGE "CBM daemon connection capacity reached"
 
 /* As cbm_daemon_runtime_client_connect, but identity->build_fingerprint was
  * adopted from the active cohort instead of computed from this process's own

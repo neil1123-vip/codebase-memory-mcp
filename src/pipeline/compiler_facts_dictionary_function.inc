@@ -1,3 +1,4 @@
+static const char grammar[] =
 "function strings() {\n"
 "  const src = fs.readFileSync(path.join(assets, \"i18n.js\"), \"utf8\");\n"
 "  const I18N = new Function(src.slice(0, src.indexOf(\"\\n};\") + 3) + \"; return I18N;\")();\n"
@@ -21,3 +22,4 @@
 "  }\n"
 "  return { I18N, files, twice };\n"
 "}"
+;

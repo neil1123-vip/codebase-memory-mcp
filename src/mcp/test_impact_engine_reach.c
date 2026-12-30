@@ -12,6 +12,7 @@
 
 #include "foundation/hash_table.h"
 #include "foundation/mem_core.h"
+#include "pipeline/pipeline.h"
 #include "store/store_impact.h"
 
 #include <stdio.h>
@@ -131,6 +132,11 @@ static bool te_test_file(te_ctx_t *c, const char *path) {
     return false;
 }
 
+static bool te_role_support_file(te_ctx_t *c, const char *path) {
+    return te_runner_file(c, path) ||
+           (cbm_is_test_path(path) && cbm_ti_source_find(c->source, path) >= 0);
+}
+
 static int te_case_index(te_ctx_t *c, const char *file, const char *name) {
     int n = 0;
     const cbm_test_case_t *cases = cbm_test_model_cases(c->model, &n);
@@ -206,7 +212,12 @@ static bool te_line_names(const char *text, size_t len, const char *needle, size
 
 /* A macro that names a role literal through further macros: past this depth
  * the tests that use it are unknown, and everything runs. */
-#define TE_DEFINE_DEPTH_MAX 4
+enum {
+    TE_DEFINE_DEPTH_MAX = 4,
+    TE_DEFINE_NAME_CAP = 256,
+    TE_DEFINE_STACK_CAP = TE_DEFINE_DEPTH_MAX + 1,
+    TE_FIRST_SOURCE_LINE = 1,
+};
 
 /* The definition around `line` of `path`, when it is one of `exclude` (a
  * handler naming a role's literal: it starts that role's child), into
@@ -228,90 +239,142 @@ static bool te_record_starter(te_ctx_t *c, const char *path, int line, const te_
     return te_ids_push(c, starters, d->id);
 }
 
+typedef struct {
+    te_ids_t *seeds;
+    bool *cases;
+    bool *hit;
+    const te_ids_t *exclude;
+    const te_ids_t *runner_cases;
+    te_ids_t *starters;
+} te_literal_scan_t;
+
+typedef enum {
+    TE_SCAN_CONTINUE,
+    TE_SCAN_EXPAND,
+    TE_SCAN_STOP,
+    TE_SCAN_ERROR,
+} te_scan_action_t;
+
+typedef struct {
+    int file;
+    int line;
+    char name[TE_DEFINE_NAME_CAP];
+} te_scan_frame_t;
+
+static te_scan_action_t te_scan_match(te_ctx_t *c, const char *needle, int depth,
+                                      const te_literal_scan_t *scan, const char *path, int line,
+                                      const char *text, size_t len, bool test_file, bool runner,
+                                      char name[TE_DEFINE_NAME_CAP]) {
+    enum { DEFINE_DIAGNOSTIC_CAP = 400, NOT_A_TEST_CASE = -1 };
+    int define = te_define_name(text, len, name, TE_DEFINE_NAME_CAP);
+    if (define > 0 && strcmp(name, needle) == 0) {
+        return TE_SCAN_CONTINUE; /* the definition of the macro being followed */
+    }
+    if (define < 0 || (define > 0 && depth >= TE_DEFINE_DEPTH_MAX)) {
+        char note[DEFINE_DIAGNOSTIC_CAP];
+        (void)snprintf(note, sizeof(note),
+                       "%s:%d defines a macro naming %s that the scan cannot follow", path, line,
+                       needle);
+        return te_fallback(c, CBM_TEST_RESULT_FALLBACK_SELECTION_UNAVAILABLE, note) ? TE_SCAN_STOP
+                                                                                    : TE_SCAN_ERROR;
+    }
+    if (define > 0) {
+        return TE_SCAN_EXPAND;
+    }
+    if (!te_record_starter(c, path, line, scan->exclude, scan->starters)) {
+        return TE_SCAN_ERROR;
+    }
+    if (!test_file && runner) {
+        return TE_SCAN_CONTINUE;
+    }
+    bool ok = true;
+    const cbm_ti_node_t *d = cbm_ti_graph_enclosing(c->graph, path, line, &ok);
+    if (!ok) {
+        (void)te_fallback(c, CBM_TEST_RESULT_FALLBACK_GRAPH_UNAVAILABLE, "graph read failed");
+        return TE_SCAN_ERROR;
+    }
+    if (!d || te_ids_has(scan->exclude, d->id)) {
+        return TE_SCAN_CONTINUE;
+    }
+    bool function = te_is_function(d);
+    /* A role registration is read by main, but does not spawn the child. */
+    if (runner && !function &&
+        te_line_names(text, len, TE_ROLE_MACRO, strlen(TE_ROLE_MACRO), false)) {
+        return TE_SCAN_CONTINUE;
+    }
+    bool can_name_spawner = test_file && !runner;
+    if (can_name_spawner || te_ids_has(scan->runner_cases, d->id)) {
+        *scan->hit = true;
+    }
+    int ci = function ? te_case_index(c, path, d->name) : NOT_A_TEST_CASE;
+    if (ci >= 0) {
+        scan->cases[ci] = true;
+        return TE_SCAN_CONTINUE;
+    }
+    return te_ids_push(c, scan->seeds, d->id) ? TE_SCAN_CONTINUE : TE_SCAN_ERROR;
+}
+
 /* Every line of a test file that contains `needle`: its enclosing
- * definition is a fixture case or a seed — unless it is one of `exclude`
+ * definition is a fixture case or a seed — unless it is one of `scan->exclude`
  * (a role handler naming its own literal is not a test that spawns it; one
  * naming another role's literal starts that role's child, and is recorded in
- * `excluded_hits` when given, once per definition).
+ * `scan->starters` when given, once per definition).
  * A `#define NAME "literal"` line names nobody: the code that uses NAME does,
  * so the scan follows NAME (a whole word) instead, through macros that name
  * macros. A define it cannot follow runs everything. In a role's scan
  * (`runner_cases`: the walk's sinks) a runner file's helper — the runner's own
  * use of a role's marker — still seeds the walk but names no spawner: there,
  * only a test case does (a sink, found by its start line like every case).
- * A runner file that defines no suite holds no test: there, only the handlers
- * that name the literal are recorded. */
-static bool te_scan_text(te_ctx_t *c, const char *needle, bool ident, int depth, te_ids_t *seeds,
-                         bool *cases, bool *hit, const te_ids_t *exclude,
-                         const te_ids_t *runner_cases, te_ids_t *excluded_hits) {
+ * A test support definition can seed reverse reach, but its use alone does not
+ * identify a spawner. A suite-free runner file contributes only its handlers. */
+static te_scan_action_t te_scan_frame(te_ctx_t *c, const char *literal, int depth,
+                                      const te_literal_scan_t *scan, te_scan_frame_t *frame,
+                                      char next_name[TE_DEFINE_NAME_CAP]) {
+    const char *needle = depth ? frame->name : literal;
     int files = cbm_ti_source_file_count(c->source);
     size_t nlen = strlen(needle);
-    for (int f = 0; f < files; f++) {
+    for (; frame->file < files; frame->file++, frame->line = TE_FIRST_SOURCE_LINE) {
+        int f = frame->file;
         const char *path = cbm_ti_source_path(c->source, f);
         bool test_file = te_test_file(c, path);
-        bool runner = runner_cases && te_runner_file(c, path);
-        if (!test_file && !(excluded_hits && runner)) {
+        bool starter_file = scan->starters && te_role_support_file(c, path);
+        bool runner = scan->runner_cases && te_runner_file(c, path);
+        if (!test_file && !starter_file) {
             continue;
         }
         int lines = cbm_ti_source_line_count(c->source, f);
-        for (int line = 1; line <= lines; line++) {
+        while (frame->line <= lines) {
+            int line = frame->line++;
             size_t len = 0;
             const char *text = cbm_ti_source_line(c->source, f, line, &len);
-            if (!text || !te_line_names(text, len, needle, nlen, ident)) {
+            if (!text || !te_line_names(text, len, needle, nlen, depth != 0)) {
                 continue;
             }
-            if (!test_file) {
-                if (!te_record_starter(c, path, line, exclude, excluded_hits)) {
-                    return false;
-                }
-                continue;
+            te_scan_action_t action = te_scan_match(c, needle, depth, scan, path, line, text, len,
+                                                    test_file, runner, next_name);
+            if (action != TE_SCAN_CONTINUE) {
+                return action;
             }
-            char name[256];
-            int define = te_define_name(text, len, name, sizeof(name));
-            if (define > 0 && strcmp(name, needle) == 0) {
-                continue; /* the definition of the macro being followed */
-            }
-            if (define < 0 || (define > 0 && depth >= TE_DEFINE_DEPTH_MAX)) {
-                char note[400];
-                snprintf(note, sizeof(note),
-                         "%s:%d defines a macro naming %s that the scan cannot follow", path, line,
-                         needle);
-                return te_fallback(c, CBM_TEST_RESULT_FALLBACK_SELECTION_UNAVAILABLE, note);
-            }
-            if (define > 0) {
-                if (!te_scan_text(c, name, true, depth + 1, seeds, cases, hit, exclude,
-                                  runner_cases, excluded_hits)) {
-                    return false;
-                }
-                continue;
-            }
-            if (!te_record_starter(c, path, line, exclude, excluded_hits)) {
-                return false;
-            }
-            bool ok = true;
-            const cbm_ti_node_t *d = cbm_ti_graph_enclosing(c->graph, path, line, &ok);
-            if (!ok) {
-                return te_fallback(c, CBM_TEST_RESULT_FALLBACK_GRAPH_UNAVAILABLE,
-                                   "graph read failed") &&
-                       false;
-            }
-            if (!d || te_ids_has(exclude, d->id)) {
-                continue;
-            }
-            /* A role registration is read by main, but does not spawn the child. */
-            if (runner && !te_is_function(d) &&
-                te_line_names(text, len, TE_ROLE_MACRO, sizeof(TE_ROLE_MACRO) - 1, false)) {
-                continue;
-            }
-            int ci = te_is_function(d) ? te_case_index(c, path, d->name) : -1;
-            if (!runner || te_ids_has(runner_cases, d->id)) {
-                *hit = true;
-            }
-            if (ci >= 0) {
-                cases[ci] = true;
-            } else if (!te_ids_push(c, seeds, d->id)) {
-                return false;
-            }
+        }
+    }
+    return TE_SCAN_STOP;
+}
+
+static bool te_scan_text(te_ctx_t *c, const char *needle, const te_literal_scan_t *scan) {
+    te_scan_frame_t frames[TE_DEFINE_STACK_CAP] = {{.line = TE_FIRST_SOURCE_LINE}};
+    char next_name[TE_DEFINE_NAME_CAP] = {0};
+    for (int depth = 0; depth >= 0;) {
+        te_scan_action_t action = te_scan_frame(c, needle, depth, scan, &frames[depth], next_name);
+        if (action == TE_SCAN_ERROR) {
+            return false;
+        }
+        if (action == TE_SCAN_EXPAND) {
+            /* Resume the parent's scan immediately after the macro definition. */
+            frames[++depth].file = 0;
+            frames[depth].line = TE_FIRST_SOURCE_LINE;
+            memcpy(frames[depth].name, next_name, sizeof(next_name));
+        } else {
+            depth--;
         }
     }
     return true;
@@ -319,7 +382,8 @@ static bool te_scan_text(te_ctx_t *c, const char *needle, bool ident, int depth,
 
 static bool te_scan_literal(te_ctx_t *c, const char *needle, te_ids_t *seeds, bool *cases,
                             bool *hit) {
-    return te_scan_text(c, needle, false, 0, seeds, cases, hit, NULL, NULL, NULL);
+    return te_scan_text(c, needle,
+                        &(te_literal_scan_t){.seeds = seeds, .cases = cases, .hit = hit});
 }
 
 /* The scan for a role's literal: `exclude` holds the handlers and main,
@@ -328,7 +392,13 @@ static bool te_scan_literal(te_ctx_t *c, const char *needle, te_ids_t *seeds, bo
 static bool te_scan_literal_ex(te_ctx_t *c, const char *needle, te_ids_t *seeds, bool *cases,
                                bool *hit, const te_ids_t *exclude, const te_ids_t *sinks,
                                te_ids_t *starters) {
-    return te_scan_text(c, needle, false, 0, seeds, cases, hit, exclude, sinks, starters);
+    te_literal_scan_t scan = {.seeds = seeds,
+                              .cases = cases,
+                              .hit = hit,
+                              .exclude = exclude,
+                              .runner_cases = sinks,
+                              .starters = starters};
+    return te_scan_text(c, needle, &scan);
 }
 
 /* One fixture path: the path itself, then each parent down to the rule's
@@ -482,8 +552,8 @@ static bool te_role_parse(const char *text, size_t len, char *literal, size_t li
     return true;
 }
 
-/* The handler's function node: the one Function of that name in a runner or
- * test file. 0 when there is none or more than one. */
+/* The handler's function node may live in a test support file without a suite.
+ * 0 when no eligible function is found or the name is ambiguous. */
 static bool te_role_handler(te_ctx_t *c, const char *name, int64_t *id) {
     cbm_node_t *nodes = NULL;
     int n = 0;
@@ -494,13 +564,9 @@ static bool te_role_handler(te_ctx_t *c, const char *name, int64_t *id) {
     }
     n = cbm_store_nodes_prefer_unmarked(nodes, n);
     int found = 0;
-    int runners = 0;
-    const cbm_test_runner_suite_t *runner = cbm_test_model_runner_suites(c->model, &runners);
     for (int i = 0; i < n; i++) {
-        bool in_tests = nodes[i].file_path && te_test_file(c, nodes[i].file_path);
-        for (int r = 0; !in_tests && nodes[i].file_path && r < runners; r++) {
-            in_tests = runner[r].file && strcmp(runner[r].file, nodes[i].file_path) == 0;
-        }
+        const char *path = nodes[i].file_path;
+        bool in_tests = path && (te_test_file(c, path) || te_role_support_file(c, path));
         if (in_tests && nodes[i].label && strcmp(nodes[i].label, "Function") == 0) {
             *id = nodes[i].id;
             found++;

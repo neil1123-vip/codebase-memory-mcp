@@ -1,0 +1,40 @@
+{"id":1,"prompt":"审计后提交。先看当前未提交的 CommonJS 补丁会波及哪些符号，只评估相对 HEAD 的改动。","expect":[{"detect_changes":{"base_branch":"HEAD","scope":"impact"}}]}
+{"id":2,"prompt":"准备合入上游，比较当前代码相对 upstream/main 的影响范围。","expect":[{"detect_changes":{"base_branch":"upstream/main","scope":"impact"}}]}
+{"id":3,"prompt":"对比 main 分支，先只拿有变化的文件列表，沿用图谱的变更分页。","expect":[{"detect_changes":{"scope":"files","base_branch":"main"}}]}
+{"id":4,"prompt":"只有工作区内未提交的 Go 调用解析补丁。想选回归测试，先判断本地改动波及范围，以当前提交为基准。","expect":[{"detect_changes":{"scope":"impact","base_branch":"HEAD"}}]}
+{"id":5,"prompt":"审计已提交的增量索引补丁，工作树干净。先查相对 main 受影响的符号，再看相同范围建议跑哪些测试。","expect":[{"detect_changes":{"base_branch":"main","scope":"impact"}},{"detect_changes":{"base_branch":"main","scope":"tests"}}]}
+{"id":6,"prompt":"已分别索引基准版 old 和候选版 new，比较两版的节点和边增减。","expect":[{"compare_graphs":{"base_project":"old","target_project":"new"}}]}
+{"id":7,"prompt":"src/mcp/mcp.c 太大了，按源码顺序先列出它的声明。","expect":[{"get_file_outline":{"file_path":"src/mcp/mcp.c"}}]}
+{"id":8,"prompt":"查看 src/pipeline/pipeline.c 的函数清单，前 100 项已读，从这里续读，只列 Function。","expect":[{"get_file_outline":{"file_path":"src/pipeline/pipeline.c","offset":100,"labels":["Function"]}}]}
+{"id":9,"prompt":"查找源码里符合 cbm_gbuf_(insert|upsert) 这一正则的使用位置，按关联符号排序。","expect":[{"search_code":{"regex":true,"pattern":"cbm_gbuf_(insert|upsert)"}}]}
+{"id":10,"prompt":"按图谱相关性查包含 module.filename 的实现片段，给出有界源码。","expect":[{"search_code":{"pattern":"module.filename","mode":"full"}}]}
+{"id":11,"prompt":"在已索引源码里找包含 Promise.resolve 的文件，只给出文件路径。","expect":[{"search_code":{"pattern":"Promise.resolve","mode":"files"}}]}
+{"id":12,"prompt":"准备接手项目，先给出包、依赖和语言分布的整体架构。","expect":[{"get_architecture":{"aspects":["packages","dependencies","languages"]}}]}
+{"id":13,"prompt":"请给出 src/pipeline 子目录的静态架构概览。","expect":[{"get_architecture":{"path":"src/pipeline"}}]}
+{"id":14,"prompt":"我不知道哪些节点属性能在 Cypher 中查询，先列出可查询属性。","expect":[{"get_graph_schema":{"diagnostics":"full"}}]}
+{"id":15,"prompt":"已知标签和关系，用 Cypher 联查 CALLS 和 CALL_REFERENCE，按被引用函数聚合。","expect":[{"query_graph":{"query_terms":["CALLS","CALL_REFERENCE","COUNT"]}}]}
+{"id":16,"prompt":"定位 cbm_pipeline_bind_go_callers 的准确符号定义。","expect":[{"search_graph":{"name_pattern":"^cbm_pipeline_bind_go_callers$"}}]}
+{"id":17,"prompt":"cbm_gbuf_merge 唯一命中。用一次符号查询同时带回上下游调用和源码。","expect":[{"search_graph":{"expand":{},"name_pattern":"^cbm_gbuf_merge$"}}]}
+{"id":18,"prompt":"已确认 cbm_fopen_indexed_source 唯一，查一跳直接调用方，包括测试，保留解析置信度。","expect":[{"trace_path":{"direction":"inbound","depth":1,"include_tests":true,"include_evidence":true,"function_name":"cbm_fopen_indexed_source"}}]}
+{"id":19,"prompt":"直接从 cbm_index_worker_poll 出发，查它调用的下一层函数，并标注风险。","expect":[{"trace_path":{"direction":"outbound","depth":1,"risk_labels":true,"function_name":"cbm_index_worker_poll"}}]}
+{"id":20,"prompt":"沿 cbm_pipeline_run 的参数查看数据流。","expect":[{"trace_path":{"mode":"data_flow","function_name":"cbm_pipeline_run"}}]}
+{"id":21,"prompt":"已确认 cbm_gbuf_merge 的名称。只取这个函数里第 3456 行所在的语法块。","expect":[{"get_code_snippet":{"focus_line":3456,"context_mode":"block","qualified_name":"cbm_gbuf_merge"}}]}
+{"id":22,"prompt":"一次批量读取 cbm_pipeline_run、cbm_pipeline_run_incremental 的定义，保持这个顺序。","expect":[{"get_code_snippet":{"qualified_names":["cbm_pipeline_run","cbm_pipeline_run_incremental"]}}]}
+{"id":23,"prompt":"列出当前已建索引的所有项目和根目录。","expect":[{"list_projects":{}}]}
+{"id":24,"prompt":"会话压缩后只知道绝对目录 /work/demo，轻量确认当前图代次和就绪状态。","expect":[{"index_status":{"compact":true,"project":"/work/demo"}}]}
+{"id":25,"prompt":"检查索引状态及工作树实际使用的 Git 元数据路径。","expect":[{"index_status":{"verbose":true}}]}
+{"id":26,"prompt":"再查 src/pipeline/pass_parallel.c 的路径覆盖，需要诊断摘要。上次做过紧凑缓存，尽量复用。","expect":[{"check_index_coverage":{"paths":["src/pipeline/pass_parallel.c"],"diagnostics":"summary"}}]}
+{"id":27,"prompt":"上次保存过路径标签。现在要 tests/test_pipeline.c 和 src/pipeline 目录范围的覆盖摘要，合在一次请求中。能复用则复用。","expect":[{"check_index_coverage":{"paths":["tests/test_pipeline.c"],"scopes":["src/pipeline"],"diagnostics":"summary"}}]}
+{"id":28,"prompt":"首次为 src/store/store.c 获取紧凑路径覆盖及可供下次复用的标签。","expect":[{"check_index_coverage":{"paths":["src/store/store.c"],"coverage_etags":[]}}]}
+{"id":29,"prompt":"全量诊断 src/mcp/mcp.c，保留覆盖缺口样本，先前已缓存过此文件。","expect":[{"check_index_coverage":{"paths":["src/mcp/mcp.c"],"diagnostics":"full"}}]}
+{"id":30,"prompt":"已获授权为新检出 /work/demo 首次建立索引，异步运行。","expect":[{"index_repository":{"repo_path":"/work/demo","async":true}}]}
+{"id":31,"prompt":"上轮给 /work/demo 提交过异步索引。只轮询这项任务，避免重复启动。","expect":[{"index_repository":{"repo_path":"/work/demo","status":true}}]}
+{"id":32,"prompt":"已明确批准移除临时索引 demo-old 及其 ADR，保留磁盘源码。","expect":[{"delete_project":{"project":"demo-old"}}]}
+{"id":33,"prompt":"只读获取当前项目架构决策记录的完整正文。","expect":[{"manage_adr":{"mode":"get","project":"demo"}}]}
+{"id":34,"prompt":"已授权只更新架构决策记录的 Watcher 一节，正文改为 Polling。","expect":[{"manage_adr":{"mode":"set_sections","section_updates":{"Watcher":"Polling"},"project":"demo"}}]}
+{"id":35,"prompt":"已授权用路径数组方式将观测到的 demo.A 调用 demo.B 的一条路径计入 smoke 运行记录，两端已索引。","expect":[{"ingest_traces":{"label":"smoke","traces":[{"path":["demo.A","demo.B"]}],"project":"demo"}}]}
+{"id":36,"prompt":"只查 README.md 中字符串 codebase-memory-mcp 的字面出现次数。","expect":[]}
+{"id":37,"prompt":"仅把贴出的安装失败提示翻译成中文。","expect":[]}
+{"id":38,"prompt":"本地 SSH 签名提交已经完成，只核对 Git 签名和 DCO 是否与作者相符。","expect":[]}
+{"id":39,"prompt":"仅查看未索引临时日志中的第一条警告及前后两行。","expect":[]}
+{"id":40,"prompt":"请解释什么是调用链，不需要检查任何仓库。","expect":[]}

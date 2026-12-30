@@ -550,12 +550,7 @@ static bool real_directory(const char *path) {
 
 static bool worktree_paths_may_match(const char *left, const char *right) {
 #ifdef _WIN32
-    wchar_t *a = cbm_utf8_to_wide_in(CBM_MEM_CLASS_OTHER, left);
-    wchar_t *b = cbm_utf8_to_wide_in(CBM_MEM_CLASS_OTHER, right);
-    bool match = a && b && CompareStringOrdinal(a, -1, b, -1, TRUE) == CSTR_EQUAL;
-    cbm_free(CBM_MEM_CLASS_OTHER, a);
-    cbm_free(CBM_MEM_CLASS_OTHER, b);
-    return match;
+    return cbm_win_paths_equal_nocase(left, right);
 #else
     return strcmp(left, right) == 0;
 #endif
@@ -1016,6 +1011,25 @@ static bool git_dirs_differ(const cbm_git_context_t *ctx, const char *abs_common
            !cbm_canonical_path(common, right, sizeof(right)) || strcmp(left, right) != 0;
 }
 
+#ifdef _WIN32
+/* MSYS Git can report /c/... for a native checkout. Verify the live Git
+ * registration before persisting a drive path that may later be reclaimed. */
+static void git_native_worktree_root(cbm_git_context_t *ctx) {
+    char *top = ctx->worktree_root;
+    if (!ctx->is_worktree || top[0] != '/' || top[1] == '/' || !ctx->canonical_root) {
+        return;
+    }
+    const char *drive = strncmp(top, "/cygdrive/", 10) == 0 ? top + 9 : top;
+    char root[GIT_OUTPUT_MAX];
+    if (drive[1] && drive[2] == '/' && cbm_canonical_path(ctx->input_path, root, sizeof(root)) &&
+        normalize_worktree_path(root) && root[1] == ':' &&
+        toupper((unsigned char)drive[1]) == root[0] && strcmp(drive + 2, root + 2) == 0 &&
+        cbm_git_linked_worktree_belongs_to(root, ctx->canonical_root)) {
+        memcpy(top, root, strlen(root) + 1);
+    }
+}
+#endif
+
 int cbm_git_context_resolve(const char *path, cbm_git_context_t *out) {
     if (!out) {
         return CBM_NOT_FOUND;
@@ -1055,6 +1069,9 @@ int cbm_git_context_resolve(const char *path, cbm_git_context_t *out) {
     out->canonical_root =
         derive_canonical_root(path, out->worktree_root, out->git_common_dir, abs_common_dir);
     free(abs_common_dir);
+#ifdef _WIN32
+    git_native_worktree_root(out);
+#endif
     out->branch_slug = slug_from_branch(out->branch, out->is_detached);
     if (git_capture(path, "merge-base HEAD @{upstream}", &out->base_sha) != 0) {
         out->base_sha = git_strdup("");

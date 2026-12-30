@@ -121,9 +121,12 @@ def queue_during_handoff(server, request_id):
 
 
 def read_recovered_tools(server, request_id):
-    reply = server._read_message(timeout=25)
+    notification = server._read_message(timeout=25)
+    require(notification == {"jsonrpc": "2.0", "method": "notifications/tools/list_changed"},
+            notification)
+    reply = server._read_message(timeout=10)
     require(reply.get("id") == request_id and "result" in reply, reply)
-    return {item["name"] for item in reply["result"]["tools"]}
+    return reply["result"]["tools"]
 
 
 def require_index(server, store_generation):
@@ -165,8 +168,10 @@ def exercise(old, new, work):
     peer = McpServer(sys.executable, extra_env=env, cwd=repo, args=server.args)
     try:
         with server:
-            server.initialize(timeout=20)
-            before_tools = {item["name"] for item in server.tools_list(timeout=10)}
+            hello = server.initialize(timeout=20)
+            require(hello["result"]["capabilities"]["tools"]["listChanged"] is True, hello)
+            before = server.tools_list(timeout=10)
+            before_tools = {item["name"] for item in before}
             index = server.call_tool("index_repository", {
                 "repo_path": str(repo), "name": PROJECT, "mode": "fast", "format": "json",
             }, timeout=30)
@@ -174,7 +179,8 @@ def exercise(old, new, work):
                     "Initial indexing failed")
             store_generation = require_index(server, None)
             with peer:
-                peer.initialize(timeout=20)
+                hello = peer.initialize(timeout=20)
+                require(hello["result"]["capabilities"]["tools"]["listChanged"] is True, hello)
                 require({item["name"] for item in peer.tools_list(timeout=10)} == before_tools,
                         "Parallel session received different tools")
                 require_index(peer, store_generation)
@@ -191,9 +197,12 @@ def exercise(old, new, work):
                 for session, _ in sessions:
                     queue_during_handoff(session, f"during-upgrade-{session.proc.pid}")
                 os.replace(candidate, active)
+                recovered_tools = []
                 for session, generation in sessions:
                     after_tools = read_recovered_tools(session, f"during-upgrade-{session.proc.pid}")
-                    require(before_tools == after_tools, "Tool capabilities changed after reconnect")
+                    recovered_tools.append(after_tools)
+                    require(before_tools == {item["name"] for item in after_tools},
+                            "Tool names changed after reconnect")
                     require_index(session, store_generation)
                     require(any(
                         int(recovered) > generation for recovered in re.findall(
@@ -224,8 +233,9 @@ def exercise(old, new, work):
         # A closed pipe needs a new client handshake, not another retry on the old pipe.
         with McpServer(sys.executable, extra_env=env, cwd=repo, args=server.args) as fresh:
             fresh.initialize(timeout=20)
-            require({item["name"] for item in fresh.tools_list(timeout=10)} == before_tools,
-                    "New session lost tools")
+            current = fresh.tools_list(timeout=10)
+            require(all(tools == current for tools in recovered_tools),
+                    "Recovered tool descriptions or schemas differ from a fresh session")
             require_index(fresh, store_generation)
         require(fresh.proc.returncode == 0, "New session failed to exit cleanly")
     except (McpError, OSError, RuntimeError, subprocess.SubprocessError, ValueError) as exc:
@@ -237,7 +247,9 @@ def exercise(old, new, work):
         require(stopped.returncode == 0, out_text(stopped))
         require(wait_status_not_running(binary, cache, 15), "Private daemon cleanup timed out")
     print(f"PASS: two MCP sessions recovered from {old_fingerprint} to {new_fingerprint}")
-    print(f"PASS: queued requests, {len(before_tools)} tools, index generation {store_generation}, "
+    print(f"PASS: tool list notifications, queued requests, {len(before_tools)} tools "
+          f"(catalog changed: {before != current}), "
+          f"index generation {store_generation}, "
           "query after peer EOF, config, Hook, and new session after final EOF")
 
 

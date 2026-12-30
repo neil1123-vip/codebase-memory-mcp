@@ -63804,7 +63804,15 @@ TEST(pipeline_semantic_delta_vectors_match_full) {
                     "    return 1\n\n"
                     "def close_configuration():\n"
                     "    return 0\n");
-    write_temp_file(tmp, "settings.py", "enabled = True\n");
+    /* Escaped quotes inside param_types must not make the retained function
+     * tokenize its persisted complexity fields as additional parameters. */
+    write_temp_file(tmp, "settings.py",
+                    "# coding: latin-1\n"
+                    "def configure(value: \"Optional[Settings]\"):\n"
+                    "    for option in value:\n"
+                    "        yield option\n\n"
+                    "def localized(value: \"Caf\xe9\"):\n"
+                    "    return value\n");
     write_temp_file(tmp, "ledger.py",
                     "from engine import read_configuration\n\n"
                     "def read_ledger():\n"
@@ -63842,8 +63850,9 @@ TEST(pipeline_semantic_delta_vectors_match_full) {
     int functions =
         k8s_inc_count(delta_db, "SELECT count(*) FROM node_vectors v JOIN nodes n ON n.id=v.node_id"
                                 " AND n.project=v.project WHERE n.label='Function' AND n.name IN"
-                                " ('read_ledger','read_configuration','close_configuration')");
-    bool same = functions == 3 && sem_delta_rows_match(delta_db, full_db);
+                                " ('read_ledger','read_configuration','close_configuration',"
+                                " 'configure','localized')");
+    bool same = functions == 5 && sem_delta_rows_match(delta_db, full_db);
     ASSERT_EQ(th_rmtree(tmp), 0);
     ASSERT_TRUE(same);
     PASS();

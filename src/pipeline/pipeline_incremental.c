@@ -1810,6 +1810,8 @@ typedef struct {
     int count;
     int n_changed;
     int n_dependents;
+    bool declarations_checked;
+    bool isolated_declarations;
     int fatal_rc; /* configured probe failures cannot decline to a full retry */
     CBMCompilerRun *compiler_preflight;
     cbm_lsp_surface_row_t *stored_rows; /* whole previous generation */
@@ -2598,8 +2600,13 @@ static int prepare_incremental_files(cbm_pipeline_ctx_t *ctx, const cbm_file_inf
         }
     }
     for (int i = 0; i < count; i++) {
-        if (!cbm_pipeline_upsert_file(ctx->gbuf, ctx->project_name, changed[i].rel_path))
+        int64_t id = cbm_pipeline_upsert_file(ctx->gbuf, ctx->project_name, changed[i].rel_path);
+        if (!id) {
             return CBM_PIPELINE_ABORT_PRESERVE_DB;
+        }
+        if (ctx->isolated_declarations && id <= ctx->standin_max_id) {
+            return CBM_PIPELINE_FORCE_FULL_REINDEX;
+        }
     }
     if (!closure)
         return 0;
@@ -4477,6 +4484,83 @@ static const char *closure_source_decline(char *const *paths, int count) {
     return NULL;
 }
 
+static CBMLanguage closure_owner_language(const CBMHashTable *files, sqlite3_stmt *stmt, int col) {
+    const char *path = (const char *)sqlite3_column_text(stmt, col);
+    const cbm_file_info_t *file = path ? cbm_ht_get(files, path) : NULL;
+    if (!file) {
+        return CBM_LANG_COUNT;
+    }
+    return cbm_pipeline_js_runtime_language(file->language) ? CBM_LANG_JAVASCRIPT : file->language;
+}
+
+static bool closure_frozen_c_edit(cbm_pipeline_t *p, const closure_plan_t *plan,
+                                  const cbm_file_info_t *changed, int surface_changed, int deleted,
+                                  bool governed_seeded) {
+    if (!cbm_pipeline_is_frozen(p) || plan->compiler_preflight || plan->n_changed <= 0 ||
+        surface_changed || deleted || governed_seeded) {
+        return false;
+    }
+    for (int i = 0; i < plan->n_changed; i++) {
+        if (changed[i].language != CBM_LANG_C) {
+            return false;
+        }
+    }
+    for (int i = 0; i < plan->count; i++) {
+        CBMLanguage lang = plan->files[i].language;
+        /* Module partners include the unedited .h, classified as C++. */
+        bool header = lang == CBM_LANG_CPP && cbm_str_ends_with(plan->files[i].rel_path, ".h");
+        if (lang != CBM_LANG_C && !header && !cbm_doclinks_binds_lines(lang)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* The proxy omits variants. Prove every owner belongs to one unaffected
+ * language family before purging anything, including losing declarations. */
+static bool closure_check_declarations(cbm_store_t *store, const char *project,
+                                       closure_plan_t *plan, const CBMHashTable *files,
+                                       bool frozen_c_edit) {
+    if (!frozen_c_edit) {
+        return false;
+    }
+    static const char sql[] =
+        "SELECT n.file_path, src.file_path, CASE WHEN v.key IS NULL THEN n.file_path"
+        " ELSE json_extract(v.value,'$.file_path') END FROM nodes n"
+        " LEFT JOIN edges e ON e.project=n.project AND e.target_id=n.id AND e.type='DEFINES'"
+        " LEFT JOIN nodes src ON src.id=e.source_id AND src.project=n.project"
+        " LEFT JOIN json_each(n.properties,'$.variants') v"
+        " WHERE n.project=?1 AND ((instr(n.properties,'\"decl_ambiguous\"')>0"
+        " AND json_type(n.properties,'$.decl_ambiguous')='true')"
+        " OR instr(n.properties,'\"go_physical_decl\"')>0"
+        " OR instr(n.properties,'\"js_physical_decl\"')>0)";
+    sqlite3_stmt *stmt = NULL;
+    sqlite3 *db = cbm_store_get_db(store);
+    if (!db || sqlite3_prepare_v2(db, sql, CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK) {
+        return false;
+    }
+    enum { DECL_OWNER, DECL_DEFINER, DECL_VARIANT };
+    int rc = sqlite3_bind_text(stmt, SKIP_ONE, project, CBM_NOT_FOUND, SQLITE_STATIC);
+    bool seen = false;
+    if (rc == SQLITE_OK) {
+        while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+            CBMLanguage lang = closure_owner_language(files, stmt, DECL_OWNER);
+            if ((lang != CBM_LANG_GO && lang != CBM_LANG_JAVASCRIPT) ||
+                closure_owner_language(files, stmt, DECL_DEFINER) != lang ||
+                closure_owner_language(files, stmt, DECL_VARIANT) != lang) {
+                break;
+            }
+            seen = true;
+        }
+    }
+    if (sqlite3_finalize(stmt) != SQLITE_OK || rc != SQLITE_DONE) {
+        return false;
+    }
+    /* An empty scan also proves the ordinary, unambiguous case. */
+    plan->isolated_declarations = seen;
+    return true;
+}
+
 static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *project,
                             cbm_file_info_t *files, int file_count, const cbm_file_hash_t *stored,
                             int stored_count, const cbm_file_hash_t *fresh, int fresh_count,
@@ -4977,6 +5061,10 @@ static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *p
     }
     plan->n_changed = n_changed;
     plan->n_dependents = dependent_count;
+    bool frozen_c_edit =
+        closure_frozen_c_edit(p, plan, probe_files, n_surface_changed, n_deleted, governed_seeded);
+    plan->declarations_checked =
+        closure_check_declarations(store, project, plan, files_by_path, frozen_c_edit);
     /* Two calls, not one: itoa_buf recycles a four-slot ring, so six
      * conversions in a single call print two corrupted fields (observed:
      * surface_changed reporting the elapsed-ms value at kernel scale). */
@@ -5410,6 +5498,7 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
         .load_standin_edges = incr_load_standin_edges,
         .standin_ud = &standin_src,
         .standin_max_id = max_db_id,
+        .isolated_declarations = plan->isolated_declarations,
     };
     cbm_clock_gettime(CLOCK_MONOTONIC, &t);
     int phase_rc = run_extract_resolve(&ctx, changed_files, ci, &cr, files, file_count);
@@ -5790,7 +5879,12 @@ out:
 
 /* ── Incremental pipeline entry point ────────────────────────────── */
 
-static bool incr_declarations_unambiguous(cbm_store_t *store, const char *project) {
+static bool incr_declarations_reusable(cbm_store_t *store, const char *project,
+                                       const closure_plan_t *plan, bool compiler_current,
+                                       int deleted_count) {
+    if (compiler_current && !deleted_count && plan->declarations_checked) {
+        return true;
+    }
     sqlite3 *db = cbm_store_get_db(store);
     sqlite3_stmt *stmt = NULL;
     if (!db || sqlite3_prepare_v2(db,
@@ -6459,7 +6553,8 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, cbm_file_info_t *files, int 
      * requires the full raw inventory rather than this closure's subset. */
     if ((!compiler_current || !cbm_pipeline_semantic_manifests_equal(
                                   stored, stored_count, baseline_manifest, baseline_count)) &&
-        !incr_declarations_unambiguous(store, project)) {
+        !incr_declarations_reusable(store, project, &closure_plan, compiler_current,
+                                    deleted_count)) {
         free(is_changed);
         for (int i = 0; i < deleted_count; i++) {
             free(deleted[i]);

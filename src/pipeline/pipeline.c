@@ -4076,6 +4076,9 @@ static int run_sequential_pipeline(cbm_pipeline_t *p, cbm_pipeline_ctx_t *ctx,
         if (rc != CBM_PIPELINE_ABORT_PRESERVE_DB && check_cancel(p)) {
             rc = CBM_NOT_FOUND;
         }
+        if (rc == 0 && cbm_pipeline_frozen_abort_on_diagnostics(p)) {
+            rc = CBM_PIPELINE_ABORT_PRESERVE_DB;
+        }
     }
     /* The definitions pass built the shared layer's scope; the resolvers
      * are done with it. */
@@ -4092,9 +4095,7 @@ static int run_sequential_pipeline(cbm_pipeline_t *p, cbm_pipeline_ctx_t *ctx,
     }
     if (seq_cache) {
         for (int i = 0; i < file_count; i++) {
-            if (seq_cache[i]) {
-                cbm_free_result(seq_cache[i]);
-            }
+            cbm_free_result(seq_cache[i]);
         }
         free(seq_cache);
         ctx->result_cache = NULL;
@@ -7172,6 +7173,18 @@ static cbm_pipeline_frozen_status_t frozen_diagnostic_status(const cbm_pipeline_
     unsigned recorded = (unsigned)CBM_PIPELINE_FROZEN_PARSE_GAP |
                         (unsigned)CBM_PIPELINE_FROZEN_TEST_DECLARATION_GAP;
     return (flags & ~recorded) ? CBM_PIPELINE_FROZEN_PIPELINE_ERROR : CBM_PIPELINE_FROZEN_OK;
+}
+
+/* Negative evidence is monotone. Stop the serial build once it cannot publish,
+ * preserving the diagnostic status across normal pass cleanup. */
+bool cbm_pipeline_frozen_abort_on_diagnostics(cbm_pipeline_t *p) {
+    if (!cbm_pipeline_is_frozen(p)) {
+        return false;
+    }
+    if (p->frozen->failure == CBM_PIPELINE_FROZEN_OK) {
+        p->frozen->failure = frozen_diagnostic_status(p);
+    }
+    return p->frozen->failure != CBM_PIPELINE_FROZEN_OK;
 }
 
 static cbm_pipeline_frozen_status_t frozen_run_status(cbm_pipeline_t *p, int rc) {

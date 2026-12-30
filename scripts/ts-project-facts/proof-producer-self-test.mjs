@@ -758,9 +758,12 @@ async function testProofProducer() {
   const helperSource = fs.readFileSync(path.join(import.meta.dirname, 'main.mjs'), 'utf8').replaceAll('\r\n', '\n');
   const dictionaryFunction = helperSource.match(/^function strings\(\) \{\n[\s\S]*?^\}(?=\nmodule\.exports = \{ strings \};$)/m);
   assert(dictionaryFunction, 'missing TypeScript dictionary function template');
-  const nativeDictionaryFunction = fs.readFileSync(
+  const nativeTemplate = fs.readFileSync(
     path.join(repo, 'src/pipeline/compiler_facts_dictionary_function.inc'), 'utf8')
-    .trim().split(/\r?\n/).map(line => JSON.parse(line)).join('');
+    .trim().split(/\r?\n/);
+  assert.equal(nativeTemplate.shift(), 'static const char grammar[] =');
+  assert.equal(nativeTemplate.pop(), ';');
+  const nativeDictionaryFunction = nativeTemplate.map(line => JSON.parse(line)).join('');
   assert.equal(nativeDictionaryFunction, dictionaryFunction[0].replaceAll('\\`', '`').replaceAll('\\${', '${'),
     'TypeScript and native dictionary function templates differ');
 

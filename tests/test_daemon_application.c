@@ -1057,19 +1057,42 @@ TEST(daemon_application_reference_counts_one_shared_watch) {
     uint32_t context_length = 0;
     uint8_t *ping = NULL;
     uint32_t ping_length = 0;
+    uint8_t *selection = NULL;
+    uint32_t selection_length = 0;
     uint8_t *response = NULL;
     uint32_t response_length = 0;
     bool encoded = dirs_ok && db_ok &&
                    app_test_context_request(root, root, &context, &context_length) &&
                    app_test_text_request(CBM_DAEMON_APPLICATION_REQUEST_MCP,
                                          "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}",
-                                         &ping, &ping_length);
-    bool requests_ok = encoded;
+                                         &ping, &ping_length) &&
+                   app_test_text_request(CBM_DAEMON_APPLICATION_REQUEST_MCP,
+                                         "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\","
+                                         "\"params\":{\"name\":\"detect_changes\",\"arguments\":"
+                                         "{\"scope\":\"tests\"}}}",
+                                         &selection, &selection_length);
+    bool first_context_ok =
+        encoded && app_test_request(&callbacks, first_session, context, context_length, &response,
+                                    &response_length) == CBM_DAEMON_RUNTIME_APPLICATION_OK;
+    free(response);
+    response = NULL;
+    bool selection_ok =
+        first_context_ok &&
+        app_test_request(&callbacks, first_session, selection, selection_length, &response,
+                         &response_length) == CBM_DAEMON_RUNTIME_APPLICATION_OK &&
+        response && strstr((const char *)response, "\"id\":6");
+    int watch_count_after_selection = cbm_watcher_watch_count(watcher);
+    free(response);
+    response = NULL;
+    bool requests_ok =
+        selection_ok &&
+        app_test_request(&callbacks, second_session, context, context_length, &response,
+                         &response_length) == CBM_DAEMON_RUNTIME_APPLICATION_OK;
+    free(response);
+    response = NULL;
     cbm_daemon_runtime_application_session_t *sessions[2] = {first_session, second_session};
     for (size_t i = 0; requests_ok && i < 2; i++) {
-        requests_ok = app_test_request(&callbacks, sessions[i], context, context_length, &response,
-                                       &response_length) == CBM_DAEMON_RUNTIME_APPLICATION_OK &&
-                      app_test_request(&callbacks, sessions[i], ping, ping_length, &response,
+        requests_ok = app_test_request(&callbacks, sessions[i], ping, ping_length, &response,
                                        &response_length) == CBM_DAEMON_RUNTIME_APPLICATION_OK;
         free(response);
         response = NULL;
@@ -1090,6 +1113,7 @@ TEST(daemon_application_reference_counts_one_shared_watch) {
     cbm_store_close(store);
     free(context);
     free(ping);
+    free(selection);
     free(response);
     free(project);
     (void)cbm_unlink(db_path);
@@ -1103,6 +1127,8 @@ TEST(daemon_application_reference_counts_one_shared_watch) {
     free(saved_cache);
 
     ASSERT_TRUE(env_ok);
+    ASSERT_TRUE(selection_ok);
+    ASSERT_EQ(watch_count_after_selection, 0);
     ASSERT_TRUE(requests_ok);
     ASSERT_EQ(shared_count, 1);
     ASSERT_EQ(after_first_cancel, 1);
@@ -2559,7 +2585,7 @@ TEST(daemon_application_restores_daemon_watch_without_session) {
     bool pending = false;
     bool accepted_pending = env_ok && db_created && watcher && application &&
                             cbm_daemon_application_restore_project_watch(
-                                application, project, canonical_root, &pending) &&
+                                application, project, canonical_root, "fast", &pending) &&
                             pending && cbm_watcher_watch_count(watcher) == 0;
 
     bool root_restored =
@@ -2575,7 +2601,7 @@ TEST(daemon_application_restores_daemon_watch_without_session) {
     bool duplicate_pending = true;
     bool still_watched = root_missing_again &&
                          cbm_daemon_application_restore_project_watch(
-                             application, project, canonical_root, &duplicate_pending) &&
+                             application, project, canonical_root, NULL, &duplicate_pending) &&
                          !duplicate_pending && cbm_watcher_watch_count(watcher) == 1;
     for (int miss = 0; still_watched && miss < 3; miss++) {
         cbm_watcher_touch(watcher, project);
@@ -4215,7 +4241,7 @@ TEST(daemon_application_auto_index_file_count_handles_literal_metacharacter_path
     PASS();
 }
 
-TEST(daemon_application_auto_index_retries_transient_busy_admission) {
+static int app_auto_index_retries_transient_busy_admission(bool existing) {
     app_env_backup_t cache_environment;
     bool cache_saved = app_env_backup_capture(&cache_environment, "CBM_CACHE_DIR");
     char occupied_root[APP_TEST_PATH_CAP];
@@ -4230,6 +4256,14 @@ TEST(daemon_application_auto_index_retries_transient_busy_admission) {
                    cbm_mkdtemp(cache) != NULL;
     bool git_ready = dirs_ok && app_test_git(auto_root, "init", "-q", NULL) == 0;
     bool cache_set = dirs_ok && cache_saved && cbm_setenv("CBM_CACHE_DIR", cache, 1) == 0;
+    if (cache_set && existing) {
+        char path[APP_TEST_PATH_CAP], db[APP_TEST_PATH_CAP];
+        char *project = cbm_project_name_from_path(auto_root);
+        cache_set =
+            project && cbm_canonical_path(auto_root, path, sizeof(path)) &&
+            app_test_seed_project_db(cache, project, cbm_normalize_path_sep(path), db, sizeof(db));
+        cbm_project_name_free(project);
+    }
     cbm_config_t *stored_config = cache_set ? cbm_config_open(cache) : NULL;
     bool config_ready = stored_config &&
                         cbm_config_set(stored_config, CBM_CONFIG_AUTO_INDEX, "true") == 0 &&
@@ -4323,6 +4357,14 @@ TEST(daemon_application_auto_index_retries_transient_busy_admission) {
     ASSERT_TRUE(stopped);
     ASSERT_TRUE(cache_restored);
     PASS();
+}
+
+TEST(daemon_application_auto_index_retries_transient_busy_admission) {
+    return app_auto_index_retries_transient_busy_admission(false);
+}
+
+TEST(daemon_application_auto_index_retries_existing_database_refresh) {
+    return app_auto_index_retries_transient_busy_admission(true);
 }
 
 /* Regression contract: the daemon owns one update generation, not one update thread
@@ -5939,6 +5981,196 @@ TEST(daemon_application_startup_uses_pending_restored_refresh) {
     ASSERT_EQ(atomic_load(&fixture.fake.starts), 1);
     ASSERT_TRUE(cleaned);
     PASS();
+}
+
+static bool app_seed_startup_alias(app_watch_race_fixture_t *fixture) {
+    char path[APP_TEST_PATH_CAP], db[APP_TEST_PATH_CAP];
+    app_test_unlink_project_db(fixture->db_path);
+    return cbm_canonical_path(fixture->root, path, sizeof(path)) &&
+           app_test_seed_project_db(fixture->cache, "restore-alias", cbm_normalize_path_sep(path),
+                                    db, sizeof(db));
+}
+
+static int app_startup_restored_mode(bool alias, bool running) {
+    app_watch_race_fixture_t fixture;
+    bool ready = app_watch_race_fixture_init_with_auto_watch(&fixture, 58, true,
+                                                             app_index_restored_watch, &fixture);
+    const char *project = alias ? "restore-alias" : fixture.project;
+    if (ready) {
+        /* Remove the session watch so cache restoration creates the first watch. */
+        cbm_daemon_application_project_deleted(fixture.application, fixture.project);
+    }
+    if (ready && alias) {
+        ready = app_seed_startup_alias(&fixture);
+    }
+    ready = ready && cbm_config_set(fixture.config, CBM_CONFIG_AUTO_INDEX, "true") == 0 &&
+            cbm_daemon_application_restore_project_watch(fixture.application, project, fixture.root,
+                                                         "fast", NULL);
+    if (ready && !running) {
+        ready = app_initialize_startup_client(&fixture) &&
+                cbm_daemon_application_active_jobs(fixture.application) == 0;
+    }
+    if (ready) {
+        cbm_watcher_require_git_roots(fixture.watcher);
+        (void)cbm_watcher_poll_once(fixture.watcher);
+    }
+    bool shared = ready && app_wait_for_atomic_bool(&fixture.fake.args_captured[0], true) &&
+                  (!running || app_initialize_startup_client(&fixture)) &&
+                  strstr(fixture.fake.args_json[0], "\"mode\":\"fast\"") &&
+                  cbm_daemon_application_job_subscribers(fixture.application, project) == 2;
+    atomic_store(&fixture.fake.allow_completion, true);
+    bool finished = shared && app_wait_for_active_jobs(fixture.application, 0);
+    bool cleaned = app_watch_race_fixture_finish(&fixture);
+    ASSERT_TRUE(finished);
+    ASSERT_EQ(atomic_load(&fixture.fake.starts), 1);
+    ASSERT_TRUE(cleaned);
+    PASS();
+}
+
+TEST(daemon_application_startup_reuses_restored_mode) {
+    return app_startup_restored_mode(false, false);
+}
+
+TEST(daemon_application_startup_reuses_pending_alias) {
+    return app_startup_restored_mode(true, false);
+}
+
+TEST(daemon_application_startup_joins_running_alias) {
+    return app_startup_restored_mode(true, true);
+}
+
+static bool app_retry_after_request(app_watch_race_fixture_t *fixture) {
+    uint8_t *response = NULL;
+    uint32_t length = 0;
+    int before = cbm_daemon_application_background_initializes_for_test();
+    bool ok = app_test_list_projects(&fixture->callbacks, fixture->session, 62, &response,
+                                     &length) == CBM_DAEMON_RUNTIME_APPLICATION_OK;
+    free(response);
+    return ok && app_wait_for_background_initializes(before + 1);
+}
+
+static int app_retry_startup_alias(bool disable) {
+    app_watch_race_fixture_t fixture;
+    bool ready = app_watch_race_fixture_init_with_auto_watch(&fixture, 60, true,
+                                                             app_index_restored_watch, &fixture);
+    if (ready) {
+        cbm_daemon_application_project_deleted(fixture.application, fixture.project);
+        cbm_watcher_require_git_roots(fixture.watcher);
+    }
+    ready = ready && app_seed_startup_alias(&fixture) &&
+            cbm_config_set(fixture.config, CBM_CONFIG_AUTO_INDEX, "true") == 0 &&
+            cbm_daemon_application_restore_project_watch(fixture.application, "restore-alias",
+                                                         fixture.root, "fast", NULL);
+    if (ready && disable) {
+        ready = app_initialize_startup_client(&fixture) &&
+                cbm_daemon_application_active_jobs(fixture.application) == 0 &&
+                cbm_config_set(fixture.config, CBM_CONFIG_AUTO_WATCH, "false") == 0;
+    }
+    if (ready && disable) {
+        cbm_daemon_application_fail_next_job_thread_start_for_test();
+    }
+    if (ready) {
+        (void)cbm_watcher_poll_once(fixture.watcher);
+        ready = (!disable || app_retry_after_request(&fixture)) &&
+                app_wait_for_atomic_bool(&fixture.fake.args_captured[0], true);
+    }
+    if (ready && !disable) {
+        /* Incompatible options must wait for the watch job, then use the same alias. */
+        ready = cbm_config_set(fixture.config, CBM_CONFIG_DOC_CANDIDATES, "true") == 0 &&
+                app_initialize_startup_client(&fixture) &&
+                cbm_daemon_application_active_jobs(fixture.application) == 1;
+    }
+    atomic_store(&fixture.fake.allow_completion, true);
+    int last = disable ? 0 : 1;
+    bool finished = ready && app_wait_for_atomic_bool(&fixture.fake.args_captured[last], true) &&
+                    app_wait_for_active_jobs(fixture.application, 0);
+    const char *args = fixture.fake.args_json[last];
+    bool pinned = finished && strstr(args, "\"name\":\"restore-alias\"") &&
+                  strstr(args, "\"mode\":\"fast\"") &&
+                  (disable || strstr(args, "\"doc_candidates\":true"));
+    bool cleaned = app_watch_race_fixture_finish(&fixture);
+    ASSERT_TRUE(pinned);
+    ASSERT_EQ(atomic_load(&fixture.fake.starts), last + 1);
+    ASSERT_TRUE(cleaned);
+    PASS();
+}
+
+TEST(daemon_application_startup_alias_survives_disabled_watch) {
+    return app_retry_startup_alias(true);
+}
+
+TEST(daemon_application_startup_alias_retries_conflicting_options) {
+    return app_retry_startup_alias(false);
+}
+
+TEST(daemon_application_startup_rejects_stale_alias) {
+    app_watch_race_fixture_t fixture;
+    bool ready = app_watch_race_fixture_init_with_auto_watch(&fixture, 61, true,
+                                                             app_index_restored_watch, &fixture);
+    if (ready) {
+        cbm_daemon_application_project_deleted(fixture.application, fixture.project);
+        cbm_watcher_require_git_roots(fixture.watcher);
+    }
+    bool deferred = ready && app_seed_startup_alias(&fixture) &&
+                    cbm_config_set(fixture.config, CBM_CONFIG_AUTO_INDEX, "true") == 0 &&
+                    cbm_daemon_application_restore_project_watch(
+                        fixture.application, "restore-alias", fixture.root, "fast", NULL) &&
+                    app_initialize_startup_client(&fixture) &&
+                    cbm_daemon_application_active_jobs(fixture.application) == 0;
+    cbm_daemon_application_hold_job_before_start_for_test(true);
+    if (deferred && cbm_config_set(fixture.config, CBM_CONFIG_AUTO_WATCH, "false") == 0) {
+        (void)cbm_watcher_poll_once(fixture.watcher);
+    }
+    bool queued =
+        deferred &&
+        cbm_daemon_application_job_subscribers(fixture.application, "restore-alias") == 1 &&
+        app_test_create_empty_file(fixture.db_path);
+    atomic_store(&fixture.fake.allow_completion, true);
+    cbm_daemon_application_hold_job_before_start_for_test(false);
+    bool finished = queued && app_wait_for_active_jobs(fixture.application, 0);
+    bool cleaned = app_watch_race_fixture_finish(&fixture);
+    ASSERT_TRUE(finished);
+    ASSERT_EQ(atomic_load(&fixture.fake.starts), 0);
+    ASSERT_TRUE(cleaned);
+    PASS();
+}
+
+static int app_startup_does_not_guess_alias(bool derived) {
+    app_watch_race_fixture_t fixture;
+    bool ready = app_watch_race_fixture_init_with_auto_watch(&fixture, 59, true,
+                                                             app_index_restored_watch, &fixture);
+    char path[APP_TEST_PATH_CAP], db[APP_TEST_PATH_CAP];
+    if (ready) {
+        cbm_daemon_application_project_deleted(fixture.application, fixture.project);
+        app_test_unlink_project_db(fixture.db_path);
+        ready = cbm_canonical_path(fixture.root, path, sizeof(path)) &&
+                app_test_seed_project_db(fixture.cache, "restore-alias",
+                                         cbm_normalize_path_sep(path), db, sizeof(db)) &&
+                app_test_seed_project_db(fixture.cache, derived ? fixture.project : "other-alias",
+                                         path, db, sizeof(db));
+    }
+    bool started = ready && cbm_config_set(fixture.config, CBM_CONFIG_AUTO_INDEX, "true") == 0 &&
+                   cbm_daemon_application_restore_project_watch(
+                       fixture.application, "restore-alias", fixture.root, "fast", NULL) &&
+                   app_initialize_startup_client(&fixture) &&
+                   app_wait_for_atomic_bool(&fixture.fake.args_captured[0], true);
+    bool unnamed =
+        started && !strstr(fixture.fake.args_json[0], "\"mode\"") &&
+        !strstr(fixture.fake.args_json[0], "\"name\"") &&
+        cbm_daemon_application_job_subscribers(fixture.application, "restore-alias") == 0;
+    atomic_store(&fixture.fake.allow_completion, true);
+    bool cleaned = app_watch_race_fixture_finish(&fixture);
+    ASSERT_TRUE(unnamed);
+    ASSERT_TRUE(cleaned);
+    PASS();
+}
+
+TEST(daemon_application_startup_respects_derived_owner) {
+    return app_startup_does_not_guess_alias(true);
+}
+
+TEST(daemon_application_startup_preserves_ambiguous_owner_check) {
+    return app_startup_does_not_guess_alias(false);
 }
 
 TEST(daemon_application_startup_does_not_defer_to_disabled_watch) {
@@ -9877,6 +10109,7 @@ SUITE(daemon_application) {
     RUN_TEST(daemon_application_auto_index_discovers_only_eligible_git_children);
     RUN_TEST(daemon_application_cancel_stops_remaining_git_children);
     RUN_TEST(daemon_application_auto_index_retries_transient_busy_admission);
+    RUN_TEST(daemon_application_auto_index_retries_existing_database_refresh);
     RUN_TEST(daemon_application_update_generation_notifies_initial_and_late_sessions_once);
     RUN_TEST(daemon_application_update_generation_retries_worker_start_failure);
     RUN_TEST(daemon_application_update_generation_retries_cancelled_check);
@@ -9896,6 +10129,14 @@ SUITE(daemon_application) {
     RUN_TEST(daemon_application_permanent_watch_ends_when_project_db_is_deleted);
     RUN_TEST(daemon_application_daemon_watch_skips_preexisting_index);
     RUN_TEST(daemon_application_startup_uses_pending_restored_refresh);
+    RUN_TEST(daemon_application_startup_reuses_restored_mode);
+    RUN_TEST(daemon_application_startup_reuses_pending_alias);
+    RUN_TEST(daemon_application_startup_joins_running_alias);
+    RUN_TEST(daemon_application_startup_alias_survives_disabled_watch);
+    RUN_TEST(daemon_application_startup_alias_retries_conflicting_options);
+    RUN_TEST(daemon_application_startup_rejects_stale_alias);
+    RUN_TEST(daemon_application_startup_respects_derived_owner);
+    RUN_TEST(daemon_application_startup_preserves_ambiguous_owner_check);
     RUN_TEST(daemon_application_startup_does_not_defer_to_disabled_watch);
     RUN_TEST(daemon_application_disabling_watch_preserves_deferred_auto_index);
     RUN_TEST(daemon_application_disabling_watch_keeps_admitted_auto_index);

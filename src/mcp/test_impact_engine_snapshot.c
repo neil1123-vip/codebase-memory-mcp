@@ -13,7 +13,6 @@
 #include "foundation/compat_fs.h"
 #include "foundation/log.h"
 #include "foundation/mem_core.h"
-#include "foundation/platform.h"
 #include "pipeline/pipeline.h"
 #include "pipeline/pipeline_internal.h"
 
@@ -141,7 +140,7 @@ static bool te_head_config(te_ctx_t *c, char **bytes, size_t *len) {
 
 /* The test declarations: the request's configuration when it names one
  * (read in place of the project file, for replay), else HEAD's. */
-static bool te_ledger_and_registry(te_ctx_t *c, const char *config_bytes, size_t config_len) {
+static bool te_ledger(te_ctx_t *c, const char *config_bytes, size_t config_len) {
     if (c->rq->config_path) {
         char *override = NULL;
         size_t override_len = 0;
@@ -168,8 +167,16 @@ static bool te_ledger_and_registry(te_ctx_t *c, const char *config_bytes, size_t
         return te_snapshot_fail(c, CBM_TEST_RESULT_FALLBACK_CONFIG_INVALID,
                                 "HEAD test declarations invalid", NULL);
     }
-    status = cbm_test_impact_registry(c->ledger, c->inventory, c->tree, c->declarations, &control,
-                                      &c->model, &error);
+    return true;
+}
+
+/* A rejected graph cannot use the registry. Defer its verified source reads. */
+static bool te_registry(te_ctx_t *c) {
+    cbm_inventory_control_t control = {
+        .deadline_ms = c->rq->deadline_ms, .cancelled = te_cancelled, .context = c};
+    cbm_inventory_error_t error;
+    cbm_inventory_status_t status = cbm_test_impact_registry(
+        c->ledger, c->inventory, c->tree, c->declarations, &control, &c->model, &error);
     if (status != CBM_INVENTORY_OK) {
         return te_snapshot_fail(c, CBM_TEST_RESULT_FALLBACK_GRAPH_UNAVAILABLE,
                                 "test registry of HEAD failed", error.diagnostic);
@@ -331,16 +338,23 @@ static bool te_source_index(te_ctx_t *c) {
 bool te_snapshot(te_ctx_t *c) {
     char *config_bytes = NULL;
     size_t config_len = 0;
-    c->snapshot_ok = !te_cancelled(c) && te_pin(c) && te_inventory(c) &&
-                     te_head_config(c, &config_bytes, &config_len) &&
-                     te_ledger_and_registry(c, config_bytes, config_len) &&
-                     te_frozen_build(c, config_bytes, config_len) && te_source_index(c);
+    c->snapshot_ok =
+        !te_cancelled(c) && te_pin(c) && te_inventory(c) &&
+        te_head_config(c, &config_bytes, &config_len) && te_ledger(c, config_bytes, config_len) &&
+        te_frozen_build(c, config_bytes, config_len) && te_registry(c) && te_source_index(c);
     return c->snapshot_ok;
 }
 
-static void te_remove(const char *path) {
-    if (path && *path) {
-        (void)cbm_unlink(path);
+/* Artifact import can create an ADR database beside the private graph copy. */
+void te_remove_graph(const char *db_path) {
+    enum { GRAPH_PATH_CAP = 4200 };
+    (void)cbm_unlink(db_path);
+    (void)cbm_remove_db_sidecars(db_path);
+    char adr[GRAPH_PATH_CAP + sizeof(".adr.db")];
+    int len = snprintf(adr, sizeof(adr), "%s.adr.db", db_path);
+    if (len > 0 && (size_t)len < sizeof(adr)) {
+        (void)cbm_unlink(adr);
+        (void)cbm_remove_db_sidecars(adr);
     }
 }
 
@@ -380,17 +394,11 @@ void te_snapshot_free(te_ctx_t *c) {
     if (c->tree)
         te_close_tree(c);
     if (c->candidate_db[0]) {
-        char side[4200];
-        te_remove(c->candidate_db);
-        snprintf(side, sizeof(side), "%s-wal", c->candidate_db);
-        te_remove(side);
-        snprintf(side, sizeof(side), "%s-shm", c->candidate_db);
-        te_remove(side);
+        te_remove_graph(c->candidate_db);
     }
     if (c->base_db[0]) {
         /* The imported team-artifact graph (test_impact_engine_artifact.c). */
-        te_remove(c->base_db);
-        (void)cbm_remove_db_sidecars(c->base_db);
+        te_remove_graph(c->base_db);
     }
     if (c->work_dir[0]) {
         char sub[4200];

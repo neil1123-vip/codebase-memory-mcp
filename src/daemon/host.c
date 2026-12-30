@@ -399,6 +399,23 @@ bool cbm_daemon_host_cache_db_candidate_for_test(const char *name) {
 }
 #endif
 
+/* A startup refresh must not silently expand a fast or moderate index to full. */
+static const char *host_cached_watch_mode(cbm_store_t *store, const cbm_project_t *project) {
+    cbm_coverage_meta_t meta = {0};
+    const char *mode = NULL;
+    if (project->indexed_at && project->indexed_at[0] &&
+        cbm_store_coverage_meta_get(store, project->name, &meta) == CBM_STORE_OK &&
+        strcmp(project->indexed_at, meta.generation) == 0) {
+        if (strcmp(meta.index_mode, "fast") == 0) {
+            mode = "fast";
+        } else if (strcmp(meta.index_mode, "moderate") == 0) {
+            mode = "moderate";
+        }
+    }
+    cbm_store_coverage_meta_clear(&meta);
+    return mode;
+}
+
 static void host_restore_cached_watches(host_state_t *host) {
     if (!host || !host->watcher || !host->application || !host->runtime_config ||
         !cbm_config_get_bool(host->runtime_config, CBM_CONFIG_AUTO_WATCH, true)) {
@@ -474,7 +491,7 @@ static void host_restore_cached_watches(host_state_t *host) {
                 bool is_pending = false;
                 if (cbm_daemon_application_restore_project_watch(
                         host->application, primary_project->name, primary_project->root_path,
-                        &is_pending)) {
+                        host_cached_watch_mode(store, primary_project), &is_pending)) {
                     if (is_pending) {
                         pending++;
                     } else {
@@ -1412,6 +1429,7 @@ int cbm_daemon_host_run(const cbm_daemon_host_config_t *config) {
         .max_clients = HOST_MAX_CLIENTS,
         .reserve_control_connection = true,
         .evict_idle_on_capacity = true,
+        .reserve_optional_connection = true,
         .lease_timeout_ms = HOST_LEASE_TIMEOUT_MS,
         .request_timeout_ms = HOST_REQUEST_TIMEOUT_MS,
         .shutdown_timeout_ms = HOST_RUNTIME_SHUTDOWN_MS,

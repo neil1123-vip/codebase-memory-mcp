@@ -6,6 +6,7 @@
  */
 #include "test_framework.h"
 #include "test_helpers.h"
+#include "foundation/mem_core.h"
 #include "pipeline/pipeline.h"
 #include "pipeline/pipeline_internal.h" /* cbm_python_import_binding_contradicts (#2127) */
 #include "cbm.h"     /* cbm_extract_test_mark_typed_only */
@@ -4480,6 +4481,34 @@ TEST(registry_python_scope_keeps_import_precedence_and_raw_scoring) {
     PASS();
 }
 
+#if defined(CBM_MEM_TEST_API) && CBM_MEM_TEST_API
+TEST(registry_cache_growth_failure_keeps_resolution_and_releases_entries) {
+    cbm_registry_t *r = cbm_registry_new();
+    ASSERT_NOT_NULL(r);
+    char names[128][32], qns[128][48];
+    for (int i = 0; i < 128; i++) {
+        snprintf(names[i], sizeof(names[i]), "item%d", i);
+        snprintf(qns[i], sizeof(qns[i]), "proj.pkg.item%d", i);
+        cbm_registry_add(r, names[i], qns[i], "Function", false);
+    }
+    size_t blocks = cbm_mem_class_live_blocks(CBM_MEM_CLASS_RESOLVE);
+    cbm_registry_resolve_cache_begin(32);
+    cbm_mem_test_fail_alloc_after(CBM_MEM_CLASS_HASH_TABLE, 0);
+    bool correct = true;
+    for (int i = 0; i < 128; i++) {
+        cbm_resolution_t res = cbm_registry_resolve(r, names[i], "proj.pkg", NULL, NULL, 0);
+        correct = registry_scope_match(res, qns[i], "same_module") && correct;
+    }
+    bool fired = cbm_mem_test_reset_alloc_failure();
+    cbm_registry_resolve_cache_end();
+    size_t remaining = cbm_mem_class_live_blocks(CBM_MEM_CLASS_RESOLVE);
+    cbm_registry_free(r);
+    ASSERT_TRUE(fired && correct);
+    ASSERT_EQ(remaining, blocks);
+    PASS();
+}
+#endif
+
 TEST(registry_python_scope_cache_modes_and_raw_lineage) {
     cbm_registry_t *r = cbm_registry_new();
     ASSERT_NOT_NULL(r);
@@ -5864,6 +5893,9 @@ SUITE(registry) {
     RUN_TEST(registry_python_package_scope_is_explicit);
     RUN_TEST(registry_python_scope_keeps_import_precedence_and_raw_scoring);
     RUN_TEST(registry_python_scope_cache_modes_and_raw_lineage);
+#if defined(CBM_MEM_TEST_API) && CBM_MEM_TEST_API
+    RUN_TEST(registry_cache_growth_failure_keeps_resolution_and_releases_entries);
+#endif
     RUN_TEST(registry_python_scope_complete_candidate_boundaries);
     RUN_TEST(registry_python_scope_qualified_terminal_bucket_uncapped);
     /* FQN */

@@ -21,6 +21,16 @@
 #include <ntsecapi.h>
 #include <sddl.h>
 #include <windows.h>
+#include <basetsd.h>
+#include <handleapi.h>
+#include <minwinbase.h>
+#include <minwindef.h>
+#include <processthreadsapi.h>
+#include <synchapi.h>
+#include <sysinfoapi.h>
+#include <winerror.h>
+#include <winnt.h>
+#include "foundation/win_utf8.h"
 #else
 #include <fcntl.h>
 #ifdef __APPLE__
@@ -72,6 +82,9 @@ struct cbm_activation_transaction {
     bool backup_exists;
     bool backup_contains_target;
     bool deferred_cleanup;
+#ifdef _WIN32
+    bool removing_self;
+#endif
     activation_file_identity_t target_identity;
     activation_file_identity_t directory_identity;
     activation_file_identity_t staged_identity;
@@ -1642,6 +1655,118 @@ typedef enum {
     ACTIVATION_UNLINK_ERROR = 2,
 } activation_unlink_status_t;
 
+#ifdef _WIN32
+/* Check before the rename, while the module's original path is still valid. */
+static bool activation_removing_self(const activation_file_identity_t *target) {
+    char *module = cbm_module_path_utf8();
+    activation_file_identity_t image;
+    bool exists = false;
+    bool same = module && activation_external_snapshot_with_owner(module, true, &exists, &image) &&
+                exists && activation_identity_equal(target, &image);
+    free(module);
+    return same;
+}
+
+/* Windows prevents deleting the mapped executable until the uninstaller exits.
+ * Give the system helper only the checked file, a wait handle for this process
+ * and a readiness event. No path is parsed or reopened after the handoff. */
+static bool activation_start_cleanup(HANDLE file, HANDLE parent, HANDLE ready) {
+    enum { COMMAND_CAP = 2048, ATTRIBUTE_COUNT = 1, READY_TIMEOUT_MS = 15000 };
+    wchar_t system[MAX_PATH];
+    wchar_t shell[MAX_PATH];
+    UINT length = GetSystemDirectoryW(system, MAX_PATH);
+    if (!length || length >= MAX_PATH ||
+        swprintf(shell, MAX_PATH, L"%ls\\WindowsPowerShell\\v1.0\\powershell.exe", system) < 0) {
+        return false;
+    }
+    wchar_t command[COMMAND_CAP];
+    int n = swprintf(
+        command, COMMAND_CAP,
+        L"powershell.exe -NoLogo -NoProfile -NonInteractive -Command \""
+        L"$ErrorActionPreference='Stop';"
+        L"Add-Type -Name Cleanup -Namespace Cbm -MemberDefinition '"
+        L"[DllImport(\\\"kernel32.dll\\\")] public static extern bool SetEvent(IntPtr e);"
+        L"[DllImport(\\\"kernel32.dll\\\")] public static extern uint WaitForSingleObject(IntPtr "
+        L"p,uint ms);"
+        L"[DllImport(\\\"kernel32.dll\\\")] public static extern bool SetFileInformationByHandle("
+        L"IntPtr f,int kind,ref byte value,int size);';"
+        L"if(![Cbm.Cleanup]::SetEvent([IntPtr]%llu)){exit 1};"
+        L"if([Cbm.Cleanup]::WaitForSingleObject([IntPtr]%llu,60000) -ne 0){exit 1};"
+        L"[byte]$delete=1;for($i=0;$i -lt 50;$i++){"
+        L"if([Cbm.Cleanup]::SetFileInformationByHandle([IntPtr]%llu,%d,[ref]$delete,1)){exit 0};"
+        L"[Threading.Thread]::Sleep(100)};exit 1\"",
+        (unsigned long long)(uintptr_t)ready, (unsigned long long)(uintptr_t)parent,
+        (unsigned long long)(uintptr_t)file, FileDispositionInfo);
+    if (n <= 0 || n >= COMMAND_CAP) {
+        return false;
+    }
+    HANDLE handles[] = {file, parent, ready};
+    SIZE_T bytes = 0;
+    (void)InitializeProcThreadAttributeList(NULL, ATTRIBUTE_COUNT, 0, &bytes);
+    STARTUPINFOEXW startup = {0};
+    startup.StartupInfo.cb = sizeof(startup);
+    startup.lpAttributeList = cbm_alloc(CBM_MEM_CLASS_OTHER, bytes);
+    LPPROC_THREAD_ATTRIBUTE_LIST attrs = startup.lpAttributeList;
+    bool initialized =
+        attrs && InitializeProcThreadAttributeList(attrs, ATTRIBUTE_COUNT, 0, &bytes);
+    PROCESS_INFORMATION child = {0};
+    bool launched = initialized &&
+                    UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles,
+                                              sizeof(handles), NULL, NULL) &&
+                    CreateProcessW(shell, command, NULL, NULL, TRUE,
+                                   EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW, NULL, system,
+                                   &startup.StartupInfo, &child);
+    if (initialized) {
+        DeleteProcThreadAttributeList(attrs);
+    }
+    cbm_free(CBM_MEM_CLASS_OTHER, attrs);
+    if (!launched) {
+        (void)fprintf(stderr, "error: could not start Windows PowerShell for executable cleanup\n");
+        return false;
+    }
+    CloseHandle(child.hThread);
+    HANDLE wait[] = {ready, child.hProcess};
+    DWORD status =
+        WaitForMultipleObjects(sizeof(wait) / sizeof(wait[0]), wait, FALSE, READY_TIMEOUT_MS);
+    if (status == WAIT_TIMEOUT || status == WAIT_FAILED) {
+        (void)TerminateProcess(child.hProcess, EXIT_FAILURE);
+    }
+    CloseHandle(child.hProcess);
+    if (status != WAIT_OBJECT_0) {
+        (void)fprintf(stderr, "error: Windows PowerShell cleanup helper did not become ready\n");
+    }
+    return status == WAIT_OBJECT_0;
+}
+
+static bool activation_defer_self_cleanup(const cbm_activation_transaction_t *transaction,
+                                          const wchar_t *wide) {
+    SECURITY_ATTRIBUTES inherit = {sizeof(inherit), NULL, TRUE};
+    HANDLE file = CreateFileW(wide, DELETE | FILE_READ_ATTRIBUTES | READ_CONTROL, FILE_SHARE_READ,
+                              &inherit, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (file == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    HANDLE process = GetCurrentProcess();
+    HANDLE parent = NULL;
+    HANDLE ready = CreateEventW(&inherit, TRUE, FALSE, NULL);
+    activation_file_identity_t actual;
+    bool ok = ready && activation_windows_identity(file, &actual, true) &&
+              activation_identity_equal(&actual, &transaction->backup_identity) &&
+              activation_windows_owner_is_current(file) && activation_windows_acl_secure(file) &&
+              activation_directory_still_valid(transaction) &&
+              DuplicateHandle(process, process, process, &parent, SYNCHRONIZE, TRUE, 0) &&
+              activation_start_cleanup(file, parent, ready);
+    if (parent) {
+        CloseHandle(parent);
+    }
+    if (ready) {
+        CloseHandle(ready);
+    }
+    CloseHandle(file);
+    return ok;
+}
+#endif
+
 static activation_unlink_status_t activation_unlink_expected(
     const cbm_activation_transaction_t *transaction, const char *path, const char *name,
     const activation_file_identity_t *expected, bool allow_windows_deferred) {
@@ -1657,17 +1782,20 @@ static activation_unlink_status_t activation_unlink_expected(
     if (!wide) {
         return ACTIVATION_UNLINK_ERROR;
     }
-    if (DeleteFileW(wide)) {
-        free(wide);
-        return ACTIVATION_UNLINK_OK;
+    activation_unlink_status_t status = ACTIVATION_UNLINK_OK;
+    if (allow_windows_deferred && transaction->removing_self) {
+        status = activation_defer_self_cleanup(transaction, wide) ? ACTIVATION_UNLINK_DEFERRED
+                                                                  : ACTIVATION_UNLINK_ERROR;
+    } else if (!DeleteFileW(wide)) {
+        DWORD error = GetLastError();
+        bool deferred = allow_windows_deferred &&
+                        (error == ERROR_ACCESS_DENIED || error == ERROR_SHARING_VIOLATION ||
+                         error == ERROR_LOCK_VIOLATION) &&
+                        MoveFileExW(wide, NULL, MOVEFILE_DELAY_UNTIL_REBOOT) != 0;
+        status = deferred ? ACTIVATION_UNLINK_DEFERRED : ACTIVATION_UNLINK_ERROR;
     }
-    DWORD error = GetLastError();
-    bool deferred = allow_windows_deferred &&
-                    (error == ERROR_ACCESS_DENIED || error == ERROR_SHARING_VIOLATION ||
-                     error == ERROR_LOCK_VIOLATION) &&
-                    MoveFileExW(wide, NULL, MOVEFILE_DELAY_UNTIL_REBOOT) != 0;
     free(wide);
-    return deferred ? ACTIVATION_UNLINK_DEFERRED : ACTIVATION_UNLINK_ERROR;
+    return status;
 #else
     (void)allow_windows_deferred;
     int result;
@@ -2518,6 +2646,9 @@ cbm_activation_transaction_status_t cbm_activation_transaction_commit(
             }
         } else {
             bool reservation_exists = false;
+#ifdef _WIN32
+            transaction->removing_self = activation_removing_self(&transaction->target_identity);
+#endif
             if (!transaction->backup_exists ||
                 !activation_path_matches(transaction, transaction->backup_path,
                                          transaction->backup_name, &transaction->backup_identity,

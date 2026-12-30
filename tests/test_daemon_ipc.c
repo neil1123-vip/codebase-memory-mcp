@@ -2305,19 +2305,20 @@ TEST(daemon_ipc_listener_touch_detects_lost_runtime_files) {
 #ifdef _WIN32
     SKIP_PLATFORM("unlink-while-held of runtime files is POSIX behavior");
 #else
-    enum { TOUCH_CASES = 5 };
-    enum { LOSS_UNLINK, LOSS_REPLACE_FILE, LOSS_REPLACE_SYMLINK };
+    enum { LOSS_UNLINK, LOSS_REPLACE_FILE, LOSS_REPLACE_SYMLINK, LOSS_CORRUPT_MARKER };
     static const char key[] = "2178a2178a2178a0";
     static const struct {
         const char *suffix;
         int loss;
-    } cases[TOUCH_CASES] = {
+    } cases[] = {
         {"lifetime.lock", LOSS_UNLINK},       /* lifetime reservation */
         {"lock", LOSS_UNLINK},                /* listener-owned participant guard */
         {"sock.identity", LOSS_UNLINK},       /* identity marker, unlinked */
-        {"sock.identity", LOSS_REPLACE_FILE}, /* ... replaced by a fresh inode */
-        {"sock.identity", LOSS_REPLACE_SYMLINK} /* ... replaced by a symlink */,
+        {"sock.identity", LOSS_REPLACE_FILE}, /* the filesystem may reuse the inode */
+        {"sock.identity", LOSS_REPLACE_SYMLINK},
+        {"sock.identity", LOSS_CORRUPT_MARKER},
     };
+    enum { TOUCH_CASES = sizeof(cases) / sizeof(cases[0]) };
     const time_t stale = 1000000000;
     char parent[TEST_PATH_CAP] = {0};
     char runtime_dir[TEST_PATH_CAP] = {0};
@@ -2326,7 +2327,7 @@ TEST(daemon_ipc_listener_touch_detects_lost_runtime_files) {
     int touched_intact[TOUCH_CASES] = {0};
     bool refreshed[TOUCH_CASES] = {false};
     bool lost[TOUCH_CASES] = {false};
-    int touched_after_loss[TOUCH_CASES] = {1, 1, 1, 1, 1};
+    int touched_after_loss[TOUCH_CASES] = {0};
     int unreadable_touch = 0;
     int readable_again_touch = 0;
 
@@ -2362,7 +2363,16 @@ TEST(daemon_ipc_listener_touch_detects_lost_runtime_files) {
         struct stat after;
         refreshed[i] = touched_intact[i] == 1 && stat(path, &after) == 0 &&
                        after.st_atime > stale && after.st_mtime > stale;
-        lost[i] = refreshed[i] && unlink(path) == 0;
+        if (refreshed[i] && cases[i].loss == LOSS_CORRUPT_MARKER) {
+            /* Keep the same inode and length without relying on allocator reuse. */
+            int fd = open(path, O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
+            if (fd >= 0) {
+                lost[i] = write(fd, "\0", 1) == 1;
+                lost[i] = close(fd) == 0 && lost[i];
+            }
+        } else {
+            lost[i] = refreshed[i] && unlink(path) == 0;
+        }
         if (lost[i] && cases[i].loss == LOSS_REPLACE_FILE) {
             int fd = open(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
             lost[i] = fd >= 0 && close(fd) == 0;

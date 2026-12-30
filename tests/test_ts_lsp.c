@@ -9564,12 +9564,16 @@ TEST(tslsp_arrow_closures_require_initialized_callables) {
         "  const label = x => x;\n"
         "  const format = x => label(x);\n"
         "  register(() => { label('ready'); });\n"
+        "  register(() => { label('repeat one'); label('repeat two'); });\n"
         "  register(() => { if (input) label('branch'); });\n"
         "  const first = () => late('same'), late = x => x;\n"
         "  const defaults = (x = label('default')) => x;\n"
         "  const shadowed = label => label('param');\n"
         "  const inner = () => { label('tdz'); const { label } = input; };\n"
         "  const varShadow = () => { label('hoisted var'); if (input) { var label = input; } };\n"
+        "  const keep = x => x;\n"
+        "  const mixed = () => { keep('other hoisted var'); label('same hoisted var');\n"
+        "    if (input) { var label = input; } };\n"
         "  const fnLabel = x => x;\n"
         "  const hoisted = () => { fnLabel('hoisted function'); if (input) { function fnLabel() {} } };\n"
         "  const forShadow = () => { label('hoisted loop'); for (var label of input) {} };\n"
@@ -9616,7 +9620,10 @@ TEST(tslsp_arrow_closures_require_initialized_callables) {
     static const struct { const char *call, *target; } positive[] = {
         {"label(x)", "test.main.label"},
         {"label('ready')", "test.main.label"},
+        {"label('repeat one')", "test.main.label"},
+        {"label('repeat two')", "test.main.label"},
         {"label('branch')", "test.main.label"},
+        {"keep('other hoisted var')", "test.main.keep"},
         {"label('two arrows')", "test.main.label"},
         {"label('escaped')", "test.main.label"},
         {"label('synchronous')", "test.main.label"},
@@ -9645,6 +9652,45 @@ TEST(tslsp_arrow_closures_require_initialized_callables) {
         ASSERT_EQ(matched, j == 0 ? sizeof(positive) / sizeof(positive[0]) : 0);
         cbm_free_result(result);
     }
+    PASS();
+}
+
+TEST(tslsp_arrow_closure_hoist_scan_cutoff) {
+    static const char prefix[] =
+        "function setup(register, input) {\n"
+        "  const target = x => x;\n"
+        "  register(() => { target('small'); });\n"
+        "  register(() => { target('first'); target('second'); if (input) {\n";
+    static const char statement[] = "void 0;\n";
+    static const char suffix[] = "} }); }\n";
+    // Keep the arrow body's direct statement count low while exceeding the hoist scan limit.
+    enum { REPEATS = 1300 };
+    char source[sizeof(prefix) - 1 + REPEATS * (sizeof(statement) - 1) + sizeof(suffix)];
+    char *next = source;
+    memcpy(next, prefix, sizeof(prefix) - 1);
+    next += sizeof(prefix) - 1;
+    for (int i = 0; i < REPEATS; i++) {
+        memcpy(next, statement, sizeof(statement) - 1);
+        next += sizeof(statement) - 1;
+    }
+    memcpy(next, suffix, sizeof(suffix));
+
+    CBMFileResult *result = extract_js(source);
+    ASSERT_NOT_NULL(result);
+    ASSERT_FALSE(result->has_error || result->parse_incomplete);
+    const char *small = strstr(source, "target('small')");
+    int matched = 0;
+    bool correct = true;
+    for (int i = 0; i < result->resolved_calls.count; i++) {
+        const CBMResolvedCall *row = &result->resolved_calls.items[i];
+        if (!row->strategy || strcmp(row->strategy, "lsp_ts_closure_const") != 0)
+            continue;
+        correct = correct && row->callee_qn && strcmp(row->callee_qn, "test.main.target") == 0 &&
+                  small && row->site_start_byte == (uint32_t)(small - source);
+        matched++;
+    }
+    cbm_free_result(result);
+    ASSERT_TRUE(correct && matched == 1);
     PASS();
 }
 
@@ -11024,6 +11070,7 @@ SUITE(ts_lsp) {
     RUN_TEST(tslsp_switch_const_calls_respect_case_scope_and_initialization);
     RUN_TEST(tslsp_parameter_const_requires_same_value_at_every_entry);
     RUN_TEST(tslsp_arrow_closures_require_initialized_callables);
+    RUN_TEST(tslsp_arrow_closure_hoist_scan_cutoff);
     RUN_TEST(tslsp_hoisted_closures_require_initialized_callables);
     RUN_TEST(tslsp_hoisted_factory_requires_private_initialization_prefix);
     RUN_TEST(tslsp_hoisted_factory_resolves_direct_iife);

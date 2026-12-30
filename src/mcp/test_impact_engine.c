@@ -242,9 +242,8 @@ static bool te_c_family(const char *path) {
     return false;
 }
 
-/* First pass: the rules. A path no rule matches is decided after the
- * snapshot (te_classify_unmatched). Returns whether the snapshot is needed:
- * a run-all rule decides everything without it. */
+/* Only unmatched C-family paths can use the snapshot. Still visit every
+ * rule so a later run-all rule is named and all lanes are activated. */
 static bool te_classify_rules(te_ctx_t *c, bool *need_snapshot, bool **unmatched) {
     size_t count = 0;
     const cbm_change_file_t *files = cbm_changes_files(c->changes, &count);
@@ -255,6 +254,7 @@ static bool te_classify_rules(te_ctx_t *c, bool *need_snapshot, bool **unmatched
         return te_oom(c);
     }
     bool run_all = false;
+    const char *unmapped = NULL;
     c->activation_complete = true;
     for (size_t i = 0; i < count; i++) {
         const char *path = (const char *)files[i].path;
@@ -268,6 +268,9 @@ static bool te_classify_rules(te_ctx_t *c, bool *need_snapshot, bool **unmatched
         }
         if (!rule) {
             (*unmatched)[i] = true;
+            if (!unmapped && !te_c_family(path)) {
+                unmapped = path;
+            }
             continue;
         }
         int index = (int)(rule - rules);
@@ -280,6 +283,10 @@ static bool te_classify_rules(te_ctx_t *c, bool *need_snapshot, bool **unmatched
         }
     }
     *need_snapshot = !run_all && c->fallback_count == 0;
+    if (*need_snapshot && unmapped) {
+        *need_snapshot = false;
+        return te_fallback(c, CBM_TEST_RESULT_FALLBACK_UNMAPPED_FILE, unmapped);
+    }
     return true;
 }
 
@@ -344,7 +351,7 @@ static bool te_classify_unmatched(te_ctx_t *c, const bool *unmatched) {
             continue;
         }
         const char *path = (const char *)files[i].path;
-        bool readable = te_c_family(path) && (files[i].status == 'D' || te_in_ledger(c, path));
+        bool readable = files[i].status == 'D' || te_in_ledger(c, path);
         bool ok = readable ? te_add_seed_change(c, &files[i])
                            : te_fallback(c, CBM_TEST_RESULT_FALLBACK_UNMAPPED_FILE, path);
         if (!ok) {

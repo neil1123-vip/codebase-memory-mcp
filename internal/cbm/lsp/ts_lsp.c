@@ -4970,14 +4970,16 @@ static bool ts_const_arrow_reference(TSNode node) {
            node_kind_is(node, "shorthand_property_identifier_pattern");
 }
 
-static bool ts_const_arrow_next(TSTreeCursor *cursor) {
-    if (ts_tree_cursor_goto_first_child(cursor))
-        return true;
+static bool ts_const_arrow_next_sibling(TSTreeCursor *cursor) {
     while (!ts_tree_cursor_goto_next_sibling(cursor)) {
         if (!ts_tree_cursor_goto_parent(cursor))
             return false;
     }
     return true;
+}
+
+static bool ts_const_arrow_next(TSTreeCursor *cursor) {
+    return ts_tree_cursor_goto_first_child(cursor) || ts_const_arrow_next_sibling(cursor);
 }
 
 bool cbm_ts_js_const_arrow_source_safe(TSNode root, const char *source) {
@@ -5607,13 +5609,38 @@ static const char *ts_direct_local_const_callable(TSLSPContext *ctx, TSNode call
     return def->qualified_name;
 }
 
+struct TsHoistBodyMemo {
+    TSNode body;
+    unsigned max_nodes;
+    bool may_hoist;
+};
+
+enum { TS_HOIST_BODY_MEMO_SLOTS = 64 };
+#define TS_NODE_ALIGNMENT_BITS 3U
+
+static struct TsHoistBodyMemo *ts_hoist_body_memo(TSLSPContext *ctx, TSNode body,
+                                                  const unsigned *budget) {
+    if (budget || !ctx->hoist_body_memo) {
+        return NULL;
+    }
+    size_t slot = ((uintptr_t)body.id >> TS_NODE_ALIGNMENT_BITS) % TS_HOIST_BODY_MEMO_SLOTS;
+    return &ctx->hoist_body_memo[slot];
+}
+
 static bool ts_arrow_body_may_hoist(TSLSPContext *ctx, TSNode body, const char *name,
                                    unsigned *budget, unsigned max_nodes) {
     if (!node_kind_is(body, "statement_block"))
         return false;
+    struct TsHoistBodyMemo *memo = ts_hoist_body_memo(ctx, body, budget);
+    if (memo && memo->max_nodes == max_nodes && ts_node_eq(memo->body, body)) {
+        return memo->may_hoist;
+    }
+
     TSTreeCursor cursor = ts_tree_cursor_new(body);
-    // shortcut: bound per-call traversal, cache hoist summaries if large arrows need coverage.
-    for (unsigned remaining = max_nodes; remaining > 0; remaining--) {
+    bool has_binding = false;
+    bool complete = false;
+    unsigned remaining = max_nodes;
+    for (; remaining > 0; remaining--) {
         if (ts_shadow_budget_exhausted(budget, 1))
             break;
         TSNode node = ts_tree_cursor_current_node(&cursor);
@@ -5622,26 +5649,30 @@ static bool ts_arrow_body_may_hoist(TSLSPContext *ctx, TSNode body, const char *
         if (node_kind_is(node, "variable_declaration") ||
             node_kind_is(node, "function_declaration") ||
             node_kind_is(node, "generator_function_declaration")) {
+            has_binding = true;
             shadows = ts_const_declaration_may_shadow(ctx, node, name, budget);
         } else if (node_kind_is(node, "for_in_statement") &&
                    node_kind_is(ts_node_child_by_field_name(node, "kind", TS_LSP_FIELD_LEN("kind")),
                                 "var")) {
+            has_binding = true;
             TSNode left = ts_node_child_by_field_name(node, "left", TS_LSP_FIELD_LEN("left"));
             shadows = ts_const_pattern_may_shadow(ctx, left, name, budget);
         }
         if (shadows)
             break;
-        if (!function && ts_tree_cursor_goto_first_child(&cursor))
+        if ((!function && ts_tree_cursor_goto_first_child(&cursor)) ||
+            ts_const_arrow_next_sibling(&cursor)) {
             continue;
-        while (!ts_tree_cursor_goto_next_sibling(&cursor)) {
-            if (!ts_tree_cursor_goto_parent(&cursor)) {
-                ts_tree_cursor_delete(&cursor);
-                return false;
-            }
         }
+        complete = true;
+        break;
     }
     ts_tree_cursor_delete(&cursor);
-    return true;
+    // No binding can shadow, or all names reach the same conservative outcome at the cutoff.
+    if (memo && ((complete && !has_binding) || !remaining)) {
+        *memo = (struct TsHoistBodyMemo){body, max_nodes, !complete};
+    }
+    return !complete;
 }
 
 static bool ts_callable_parameters_may_shadow(TSLSPContext *ctx, TSNode callable, const char *name,
@@ -9573,6 +9604,8 @@ void ts_lsp_process_file(TSLSPContext *ctx, TSNode root) {
     if (!ctx || ts_node_is_null(root) || ctx->dts_mode)
         return;
     ctx->file_root = root;
+    struct TsHoistBodyMemo hoist_body_memo[TS_HOIST_BODY_MEMO_SLOTS] = {0};
+    ctx->hoist_body_memo = hoist_body_memo;
     if (!ctx->written_functions)
         ts_collect_written_functions(ctx, root);
     // Bind once to discover exact require() library identities before enabling
@@ -9630,6 +9663,7 @@ void ts_lsp_process_file(TSLSPContext *ctx, TSNode root) {
         ctx->eval_memo = NULL;
     }
     ts_lsp_process_file_pass(ctx, root);
+    ctx->hoist_body_memo = NULL;
 }
 
 // ── Initialization ────────────────────────────────────────────────────────────

@@ -44,12 +44,14 @@ typedef struct {
 #endif
 
 enum { TPT_PATH_CAP = 4096, TPT_CHUNK = 65536, TPT_SECURITY_CAP = 65536 };
-typedef struct {
+typedef struct tpt_object {
     const char *path;
     size_t length, parent, file;
     bool directory, created, identified, seen;
     tpt_identity identity;
     tpt_handle handle;
+    /* The fixed, zero-filled plan also holds one native identity bucket per object. */
+    struct tpt_object *bucket_head, *identity_next;
 } tpt_object;
 
 struct cbm_pinned_tree {
@@ -117,6 +119,8 @@ bool tpt_hash(tpt_context *c, cbm_sha256_ctx *hash, const void *bytes, size_t le
 bool tpt_options_valid(const cbm_pinned_tree_options_t *o);
 bool tpt_plan(tpt_context *c, const cbm_pinned_tree_options_t *o,
               const cbm_git_tree_inventory_t *inventory);
+size_t tpt_lookup(tpt_context *c, const char *path, size_t length, size_t first, size_t end,
+                  unsigned char terminator);
 bool tpt_identity_copy(tpt_context *c, const cbm_pinned_tree_options_t *o);
 bool tpt_batch(tpt_context *c, const cbm_pinned_tree_options_t *o, cbm_git_blob_batch_t *out);
 bool tpt_manifest(tpt_context *c);

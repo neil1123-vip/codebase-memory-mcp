@@ -14,9 +14,13 @@
 #include "cli/cli.h"
 #include "foundation/compat.h"
 #include "foundation/compat_fs.h"
+#include "foundation/constants.h"
 #include "foundation/log.h"
+#include "foundation/mem_core.h"
 #include "foundation/platform.h"
+#include "foundation/sha256.h"
 #include "foundation/subprocess.h"
+#include "mcp/test_impact_artifact.h"
 #include "mcp/test_impact_engine.h"
 
 #include <limits.h>
@@ -24,6 +28,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 /* glibc's _FORTIFY_SOURCE realpath() aborts unless the output buffer is at
  * least PATH_MAX bytes, independent of the actual path length. */
@@ -197,7 +204,7 @@ static char *tie_answer_with(tie_fixture_t *fx, const char *bundle, const char *
                                     .artifact_dir = bundle,
                                     .artifact_commit = commit,
                                     .artifact_verified = verified,
-                                    .platform = "fixture"};
+                                    .platform = bundle ? "fixture" : NULL};
     cbm_test_result_t *out = NULL;
     char diagnostic[512];
     if (cbm_test_impact_run(&rq, &out, diagnostic, sizeof(diagnostic)) != CBM_TEST_IMPACT_OK) {
@@ -394,6 +401,8 @@ TEST(test_impact_engine_rules_unmapped_and_empty) {
     ASSERT_NOT_NULL(strstr(json, "\"run_all_rules\":[]"));
     free(json);
 
+    /* A preceding unmapped file must not hide a later run-all rule. */
+    ASSERT_TRUE(tie_write(&fx, "0.csv", "data\n"));
     ASSERT_TRUE(tie_write(&fx, "Makefile", "all:\n\techo\n"));
     ASSERT_TRUE(tie_commit(&fx, "build change"));
     json = tie_answer(&fx);
@@ -407,11 +416,17 @@ TEST(test_impact_engine_rules_unmapped_and_empty) {
     const char *reset[] = {"reset", "--quiet", "--hard", "main", NULL};
     ASSERT_TRUE(tie_git(&fx, reset));
     ASSERT_TRUE(tie_write(&fx, "data/table.csv", "a,b\n1,2\n"));
+    ASSERT_TRUE(tie_write(&fx, "src/extra.c", "int extra(void) { return 1; }\n"));
     ASSERT_TRUE(tie_commit(&fx, "runtime data"));
     json = tie_answer(&fx);
     ASSERT_NOT_NULL(json);
+    ASSERT_NOT_NULL(strstr(json, "\"decision\":\"run_all\""));
     ASSERT_NOT_NULL(strstr(json, "UNMAPPED_FILE"));
     ASSERT_NOT_NULL(strstr(json, "\"run_all_rules\":[]"));
+    /* No pinned tree or rejected graph for an already decisive path. */
+    ASSERT_NOT_NULL(strstr(json, "\"graph\":{\"commit\":null"));
+    ASSERT_NULL(strstr(json, "DIAGNOSTICS_INCOMPLETE"));
+    ASSERT_TRUE(tie_work_empty(fx.work));
     free(json);
     tie_close(&fx);
     PASS();
@@ -482,16 +497,14 @@ TEST(test_impact_engine_path_key_selects_naming_tests_or_ignores) {
  * The fixture runner dispatches its roles from a table by argv[1]; a change
  * that reaches a role handler selects the tests that spawn the role, not
  * every test (src/mcp/test_impact_engine_reach.c te_role_lift). */
+#define TIE_ROLE_PROBE_BODY "{\n    return lib_value();\n}\n"
+#define TIE_LOCAL_ROLE_PROBE "static int role_probe(int argc, char **argv) " TIE_ROLE_PROBE_BODY
 static const char tie_roles_main[] =
     "#include \"test_framework.h\"\n"
     "#include <string.h>\n"
     "int lib_value(void);\n"
     "int lib_other(void);\n"
-    "int lib_third(void);\n"
-    "static int role_probe(int argc, char **argv) {\n"
-    "    return lib_value();\n"
-    "}\n"
-    "static int role_inner(int argc, char **argv) {\n"
+    "int lib_third(void);\n" TIE_LOCAL_ROLE_PROBE "static int role_inner(int argc, char **argv) {\n"
     "    return lib_third();\n"
     "}\n"
     "static int role_outer(int argc, char **argv) {\n"
@@ -1023,29 +1036,43 @@ TEST(test_impact_engine_field_call_is_no_way_into_main) {
     PASS();
 }
 
-/* main may call a role handler itself, as the runner's main calls the
- * blocking-git probe. A reached handler is a sink whose spawners the role lift
- * selects, so that call is no way into main. Here main is reached otherwise
- * only through the edge into the suite-named member (above): no veto. */
+/* main may call a role handler in a test support file without a suite, as the
+ * runner's main calls the blocking-git probe. A reached handler is a sink
+ * whose spawners the role lift selects. Here main is reached otherwise only
+ * through the edge into the suite-named member (above): no veto. */
 TEST(test_impact_engine_reached_role_handler_is_no_way_into_main) {
     static const char shapes[] =
         "typedef struct {\n    char alpha[8];\n    int sides;\n} shape_t;\n";
+    static const char support[] =
+        "int lib_value(void);\nint role_probe(int argc, char **argv) " TIE_ROLE_PROBE_BODY;
+    const char *definition = strstr(tie_roles_main, TIE_LOCAL_ROLE_PROBE);
     const char *anchor = "int main(int argc, char **argv) {\n";
     const char *at = strstr(tie_roles_main, anchor);
+    ASSERT_NOT_NULL(definition);
     ASSERT_NOT_NULL(at);
-    size_t head = (size_t)(at - tie_roles_main) + strlen(anchor);
+    const char *rest = definition + sizeof(TIE_LOCAL_ROLE_PROBE) - 1;
+    const char *main_body = at + strlen(anchor);
     char runner[4096];
     int n = snprintf(runner, sizeof(runner),
-                     "%.*s    if (argc > 9) {\n        return role_probe(argc, argv);\n    }\n%s",
-                     (int)head, tie_roles_main, tie_roles_main + head);
+                     "%.*sint role_probe(int argc, char **argv);\n%.*s"
+                     "    if (argc > 9) {\n        return role_probe(argc, argv);\n    }\n%s",
+                     (int)(definition - tie_roles_main), tie_roles_main, (int)(main_body - rest),
+                     rest, main_body);
     ASSERT_TRUE(n > 0 && (size_t)n < sizeof(runner));
-    const char *const files[] = {"tests/test_main.c",   runner,
-                                 "tests/test_beta.c",   tie_roles_beta,
-                                 "tests/test_matrix.c", tie_roles_matrix,
-                                 "src/lib.c",           tie_roles_lib,
-                                 "tests/shapes.h",      shapes};
+    const char *const files[] = {"tests/test_main.c",
+                                 runner,
+                                 "tests/test_beta.c",
+                                 tie_roles_beta,
+                                 "tests/test_matrix.c",
+                                 tie_roles_matrix,
+                                 "src/lib.c",
+                                 tie_roles_lib,
+                                 "tests/shapes.h",
+                                 shapes,
+                                 "tests/image_probe_roles.c",
+                                 support};
     tie_fixture_t fx;
-    ASSERT_TRUE(tie_open_files(&fx, files, 5));
+    ASSERT_TRUE(tie_open_files(&fx, files, 6));
     ASSERT_TRUE(tie_write(&fx, "tests/shapes.h",
                           "typedef struct {\n    char alpha[16];\n    int sides;\n} shape_t;\n"));
     ASSERT_TRUE(tie_write(&fx, "src/lib.c",
@@ -1059,6 +1086,7 @@ TEST(test_impact_engine_reached_role_handler_is_no_way_into_main) {
         printf("  note: %s\n", tie_last_note);
     }
     ASSERT_NULL(strstr(json, "RUNNER_REACHED"));
+    ASSERT_FALSE(tie_top_decision(json, "run_all"));
     ASSERT_TRUE(tie_suite_has(json, "beta", "STATIC")); /* spawns the probe role */
     free(json);
     tie_close(&fx);
@@ -1069,14 +1097,19 @@ TEST(test_impact_engine_reached_role_handler_is_no_way_into_main) {
  * A role handler may start another role's child by naming its literal, as
  * the real runner's __cbm_rss_tree_root starts __cbm_rss_tree_hold. No test
  * names the started role, yet its spawners are known: those of the role that
- * starts it. */
+ * starts it. The support file uses a macro for the child's literal. */
 static const char tie_started_handlers[] = "int lib_fourth(void);\n"
-                                           "static int role_hold(int argc, char **argv) {\n"
+                                           "#define FX_HOLD_ROLE \"__fx_hold_role\"\n"
+                                           "int role_hold(int argc, char **argv) {\n"
                                            "    return argc > 9 ? lib_fourth() : 0;\n"
                                            "}\n"
-                                           "static int role_root(int argc, char **argv) {\n"
-                                           "    const char *child = \"__fx_hold_role\";\n"
+                                           "int role_root(int argc, char **argv) {\n"
+                                           "    const char *child = FX_HOLD_ROLE;\n"
                                            "    return child[0] == '_' ? argc : 0;\n"
+                                           "}\n"
+                                           "static const char child_marker[] = FX_HOLD_ROLE;\n"
+                                           "int spawn_hold(void) {\n"
+                                           "    return child_marker[0] == '_' ? 0 : 1;\n"
                                            "}\n";
 
 /* A suite of one test that names `literal` and one that names nothing. */
@@ -1097,8 +1130,8 @@ static void tie_spawning_suite(char *out, size_t cap, const char *suite, const c
 }
 
 /* The role fixture plus the started pair, suite gamma naming `gamma_names`
- * and suite delta naming `delta_names`; the answer for a change that reaches
- * only the started role's handler (NULL on a fixture failure). */
+ * and suite delta naming `delta_names` or calling the support helper when
+ * delta_names is NULL. The change reaches only the started role's handler. */
 static char *tie_answer_started(tie_fixture_t *fx, const char *gamma_names,
                                 const char *delta_names) {
     char a[4096];
@@ -1106,9 +1139,20 @@ static char *tie_answer_started(tie_fixture_t *fx, const char *gamma_names,
     char runner[4096];
     char gamma[1024];
     char delta[1024];
+    static const char delta_helper[] = "int spawn_hold(void);\n"
+                                       "TEST(delta_spawns_via_helper) {\n"
+                                       "    return spawn_hold();\n"
+                                       "}\n"
+                                       "SUITE(delta) {\n"
+                                       "    RUN_TEST(delta_spawns_via_helper);\n"
+                                       "}\n";
     tie_spawning_suite(gamma, sizeof(gamma), "gamma", gamma_names);
-    tie_spawning_suite(delta, sizeof(delta), "delta", delta_names);
-    if (!tie_runner_with(a, sizeof(a), "    return lib_other();\n}\n", tie_started_handlers) ||
+    if (delta_names) {
+        tie_spawning_suite(delta, sizeof(delta), "delta", delta_names);
+    }
+    if (!tie_runner_with(a, sizeof(a), "    return lib_other();\n}\n",
+                         "int role_root(int argc, char **argv);\n"
+                         "int role_hold(int argc, char **argv);\n") ||
         !tie_insert(b, sizeof(b), a, "    TF_ROLE(0, \"__fx_orphan_role\", role_orphan),\n",
                     "    TF_ROLE(0, \"__fx_root_role\", role_root),\n"
                     "    TF_ROLE(0, \"__fx_hold_role\", role_hold),\n") ||
@@ -1124,13 +1168,21 @@ static char *tie_answer_started(tie_fixture_t *fx, const char *gamma_names,
     snprintf(base_lib, sizeof(base_lib), "%sint lib_fourth(void) {\n    return 4;\n}\n", lib);
     snprintf(changed_lib, sizeof(changed_lib), "%sint lib_fourth(void) {\n    return 4 + 0;\n}\n",
              lib);
-    const char *const files[] = {"tests/test_main.c",   runner,
-                                 "tests/test_beta.c",   tie_roles_beta,
-                                 "tests/test_matrix.c", tie_roles_matrix,
-                                 "tests/test_gamma.c",  gamma,
-                                 "tests/test_delta.c",  delta,
-                                 "src/lib.c",           base_lib};
-    if (!tie_open_files(fx, files, 6) || !tie_write(fx, "src/lib.c", changed_lib) ||
+    const char *const files[] = {"tests/test_main.c",
+                                 runner,
+                                 "tests/test_beta.c",
+                                 tie_roles_beta,
+                                 "tests/test_matrix.c",
+                                 tie_roles_matrix,
+                                 "tests/test_gamma.c",
+                                 gamma,
+                                 "tests/test_delta.c",
+                                 delta_names ? delta : delta_helper,
+                                 "tests/role_support.c",
+                                 tie_started_handlers,
+                                 "src/lib.c",
+                                 base_lib};
+    if (!tie_open_files(fx, files, 7) || !tie_write(fx, "src/lib.c", changed_lib) ||
         !tie_commit(fx, "change lib_fourth")) {
         return NULL;
     }
@@ -1169,6 +1221,15 @@ TEST(test_impact_engine_role_started_by_a_role_selects_its_spawners) {
     free(json);
     tie_close(&fx);
 
+    /* The helper reads the marker from a support file outside any suite. */
+    json = tie_answer_started(&fx, "__fx_root_role", NULL);
+    ASSERT_NOT_NULL(json);
+    ASSERT_FALSE(tie_top_decision(json, "run_all"));
+    ASSERT_TRUE(tie_suite_has(json, "gamma", "STATIC"));
+    ASSERT_TRUE(tie_suite_has(json, "delta", "STATIC"));
+    free(json);
+    tie_close(&fx);
+
     /* Nobody spawns the starting role: its spawners are unknown. */
     json = tie_answer_started(&fx, "__fx_elsewhere", "__fx_elsewhere");
     ASSERT_NOT_NULL(json);
@@ -1176,7 +1237,7 @@ TEST(test_impact_engine_role_started_by_a_role_selects_its_spawners) {
     ASSERT_NOT_NULL(strstr(json, "RUNNER_REACHED"));
     ASSERT_NOT_NULL(strstr(tie_last_note,
                            "role __fx_root_role, which no test names (it starts "
-                           "__fx_hold_role): test_main.role_hold -> lib.lib_fourth"));
+                           "__fx_hold_role): role_support.role_hold -> lib.lib_fourth"));
     free(json);
     tie_close(&fx);
     PASS();
@@ -1354,6 +1415,84 @@ static bool tie_coverage(tie_fixture_t *fx, const char *sha, char *dir, size_t c
            th_write_file(TH_PATH(dir, "meta.json"), meta) == 0;
 }
 
+/* Restore the process environment before any assertion can leave the test. */
+static bool tie_host_selection(tie_fixture_t *fx, const char *root, const char *dir,
+                               const char *pin, const char *platform, const char *cache,
+                               const char *rejection) {
+    const char *keys[] = {"CBM_TEST_IMPACT_REPO", "CBM_TEST_IMPACT_BUNDLE",
+                          "CBM_TEST_IMPACT_RECEIPT_SHA256", "CBM_TEST_IMPACT_PLATFORM",
+                          "CBM_TEST_IMPACT_CACHE"};
+    const char *values[] = {root, dir, pin, platform, cache};
+    char *saved[sizeof(keys) / sizeof(*keys)];
+    bool ok = true;
+    for (size_t i = 0; i < sizeof(saved) / sizeof(*saved); i++) {
+        saved[i] = cbm_env_dup(keys[i]);
+        int status = values[i] ? cbm_setenv(keys[i], values[i], SKIP_ONE) : cbm_unsetenv(keys[i]);
+        ok = ok && status == 0;
+    }
+    char *answer = ok ? tie_answer(fx) : NULL;
+    for (size_t i = 0; i < sizeof(saved) / sizeof(*saved); i++) {
+        int status = saved[i] ? cbm_setenv(keys[i], saved[i], SKIP_ONE) : cbm_unsetenv(keys[i]);
+        cbm_free(CBM_MEM_CLASS_OTHER, saved[i]);
+        ok = ok && status == 0;
+    }
+    if (rejection) {
+        ok = ok && answer && strstr(answer, rejection) &&
+             strstr(answer, "\"mode\":\"whole\",\"suite\":\"alpha\"") &&
+             strstr(answer, "\"mode\":\"whole\",\"suite\":\"beta\"") &&
+             strstr(answer, "\"mode\":\"whole\",\"suite\":\"matrix\"") &&
+             !strstr(answer, "\"mode\":\"tests\"");
+    } else {
+        ok = ok && answer && strstr(answer, "\"state\":\"admitted\"") &&
+             strstr(answer, "\"test\":\"alpha_uses_lib\"") && !strstr(answer, "alpha_plain") &&
+             !strstr(answer, "\"suite\":\"beta\"");
+    }
+    free(answer);
+    return ok && tie_work_empty(fx->work);
+}
+
+static bool tie_host_check(tie_fixture_t *fx, const char *root, const char *dir, const char *pin,
+                           const char *platform, const char *rejection) {
+    return tie_host_selection(fx, root, dir, pin, platform, NULL, rejection);
+}
+
+static bool tie_cache_check(tie_fixture_t *fx, const char *sha, const char *bundle,
+                            const char *pin) {
+    char cache[1200];
+    char pointer[1400];
+    char version[1400];
+    char text[CBM_SHA256_HEX_LEN + sizeof("\n!")];
+    snprintf(cache, sizeof(cache), "%s/host cache", fx->home);
+    snprintf(pointer, sizeof(pointer), "%s/%s.sha256", cache, sha);
+    snprintf(version, sizeof(version), "%s/%s", cache, pin);
+    const char *reject = "SOURCE_UNVERIFIED";
+    if (!cbm_mkdir_p(cache, 0700) || cbm_rename_replace(bundle, version) != 0) {
+        return false;
+    }
+    snprintf(text, sizeof(text), "%s\n!", pin);
+    bool ok = tie_host_selection(fx, fx->repo, NULL, NULL, "fixture", cache, reject) &&
+              th_write_file(pointer, text) == 0 &&
+              tie_host_selection(fx, fx->repo, NULL, NULL, "fixture", cache, reject);
+    text[CBM_SHA256_HEX_LEN + SKIP_ONE] = '\0';
+    ok = ok && th_write_file(pointer, text) == 0 &&
+         tie_host_selection(fx, fx->repo, NULL, NULL, "fixture", cache, NULL) &&
+         tie_host_selection(fx, fx->repo, version, pin, "fixture", cache, reject) &&
+         tie_host_selection(fx, fx->repo, NULL, NULL, "other", cache, "COMPATIBILITY_MISMATCH");
+#ifndef _WIN32
+    char link[1200], through_link[1400];
+    snprintf(link, sizeof(link), "%s/alias", fx->home);
+    snprintf(through_link, sizeof(through_link), "%s/host cache", link);
+    if (symlink(fx->home, link) != 0)
+        return false;
+    ok = ok && tie_host_selection(fx, fx->repo, NULL, NULL, "fixture", through_link, reject);
+    if (cbm_unlink(link) != 0)
+        return false;
+#endif
+    ok = ok && th_write_file(pointer, "invalid") == 0 &&
+         tie_host_selection(fx, fx->repo, NULL, NULL, "fixture", cache, reject);
+    return cbm_rename_replace(version, bundle) == 0 && ok;
+}
+
 /* The team artifact: the merge base's bundle, verified by the caller, is the
  * graph base and its admitted map narrows a suite to the tests that ran the
  * changed function; the same bundle unverified is ignored, and without a
@@ -1381,6 +1520,7 @@ TEST(test_impact_engine_admitted_coverage_narrows_only_when_verified) {
         printf("  publish: %s\n", diagnostic);
     }
     ASSERT_EQ(published, CBM_TEST_IMPACT_OK);
+    ASSERT_TRUE(tie_work_empty(fx.work));
     ASSERT_TRUE(tie_write(&fx, "src/lib.c",
                           "int lib_value(void) {\n    return 1 + 0;\n}\n"
                           "int lib_other(void) {\n    return 2;\n}\n"));
@@ -1392,6 +1532,7 @@ TEST(test_impact_engine_admitted_coverage_narrows_only_when_verified) {
     ASSERT_NOT_NULL(plain);
     ASSERT_NOT_NULL(verified);
     ASSERT_NOT_NULL(unverified);
+    ASSERT_TRUE(tie_work_empty(fx.work));
     if (!strstr(verified, "\"mode\":\"tests\",\"suite\":\"alpha\"")) {
         printf("  %.1200s\n", verified);
     }
@@ -1407,6 +1548,32 @@ TEST(test_impact_engine_admitted_coverage_narrows_only_when_verified) {
     free(plain);
     free(verified);
     free(unverified);
+
+    char pin[CBM_SHA256_HEX_LEN + SKIP_ONE];
+    const char *path = TH_PATH(bundle, CBM_TI_RECEIPT_FILE);
+    ASSERT_TRUE(cbm_ti_sha256_file(path, pin));
+    ASSERT_TRUE(tie_host_check(&fx, fx.repo, bundle, pin, "fixture", NULL));
+    ASSERT_TRUE(tie_host_check(&fx, fx.home, bundle, pin, "fixture", "\"state\":\"unavailable\""));
+    ASSERT_TRUE(tie_host_check(&fx, fx.repo, "bundle", pin, "fixture", "SOURCE_UNVERIFIED"));
+    ASSERT_TRUE(tie_host_check(&fx, fx.repo, bundle, pin, "other", "COMPATIBILITY_MISMATCH"));
+    ASSERT_TRUE(tie_cache_check(&fx, sha, bundle, pin));
+    cbm_ti_receipt_t receipt;
+    ASSERT_EQ(cbm_ti_receipt_read(bundle, pin, &receipt), CBM_TI_RECEIPT_OK);
+    receipt.oldest_observation_at = SKIP_ONE;
+    ASSERT_TRUE(cbm_ti_receipt_write(bundle, &receipt));
+    ASSERT_TRUE(tie_host_check(&fx, fx.repo, bundle, pin, "fixture", "SOURCE_UNVERIFIED"));
+    ASSERT_TRUE(cbm_ti_sha256_file(path, pin));
+    ASSERT_TRUE(tie_host_check(&fx, fx.repo, bundle, pin, "fixture", "TOO_OLD"));
+    receipt.oldest_observation_at = (int64_t)time(NULL);
+    receipt.commit[0] = receipt.commit[0] == 'a' ? 'b' : 'a';
+    ASSERT_TRUE(cbm_ti_receipt_write(bundle, &receipt));
+    ASSERT_TRUE(cbm_ti_sha256_file(path, pin));
+    ASSERT_TRUE(tie_host_check(&fx, fx.repo, bundle, pin, "fixture", "ANCESTRY_UNPROVED"));
+    snprintf(receipt.commit, sizeof(receipt.commit), "%s", sha);
+    ASSERT_TRUE(cbm_ti_receipt_write(bundle, &receipt));
+    ASSERT_TRUE(cbm_ti_sha256_file(path, pin));
+    ASSERT_EQ(th_write_file(TH_PATH(bundle, "coverage/meta.json"), "{}"), 0);
+    ASSERT_TRUE(tie_host_check(&fx, fx.repo, bundle, pin, "fixture", "CONTENT_MISMATCH"));
     tie_close(&fx);
     PASS();
 }

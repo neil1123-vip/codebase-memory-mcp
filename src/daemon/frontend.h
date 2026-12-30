@@ -90,9 +90,12 @@ uint32_t cbm_daemon_frontend_test_monitor_idle_sleep_ms(void);
 
 /* Takes ownership of client and borrows cohort_manager for the complete call.
  * A dedicated reader keeps observing stdin while one joinable worker performs
- * daemon requests. An independent maintenance monitor remains runnable when
- * either thread is blocked in stdio, requests cooperative cancellation for the
- * exact active request, and then bounds process exit. Kernel IPC close cancels
+ * daemon requests. Test selection can use a separate authenticated connection
+ * while the main worker serves queries. At capacity it can wait briefly for
+ * admission while queries proceed, then report a retryable busy error.
+ * An independent maintenance monitor
+ * remains runnable during blocked stdio, requests cooperative cancellation for
+ * the exact active requests, and then bounds process exit. Kernel IPC close cancels
  * only this session's daemon work. EOF/parse failure closes the authenticated
  * session. A transport failure before the application frame is sent replaces
  * the daemon client and retries once. Sent or repeated failures terminate the

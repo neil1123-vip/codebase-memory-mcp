@@ -53,7 +53,7 @@
       },
       {
         "id": "contracts",
-        "paths": ["tests/**/*.{sh,py,json,txt,ps1}"],
+        "paths": ["tests/**/*.{sh,py,json,txt,ps1}", "/tests/fixtures/skill-routing.jsonl"],
         "action": "ignore"
       },
       {

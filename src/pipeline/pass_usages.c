@@ -132,7 +132,8 @@ static void free_import_map(const char **keys, const char **vals, int count) {
 
 /* Find the graph buffer node for an enclosing function QN, falling back to file node. */
 static const cbm_gbuf_node_t *find_enclosing_node(cbm_pipeline_ctx_t *ctx, const char *func_qn,
-                                                  const char *rel_path) {
+                                                  const char *rel_path,
+                                                  const cbm_gbuf_node_t *file) {
     const cbm_gbuf_node_t *node = NULL;
     if (func_qn && func_qn[0]) {
         node = cbm_gbuf_find_by_qn(ctx->gbuf, func_qn);
@@ -145,12 +146,7 @@ static const cbm_gbuf_node_t *find_enclosing_node(cbm_pipeline_ctx_t *ctx, const
             node = NULL;
         }
     }
-    if (!node) {
-        char *file_qn = cbm_pipeline_fqn_file(ctx->project_name, rel_path);
-        node = cbm_gbuf_find_by_qn(ctx->gbuf, file_qn);
-        free(file_qn);
-    }
-    return node;
+    return node ? node : file;
 }
 
 typedef struct {
@@ -526,6 +522,7 @@ static int resolve_usage_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *res
     cbm_pipeline_php_vendor_names_build(ctx->gbuf, ctx->project_name, rel, result, &php_vendor);
     cbm_site_file_t site;
     cbm_pipeline_site_bind_begin(&site, ctx, ctx->gbuf, rel, lang, result, site_memo, NULL);
+    const cbm_gbuf_node_t *file = cbm_pipeline_file_node(ctx->gbuf, ctx->project_name, rel);
     for (int u = 0; u < result->usages.count; u++) {
         CBMUsage *usage = &result->usages.items[u];
         const CBMVbUsageMember *vb = cbm_vb_usage_member(result, u);
@@ -534,10 +531,10 @@ static int resolve_usage_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *res
         if (!usage->ref_name || cbm_pipeline_is_grouped_sql_usage(usage)) {
             continue;
         }
-        const cbm_gbuf_node_t *src = find_enclosing_node(ctx, usage->enclosing_func_qn, rel);
+        const cbm_gbuf_node_t *src = find_enclosing_node(ctx, usage->enclosing_func_qn, rel, file);
         /* Native Go platform variants can share a QN, but not a source file. */
         if (lang == CBM_LANG_GO && src && (!src->file_path || strcmp(src->file_path, rel) != 0)) {
-            src = find_enclosing_node(ctx, NULL, rel);
+            src = file;
         }
         if (!src) {
             continue;
@@ -781,13 +778,14 @@ static int resolve_throw_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *res
                                const char *rel, const char *module_qn, const char **imp_keys,
                                const char **imp_vals, int imp_count, CBMLanguage lang) {
     int resolved = 0;
+    const cbm_gbuf_node_t *file = cbm_pipeline_file_node(ctx->gbuf, ctx->project_name, rel);
     for (int t = 0; t < result->throws.count; t++) {
         CBMThrow *thr = &result->throws.items[t];
         if (!thr->exception_name || !thr->enclosing_func_qn) {
             continue;
         }
 
-        const cbm_gbuf_node_t *src = find_enclosing_node(ctx, thr->enclosing_func_qn, rel);
+        const cbm_gbuf_node_t *src = find_enclosing_node(ctx, thr->enclosing_func_qn, rel, file);
         if (!src) {
             continue;
         }
@@ -825,6 +823,7 @@ static int resolve_rw_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *result
                             const char *module_qn, const char **imp_keys, const char **imp_vals,
                             int imp_count, CBMLanguage lang) {
     int resolved = 0;
+    const cbm_gbuf_node_t *file = cbm_pipeline_file_node(ctx->gbuf, ctx->project_name, rel);
     cbm_pipeline_lsp_field_index_t field_index = {0};
     bool field_index_ready =
         cbm_pipeline_lsp_field_index_build(&result->resolved_calls, &field_index);
@@ -835,10 +834,10 @@ static int resolve_rw_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *result
             continue;
         }
 
-        const cbm_gbuf_node_t *src = find_enclosing_node(ctx, rw->enclosing_func_qn, rel);
+        const cbm_gbuf_node_t *src = find_enclosing_node(ctx, rw->enclosing_func_qn, rel, file);
         /* Native Go platform variants can share a QN, but not a source file. */
         if (lang == CBM_LANG_GO && src && (!src->file_path || strcmp(src->file_path, rel) != 0)) {
-            src = find_enclosing_node(ctx, NULL, rel);
+            src = file;
         }
         if (!src) {
             continue;
@@ -1044,12 +1043,15 @@ static int pass_usages_files(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *fil
                                                        pu_module_is_dir(files[i].language));
 
         cbm_registry_caller_file_begin(ctx->gbuf, rel);
+        /* All three walks share the same module and import map. */
+        cbm_registry_resolve_cache_begin(CBM_SZ_64);
         usage_resolved += resolve_usage_edges(ctx, result, rel, module_qn, imp_keys, imp_vals,
                                               imp_count, files[i].language, site_memo);
         throw_resolved += resolve_throw_edges(ctx, result, rel, module_qn, imp_keys, imp_vals,
                                               imp_count, files[i].language);
         rw_resolved += resolve_rw_edges(ctx, result, rel, module_qn, imp_keys, imp_vals, imp_count,
                                         files[i].language);
+        cbm_registry_resolve_cache_end();
         cbm_registry_caller_file_end();
 
         free(module_qn);

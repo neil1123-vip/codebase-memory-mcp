@@ -103,6 +103,8 @@ typedef struct {
      * the frozen build's incremental base (base_db). */
     bool artifact_requested;
     bool artifact_graph;
+    const char *bundle_dir;
+    const char *bundle_platform;
     cbm_ti_receipt_t receipt;
     char base_db[4096];
     cbm_pipeline_frozen_route_t route;
@@ -132,6 +134,7 @@ bool te_cancelled(void *context); /* te_ctx_t, used by cancellable suboperations
 bool te_work_dir(te_ctx_t *c);
 bool te_snapshot(te_ctx_t *c);
 void te_snapshot_free(te_ctx_t *c);
+void te_remove_graph(const char *db_path);
 
 /* test_impact_engine_artifact.c */
 bool te_db_digest(const char *db_path, char hex[65]);

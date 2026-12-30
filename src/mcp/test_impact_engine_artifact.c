@@ -13,9 +13,15 @@
  */
 #include "mcp/test_impact_engine_internal.h"
 
+#include "foundation/arena.h"
 #include "foundation/compat_fs.h"
+#include "foundation/constants.h"
 #include "foundation/mem_core.h"
+#include "foundation/path_syntax_internal.h"
 #include "foundation/platform.h"
+#include "foundation/sha256.h"
+#include "foundation/win_utf8.h"
+#include "foundation/workspace.h"
 #include "mcp/test_impact_artifact.h"
 #include "pipeline/artifact.h"
 #include "store/store_graph_digest.h"
@@ -23,6 +29,10 @@
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
+#ifndef _WIN32
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 enum { TA_FILE_MAX = 512 << 20 };
 
@@ -211,28 +221,176 @@ static void te_reject(te_ctx_t *c, cbm_test_result_evidence_reason_t reason, con
     te_note(c, why);
 }
 
+static bool te_absolute(const char *path) {
+#ifdef _WIN32
+    return cbm_path_windows_absolute(path, strlen(path)) == CBM_PATH_SYNTAX_OK;
+#else
+    return path[0] == '/';
+#endif
+}
+
+static bool te_cache_root(char *path, char *root) {
+    if (!te_absolute(path) || !cbm_canonical_path(path, root, CBM_SZ_4K)) {
+        return false;
+    }
+#ifdef _WIN32
+    cbm_normalize_path_sep(path);
+    cbm_normalize_path_sep(root);
+#endif
+    size_t len = strlen(path);
+    while (len > SKIP_ONE && path[len - SKIP_ONE] == '/') {
+        path[--len] = '\0';
+    }
+#ifdef _WIN32
+    /* A junction or a reparse point on an ancestor can redirect the pin. */
+    if (!cbm_win_paths_equal_nocase(path, root)) {
+        return false;
+    }
+    char *start = path + CBM_SZ_3;
+    if (path[0] == '/') {
+        start = strchr(path + PAIR_LEN, '/');
+        if (!start) {
+            return false;
+        }
+        start++;
+    }
+    for (char *end = strchr(start, '/'); end; end = strchr(end + SKIP_ONE, '/')) {
+        *end = '\0';
+        cbm_path_info_t info;
+        bool ok = cbm_path_info_utf8(path, &info) == 0 && !info.is_symlink && info.is_directory;
+        *end = '/';
+        if (!ok) {
+            return false;
+        }
+    }
+    return true;
+#else
+    struct stat st;
+    return strcmp(path, root) == 0 && lstat(path, &st) == 0 && st.st_uid == getuid() &&
+           !(st.st_mode & (S_IWGRP | S_IWOTH));
+#endif
+}
+
+/* Read one atomic pin per selection. A new receipt gets its own directory. */
+static bool te_cached_bundle(const char *repo, char *cache, const char *commit, char *dir,
+                             char *pin) {
+    char directory[CBM_SZ_4K];
+    cbm_path_info_t info;
+    if (!te_cache_root(cache, directory) || cbm_path_within_root(repo, directory) ||
+        cbm_path_within_root(directory, repo) || cbm_path_info_utf8(cache, &info) != 0 ||
+        info.is_symlink || !info.is_directory) {
+        return false;
+    }
+    char name[CBM_SHA256_HEX_LEN + sizeof(".sha256")];
+    int n = snprintf(name, sizeof(name), "%s.sha256", commit);
+    if (n < 0 || (size_t)n >= sizeof(name)) {
+        return false;
+    }
+    FILE *file = cbm_fopen_indexed_source(directory, name);
+    if (!file) {
+        return false;
+    }
+    size_t len = fread(pin, sizeof(*pin), CBM_SHA256_HEX_LEN, file);
+    int end = fgetc(file);
+    if (end == '\n') {
+        end = fgetc(file);
+    }
+    bool ok = len == CBM_SHA256_HEX_LEN && end == EOF && !ferror(file);
+    pin[len] = '\0';
+    unsigned char digest[CBM_SHA256_DIGEST_LEN];
+    if (fclose(file) != 0 || !ok || !ta_unhex(pin, digest)) {
+        return false;
+    }
+    n = snprintf(dir, CBM_SZ_4K, "%s/%s", directory, pin);
+    return n > 0 && n < CBM_SZ_4K && cbm_path_info_utf8(dir, &info) == 0 && info.is_directory &&
+           !info.is_symlink;
+}
+
+static bool te_host_paths(const char *repo, const char *commit, char *dir, char *pin) {
+    char cache[CBM_SZ_4K];
+    if (!cbm_native_getenv("CBM_TEST_IMPACT_CACHE", cache, sizeof(cache), "") ||
+        !cbm_native_getenv("CBM_TEST_IMPACT_BUNDLE", dir, CBM_SZ_4K, "") ||
+        !cbm_native_getenv("CBM_TEST_IMPACT_RECEIPT_SHA256", pin, CBM_SHA256_HEX_LEN + SKIP_ONE,
+                           "")) {
+        return false;
+    }
+    if (cache[0]) {
+        return !dir[0] && !pin[0] && te_cached_bundle(repo, cache, commit, dir, pin);
+    }
+    unsigned char digest[CBM_SHA256_DIGEST_LEN];
+    return te_absolute(dir) && ta_unhex(pin, digest);
+}
+
+/* Only the process owner can pin a local bundle. Never take these values
+ * from request settings, the checked-out repository or the bundle itself. */
+static bool te_host_bundle(te_ctx_t *c, char *pin) {
+    const cbm_test_impact_request_t *rq = c->rq;
+    char repo[CBM_SZ_4K];
+    char expected[sizeof(repo)];
+    char actual[sizeof(repo)];
+    if (rq->config_path || rq->artifact_commit || rq->artifact_verified || rq->platform ||
+        !cbm_native_getenv("CBM_TEST_IMPACT_REPO", repo, sizeof(repo), NULL) ||
+        !te_absolute(repo) || !cbm_canonical_path(repo, expected, sizeof(expected)) ||
+        !cbm_canonical_path(c->id->root, actual, sizeof(actual)) || strcmp(expected, actual) != 0) {
+        return false;
+    }
+    c->artifact_requested = true;
+    char dir[sizeof(repo)];
+    char platform[sizeof(c->receipt.platform)];
+    if (!te_host_paths(actual, c->id->merge_base, dir, pin) ||
+        !cbm_native_getenv("CBM_TEST_IMPACT_PLATFORM", platform, sizeof(platform), NULL) ||
+        !platform[0]) {
+        te_reject(c, CBM_TEST_RESULT_EVIDENCE_SOURCE_UNVERIFIED,
+                  "artifact: missing or invalid host bundle settings or merge-base pin");
+        return false;
+    }
+    c->bundle_dir = cbm_arena_strdup(&c->arena, dir);
+    c->bundle_platform = cbm_arena_strdup(&c->arena, platform);
+    return (c->bundle_dir && c->bundle_platform) || te_oom(c);
+}
+
+static bool te_verified_receipt(te_ctx_t *c) {
+    const cbm_test_impact_request_t *rq = c->rq;
+    char pin[CBM_SHA256_HEX_LEN + SKIP_ONE];
+    if (!rq->artifact_dir) {
+        if (!te_host_bundle(c, pin)) {
+            return false;
+        }
+    } else {
+        c->artifact_requested = true;
+        if (!rq->artifact_verified || !rq->artifact_commit) {
+            te_reject(c, CBM_TEST_RESULT_EVIDENCE_SOURCE_UNVERIFIED,
+                      "artifact: the caller did not verify the bundle's source; ignored");
+            return false;
+        }
+        c->bundle_dir = rq->artifact_dir;
+        c->bundle_platform = rq->platform;
+    }
+    cbm_ti_receipt_status_t status =
+        cbm_ti_receipt_read(c->bundle_dir, rq->artifact_dir ? NULL : pin, &c->receipt);
+    if (status == CBM_TI_RECEIPT_MISMATCH) {
+        te_reject(c, CBM_TEST_RESULT_EVIDENCE_SOURCE_UNVERIFIED,
+                  "artifact: the receipt does not match the host pin");
+        return false;
+    }
+    if (status != CBM_TI_RECEIPT_OK) {
+        te_reject(c, CBM_TEST_RESULT_EVIDENCE_METADATA_INVALID,
+                  "artifact: the bundle's receipt is missing or invalid");
+        return false;
+    }
+    if (rq->artifact_dir && strcmp(c->receipt.commit, rq->artifact_commit) != 0) {
+        te_reject(c, CBM_TEST_RESULT_EVIDENCE_COMMIT_MISMATCH,
+                  "artifact: the receipt names another commit than the verified source");
+        return false;
+    }
+    return true;
+}
+
 /* Before the snapshot: a verified bundle of the merge base becomes the frozen
  * build's incremental base. */
 bool te_artifact_graph(te_ctx_t *c) {
-    const cbm_test_impact_request_t *rq = c->rq;
-    if (!rq->artifact_dir) {
-        return true;
-    }
-    c->artifact_requested = true;
-    if (!rq->artifact_verified || !rq->artifact_commit) {
-        te_reject(c, CBM_TEST_RESULT_EVIDENCE_SOURCE_UNVERIFIED,
-                  "artifact: the caller did not verify the bundle's source; ignored");
-        return true;
-    }
-    if (cbm_ti_receipt_read(rq->artifact_dir, &c->receipt) != CBM_TI_RECEIPT_OK) {
-        te_reject(c, CBM_TEST_RESULT_EVIDENCE_METADATA_INVALID,
-                  "artifact: the bundle's receipt is missing or invalid");
-        return true;
-    }
-    if (strcmp(c->receipt.commit, rq->artifact_commit) != 0) {
-        te_reject(c, CBM_TEST_RESULT_EVIDENCE_COMMIT_MISMATCH,
-                  "artifact: the receipt names another commit than the verified source");
-        return true;
+    if (!te_verified_receipt(c)) {
+        return !c->oom;
     }
     /* v1 admits only the merge base's own bundle: an older ancestor's map
      * cannot see what main changed since (recorded follow-up). */
@@ -243,9 +401,8 @@ bool te_artifact_graph(te_ctx_t *c) {
     }
     snprintf(c->base_db, sizeof(c->base_db), "%s/graph/base.db", c->work_dir);
     const char *why = NULL;
-    if (!te_bundle_import(rq->artifact_dir, &c->receipt, c->base_db, &why)) {
-        (void)cbm_unlink(c->base_db);
-        (void)cbm_remove_db_sidecars(c->base_db);
+    if (!te_bundle_import(c->bundle_dir, &c->receipt, c->base_db, &why)) {
+        te_remove_graph(c->base_db);
         c->base_db[0] = '\0';
         te_reject(c, CBM_TEST_RESULT_EVIDENCE_CONTENT_MISMATCH, why);
         return true;
@@ -256,7 +413,6 @@ bool te_artifact_graph(te_ctx_t *c) {
 
 /* After the snapshot: the receipt policy decides whether the map narrows. */
 bool te_artifact_coverage(te_ctx_t *c) {
-    const cbm_test_impact_request_t *rq = c->rq;
     if (!c->artifact_graph) {
         return true;
     }
@@ -265,15 +421,16 @@ bool te_artifact_coverage(te_ctx_t *c) {
                   "artifact: the bundle carries no coverage map");
         return true;
     }
-    char dir[4200];
-    snprintf(dir, sizeof(dir), "%s/%s", rq->artifact_dir, CBM_TI_COVERAGE_DIR);
-    if (!te_load_map(dir, &c->coverage, &c->coverage_meta, &c->coverage_meta_len)) {
+    char dir[CBM_SZ_4K];
+    int n = snprintf(dir, sizeof(dir), "%s/%s", c->bundle_dir, CBM_TI_COVERAGE_DIR);
+    if (n < 0 || (size_t)n >= sizeof(dir) ||
+        !te_load_map(dir, &c->coverage, &c->coverage_meta, &c->coverage_meta_len)) {
         te_reject(c, CBM_TEST_RESULT_EVIDENCE_FORMAT_UNSUPPORTED,
                   "artifact: the coverage map could not be read");
         return true;
     }
     char compatibility[65] = "";
-    if (!te_compatibility(c, rq->platform, compatibility)) {
+    if (!te_compatibility(c, c->bundle_platform, compatibility)) {
         te_reject(c, CBM_TEST_RESULT_EVIDENCE_COMPATIBILITY_MISMATCH,
                   "artifact: no platform to judge the map's compatibility by");
         return true;
@@ -291,8 +448,8 @@ bool te_artifact_coverage(te_ctx_t *c) {
                   "artifact: the imported graph could not be digested");
         return true;
     }
-    cbm_coverage_receipt_context_t context = {.source_verified = rq->artifact_verified,
-                                              .trusted_commit = rq->artifact_commit,
+    cbm_coverage_receipt_context_t context = {.source_verified = c->artifact_graph,
+                                              .trusted_commit = c->id->merge_base,
                                               .ancestor_verified =
                                                   strcmp(c->receipt.commit, c->id->merge_base) == 0,
                                               .ancestor_commit = c->receipt.commit,
@@ -556,6 +713,30 @@ static bool te_publish_fail(te_ctx_t *c, const char *why) {
     return false;
 }
 
+static bool te_publish_coverage_map(const cbm_test_impact_publish_t *p, cbm_ti_receipt_t *r) {
+    enum { COVERAGE_PATH_CAP = 4200, COVERAGE_DIR_MODE = 0755 };
+    char dir[COVERAGE_PATH_CAP];
+    (void)snprintf(dir, sizeof(dir), "%s/%s", p->out_dir, CBM_TI_COVERAGE_DIR);
+    static const char *const files[] = {"functions.tsv", "tests.tsv", "meta.json"};
+    char *sums[] = {r->functions_sha256, r->tests_sha256, r->metadata_sha256};
+    bool ok = cbm_mkdir_p(dir, COVERAGE_DIR_MODE);
+    for (size_t i = 0; ok && i < sizeof(files) / sizeof(*files); i++) {
+        char from[COVERAGE_PATH_CAP];
+        char to[COVERAGE_PATH_CAP];
+        (void)snprintf(from, sizeof(from), "%s/%s", p->coverage_dir, files[i]);
+        (void)snprintf(to, sizeof(to), "%s/%s", dir, files[i]);
+        ok = te_copy_file(from, to) && cbm_ti_sha256_file(to, sums[i]);
+    }
+    cbm_coverage_map_t *map = NULL;
+    char *meta = NULL;
+    size_t meta_len = 0;
+    ok = ok && te_load_map(dir, &map, &meta, &meta_len) &&
+         cbm_coverage_map_metadata_matches(map, meta, meta_len, r->commit);
+    cbm_coverage_map_free(map);
+    cbm_free(CBM_MEM_CLASS_OTHER, meta);
+    return ok;
+}
+
 /* The bundle of the checked-out commit. c->rq is the request te_work_dir,
  * te_git, te_config and te_snapshot read (base_ref = HEAD). */
 bool te_publish(te_ctx_t *c, const cbm_test_impact_publish_t *p) {
@@ -570,11 +751,10 @@ bool te_publish(te_ctx_t *c, const cbm_test_impact_publish_t *p) {
     if (p->previous_dir) {
         const char *why = NULL;
         snprintf(c->base_db, sizeof(c->base_db), "%s/graph/base.db", c->work_dir);
-        if (cbm_ti_receipt_read(p->previous_dir, &previous) != CBM_TI_RECEIPT_OK ||
+        if (cbm_ti_receipt_read(p->previous_dir, NULL, &previous) != CBM_TI_RECEIPT_OK ||
             !te_bundle_import(p->previous_dir, &previous, c->base_db, &why)) {
             /* An unusable previous bundle only costs time: build in full. */
-            (void)cbm_unlink(c->base_db);
-            (void)cbm_remove_db_sidecars(c->base_db);
+            te_remove_graph(c->base_db);
             c->base_db[0] = '\0';
             memset(&previous, 0, sizeof(previous));
         }
@@ -596,38 +776,19 @@ bool te_publish(te_ctx_t *c, const cbm_test_impact_publish_t *p) {
     snprintf(r.platform, sizeof(r.platform), "%s", p->platform ? p->platform : "");
     char check[4200];
     snprintf(check, sizeof(check), "%s/graph/check.db", c->work_dir);
-    if (cbm_artifact_import(p->out_dir, check) != 0 || !te_db_digest(check, r.graph_sha256) ||
-        !te_db_content_digest(check, r.graph_content_sha256, r.graph_topology_sha256)) {
+    bool exported = cbm_artifact_import(p->out_dir, check) == 0 &&
+                    te_db_digest(check, r.graph_sha256) &&
+                    te_db_content_digest(check, r.graph_content_sha256, r.graph_topology_sha256);
+    te_remove_graph(check);
+    if (!exported) {
         return te_publish_fail(c, "publish: the exported graph does not import");
     }
-    (void)cbm_unlink(check);
-    (void)cbm_remove_db_sidecars(check);
+    int64_t carried = previous.has_coverage ? previous.oldest_observation_at : 0;
     if (p->coverage_dir) {
-        char dir[4200];
-        snprintf(dir, sizeof(dir), "%s/%s", p->out_dir, CBM_TI_COVERAGE_DIR);
-        static const char *const files[] = {"functions.tsv", "tests.tsv", "meta.json"};
-        char *sums[] = {r.functions_sha256, r.tests_sha256, r.metadata_sha256};
-        bool ok = cbm_mkdir_p(dir, 0755);
-        for (size_t i = 0; ok && i < 3; i++) {
-            char from[4200];
-            char to[4200];
-            snprintf(from, sizeof(from), "%s/%s", p->coverage_dir, files[i]);
-            snprintf(to, sizeof(to), "%s/%s", dir, files[i]);
-            ok = te_copy_file(from, to) && cbm_ti_sha256_file(to, sums[i]);
-        }
-        cbm_coverage_map_t *map = NULL;
-        char *meta = NULL;
-        size_t meta_len = 0;
-        ok = ok && te_load_map(dir, &map, &meta, &meta_len) &&
-             cbm_coverage_map_metadata_matches(map, meta, meta_len, r.commit);
-        cbm_coverage_map_free(map);
-        cbm_free(CBM_MEM_CLASS_OTHER, meta);
-        if (!ok) {
+        if (!te_publish_coverage_map(p, &r)) {
             return te_publish_fail(c, "publish: the coverage map is not this commit's");
         }
-        r.oldest_observation_at = p->observed_at > 0      ? p->observed_at
-                                  : previous.has_coverage ? previous.oldest_observation_at
-                                                          : 0;
+        r.oldest_observation_at = p->observed_at > 0 ? p->observed_at : carried;
         if (r.oldest_observation_at <= 0 ||
             !te_compatibility(c, p->platform, r.compatibility_sha256)) {
             return te_publish_fail(c, "publish: the map's observation time or platform is unknown");

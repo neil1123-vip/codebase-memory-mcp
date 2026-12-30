@@ -32,6 +32,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from mcp_stdio import McpServer, wait_projects_with_stats  # noqa: E402
@@ -164,6 +165,20 @@ def run_product(argv, cwd, env, timeout=120):
     if os.name == "nt" and argv and argv[0].startswith("\\\\?\\"):
         options["executable"] = argv[0]
     return subprocess.run(argv, **options)
+
+
+def check_uninstalled(installed, result):
+    if result.returncode != 0:
+        return "uninstall rc=%d output=%r" % (result.returncode, result.stdout[-1200:])
+    if os.path.exists(installed):
+        return "uninstall retained the installed executable"
+    # A running Windows image is still mapped when the CLI hands off cleanup.
+    deadline = time.monotonic() + 10
+    while any(name.startswith(".cbm-backup-") for name in os.listdir(os.path.dirname(installed))):
+        if time.monotonic() >= deadline:
+            return "uninstall retained the retired executable"
+        time.sleep(0.05)
+    return None
 
 
 def verify_relocated_runtime(binary, work):
@@ -304,11 +319,51 @@ def verify_relocated_runtime(binary, work):
         runtime_dir,
         env,
     )
-    if uninstall.returncode != 0:
-        return fail("long-path uninstall rc=%d output=%r" % (
-            uninstall.returncode, uninstall.stdout[-1200:]))
-    if os.path.exists(installed_extended):
-        return fail("long-path uninstall retained the installed executable")
+    error = check_uninstalled(installed_extended, uninstall)
+    if error:
+        return fail("long-path " + error)
+
+    # install.ps1 supplies --dir, but users invoke the installed binary without it.
+    default = os.path.join(env["LOCALAPPDATA"], "Programs", "codebase-memory-mcp")
+    installed = os.path.join(default, "codebase-memory-mcp.exe")
+    publish = run_product(
+        [relocated, "install", "--force", "--skip-config", "--yes", "--dir=" + default],
+        runtime_dir, env)
+    if publish.returncode or not stop_runtime_daemon():
+        return fail("default install failed: %r" % publish.stdout[-1200:])
+    legacy = os.path.join(env["HOME"], ".local", "bin", os.path.basename(installed))
+    os.makedirs(os.path.dirname(legacy), exist_ok=True)
+    with open(legacy, "xb") as stream:
+        stream.write(sentinel)
+    # A spelling alias must still resolve to the running file, even without DOS short names.
+    config = os.path.join(env["HOME"], ".claude.json")
+    keep = {"other": {"command": "unrelated"}}
+    with open(config, "w", encoding="utf-8") as stream:
+        json.dump({"mcpServers": {**keep, "codebase-memory-mcp": {"command": installed, "args": []}}},
+                  stream)
+    env["LOCALAPPDATA"] = os.path.join(env["LOCALAPPDATA"], ".")
+    preview = run_product([installed, "uninstall", "--dry-run", "--yes"], runtime_dir, env)
+    if preview.returncode or not os.path.isfile(installed) or (
+            installed.replace("\\", "/") not in preview.stdout.replace("\\", "/").replace("/./", "/")):
+        return fail("default uninstall preview did not identify itself: %r" % preview.stdout[-1200:])
+    alias = installed + ".link"
+    os.link(installed, alias)
+    refused = run_product([installed, "uninstall", "--yes"], runtime_dir, env)
+    if not refused.returncode or not os.path.samefile(installed, alias):
+        return fail("default uninstall did not reject a hard-linked executable")
+    os.unlink(alias)
+    uninstall = run_product([installed, "uninstall", "--yes"], runtime_dir, env)
+    error = check_uninstalled(installed, uninstall)
+    if error:
+        return fail("default " + error)
+    with open(config, encoding="utf-8") as stream:
+        if json.load(stream)["mcpServers"] != keep:
+            return fail("default uninstall did not remove just the owned MCP entry")
+    if "from the current-user PATH" not in uninstall.stdout:
+        return fail("default uninstall did not remove its PATH entry")
+    with open(legacy, "rb") as stream:
+        if stream.read() != sentinel:
+            return fail("default uninstall changed the separate native install")
     stop_runtime_daemon()
     return None
 

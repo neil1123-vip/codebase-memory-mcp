@@ -100,6 +100,34 @@ class SupervisorDeadlineTests(unittest.TestCase):
             self.assertEqual(second.outbox.put.call_count, 2)
             self.assertEqual(second.outbox.put.call_args.args[0]["method"], "tools/list")
 
+    def test_tool_refresh_only_after_successful_recovery(self):
+        supervisor = cbm.Supervisor([])
+        supervisor.output = Mock()
+        supervisor.child = Mock(generation=1)
+        supervisor.child.proc.pid = 1
+        supervisor.ready = True
+        supervisor.accept({"id": 1, "method": "initialize"}, True)
+        caps = {"tools": {"listChanged": False}, "prompts": {"listChanged": False}}
+        supervisor.receive({"id": supervisor.initializing, "result": {"capabilities": caps}})
+        supervisor.output.assert_called_once_with({"id": 1, "result": {"capabilities": {
+            "tools": {"listChanged": True}, "prompts": {"listChanged": False}}}}, True)
+        supervisor.output.reset_mock()
+        with patch.object(cbm, "Child", return_value=supervisor.child), patch.object(cbm, "log"):
+            supervisor.lost("before initialized")
+            supervisor.launch()
+            supervisor.receive({"id": supervisor.bootstrap, "result": {"capabilities": caps}})
+            supervisor.accept({"method": "notifications/initialized"}, True)
+            supervisor.lost("restart")
+            supervisor.launch()
+            supervisor.receive({"id": supervisor.bootstrap, "error": {"code": -32602}})
+            supervisor.output.assert_not_called()
+            supervisor.launch()
+            recovered = {"id": supervisor.bootstrap, "result": {"capabilities": caps}}
+            supervisor.receive(recovered)
+            supervisor.receive(recovered)
+        supervisor.output.assert_called_once_with(
+            {"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
+
     def test_first_handshake_expires_even_between_launch_attempts(self):
         supervisor = cbm.Supervisor([])
         supervisor.output = Mock()

@@ -14901,6 +14901,7 @@ TEST(coverage_tags_reject_invalid_or_detailed_requests) {
         "[],\"scopes\":[\"src\"]",
         "[],\"include_coverage\":\"full\"",
         "[],\"call_sites\":[]",
+        "[],\"runtime_sha256\":\"digest\"",
     };
     for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
         snprintf(args, sizeof(args),
@@ -14912,6 +14913,26 @@ TEST(coverage_tags_reject_invalid_or_detailed_requests) {
         ASSERT_NOT_NULL(strstr(response, "\"isError\":true"));
         ASSERT_NOT_NULL(strstr(response, "coverage_etags"));
         free(response);
+    }
+    /* A client asking for a summary must be able to retry without losing scope evidence. */
+    const char *request = "{\"project\":\"test-project\",\"paths\":[\"main.go\"],"
+                          "\"diagnostics\":\"summary\",\"format\":\"json\"";
+    const char *scopes[] = {"", ",\"scopes\":[\"src\"]"};
+    for (size_t i = 0; i < sizeof(scopes) / sizeof(scopes[0]); i++) {
+        snprintf(args, sizeof(args), "%s%s,\"coverage_etags\":[]}", request, scopes[i]);
+        char *response = cbm_mcp_handle_tool(srv, "check_index_coverage", args);
+        ASSERT_NOT_NULL(response);
+        ASSERT_NOT_NULL(strstr(response, "\"isError\":true"));
+        ASSERT_NOT_NULL(strstr(response, "Omit coverage_etags"));
+        free(response);
+
+        snprintf(args, sizeof(args), "%s%s}", request, scopes[i]);
+        yyjson_doc *doc = runtime_archive_test_call(srv, "check_index_coverage", args);
+        ASSERT_NOT_NULL(doc);
+        yyjson_val *root = yyjson_doc_get_root(doc);
+        ASSERT_TRUE(yyjson_equals_str(yyjson_ptr_get(root, "/paths/0/path"), "main.go"));
+        ASSERT_EQ(yyjson_arr_size(yyjson_obj_get(root, "scopes")), i);
+        yyjson_doc_free(doc);
     }
     cbm_mcp_server_free(srv);
     cleanup_snippet_dir(tmp);

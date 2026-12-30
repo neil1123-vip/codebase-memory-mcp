@@ -1307,6 +1307,7 @@ static bool runtime_test_fixture_start_failed(const char *tag, const char *stage
 static bool runtime_test_fixture_permanent = false;
 static bool runtime_test_fixture_reserve_control_connection;
 static bool runtime_test_fixture_evict_idle_on_capacity;
+static bool runtime_test_fixture_reserve_optional_connection;
 static const char *runtime_test_fixture_cache_directory;
 
 typedef struct {
@@ -1386,6 +1387,7 @@ static bool runtime_test_fixture_start_configured(
         .permanent = runtime_test_fixture_permanent,
         .reserve_control_connection = runtime_test_fixture_reserve_control_connection,
         .evict_idle_on_capacity = runtime_test_fixture_evict_idle_on_capacity,
+        .reserve_optional_connection = runtime_test_fixture_reserve_optional_connection,
     };
     if (application) {
         config.application = *application;
@@ -6333,15 +6335,14 @@ TEST(daemon_runtime_copied_image_fallback_accepts_identical_and_rejects_changed)
         runtime_test_probe_daemon_start(&identical_daemon, "copied-identical", "2.4.0", false);
     cbm_daemon_build_identity_t identity = runtime_test_identity("2.4.0", identical_daemon.build);
     char identical_path[RUNTIME_TEST_PATH_CAP] = {0};
-    int identical_path_written = identical_started
 #ifdef _WIN32
-                                     ? snprintf(identical_path, sizeof(identical_path),
-                                                "%s/client-copy.exe",
-                                                identical_daemon.fixture.parent)
+    const char *copy_format = "%s/client-copy.exe";
 #else
-                                     ? snprintf(identical_path, sizeof(identical_path),
-                                                "%s/client-copy", identical_daemon.fixture.parent)
+    const char *copy_format = "%s/client-copy";
 #endif
+    int identical_path_written = identical_started
+                                     ? snprintf(identical_path, sizeof(identical_path), copy_format,
+                                                identical_daemon.fixture.parent)
                                      : -1;
     bool identical_copied = identical_path_written > 0 &&
                             identical_path_written < (int)sizeof(identical_path) &&
@@ -6409,8 +6410,9 @@ TEST(daemon_runtime_copied_image_fallback_accepts_identical_and_rejects_changed)
     PASS();
 }
 
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__APPLE__) || defined(__linux__)
 TEST(daemon_runtime_process_fingerprint_never_hashes_replacement_path) {
+#ifdef _WIN32
     char directory[RUNTIME_TEST_PATH_CAP] = {0};
     char image_path[RUNTIME_TEST_PATH_CAP] = {0};
     char replacement_path[RUNTIME_TEST_PATH_CAP] = {0};
@@ -6483,11 +6485,7 @@ TEST(daemon_runtime_process_fingerprint_never_hashes_replacement_path) {
     ASSERT_TRUE(ready);
     ASSERT_TRUE(stopped);
     ASSERT_TRUE(replacement_safe);
-    ASSERT_TRUE(!fingerprinted || strcmp(observed, replacement) != 0);
-    PASS();
-}
-#elif defined(__APPLE__) || defined(__linux__)
-TEST(daemon_runtime_process_fingerprint_never_hashes_replacement_path) {
+#else
     char directory[RUNTIME_TEST_PATH_CAP] = {0};
     char image_path[RUNTIME_TEST_PATH_CAP] = {0};
     char replacement_path[RUNTIME_TEST_PATH_CAP] = {0};
@@ -6544,6 +6542,7 @@ TEST(daemon_runtime_process_fingerprint_never_hashes_replacement_path) {
      * mapped executable. If the old vnode no longer has an openable path we
      * must fail closed; resolving and hashing the new path is forbidden. */
     ASSERT_TRUE(!fingerprinted || strcmp(observed, original) == 0);
+#endif
 #endif
     ASSERT_TRUE(!fingerprinted || strcmp(observed, replacement) != 0);
     PASS();
@@ -7257,6 +7256,58 @@ TEST(daemon_runtime_control_connection_reports_full_client_pool) {
     PASS();
 }
 
+TEST(daemon_runtime_optional_reserve_preserves_ordinary_capacity) {
+    cbm_daemon_build_identity_t identity =
+        runtime_test_identity("2.4.0", runtime_test_self_build());
+    runtime_test_fixture_t fixture;
+    runtime_test_fixture_reserve_control_connection = true;
+    runtime_test_fixture_reserve_optional_connection = true;
+    bool started = runtime_test_fixture_start_limited(&fixture, "optional-pool", &identity, 1);
+    runtime_test_fixture_reserve_optional_connection = false;
+    runtime_test_fixture_reserve_control_connection = false;
+    ASSERT_TRUE(started);
+
+    uint32_t timeout_ms = RUNTIME_TEST_TIMEOUT_MS;
+    cbm_daemon_runtime_connect_result_t result = {0};
+    cbm_daemon_runtime_client_t *ordinary =
+        cbm_daemon_runtime_client_connect(fixture.endpoint, &identity, timeout_ms, &result);
+    cbm_daemon_runtime_client_t *extra =
+        cbm_daemon_runtime_client_connect(fixture.endpoint, &identity, timeout_ms, &result);
+    bool ordinary_overflow_rejected =
+        !extra && result.status == CBM_DAEMON_RUNTIME_CONNECT_REJECTED;
+    if (extra) {
+        (void)cbm_daemon_runtime_client_close(extra, timeout_ms);
+    }
+    bool overflow_drained =
+        cbm_daemon_runtime_service_wait_for_connections(fixture.service, 1, timeout_ms);
+    cbm_daemon_runtime_client_t *reserved = cbm_daemon_runtime_client_connect_optional(
+        fixture.endpoint, &identity, timeout_ms, &result);
+
+    bool ordinary_released = ordinary && cbm_daemon_runtime_client_close(ordinary, timeout_ms);
+    bool ordinary_drained =
+        cbm_daemon_runtime_service_wait_for_connections(fixture.service, 1, timeout_ms);
+    ordinary = cbm_daemon_runtime_client_connect(fixture.endpoint, &identity, timeout_ms, &result);
+    bool ordinary_replaced = ordinary && result.status == CBM_DAEMON_RUNTIME_CONNECT_ACCEPTED;
+    bool reserve_released = reserved && cbm_daemon_runtime_client_close(reserved, timeout_ms);
+    bool reserve_drained =
+        cbm_daemon_runtime_service_wait_for_connections(fixture.service, 1, timeout_ms);
+    reserved = cbm_daemon_runtime_client_connect_optional(fixture.endpoint, &identity, timeout_ms,
+                                                          &result);
+    bool reserve_reused = reserved && result.status == CBM_DAEMON_RUNTIME_CONNECT_ACCEPTED;
+    if (reserved) {
+        (void)cbm_daemon_runtime_client_close(reserved, timeout_ms);
+    }
+    if (ordinary) {
+        (void)cbm_daemon_runtime_client_close(ordinary, timeout_ms);
+    }
+    runtime_test_fixture_finish(&fixture);
+
+    ASSERT_TRUE(ordinary_overflow_rejected && overflow_drained);
+    ASSERT_TRUE(ordinary_released && ordinary_drained && ordinary_replaced);
+    ASSERT_TRUE(reserve_released && reserve_drained && reserve_reused);
+    PASS();
+}
+
 SUITE(daemon_runtime) {
 #ifdef CBM_ENABLE_TEST_SEAMS
     /* Phase 1: in-process and same-binary lifecycle/IPC/cancellation tests.
@@ -7320,6 +7371,7 @@ SUITE(daemon_runtime) {
     RUN_TEST(daemon_runtime_idle_request_join_does_not_block_another_connection);
 #endif
     RUN_TEST(daemon_runtime_capacity_evicts_oldest_idle_client);
+    RUN_TEST(daemon_runtime_optional_reserve_preserves_ordinary_capacity);
     RUN_TEST(daemon_runtime_idle_client_polls_eviction_and_releases_pipe);
     RUN_TEST(daemon_runtime_capacity_reserves_pending_eviction_slot);
     RUN_TEST(daemon_runtime_capacity_rejects_when_all_clients_have_requests);

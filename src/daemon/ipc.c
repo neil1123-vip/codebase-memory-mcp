@@ -3830,6 +3830,30 @@ static int posix_held_lock_touch(int directory_fd, const process_lock_entry_t *e
     return entry ? posix_held_file_touch(directory_fd, entry->lock_name, fd) : 0;
 }
 
+/* Inodes can be reused between heartbeats. Verify the record on the descriptor we refresh. */
+static int posix_identity_marker_touch_fd(const cbm_daemon_ipc_listener_t *listener, int fd) {
+    enum { MARKER_TRANSIENT = -1, MARKER_LOST = 0, MARKER_REFRESHED = 1 };
+    struct stat status;
+    if (fstat(fd, &status) != 0) {
+        return MARKER_TRANSIENT;
+    }
+    uint8_t bytes[POSIX_SOCKET_RECORD_SIZE];
+    if (!S_ISREG(status.st_mode) || status.st_dev != listener->identity_device ||
+        status.st_ino != listener->identity_inode || status.st_size != (off_t)sizeof(bytes)) {
+        return MARKER_LOST;
+    }
+    if (!posix_fd_pread_all(fd, bytes, sizeof(bytes))) {
+        return MARKER_TRANSIENT;
+    }
+    posix_socket_record_t marker;
+    if (!posix_socket_record_decode(bytes, POSIX_SOCKET_MARKER_MAGIC, &marker) ||
+        strcmp(marker.anchor_name, listener->socket_anchor_name) != 0 ||
+        !posix_socket_identity_equal(&marker.identity, &listener->socket_identity)) {
+        return MARKER_LOST;
+    }
+    return futimens(fd, NULL) == 0 ? MARKER_REFRESHED : MARKER_TRANSIENT;
+}
+
 static int posix_identity_marker_touch(const cbm_daemon_ipc_listener_t *listener) {
     /* The marker is not held open. Classify by path first, so a symlink or
      * other replacement is loss; only then reopen it to refresh, where a
@@ -3844,15 +3868,7 @@ static int posix_identity_marker_touch(const cbm_daemon_ipc_listener_t *listener
     if (marker_fd < 0) {
         return errno == ENOENT ? 0 : -1;
     }
-    struct stat marker_status;
-    int result = -1;
-    if (fstat(marker_fd, &marker_status) == 0) {
-        /* Replaced between the lookup and the open. */
-        result = marker_status.st_dev != listener->identity_device ||
-                         marker_status.st_ino != listener->identity_inode
-                     ? 0
-                     : (futimens(marker_fd, NULL) == 0 ? 1 : -1);
-    }
+    int result = posix_identity_marker_touch_fd(listener, marker_fd);
     (void)close(marker_fd);
     return result;
 }

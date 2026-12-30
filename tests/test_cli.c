@@ -2717,11 +2717,10 @@ TEST(cli_install_dir_and_skip_config_stage_first_install_safely) {
     char codex_config[640];
     snprintf(cache_dir, sizeof(cache_dir), "%s/cache", tmpdir);
     snprintf(install_dir, sizeof(install_dir), "%s/custom/new/bin", tmpdir);
-    snprintf(target_path, sizeof(target_path),
 #ifdef _WIN32
-             "%s/codebase-memory-mcp.exe", install_dir);
+    snprintf(target_path, sizeof(target_path), "%s/codebase-memory-mcp.exe", install_dir);
 #else
-             "%s/codebase-memory-mcp", install_dir);
+    snprintf(target_path, sizeof(target_path), "%s/codebase-memory-mcp", install_dir);
 #endif
     snprintf(codex_dir, sizeof(codex_dir), "%s/.codex", tmpdir);
     snprintf(codex_config, sizeof(codex_config), "%s/config.toml", codex_dir);
@@ -3197,11 +3196,10 @@ TEST(cli_install_hooks_preference_persists_and_migrates_owned_state) {
     bool bare_scripts_enabled = cbm_file_exists(gate_path) && cbm_file_exists(session_path) &&
                                 cbm_file_exists(subagent_path);
 
-    const char *foreign_session_script =
 #ifdef _WIN32
-        "@echo off\r\nC:\\tmp\\user-owned-session-hook.cmd\r\n";
+    const char *foreign_session_script = "@echo off\r\nC:\\tmp\\user-owned-session-hook.cmd\r\n";
 #else
-        "#!/bin/sh\n/usr/bin/user-owned-session-hook\n";
+    const char *foreign_session_script = "#!/bin/sh\n/usr/bin/user-owned-session-hook\n";
 #endif
     write_test_file(session_path, foreign_session_script);
     int foreign_no_hooks_rc = cli_test_cmd_install(4, no_hooks_args);
@@ -3891,13 +3889,13 @@ TEST(cli_install_config_and_path_finish_before_guard_release) {
         .mutation_reserve_result = 1,
         .guarded_path_a = codex_config,
         .guarded_text_a = "codebase-memory-mcp",
-#ifndef _WIN32
-        /* Windows configures PATH through the user registry, not a shell rc,
-         * so the rc-file visibility guard is a POSIX-only expectation. */
-        .guarded_path_b = shell_rc,
-        .guarded_text_b = "export PATH",
-#endif
     };
+#ifndef _WIN32
+    /* Windows configures PATH through the user registry, not a shell rc,
+     * so the rc-file visibility guard is a POSIX-only expectation. */
+    fake.guarded_path_b = shell_rc;
+    fake.guarded_text_b = "export PATH";
+#endif
     cbm_cli_activation_ops_t ops = cli_activation_fake_ops(&fake);
     cbm_cli_set_activation_ops_for_test(&ops);
     cbm_set_auto_answer_for_test(-1);
@@ -9211,6 +9209,14 @@ TEST(cli_supported_agent_surfaces_match_installers) {
     PASS();
 }
 
+#ifdef _WIN32
+static const char cli_test_goose_config_dir[] = "AppData/Roaming/Block/goose/config";
+static const char cli_test_goose_config_path[] = "/AppData/Roaming/Block/goose/config/config.yaml";
+#else
+static const char cli_test_goose_config_dir[] = ".config/goose";
+static const char cli_test_goose_config_path[] = "/.config/goose/config.yaml";
+#endif
+
 TEST(cli_new_agent_install_plans_use_documented_paths) {
     char tmpdir[256];
     snprintf(tmpdir, sizeof(tmpdir), "/tmp/cli-new-agents-XXXXXX");
@@ -9240,11 +9246,7 @@ TEST(cli_new_agent_install_plans_use_documented_paths) {
         ".copilot",
         ".factory",
         ".config/crush",
-#ifdef _WIN32
-        "AppData/Roaming/Block/goose/config",
-#else
-        ".config/goose",
-#endif
+        cli_test_goose_config_dir,
         ".vibe",
         ".grok",
         ".agentty",
@@ -9277,18 +9279,11 @@ TEST(cli_new_agent_install_plans_use_documented_paths) {
         "\"factory-droid\"",
         "/.factory/mcp.json",
         "/.factory/AGENTS.md",
-#ifndef _WIN32
-        "/.factory/hooks.json",
-#endif
         "\"crush\"",
         "/.config/crush/crush.json",
         "/.config/crush/codebase-memory.md",
         "\"goose\"",
-#ifdef _WIN32
-        "/AppData/Roaming/Block/goose/config/config.yaml",
-#else
-        "/.config/goose/config.yaml",
-#endif
+        cli_test_goose_config_path,
         "/.config/goose/.goosehints",
         "\"mistral-vibe\"",
         "/.vibe/config.toml",
@@ -9309,6 +9304,10 @@ TEST(cli_new_agent_install_plans_use_documented_paths) {
             break;
         }
     }
+#ifndef _WIN32
+    if (json && !missing && !strstr(json, "/.factory/hooks.json"))
+        missing = "/.factory/hooks.json";
+#endif
     bool has_json = json != NULL;
     free(json);
     restore_test_env("COPILOT_HOME", saved_copilot);
@@ -9353,11 +9352,7 @@ TEST(cli_new_agent_configs_use_documented_schemas) {
         ".copilot",
         ".factory",
         ".config/crush",
-#ifdef _WIN32
-        "AppData/Roaming/Block/goose/config",
-#else
-        ".config/goose",
-#endif
+        cli_test_goose_config_dir,
         ".vibe",
         ".grok",
         ".agentty",
@@ -9907,6 +9902,14 @@ TEST(cli_install_preserves_hook_entries_when_scripts_unowned_issue1387) {
 }
 #endif
 
+#ifdef __APPLE__
+static const char cli_test_zed_config_dir[] = "Library/Application Support/Zed";
+#elif defined(_WIN32)
+static const char cli_test_zed_config_dir[] = "AppData/Roaming/Zed";
+#else
+static const char cli_test_zed_config_dir[] = ".config/zed";
+#endif
+
 TEST(cli_existing_agents_install_durable_child_context) {
     char tmpdir[256];
     snprintf(tmpdir, sizeof(tmpdir), "/tmp/cli-durable-agents-XXXXXX");
@@ -9933,13 +9936,7 @@ TEST(cli_existing_agents_install_durable_child_context) {
         ".openclaw",
         ".kiro/settings",
         ".config/opencode",
-#ifdef __APPLE__
-        "Library/Application Support/Zed",
-#elif defined(_WIN32)
-        "AppData/Roaming/Zed",
-#else
-        ".config/zed",
-#endif
+        cli_test_zed_config_dir,
     };
     char path[768];
     for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
@@ -9955,15 +9952,16 @@ TEST(cli_existing_agents_install_durable_child_context) {
                           "<!-- codebase-memory-mcp:end -->\n");
 
     char *plan = cbm_build_install_plan_json(tmpdir, "/usr/local/bin/codebase-memory-mcp");
+#ifdef _WIN32
+    const char *zed_agents_path = "/AppData/Roaming/Zed/AGENTS.md";
+#else
+    const char *zed_agents_path = "/.config/zed/AGENTS.md";
+#endif
     const char *const planned[] = {
         "/.openclaw/workspace/AGENTS.md",
         "/.kiro/steering/codebase-memory.md",
         "/.config/opencode/AGENTS.md",
-#ifdef _WIN32
-        "/AppData/Roaming/Zed/AGENTS.md",
-#else
-        "/.config/zed/AGENTS.md",
-#endif
+        zed_agents_path,
     };
     bool plan_ok = plan != NULL;
     for (size_t i = 0; plan_ok && i < sizeof(planned) / sizeof(planned[0]); i++) {
@@ -10063,13 +10061,7 @@ TEST(cli_durable_profiles_follow_current_vendor_paths) {
         ".factory",
         ".cline",
         ".config/kilo",
-#ifdef __APPLE__
-        "Library/Application Support/Zed",
-#elif defined(_WIN32)
-        "AppData/Roaming/Zed",
-#else
-        ".config/zed",
-#endif
+        cli_test_zed_config_dir,
     };
     char path[768];
     for (size_t i = 0U; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
@@ -12584,17 +12576,13 @@ TEST(cli_registry_installs_gitlab_and_devin_lifecycle_context) {
     char *plan = cbm_build_install_plan_json(tmpdir, binary_path);
     yyjson_doc *plan_doc = plan ? yyjson_read(plan, strlen(plan), 0) : NULL;
     yyjson_val *plan_root = plan_doc ? yyjson_doc_get_root(plan_doc) : NULL;
-    bool gitlab_hook_plan_ok =
 #ifdef _WIN32
-        !test_plan_hook_contains(plan_root, "GitLab Duo CLI", gitlab_hooks);
-#else
-        test_plan_hook_contains(plan_root, "GitLab Duo CLI", gitlab_hooks);
-#endif
+    bool gitlab_hook_plan_ok = !test_plan_hook_contains(plan_root, "GitLab Duo CLI", gitlab_hooks);
     bool devin_hook_plan_ok =
-#ifdef _WIN32
         !test_plan_hook_contains(plan_root, "Devin CLI / Local", devin_config);
 #else
-        test_plan_hook_contains(plan_root, "Devin CLI / Local", devin_config);
+    bool gitlab_hook_plan_ok = test_plan_hook_contains(plan_root, "GitLab Duo CLI", gitlab_hooks);
+    bool devin_hook_plan_ok = test_plan_hook_contains(plan_root, "Devin CLI / Local", devin_config);
 #endif
     bool plan_ok =
         plan && test_json_string_array_contains(plan_root, "config_files_planned", gitlab_mcp) &&
@@ -12621,19 +12609,17 @@ TEST(cli_registry_installs_gitlab_and_devin_lifecycle_context) {
 #ifdef _WIN32
     bool gitlab_hook_installed = gitlab_data && strcmp(gitlab_data, gitlab_original) == 0 &&
                                  !strstr(gitlab_data, "hook-augment");
+    bool devin_hooks_installed =
+        devin_data && strstr(devin_data, "theme_mode") && !strstr(devin_data, "SessionStart") &&
+        !strstr(devin_data, "UserPromptSubmit") && !strstr(devin_data, "PostCompaction") &&
+        !strstr(devin_data, "--dialect devin");
 #else
     bool gitlab_hook_installed = gitlab_data && strstr(gitlab_data, "/usr/bin/user-hook") &&
                                  strstr(gitlab_data, "hook-augment") &&
                                  strstr(gitlab_data, "\"timeout\": 5") &&
                                  test_count_substring(gitlab_data, "hook-augment") == 1U &&
                                  !strstr(gitlab_data, "enable-project-hooks");
-#endif
     bool devin_hooks_installed =
-#ifdef _WIN32
-        devin_data && strstr(devin_data, "theme_mode") && !strstr(devin_data, "SessionStart") &&
-        !strstr(devin_data, "UserPromptSubmit") && !strstr(devin_data, "PostCompaction") &&
-        !strstr(devin_data, "--dialect devin");
-#else
         devin_data && strstr(devin_data, "theme_mode") && strstr(devin_data, "SessionStart") &&
         strstr(devin_data, "UserPromptSubmit") && strstr(devin_data, "PostCompaction") &&
         strstr(devin_data, "--dialect devin") &&
@@ -12660,14 +12646,15 @@ TEST(cli_registry_installs_gitlab_and_devin_lifecycle_context) {
     devin_data = read_test_file_alloc(devin_config);
     devin_agents_data = read_test_file_alloc(devin_agents);
     char *gitlab_mcp_data = read_test_file_alloc(gitlab_mcp);
-    bool gitlab_clean =
 #ifdef _WIN32
-        gitlab_data && strcmp(gitlab_data, gitlab_original) == 0 &&
+    bool gitlab_clean = gitlab_data && strcmp(gitlab_data, gitlab_original) == 0;
 #else
-        gitlab_data && strstr(gitlab_data, "/usr/bin/user-hook") &&
-        strstr(gitlab_data, "\"keep\":true") && !strstr(gitlab_data, "hook-augment") &&
+    bool gitlab_clean = gitlab_data && strstr(gitlab_data, "/usr/bin/user-hook") &&
+                        strstr(gitlab_data, "\"keep\":true") &&
+                        !strstr(gitlab_data, "hook-augment");
 #endif
-        (!gitlab_mcp_data || !strstr(gitlab_mcp_data, "codebase-memory-mcp"));
+    gitlab_clean =
+        gitlab_clean && (!gitlab_mcp_data || !strstr(gitlab_mcp_data, "codebase-memory-mcp"));
     bool devin_clean =
         devin_data && strstr(devin_data, "theme_mode") && !strstr(devin_data, "--dialect devin") &&
         !strstr(devin_data, "codebase-memory-mcp") && devin_agents_data &&
@@ -12861,11 +12848,12 @@ TEST(cli_devin_does_not_duplicate_owned_claude_session_start) {
 
     char *claude = read_test_file_alloc(claude_settings);
     char *devin = read_test_file_alloc(devin_config);
-    bool devin_hook_contract_ok =
 #ifdef _WIN32
+    bool devin_hook_contract_ok =
         devin && !strstr(devin, "SessionStart") && !strstr(devin, "UserPromptSubmit") &&
         !strstr(devin, "PostCompaction") && !strstr(devin, "--dialect devin");
 #else
+    bool devin_hook_contract_ok =
         devin && !strstr(devin, "SessionStart") && strstr(devin, "UserPromptSubmit") &&
         strstr(devin, "PostCompaction") && test_count_substring(devin, "--dialect devin") == 2U;
 #endif
@@ -13404,6 +13392,7 @@ static const struct {
     {"compact coverage", "f54bca66ddf2097dc6c880cb0bf6eefeef3e5de8a96ef9b2871710b8ccb7414e"},
     {"role guidance", "8a27a8da8df5c5e3039d6a6e377724aa5a8920e210e18928070ab790069b9b77"},
     {"batched source", "3f2ed0869cb020f26d9a5f137e5ab8d986269ccca22a08f5a3c91329796e98a4"},
+    {"combined lookup", "6e09affceda6ed774a49c329ad4f424cbfb4dac315ee111a8140712564772589"},
 };
 #define CLI_RELEASED_SKILL_DIGEST_COUNT \
     (sizeof(cli_released_skill_digests) / sizeof(cli_released_skill_digests[0]))

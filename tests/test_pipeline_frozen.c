@@ -196,19 +196,22 @@ static bool pf_node(cbm_store_t *store, const char *qn, const char *name, const 
            pf_text(out->project, PF_PROJECT) && pf_text(out->qualified_name, qn) &&
            pf_text(out->name, name) && pf_text(out->file_path, file) && pf_role(out, role);
 }
-static bool pf_call(cbm_store_t *store, int64_t from, int64_t to) {
+static bool pf_edge(cbm_store_t *store, int64_t from, int64_t to, const char *type) {
     cbm_edge_t *edges = NULL;
     int count = 0;
     bool read =
-        cbm_store_find_edges_by_source_type(store, from, "CALLS", &edges, &count) == CBM_STORE_OK;
+        cbm_store_find_edges_by_source_type(store, from, type, &edges, &count) == CBM_STORE_OK;
     bool found = false;
     if (read)
         for (int i = 0; i < count; ++i)
             if (edges[i].source_id == from && edges[i].target_id == to &&
-                pf_text(edges[i].type, "CALLS"))
+                pf_text(edges[i].type, type))
                 found = true;
     cbm_store_free_edges(edges, count);
     return read && found;
+}
+static bool pf_call(cbm_store_t *store, int64_t from, int64_t to) {
+    return pf_edge(store, from, to, "CALLS");
 }
 static bool pf_ordinary_graph(const char *path) {
     cbm_store_t *store = cbm_store_open_path_query(path);
@@ -1538,6 +1541,39 @@ static cbm_pipeline_frozen_status_t pf_create_listed(pf_fixture_t *f,
     return cbm_pipeline_frozen_create(&in, out);
 }
 
+static bool pf_rejects_first_unusable(const char *second, const char *expected) {
+    pf_fixture_t f;
+    cbm_pipeline_frozen_t *owner = NULL;
+    if (!pf_open(&f))
+        return false;
+    static const char broken[] = ")))\n((( \n]]] [[[\ndef x(:\n";
+    const cbm_pipeline_frozen_file_t files[] = {{"a.py", CBM_LANG_PYTHON},
+                                                {second, CBM_LANG_PYTHON}};
+    bool ok = pf_source_write(&f, "a.py", broken) && pf_source_write(&f, second, broken) &&
+              pf_create_listed(&f, files, 2, &owner) == CBM_PIPELINE_FROZEN_OK &&
+              cbm_pipeline_frozen_build(owner) == CBM_PIPELINE_FROZEN_PIPELINE_ERROR;
+    cbm_file_error_t *rows = NULL;
+    int count = 0;
+    if (ok)
+        cbm_pipeline_get_file_errors(cbm_pipeline_frozen_diagnostics(owner), &rows, &count);
+    bool stopped = count == 1 && pf_text(rows[0].path, expected) &&
+                   pf_text(rows[0].phase, "parse_unusable") && pf_absent(f.db);
+    cbm_pipeline_frozen_free(owner);
+    return pf_close(&f) && ok && stopped;
+}
+
+TEST(pipeline_frozen_stops_on_first_unusable_file) {
+    ASSERT_TRUE(pf_rejects_first_unusable("b.py", "a.py"));
+    PASS();
+}
+
+/* An ambiguous suffix can reject the graph before unrelated sources. The
+ * ledger still decides the grammar, even when a name normally means BitBake. */
+TEST(pipeline_frozen_checks_probed_files_before_plain_sources) {
+    ASSERT_TRUE(pf_rejects_first_unusable("z.inc", "z.inc"));
+    PASS();
+}
+
 /* The build indexes exactly the listed files, under the listed languages: a
  * file on disk that is not listed is not indexed, and a listed language wins
  * over what the name alone would give. */
@@ -1729,6 +1765,112 @@ TEST(pipeline_frozen_base_repairs_or_rebuilds_to_the_full_graph) {
     ASSERT_TRUE(pf_build_into(&f, base, again, &route));
     ASSERT_TRUE(pf_digest(base, after));
     ASSERT_MEM_EQ(before, after, 32);
+    ASSERT_TRUE(pf_close(&f));
+    PASS();
+}
+
+static bool pf_ambiguous_decl(const char *db, const char *name, const char *winner,
+                              int min_variants) {
+    cbm_store_t *store = cbm_store_open_path_query(db);
+    if (!store)
+        return false;
+    sqlite3_stmt *stmt = NULL;
+    const char *sql = "SELECT file_path, json_array_length(properties, '$.variants') FROM nodes"
+                      " WHERE project='" PF_PROJECT "' AND name=?1"
+                      " AND json_type(properties, '$.decl_ambiguous')='true'";
+    bool ok = sqlite3_prepare_v2(cbm_store_get_db(store), sql, -1, &stmt, NULL) == SQLITE_OK &&
+              sqlite3_bind_text(stmt, 1, name, -1, SQLITE_STATIC) == SQLITE_OK &&
+              sqlite3_step(stmt) == SQLITE_ROW &&
+              pf_text((const char *)sqlite3_column_text(stmt, 0), winner) &&
+              sqlite3_column_int(stmt, 1) >= min_variants && sqlite3_step(stmt) == SQLITE_DONE;
+    sqlite3_finalize(stmt);
+    cbm_store_close(store);
+    return ok;
+}
+
+static int pf_check_declaration_route(pf_fixture_t *f, cbm_pipeline_frozen_route_t expected) {
+    char fresh[1024];
+    ASSERT_TRUE(pf_path(fresh, sizeof(fresh), f->home, "fresh.db"));
+    cbm_pipeline_frozen_route_t route;
+    ASSERT_TRUE(pf_build_into(f, f->control, f->saved, &route));
+    ASSERT_EQ(route, expected);
+    ASSERT_TRUE(pf_build_into(f, NULL, fresh, &route));
+    ASSERT_EQ(route, CBM_PIPELINE_FROZEN_ROUTE_FULL);
+    unsigned char repaired_digest[32], fresh_digest[32], baseline_digest[32];
+    ASSERT_TRUE(pf_digest(f->saved, repaired_digest));
+    ASSERT_TRUE(pf_digest(fresh, fresh_digest));
+    ASSERT_MEM_EQ(repaired_digest, fresh_digest, sizeof(repaired_digest));
+    ASSERT_TRUE(pf_digest(f->control, baseline_digest));
+    ASSERT_TRUE(memcmp(baseline_digest, fresh_digest, sizeof(fresh_digest)) != 0);
+    ASSERT_EQ(cbm_unlink(f->saved), 0);
+    ASSERT_EQ(cbm_unlink(fresh), 0);
+    PASS();
+}
+
+TEST(pipeline_frozen_unrelated_declaration_ambiguity_allows_c_body_edit) {
+    ASSERT_EQ(pf_init_status, 0);
+    pf_fixture_t f = {0};
+    ASSERT_TRUE(pf_open(&f));
+    static const char c_source[] = "int helper(int x) { return x + 1; }\n";
+    static const char js_source[] =
+        "function duplicate() { return 1; } function duplicate() { return 2; }\n";
+    ASSERT_TRUE(pf_source_write(&f, "helper.c", c_source));
+    ASSERT_TRUE(pf_source_write(&f, "helper.h", "int helper(int x);\n"));
+    ASSERT_TRUE(pf_source_write(&f, "same_line.js", js_source));
+    ASSERT_TRUE(pf_source_write(&f, "a.go", "package probe\nfunc Dup() int { return 1 }\n"));
+    ASSERT_TRUE(pf_source_write(&f, "b.go", "package probe\nfunc Dup() int { return 2 }\n"));
+    cbm_pipeline_frozen_route_t route;
+    ASSERT_TRUE(pf_build_into(&f, NULL, f.control, &route));
+    ASSERT_EQ(route, CBM_PIPELINE_FROZEN_ROUTE_FULL);
+    ASSERT_TRUE(pf_ambiguous_decl(f.control, "duplicate", "same_line.js", 0));
+    ASSERT_TRUE(pf_ambiguous_decl(f.control, "Dup", "a.go", 2));
+
+    ASSERT_TRUE(pf_source_write(&f, "helper.c", "int helper(int x) { return x + 2; }\n"));
+    ASSERT_EQ(pf_check_declaration_route(&f, CBM_PIPELINE_FROZEN_ROUTE_INCREMENTAL), 0);
+    ASSERT_TRUE(pf_source_write(&f, "helper.c", c_source));
+    ASSERT_TRUE(
+        pf_source_write(&f, "same_line.js",
+                        "function duplicate() { return 3; } function duplicate() { return 2; }\n"));
+    ASSERT_EQ(pf_check_declaration_route(&f, CBM_PIPELINE_FROZEN_ROUTE_FULL), 0);
+    ASSERT_TRUE(pf_source_write(&f, "same_line.js", js_source));
+    ASSERT_TRUE(pf_source_write(&f, "b.go", "package probe\nfunc Dup() int { return 3 }\n"));
+    ASSERT_EQ(pf_check_declaration_route(&f, CBM_PIPELINE_FROZEN_ROUTE_FULL), 0);
+    ASSERT_TRUE(pf_close(&f));
+    PASS();
+}
+
+TEST(pipeline_frozen_retained_qn_collision_rebuilds_after_c_edit) {
+    ASSERT_EQ(pf_init_status, 0);
+    pf_fixture_t f = {0};
+    ASSERT_TRUE(pf_open(&f));
+    ASSERT_TRUE(pf_source_write(&f, "same_line.js", "function dup() {} function dup() {}\n"));
+    /* The retained Folder and the arriving function share source.sub.fn. */
+    ASSERT_EQ(th_write_file(TH_PATH(f.source, "source.sub/fn/keep.c"), "int kept;\n"), 0);
+    ASSERT_EQ(th_write_file(TH_PATH(f.source, "source/sub.c"), "int fn(void) { return 1; }\n"), 0);
+    cbm_pipeline_frozen_route_t route;
+    ASSERT_TRUE(pf_build_into(&f, NULL, f.control, &route));
+    ASSERT_TRUE(pf_ambiguous_decl(f.control, "dup", "same_line.js", 0));
+    ASSERT_TRUE(pf_source_write(&f, "source/sub.c", "int fn(void) { return 2; }\n"));
+    ASSERT_EQ(pf_check_declaration_route(&f, CBM_PIPELINE_FROZEN_ROUTE_FULL), 0);
+    ASSERT_TRUE(pf_close(&f));
+    PASS();
+}
+
+TEST(pipeline_frozen_mixed_declaration_ambiguity_rebuilds_after_c_edit) {
+    ASSERT_EQ(pf_init_status, 0);
+    pf_fixture_t f = {0};
+    ASSERT_TRUE(pf_open(&f));
+    ASSERT_TRUE(pf_source_write(&f, "helper.c", "int helper(int x) { return x + 1; }\n"));
+    ASSERT_EQ(th_write_file(TH_PATH(f.source, "mixed/a.go"),
+                            "package mixed\ntype host struct {}\nfunc (h *host) alive() {}\n"),
+              0);
+    ASSERT_EQ(th_write_file(TH_PATH(f.source, "mixed/host.js"), "function alive() {}\n"), 0);
+    cbm_pipeline_frozen_route_t route;
+    ASSERT_TRUE(pf_build_into(&f, NULL, f.control, &route));
+    ASSERT_EQ(route, CBM_PIPELINE_FROZEN_ROUTE_FULL);
+    ASSERT_TRUE(pf_ambiguous_decl(f.control, "alive", "mixed/a.go", 2));
+    ASSERT_TRUE(pf_source_write(&f, "helper.c", "int helper(int x) { return x + 2; }\n"));
+    ASSERT_EQ(pf_check_declaration_route(&f, CBM_PIPELINE_FROZEN_ROUTE_FULL), 0);
     ASSERT_TRUE(pf_close(&f));
     PASS();
 }
@@ -1939,6 +2081,51 @@ TEST(pipeline_cpp_summary_uses_observed_method_in_both_orders) {
     PASS();
 }
 
+TEST(pipeline_frozen_repeated_names_resolve_per_file) {
+    ASSERT_EQ(pf_init_status, 0);
+    pf_fixture_t f = {0};
+    ASSERT_TRUE(pf_open(&f));
+    const char *unit = "static int weight = 3;\n"
+                       "static int leaf(void) { return weight + weight; }\n"
+                       "static int run(void) { return leaf() + leaf(); }\n";
+    cbm_git_context_t git = pf_git(&f);
+    cbm_pipeline_frozen_inputs_t in = pf_inputs(&f, NULL, &git, NULL);
+    cbm_pipeline_frozen_route_t route;
+    bool built = pf_source_write(&f, "left.c", unit) && pf_source_write(&f, "right.c", unit) &&
+                 pf_build_inputs_into(&in, f.control, &route);
+    cbm_store_t *store = built ? cbm_store_open_path_query(f.control) : NULL;
+    cbm_node_t runs[2] = {0}, leaves[2] = {0}, weights[2] = {0};
+    static const struct {
+        const char *file, *run, *leaf, *weight;
+    } units[] = {
+        {"left.c", PF_PROJECT ".left.run", PF_PROJECT ".left.leaf", PF_PROJECT ".left.weight"},
+        {"right.c", PF_PROJECT ".right.run", PF_PROJECT ".right.leaf", PF_PROJECT ".right.weight"},
+    };
+    bool ok = store != NULL;
+    for (int i = 0; ok && i < 2; ++i) {
+        const char *file = units[i].file;
+        ok = pf_node(store, units[i].run, "run", file, NULL, &runs[i]) &&
+             pf_node(store, units[i].leaf, "leaf", file, NULL, &leaves[i]) &&
+             pf_node(store, units[i].weight, "weight", file, NULL, &weights[i]);
+    }
+    for (int i = 0; i < 2; ++i) {
+        ok = ok && pf_call(store, runs[i].id, leaves[i].id) &&
+             !pf_call(store, runs[i].id, leaves[1 - i].id) &&
+             pf_edge(store, leaves[i].id, weights[i].id, "USAGE") &&
+             !pf_edge(store, leaves[i].id, weights[1 - i].id, "USAGE");
+    }
+    for (int i = 0; i < 2; ++i) {
+        cbm_node_free_fields(&runs[i]);
+        cbm_node_free_fields(&leaves[i]);
+        cbm_node_free_fields(&weights[i]);
+    }
+    if (store)
+        cbm_store_close(store);
+    ASSERT_TRUE(pf_close(&f));
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
 TEST(pipeline_frozen_calls_bind_only_the_expanded_macro) {
     ASSERT_EQ(pf_init_status, 0);
     pf_fixture_t f = {0};
@@ -2064,13 +2251,19 @@ SUITE(pipeline_frozen) {
     RUN_TEST(pipeline_frozen_diagnostic_allocation_failures);
     RUN_TEST(pipeline_frozen_diagnostic_state_and_cancel_precedence);
     RUN_TEST(pipeline_frozen_indexes_exactly_the_listed_files);
+    RUN_TEST(pipeline_frozen_stops_on_first_unusable_file);
+    RUN_TEST(pipeline_frozen_checks_probed_files_before_plain_sources);
     RUN_TEST(pipeline_frozen_missing_listed_file_is_input_changed);
     RUN_TEST(pipeline_frozen_rejects_malformed_file_lists);
     RUN_TEST(pipeline_frozen_base_repairs_or_rebuilds_to_the_full_graph);
+    RUN_TEST(pipeline_frozen_unrelated_declaration_ambiguity_allows_c_body_edit);
+    RUN_TEST(pipeline_frozen_retained_qn_collision_rebuilds_after_c_edit);
+    RUN_TEST(pipeline_frozen_mixed_declaration_ambiguity_rebuilds_after_c_edit);
     RUN_TEST(pipeline_frozen_cfml_include_inventory_invalidates_base);
     RUN_TEST(pipeline_frozen_proto_include_listing_rebuilds);
     RUN_TEST(pipeline_frozen_macro_expansion_upgrade_rebuilds_once);
     RUN_TEST(pipeline_cpp_summary_uses_observed_method_in_both_orders);
     RUN_TEST(pipeline_frozen_calls_bind_only_the_expanded_macro);
+    RUN_TEST(pipeline_frozen_repeated_names_resolve_per_file);
     cbm_work_arena_release();
 }

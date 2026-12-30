@@ -4,6 +4,7 @@
 #include "mcp/test_impact_artifact.h"
 
 #include "foundation/compat_fs.h"
+#include "foundation/constants.h"
 #include "foundation/mem_core.h"
 #include "foundation/sha256.h"
 
@@ -169,7 +170,8 @@ static bool ta_copy_string(yyjson_val *root, const char *key, char *out, size_t 
     return true;
 }
 
-cbm_ti_receipt_status_t cbm_ti_receipt_read(const char *bundle_dir, cbm_ti_receipt_t *out) {
+cbm_ti_receipt_status_t cbm_ti_receipt_read(const char *bundle_dir, const char *pin,
+                                            cbm_ti_receipt_t *out) {
     if (!out) {
         return CBM_TI_RECEIPT_INVALID;
     }
@@ -190,6 +192,14 @@ cbm_ti_receipt_status_t cbm_ti_receipt_read(const char *bundle_dir, cbm_ti_recei
     if (!read_ok) {
         cbm_free(CBM_MEM_CLASS_OTHER, text);
         return text ? CBM_TI_RECEIPT_INVALID : CBM_TI_RECEIPT_IO;
+    }
+    if (pin) {
+        char digest[CBM_SHA256_HEX_LEN + SKIP_ONE];
+        cbm_sha256_hex(text, len, digest);
+        if (strcmp(digest, pin) != 0) {
+            cbm_free(CBM_MEM_CLASS_OTHER, text);
+            return CBM_TI_RECEIPT_MISMATCH;
+        }
     }
     yyjson_doc *doc = yyjson_read_opts(text, len, 0, &ta_yy_alc, NULL);
     cbm_free(CBM_MEM_CLASS_OTHER, text);

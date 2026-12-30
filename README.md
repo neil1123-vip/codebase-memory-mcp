@@ -175,6 +175,10 @@ To keep an MCP session open across upgrades, run [the optional Python supervisor
 
 The supervisor restores the MCP handshake after the frontend exits. The first handshake shares one deadline across startup retries. It allows four native startup budgets (admission, daemon startup, session context and UI setup) plus five seconds, or 125 seconds by default. A client's own timeout can expire earlier. On Windows, the supervisor checks the daemon's maintenance lock before launching a frontend. It checks again every 250 ms while the installer holds the exclusive lock. Leftover backup files do not delay startup.
 
+The supervisor advertises `tools.listChanged` during initialization. After a successful reconnect it sends `notifications/tools/list_changed` so clients can fetch current descriptions and schemas with `tools/list`. Clients that cache the list and ignore this notification need a new MCP session to see updated tools.
+
+For Codex builds that offer the experimental `mcp_tool_list_changed` feature, enable it under `[features]` in `config.toml` to refresh tools in existing threads. This setting applies to all MCP servers. Restart Codex once to load the setting and the updated supervisor. Later frontend upgrades can reuse the same supervisor.
+
 Tool requests queued during recovery wait up to 20 seconds and can be cancelled. A disconnect error with `data.execution=not_started` means the request did not execute. For `data.execution=unknown`, check the result before retrying a change. Neither the supervisor nor the native frontend replays a tool request whose outcome is uncertain.
 
 Batch clients can close their input and keep reading replies. The supervisor allows up to 10 seconds to finish pending work, including recovery, within the original request deadlines. Once both pipes close, start a new MCP session using the same cache and runtime settings to reopen existing indexes.
@@ -357,7 +361,7 @@ The install script placed beside the binary is **reported, not deleted**: uninst
 - **Architecture overview**: `get_architecture` returns a compact summary by default. Request specific `aspects` for routes, hotspots, dependencies, clusters, or cycles. `system_structure` provides the projection used by CBM Lens and must be requested on its own.
 - **Architecture Decision Records**: `manage_adr` persists the project's decision record across sessions; indexing also extracts supported ADR metadata and supersession from documentation files
 - **Louvain community detection**: Discovers functional modules by clustering call edges
-- **Change impact**: `detect_changes` maps uncommitted changes to affected symbols with risk classification and can report test impact with `scope: "tests"`; `compare_graphs` compares indexed snapshots
+- **Change impact**: `detect_changes` with `base_branch: "HEAD"` maps local edits to affected symbols. For committed changes, `scope: "tests"` selects tests from the merge base to HEAD. Use `compare_graphs` to compare two indexed snapshots.
 - **Runtime observations**: `ingest_traces` adds observed call relationships from separately collected traces alongside static analysis; static call paths alone do not show what ran
 - **Call graph**: Resolves function calls across files and packages (import-aware, type-inferred)
 - **Dead code candidates**: use `query_graph` with `MATCH (f:Function) WHERE NOT EXISTS { (f)<-[:CALLS]-() } RETURN f.name, f.file_path` to find functions with no indexed `CALLS` callers (repeat for `Method` as needed). Check entry points, callbacks, dynamic dispatch, coverage gaps, and framework conventions before removing code. `search_graph(max_degree=0, exclude_entry_points=true)` finds isolated symbols instead: its degree includes both incoming and outgoing calls, references, and type relationships, so it omits uncalled functions that call other code.
@@ -414,6 +418,23 @@ Use the graph to explain which tests a change reaches, and use that evidence to 
 | **Test selection** | Combines static reachability, changed tests, and admitted per-test coverage to select suites or tests. | A supported C/C++ test harness, configuration, a coverage map, and a runner that accepts named selections. |
 
 `codebase-memory-mcp test-impact select` produces a selection with reasons; `test-impact publish` produces the graph-and-coverage bundle used as its baseline. For agent-assisted investigation, `detect_changes` with `scope: "tests"` exposes test impact through MCP.
+
+For local selection, first verify the bundle came from a successful run of your trusted main-branch producer for the exact merge base. Keep the entire verified bundle and its receipt pin outside the checkout, in a host-managed location that untrusted processes cannot modify. Set these four environment variables on the CLI process or **before the MCP daemon starts**. A running daemon keeps its own environment across client reconnects.
+
+| Host variable | Value |
+|---|---|
+| `CBM_TEST_IMPACT_REPO` | Absolute path to the Git worktree root. |
+| `CBM_TEST_IMPACT_BUNDLE` | Absolute path to the verified bundle directory containing `receipt.json`. |
+| `CBM_TEST_IMPACT_RECEIPT_SHA256` | Lowercase SHA-256 of the exact verified `receipt.json` bytes. A checksum supplied by the checkout or an unverified download cannot establish provenance. |
+| `CBM_TEST_IMPACT_PLATFORM` | Platform and toolchain of the test run you are planning. |
+
+The CLI and MCP use this pin only with the merge base's default configuration. An explicit configuration, artifact option or platform override disables host lookup. MCP arguments cannot grant trust. Refresh the pin when the merge base or the verified receipt changes. A missing or rejected bundle leaves every suite whole for ordinary code changes.
+
+For automatic refresh, keep `CBM_TEST_IMPACT_REPO` and `CBM_TEST_IMPACT_PLATFORM` and replace both `CBM_TEST_IMPACT_BUNDLE` and `CBM_TEST_IMPACT_RECEIPT_SHA256` with `CBM_TEST_IMPACT_CACHE`. Use a private, absolute directory outside the checkout with no symlinks or junctions. Give each trusted repository and platform its own cache. Set these variables before starting the daemon and in the host process running the sync helper.
+
+Run the helper from a trusted copy of the tooling with Python 3.9+, Git and an authenticated GitHub CLI with Actions read access. Set `GITHUB_REPOSITORY` to the trusted producer's `OWNER/REPO`. Run `scripts/ci/test-impact-bundle.sh --sync origin/main` once or keep `scripts/ci/test-impact-bundle.sh --watch origin/main` running to check every five minutes. Windows hosts can use `python -I scripts/ci/test-impact-bundle.py --watch origin/main`.
+
+The helper follows the **local** base ref without fetching it. It looks for a successful main-branch `test-impact-artifact.yml` run at the exact merge base. This repository's producer runs on manual dispatch. The helper cannot create missing artifacts. It verifies downloads and switches the receipt pin atomically. Each selection reads the current pin locally and checks graph and coverage evidence, including age and compatibility. Refreshes need no daemon restart. Keep previous bundles while readers may still be using them.
 
 **Narrowing currently supports C/C++ family code with this repository's test conventions or declared equivalents.** It is not general test selection for every language CBM indexes. Missing, stale, incompatible, or incomplete evidence broadens the selection or returns `run_all`; static reachability without admitted coverage never omits a suite. Begin with report-only shadow mode and validate your harness before enabling gating.
 
@@ -1075,7 +1096,8 @@ the repeated path. Use `diagnostics="summary"` for aggregate call counts and
 
 To reuse compact path evidence across calls, request `coverage_etags: []` on
 `search_graph`, `trace_path` (also `trace_call_path`), `get_code_snippet`, or
-path-only `check_index_coverage`. Save each `coverage_etag` with its diagnostics,
+path-only `check_index_coverage`. Omit `coverage_etags` for scopes, summary or full
+diagnostics, captured calls or archived reports. Save each `coverage_etag` with its diagnostics,
 then pass up to 20 saved tags in `coverage_etags`. A matching row returns
 `coverage_not_modified: true` with the current verdict and freshness. Use the
 saved diagnostics for that row and inspect fresh diagnostics for other rows.

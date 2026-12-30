@@ -4,6 +4,7 @@
 #include "daemon/frontend.h"
 
 #include "daemon/application.h"
+#include "daemon/runtime.h"
 #include "foundation/compat.h"
 #include "foundation/compat_thread.h"
 #include "foundation/platform.h"
@@ -25,6 +26,9 @@ enum {
     FRONTEND_QUEUE_BYTES_MAX = 12 * 1024 * 1024,
     FRONTEND_REQUEST_TIMEOUT_MS = 24 * 60 * 60 * 1000,
     FRONTEND_CLOSE_TIMEOUT_MS = 5000,
+    FRONTEND_SELECTION_SETUP_TIMEOUT_MS = 1000,
+    FRONTEND_SELECTION_CAPACITY_WAIT_MS = 5000,
+    FRONTEND_SELECTION_CAPACITY_RETRY_MS = 250,
     FRONTEND_JOIN_WATCHDOG_MS = FRONTEND_CLOSE_TIMEOUT_MS,
     /* A regular-file/buffered client can write several complete requests and
      * close stdin before the worker is scheduled. Give already-accepted input
@@ -61,14 +65,23 @@ typedef struct {
     bool content_length_framed;
     bool has_id;
     bool initialize;
+    cbm_jsonrpc_frontend_order_t order;
     int64_t id;
     char *id_str;
     cbm_daemon_runtime_application_token_t request_token;
     bool cancelled;
 } frontend_item_t;
 
+typedef enum {
+    FRONTEND_SELECTION_SETUP,
+    FRONTEND_SELECTION_WAITING,
+    FRONTEND_SELECTION_ACTIVE,
+    FRONTEND_SELECTION_FALLBACK,
+} frontend_selection_phase_t;
+
 typedef struct {
     cbm_mutex_t mutex;
+    cbm_mutex_t output_mutex;
     cbm_cond_t queue_changed;
     /* An idle eviction clears the client until the next request. */
     cbm_daemon_runtime_client_t *client;
@@ -89,6 +102,15 @@ typedef struct {
     const char *active_id_str;
     cbm_daemon_runtime_application_token_t active_request_token;
     bool active_cancelled;
+    /* A test-selection call can occupy a second authenticated connection.
+     * The queue worker owns the thread handle. Other fields use mutex. */
+    cbm_thread_t selection_thread;
+    bool selection_joinable;
+    frontend_item_t selection;
+    frontend_selection_phase_t selection_phase;
+    cbm_daemon_runtime_client_t *selection_client;
+    bool selection_cancelled;
+    bool selection_close_begun;
     bool failed;
     /* Monotonic count of fully processed queue items (responses written or
      * cancellations acknowledged). The EOF drain below watches it to tell a
@@ -404,8 +426,8 @@ static bool frontend_should_stop(frontend_state_t *state) {
      * term, any daemon-side failure of that last item was classified as an
      * expected stop and its response silently dropped with a success exit —
      * an unanswerable failure mode for the client. */
-    bool stopping =
-        state->stopping || (state->input_closed && state->count == 0 && !state->in_request);
+    bool stopping = state->stopping || (state->input_closed && state->count == 0 &&
+                                        !state->in_request && !state->selection.message);
     cbm_mutex_unlock(&state->mutex);
     return stopping;
 }
@@ -449,21 +471,71 @@ static void *frontend_join_watchdog(void *opaque) {
     return NULL;
 }
 
+static void *frontend_selection_worker(void *opaque);
+
+static bool frontend_selection_fallback_ready(const frontend_state_t *state) {
+    return state->selection.message && state->selection_phase == FRONTEND_SELECTION_FALLBACK &&
+           !state->selection_cancelled;
+}
+
+static bool frontend_queue_ready(const frontend_state_t *state) {
+    if (frontend_selection_fallback_ready(state)) {
+        return true;
+    }
+    if (state->count == 0) {
+        return false;
+    }
+    if (!state->selection.message) {
+        return true;
+    }
+    if (state->selection_phase != FRONTEND_SELECTION_WAITING &&
+        state->selection_phase != FRONTEND_SELECTION_ACTIVE) {
+        return false;
+    }
+    const frontend_item_t *next = &state->queue[state->head];
+    if (next->order != CBM_JSONRPC_FRONTEND_QUERY) {
+        return false;
+    }
+    /* Keep identical active IDs out of separate connections, so cancellation
+     * can never match both. Numeric and string IDs are different. */
+    const frontend_item_t *selection = &state->selection;
+    bool same_id = next->id_str && selection->id_str
+                       ? strcmp(next->id_str, selection->id_str) == 0
+                       : !next->id_str && !selection->id_str && next->id == selection->id;
+    return !same_id;
+}
+
+/* Caller holds mutex. Fallback retains its place ahead of queued requests. */
+static void frontend_take_next(frontend_state_t *state, frontend_item_t *item) {
+    if (frontend_selection_fallback_ready(state)) {
+        *item = state->selection;
+        item->order = CBM_JSONRPC_FRONTEND_ORDERED;
+        state->selection = (frontend_item_t){0};
+        return;
+    }
+    *item = state->queue[state->head];
+    state->queue[state->head] = (frontend_item_t){0};
+    state->head++;
+    state->head %= FRONTEND_QUEUE_CAPACITY;
+    state->count--;
+    state->queued_bytes -= item->length;
+}
+
 /* Pop and publish the active request identity under one mutex acquisition, so
  * a cancellation reader can never observe the item as neither queued nor
  * active. */
 static bool frontend_pop_begin(frontend_state_t *state, frontend_item_t *item) {
     bool popped = false;
     cbm_mutex_lock(&state->mutex);
-    while (!state->stopping && !state->input_closed && state->count == 0) {
+    while (!state->stopping && !frontend_queue_ready(state) &&
+           (!state->input_closed || state->selection.message)) {
 #if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS
         atomic_fetch_add_explicit(&frontend_test_worker_idle_count, 1, memory_order_release);
         if (!state->client) {
             atomic_fetch_add_explicit(&frontend_test_detached_wait_count, 1, memory_order_release);
         }
 #endif
-        /* The queue wakes immediately for new input. Only an attached
-         * daemon client needs periodic eviction checks while the queue is empty. */
+        /* Selection state changes wake the same queue as newly read input. */
         uint64_t deadline = state->client ? cbm_now_ms() + FRONTEND_EVICTION_POLL_MS : UINT64_MAX;
         int rc = cbm_cond_wait_until(&state->queue_changed, &state->mutex, deadline);
         if (rc == ETIMEDOUT) {
@@ -475,23 +547,19 @@ static bool frontend_pop_begin(frontend_state_t *state, frontend_item_t *item) {
             cbm_cond_broadcast(&state->queue_changed);
         }
     }
-    if (!state->stopping && state->count > 0) {
-        frontend_item_t *queued = &state->queue[state->head];
+    if (!state->stopping && frontend_queue_ready(state)) {
+        frontend_take_next(state, item);
+        cbm_cond_broadcast(&state->queue_changed);
         cbm_daemon_runtime_application_token_t request_token =
             CBM_DAEMON_RUNTIME_APPLICATION_TOKEN_INVALID;
-        if (!queued->cancelled && state->client) {
+        if (!item->cancelled && state->client &&
+            item->order != CBM_JSONRPC_FRONTEND_TEST_SELECTION) {
             /* A concurrent cancel send can invalidate the client after the
              * previous reply. An invalid token routes this unsent item through
              * recovery once its identity has been published. */
             (void)cbm_daemon_runtime_client_application_token_reserve(state->client,
                                                                       &request_token);
         }
-        *item = state->queue[state->head];
-        memset(&state->queue[state->head], 0, sizeof(state->queue[state->head]));
-        state->head = (state->head + 1U) % FRONTEND_QUEUE_CAPACITY;
-        state->count--;
-        state->queued_bytes -= item->length;
-        cbm_cond_broadcast(&state->queue_changed);
         state->in_request = true;
         state->active_has_id = item->has_id;
         state->active_id = item->id;
@@ -505,20 +573,26 @@ static bool frontend_pop_begin(frontend_state_t *state, frontend_item_t *item) {
     return popped;
 }
 
-static void frontend_end_request(frontend_state_t *state, bool failed) {
-    cbm_mutex_lock(&state->mutex);
+static void frontend_clear_active_locked(frontend_state_t *state) {
     state->in_request = false;
     state->active_has_id = false;
     state->active_id = 0;
     state->active_id_str = NULL;
     state->active_request_token = CBM_DAEMON_RUNTIME_APPLICATION_TOKEN_INVALID;
     state->active_cancelled = false;
+}
+
+static void frontend_end_request(frontend_state_t *state, bool failed) {
+    cbm_mutex_lock(&state->mutex);
+    frontend_clear_active_locked(state);
     state->failed = state->failed || failed;
     cbm_mutex_unlock(&state->mutex);
 }
 
-static bool frontend_write_response(FILE *out, const uint8_t *response, uint32_t response_length,
-                                    bool content_length_framed) {
+static bool frontend_write_response(frontend_state_t *state, const uint8_t *response,
+                                    uint32_t response_length, bool content_length_framed) {
+    cbm_mutex_lock(&state->output_mutex);
+    FILE *out = state->out;
     bool written = false;
     if (content_length_framed) {
         written = fprintf(out, "Content-Length: %" PRIu32 "\r\n\r\n", response_length) >= 0 &&
@@ -527,7 +601,9 @@ static bool frontend_write_response(FILE *out, const uint8_t *response, uint32_t
         written =
             fwrite(response, 1, response_length, out) == response_length && fputc('\n', out) != EOF;
     }
-    return fflush(out) == 0 && written;
+    written = fflush(out) == 0 && written;
+    cbm_mutex_unlock(&state->output_mutex);
+    return written;
 }
 
 const char *cbm_daemon_frontend_cancelled_error_message(const char *request_message) {
@@ -546,7 +622,8 @@ const char *cbm_daemon_frontend_cancelled_error_message(const char *request_mess
     return index_repository ? index_call : plain;
 }
 
-static bool frontend_write_cancelled_response(FILE *out, const frontend_item_t *item) {
+static bool frontend_write_cancelled_response(frontend_state_t *state,
+                                              const frontend_item_t *item) {
     char cancelled_error[512];
     (void)snprintf(cancelled_error, sizeof(cancelled_error), "{\"code\":-32800,\"message\":\"%s\"}",
                    cbm_daemon_frontend_cancelled_error_message(item->message));
@@ -558,13 +635,13 @@ static bool frontend_write_cancelled_response(FILE *out, const frontend_item_t *
     };
     char *encoded = cbm_jsonrpc_format_response(&response);
     bool written =
-        encoded && frontend_write_response(out, (const uint8_t *)encoded, (uint32_t)strlen(encoded),
-                                           item->content_length_framed);
+        encoded && frontend_write_response(state, (const uint8_t *)encoded,
+                                           (uint32_t)strlen(encoded), item->content_length_framed);
     free(encoded);
     return written;
 }
 
-static bool frontend_write_application_error(FILE *out, const frontend_item_t *item,
+static bool frontend_write_application_error(frontend_state_t *state, const frontend_item_t *item,
                                              cbm_daemon_runtime_application_status_t status,
                                              bool request_sent) {
     if (!item->has_id) {
@@ -611,8 +688,8 @@ static bool frontend_write_application_error(FILE *out, const frontend_item_t *i
     if (!encoded) {
         return false;
     }
-    bool written = frontend_write_response(out, (const uint8_t *)encoded, (uint32_t)strlen(encoded),
-                                           item->content_length_framed);
+    bool written = frontend_write_response(state, (const uint8_t *)encoded,
+                                           (uint32_t)strlen(encoded), item->content_length_framed);
     free(encoded);
     return written;
 }
@@ -660,6 +737,12 @@ static frontend_cancellation_route_t frontend_route_cancellation(frontend_state_
         cbm_mcp_cancel_request_matches(params, state->active_id, state->active_id_str)) {
         state->active_cancelled = true;
         route = FRONTEND_CANCELLATION_ACTIVE;
+    } else if (state->selection.message &&
+               cbm_mcp_cancel_request_matches(params, state->selection.id,
+                                              state->selection.id_str)) {
+        state->selection_cancelled = true;
+        cbm_cond_broadcast(&state->queue_changed);
+        route = FRONTEND_CANCELLATION_ACTIVE;
     } else {
         for (size_t offset = 0; offset < state->count; offset++) {
             size_t index = (state->head + offset) % FRONTEND_QUEUE_CAPACITY;
@@ -681,15 +764,25 @@ static frontend_cancellation_route_t frontend_route_cancellation(frontend_state_
     return route;
 }
 
+/* Caller holds mutex. Flags also latch cancellation before token reservation. */
+static bool frontend_cancel_active_locked(frontend_state_t *state) {
+    bool primary =
+        state->in_request && state->active_cancelled && state->client &&
+        state->active_request_token != CBM_DAEMON_RUNTIME_APPLICATION_TOKEN_INVALID &&
+        cbm_daemon_runtime_client_application_cancel(state->client, state->active_request_token) ==
+            CBM_DAEMON_RUNTIME_CANCEL_ACCEPTED;
+    bool selection =
+        state->selection.message && state->selection_cancelled && state->selection_client &&
+        state->selection.request_token != CBM_DAEMON_RUNTIME_APPLICATION_TOKEN_INVALID &&
+        cbm_daemon_runtime_client_application_cancel(state->selection_client,
+                                                     state->selection.request_token) ==
+            CBM_DAEMON_RUNTIME_CANCEL_ACCEPTED;
+    return primary || selection;
+}
+
 static void frontend_cancel_active(frontend_state_t *state) {
     cbm_mutex_lock(&state->mutex);
-    if (state->in_request && state->active_cancelled && state->client &&
-        state->active_request_token != CBM_DAEMON_RUNTIME_APPLICATION_TOKEN_INVALID) {
-        /* A failed cancel send interrupts the exchange. Its worker owns the
-         * transport outcome and can recover without closing the stdio session. */
-        (void)cbm_daemon_runtime_client_application_cancel(state->client,
-                                                           state->active_request_token);
-    }
+    (void)frontend_cancel_active_locked(state);
     cbm_mutex_unlock(&state->mutex);
 }
 
@@ -846,6 +939,242 @@ static cbm_daemon_runtime_application_status_t frontend_forward_request(frontend
                                                     request_sent, FRONTEND_REQUEST_TIMEOUT_MS);
 }
 
+static void frontend_close_selection_client(frontend_state_t *state,
+                                            cbm_daemon_runtime_client_t *client,
+                                            uint32_t timeout_ms) {
+    cbm_mutex_lock(&state->mutex);
+    bool close_begun = state->selection_close_begun;
+    state->selection_client = NULL;
+    cbm_mutex_unlock(&state->mutex);
+
+    if (close_begun) {
+        (void)cbm_daemon_runtime_client_close_finish(client, timeout_ms);
+    } else {
+        (void)cbm_daemon_runtime_client_close(client, timeout_ms);
+    }
+}
+
+static uint32_t frontend_selection_setup_remaining(uint64_t deadline) {
+    uint64_t now = cbm_now_ms();
+    return now < deadline ? (uint32_t)(deadline - now) : 0;
+}
+
+static bool frontend_start_selection(frontend_state_t *state, const frontend_item_t *item) {
+    if (!state->client) {
+        return false;
+    }
+    if (state->selection_joinable && cbm_thread_join(&state->selection_thread) != 0) {
+        _Exit(EXIT_FAILURE);
+    }
+    state->selection_joinable = false;
+    cbm_mutex_lock(&state->mutex);
+    if (!state->active_cancelled && !state->stopping) {
+        state->selection = *item;
+        state->selection_phase = FRONTEND_SELECTION_SETUP;
+        state->selection_cancelled = false;
+        state->selection_joinable =
+            cbm_thread_create(&state->selection_thread, 0, frontend_selection_worker, state) == 0;
+        if (state->selection_joinable) {
+            frontend_clear_active_locked(state);
+        } else {
+            state->selection = (frontend_item_t){0};
+        }
+    }
+    cbm_mutex_unlock(&state->mutex);
+    return state->selection_joinable;
+}
+
+static cbm_daemon_runtime_client_t *frontend_admit_selection(frontend_state_t *state,
+                                                             uint64_t deadline, bool *at_capacity) {
+    const cbm_daemon_frontend_session_config_t *session = state->session;
+    const cbm_daemon_bootstrap_config_t *bootstrap = &session->bootstrap;
+    uint32_t setup_timeout = frontend_selection_setup_remaining(deadline);
+    if (!setup_timeout) {
+        /* No new attempt was made, so keep the last admission result. */
+        return NULL;
+    }
+    uint32_t connect_timeout = bootstrap->connect_timeout_ms < setup_timeout
+                                   ? bootstrap->connect_timeout_ms
+                                   : setup_timeout;
+    cbm_daemon_runtime_connect_result_t connected;
+    cbm_daemon_runtime_client_t *client = cbm_daemon_runtime_client_connect_optional(
+        bootstrap->endpoint, bootstrap->identity, connect_timeout, &connected);
+    if (!client) {
+        /* An unanswered retry does not undo a previous capacity rejection. */
+        if (connected.status != CBM_DAEMON_RUNTIME_CONNECT_ERROR) {
+            *at_capacity = connected.status == CBM_DAEMON_RUNTIME_CONNECT_REJECTED &&
+                           strcmp(connected.message, CBM_DAEMON_CONNECTION_CAPACITY_MESSAGE) == 0;
+        }
+        return NULL;
+    }
+    *at_capacity = false;
+    cbm_mutex_lock(&state->mutex);
+    state->selection_client = client;
+    state->selection_close_begun = false;
+    bool ready = !state->stopping && !state->selection_cancelled;
+    cbm_mutex_unlock(&state->mutex);
+
+    /* Restore the request context before sending any MCP message. */
+    uint32_t remaining = frontend_selection_setup_remaining(deadline);
+    bool configured =
+        ready && remaining > 0 &&
+        cbm_daemon_application_client_set_context(
+            client, session->session_root, session->allowed_root, session->tool_profile, NULL, NULL,
+            remaining) == CBM_DAEMON_RUNTIME_APPLICATION_OK;
+    cbm_mutex_lock(&state->mutex);
+    ready = configured && !state->selection_cancelled && !state->stopping &&
+            cbm_daemon_runtime_client_application_token_reserve(client,
+                                                                &state->selection.request_token);
+    if (ready) {
+        state->selection_phase = FRONTEND_SELECTION_ACTIVE;
+        cbm_cond_broadcast(&state->queue_changed);
+    }
+    cbm_mutex_unlock(&state->mutex);
+    if (!ready) {
+        frontend_close_selection_client(state, client,
+                                        frontend_selection_setup_remaining(deadline));
+        return NULL;
+    }
+    return client;
+}
+
+/* Caller holds mutex. A lost wait primitive cannot safely dispatch the item. */
+static int frontend_wait_selection(frontend_state_t *state, uint64_t deadline) {
+    int rc = cbm_cond_wait_until(&state->queue_changed, &state->mutex, deadline);
+    if (rc != 0 && rc != ETIMEDOUT) {
+        state->failed = true;
+        state->stopping = true;
+        cbm_cond_broadcast(&state->queue_changed);
+    }
+    return rc;
+}
+
+static bool frontend_wait_selection_capacity(frontend_state_t *state, uint64_t deadline) {
+    cbm_mutex_lock(&state->mutex);
+    state->selection_phase = FRONTEND_SELECTION_WAITING;
+    cbm_cond_broadcast(&state->queue_changed);
+    while (!state->selection_cancelled && !state->stopping && cbm_now_ms() < deadline) {
+        if (frontend_wait_selection(state, deadline) != 0) {
+            break;
+        }
+    }
+    bool retry = !state->selection_cancelled && !state->stopping;
+    cbm_mutex_unlock(&state->mutex);
+    return retry;
+}
+
+static cbm_daemon_runtime_client_t *frontend_connect_selection(frontend_state_t *state,
+                                                               bool *capacity_expired) {
+    *capacity_expired = false;
+    uint64_t wait_until = 0;
+    bool at_capacity = false;
+    for (;;) {
+        uint64_t deadline = cbm_now_ms() + FRONTEND_SELECTION_SETUP_TIMEOUT_MS;
+        if (wait_until && wait_until < deadline) {
+            deadline = wait_until;
+        }
+        cbm_daemon_runtime_client_t *client =
+            frontend_admit_selection(state, deadline, &at_capacity);
+        if (!at_capacity) {
+            return client;
+        }
+        uint64_t now = cbm_now_ms();
+        if (!wait_until) {
+            wait_until = now + FRONTEND_SELECTION_CAPACITY_WAIT_MS;
+        }
+        if (now >= wait_until) {
+            *capacity_expired = true;
+            return NULL;
+        }
+        uint64_t retry_at = now + FRONTEND_SELECTION_CAPACITY_RETRY_MS;
+        if (!frontend_wait_selection_capacity(state,
+                                              retry_at < wait_until ? retry_at : wait_until)) {
+            return NULL;
+        }
+    }
+}
+
+/* A query may already be using the primary. Keep handling cancellation here
+ * until that connection is ready to take the unsent selection. */
+static bool frontend_fallback_selection(frontend_state_t *state) {
+    cbm_mutex_lock(&state->mutex);
+    state->selection_phase = FRONTEND_SELECTION_FALLBACK;
+    cbm_cond_broadcast(&state->queue_changed);
+    while (state->selection.message && !state->selection_cancelled && !state->stopping) {
+        if (frontend_wait_selection(state, UINT64_MAX) != 0) {
+            break;
+        }
+    }
+    bool cancelled = state->selection.message && state->selection_cancelled && !state->stopping;
+    cbm_mutex_unlock(&state->mutex);
+    return cancelled;
+}
+
+static void frontend_reserve_primary_selection(frontend_state_t *state, frontend_item_t *item) {
+    cbm_mutex_lock(&state->mutex);
+    item->cancelled = state->active_cancelled;
+    if (!item->cancelled && !state->stopping && state->client) {
+        (void)cbm_daemon_runtime_client_application_token_reserve(state->client,
+                                                                  &item->request_token);
+        state->active_request_token = item->request_token;
+    }
+    cbm_mutex_unlock(&state->mutex);
+}
+
+static bool frontend_write_reply(frontend_state_t *state, const frontend_item_t *item,
+                                 cbm_daemon_runtime_application_status_t status, bool sent,
+                                 const uint8_t *response, uint32_t length) {
+    if (status == CBM_DAEMON_RUNTIME_APPLICATION_CANCELLED) {
+        return frontend_write_cancelled_response(state, item);
+    }
+    if (status != CBM_DAEMON_RUNTIME_APPLICATION_OK) {
+        return frontend_write_application_error(state, item, status, sent);
+    }
+    return !length || frontend_write_response(state, response, length, item->content_length_framed);
+}
+
+static void frontend_complete_item(frontend_state_t *state, frontend_item_t *item) {
+    frontend_item_free(item);
+    atomic_fetch_add_explicit(&state->completed_items, 1, memory_order_release);
+}
+
+static void *frontend_selection_worker(void *opaque) {
+    frontend_state_t *state = opaque;
+    bool capacity_expired;
+    cbm_daemon_runtime_client_t *client = frontend_connect_selection(state, &capacity_expired);
+    if (!client && !capacity_expired && !frontend_fallback_selection(state)) {
+        return NULL;
+    }
+    frontend_item_t *item = &state->selection;
+    uint8_t *response = NULL;
+    uint32_t length = 0;
+    bool sent = false;
+    cbm_daemon_runtime_application_status_t status = CBM_DAEMON_RUNTIME_APPLICATION_CANCELLED;
+    if (client) {
+        status = cbm_daemon_application_client_mcp_tagged(client, item->request_token,
+                                                          item->message, &response, &length, &sent,
+                                                          FRONTEND_REQUEST_TIMEOUT_MS);
+        frontend_close_selection_client(state, client, FRONTEND_CLOSE_TIMEOUT_MS);
+    } else if (capacity_expired) {
+        cbm_mutex_lock(&state->mutex);
+        if (!state->selection_cancelled) {
+            status = CBM_DAEMON_RUNTIME_APPLICATION_BUSY;
+        }
+        cbm_mutex_unlock(&state->mutex);
+    }
+    bool written = frontend_should_stop(state) ||
+                   frontend_write_reply(state, item, status, sent, response, length);
+    frontend_response_reset(&response, &length);
+    if (!written && !frontend_should_stop(state)) {
+        _Exit(EXIT_FAILURE);
+    }
+    cbm_mutex_lock(&state->mutex);
+    frontend_complete_item(state, item);
+    cbm_cond_broadcast(&state->queue_changed);
+    cbm_mutex_unlock(&state->mutex);
+    return NULL;
+}
+
 static void *frontend_worker(void *opaque) {
     frontend_state_t *state = opaque;
     for (;;) {
@@ -857,41 +1186,35 @@ static void *frontend_worker(void *opaque) {
             frontend_release_evicted_client(state);
             continue;
         }
+        if (!item.cancelled && item.order == CBM_JSONRPC_FRONTEND_TEST_SELECTION) {
+            if (frontend_start_selection(state, &item)) {
+                continue;
+            }
+            frontend_reserve_primary_selection(state, &item);
+        }
         uint8_t *response = NULL;
         uint32_t response_length = 0;
-        bool failed = false;
-        if (item.cancelled) {
-            failed = !frontend_write_cancelled_response(state->out, &item);
-        } else {
-            bool request_sent = false;
-            cbm_daemon_runtime_application_status_t status =
-                frontend_forward_request(state, &item, &response, &response_length, &request_sent);
-            if (status == CBM_DAEMON_RUNTIME_APPLICATION_CANCELLED) {
-                failed = !frontend_write_cancelled_response(state->out, &item);
-            } else if (status != CBM_DAEMON_RUNTIME_APPLICATION_OK) {
-                /* Discard the failed connection so the next request can restore
-                 * the session. A requested stop retains shutdown ownership. */
-                bool disconnected = status == CBM_DAEMON_RUNTIME_APPLICATION_TRANSPORT_ERROR ||
-                                    status == CBM_DAEMON_RUNTIME_APPLICATION_EVICTED;
-                bool stopping = disconnected && !frontend_disconnect_client(state);
-                failed = stopping ||
-                         !frontend_write_application_error(state->out, &item, status, request_sent);
-            } else if (response_length > 0) {
-                failed = !frontend_write_response(state->out, response, response_length,
-                                                  item.content_length_framed);
-                if (!failed && item.initialize &&
-                    frontend_initialize_succeeded(response, response_length)) {
-                    frontend_item_free(&state->initialize_request);
-                    state->initialize_request = item;
-                    item = (frontend_item_t){0};
-                }
-            }
+        bool request_sent = false;
+        cbm_daemon_runtime_application_status_t status =
+            item.cancelled ? CBM_DAEMON_RUNTIME_APPLICATION_CANCELLED
+                           : frontend_forward_request(state, &item, &response, &response_length,
+                                                      &request_sent);
+        /* Discard a failed connection unless shutdown already owns it. */
+        bool disconnected = status == CBM_DAEMON_RUNTIME_APPLICATION_TRANSPORT_ERROR ||
+                            status == CBM_DAEMON_RUNTIME_APPLICATION_EVICTED;
+        bool stopping = disconnected && !frontend_disconnect_client(state);
+        bool failed = stopping || !frontend_write_reply(state, &item, status, request_sent,
+                                                        response, response_length);
+        if (!failed && item.initialize && status == CBM_DAEMON_RUNTIME_APPLICATION_OK &&
+            response_length && frontend_initialize_succeeded(response, response_length)) {
+            frontend_item_free(&state->initialize_request);
+            state->initialize_request = item;
+            item = (frontend_item_t){0};
         }
         frontend_response_reset(&response, &response_length);
         bool expected_stop = failed && frontend_should_stop(state);
         frontend_end_request(state, failed && !expected_stop);
-        frontend_item_free(&item);
-        atomic_fetch_add_explicit(&state->completed_items, 1, memory_order_release);
+        frontend_complete_item(state, &item);
         if (failed) {
             if (!expected_stop) {
                 /* The request could not be answered. Immediate process exit
@@ -901,6 +1224,9 @@ static void *frontend_worker(void *opaque) {
             }
             break;
         }
+    }
+    if (state->selection_joinable && cbm_thread_join(&state->selection_thread) != 0) {
+        _Exit(EXIT_FAILURE);
     }
     frontend_worker_mark_done(state);
     return NULL;
@@ -947,6 +1273,7 @@ static bool frontend_enqueue(frontend_state_t *state, char *message, bool conten
                 .content_length_framed = content_length_framed,
                 .has_id = request->has_id,
                 .initialize = request->initialize,
+                .order = request->frontend_order,
                 .id = request->id,
                 .id_str = (char *)request->id_str,
             };
@@ -970,6 +1297,10 @@ static bool frontend_stop_begin(frontend_state_t *state) {
     cbm_cond_broadcast(&state->queue_changed);
     cbm_daemon_runtime_client_t *client = state->client;
     bool stop_begun = !client || cbm_daemon_runtime_client_close_begin(client);
+    if (state->selection_client) {
+        state->selection_close_begun =
+            cbm_daemon_runtime_client_close_begin(state->selection_client);
+    }
     cbm_mutex_unlock(&state->mutex);
     /* NULL means recovery owns cleanup. Otherwise retain the client until join. */
     return stop_begun;
@@ -977,22 +1308,12 @@ static bool frontend_stop_begin(frontend_state_t *state) {
 
 static bool frontend_cancel_for_maintenance(void *opaque) {
     frontend_state_t *state = opaque;
-    cbm_daemon_runtime_application_token_t request_token =
-        CBM_DAEMON_RUNTIME_APPLICATION_TOKEN_INVALID;
     cbm_mutex_lock(&state->mutex);
     state->stopping = true;
     cbm_cond_broadcast(&state->queue_changed);
-    if (state->in_request) {
-        state->active_cancelled = true;
-        request_token = state->active_request_token;
-    }
-    if (request_token == CBM_DAEMON_RUNTIME_APPLICATION_TOKEN_INVALID) {
-        cbm_mutex_unlock(&state->mutex);
-        return false;
-    }
-    bool cancelled = state->client &&
-                     cbm_daemon_runtime_client_application_cancel(state->client, request_token) ==
-                         CBM_DAEMON_RUNTIME_CANCEL_ACCEPTED;
+    state->active_cancelled = state->in_request;
+    state->selection_cancelled = state->selection.message != NULL;
+    bool cancelled = frontend_cancel_active_locked(state);
     cbm_mutex_unlock(&state->mutex);
     return cancelled;
 }
@@ -1013,7 +1334,9 @@ int cbm_daemon_frontend_mcp_run(cbm_daemon_runtime_client_t *client,
         .out = out,
     };
     cbm_mutex_init(&state.mutex);
+    cbm_mutex_init(&state.output_mutex);
     if (cbm_cond_init(&state.queue_changed) != 0) {
+        cbm_mutex_destroy(&state.output_mutex);
         cbm_mutex_destroy(&state.mutex);
         (void)cbm_daemon_runtime_client_close(client, FRONTEND_CLOSE_TIMEOUT_MS);
         return -1;
@@ -1024,6 +1347,7 @@ int cbm_daemon_frontend_mcp_run(cbm_daemon_runtime_client_t *client,
                                            EXIT_SUCCESS, "MCP frontend", true);
     if (!maintenance_monitor) {
         cbm_cond_destroy(&state.queue_changed);
+        cbm_mutex_destroy(&state.output_mutex);
         cbm_mutex_destroy(&state.mutex);
         (void)cbm_daemon_runtime_client_close(client, FRONTEND_CLOSE_TIMEOUT_MS);
         return -1;
@@ -1034,6 +1358,7 @@ int cbm_daemon_frontend_mcp_run(cbm_daemon_runtime_client_t *client,
             _Exit(EXIT_FAILURE);
         }
         cbm_cond_destroy(&state.queue_changed);
+        cbm_mutex_destroy(&state.output_mutex);
         cbm_mutex_destroy(&state.mutex);
         (void)cbm_daemon_runtime_client_close(client, FRONTEND_CLOSE_TIMEOUT_MS);
         return -1;
@@ -1133,11 +1458,13 @@ int cbm_daemon_frontend_mcp_run(cbm_daemon_runtime_client_t *client,
     for (size_t i = 0; i < FRONTEND_QUEUE_CAPACITY; i++) {
         frontend_item_free(&state.queue[i]);
     }
+    frontend_item_free(&state.selection);
     frontend_item_free(&state.initialize_request);
     if (state.failed) {
         result = -1;
     }
     cbm_cond_destroy(&state.queue_changed);
+    cbm_mutex_destroy(&state.output_mutex);
     cbm_mutex_destroy(&state.mutex);
     return result;
 }

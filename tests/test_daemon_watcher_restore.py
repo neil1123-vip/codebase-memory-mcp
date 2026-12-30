@@ -4,6 +4,7 @@
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -195,15 +196,15 @@ def main():
 
             first = start_client(binary, env, tmpdir / "generation-one.err", 1)
             clients.append(first)
-            for request_id, project_name, path in (
-                (2, "restore-parent", parent),
-                (3, "restore-child", child),
+            for request_id, project_name, path, mode in (
+                (2, "restore-parent", parent, "fast"),
+                (3, "restore-child", child, "moderate"),
             ):
                 response = call_tool(
                     first,
                     request_id,
                     "index_repository",
-                    {"repo_path": str(path), "name": project_name, "mode": "fast"},
+                    {"repo_path": str(path), "name": project_name, "mode": mode},
                 )
                 assert_indexed_tool_response(response, "initial index " + project_name)
                 check((cache / (project_name + ".db")).is_file(),
@@ -305,6 +306,16 @@ def main():
                 "generation two daemon shutdown",
             )
             daemon_started = False
+
+            for project, mode in (("restore-parent", "fast"), ("restore-child", "moderate")):
+                db = sqlite3.connect((cache / (project + ".db")).as_uri() + "?mode=ro", uri=True)
+                try:
+                    row = db.execute(
+                        "SELECT index_mode FROM index_coverage_meta WHERE project = ?", (project,)
+                    ).fetchone()
+                    check(row == (mode,), f"{project} expected {mode} after restart, got {row}")
+                finally:
+                    db.close()
 
             check(
                 daemon_lifecycle_sequence(daemon_log)[:4]

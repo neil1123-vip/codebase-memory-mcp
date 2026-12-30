@@ -1629,7 +1629,9 @@ TEST(atlas_metrics_totals_and_certainty) {
     long long sum = 0;
     size_t idx, max;
     yyjson_val *bucket;
-    yyjson_arr_foreach(hist, idx, max, bucket) sum += yyjson_get_int(bucket);
+    yyjson_arr_foreach(hist, idx, max, bucket) {
+        sum += yyjson_get_int(bucket);
+    }
     ASSERT_EQ((int)sum, 7);
 
     ASSERT_NOT_NULL(yyjson_obj_get(root, "history"));
@@ -2284,16 +2286,18 @@ TEST(atlas_attach_observed_marks_hops) {
     PASS();
 }
 
+#ifdef _WIN32
+static const char atlas_git_version_command[] = "git --version >NUL 2>&1";
+#else
+static const char atlas_git_version_command[] = "git --version >/dev/null 2>&1";
+#endif
+
 /* Who can help: authorship as evidence from the churn scan — commits in
  * this file, repo-wide breadth, last-touched where the retained newest
  * commits prove it. Real throwaway git repo; environments without git
  * pass through, like the feature itself. */
 TEST(atlas_who_reports_authorship_evidence) {
-#ifdef _WIN32
-    if (system("git --version >NUL 2>&1") != 0)
-#else
-    if (system("git --version >/dev/null 2>&1") != 0)
-#endif
+    if (system(atlas_git_version_command) != 0)
         PASS();
 
     char tmpl[256] = "/tmp/cbm_who_XXXXXX";
@@ -2407,11 +2411,7 @@ TEST(atlas_symbol_history_log_l_and_remote) {
     cbm_free(CBM_MEM_CLASS_OTHER, json);
     cbm_store_close(probe);
 
-#ifdef _WIN32
-    if (system("git --version >NUL 2>&1") != 0)
-#else
-    if (system("git --version >/dev/null 2>&1") != 0)
-#endif
+    if (system(atlas_git_version_command) != 0)
         PASS(); /* no git in this environment; the guarded paths above ran */
 
     /* cbm_mkdtemp rewrites /tmp/… to %TEMP%\… on Windows and copies the

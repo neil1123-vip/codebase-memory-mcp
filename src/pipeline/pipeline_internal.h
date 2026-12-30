@@ -153,7 +153,7 @@ const cbm_pipeline_t *cbm_pipeline_frozen_diagnostics(const cbm_pipeline_frozen_
 cbm_pipeline_frozen_route_t cbm_pipeline_frozen_route(const cbm_pipeline_frozen_t *owner);
 
 /* Monotone negative observations; zero is NOT a completeness certificate.
- * PARSE_GAP alone does not refuse the candidate: a file that parsed only
+ * PARSE_GAP and TEST_DECLARATION_GAP do not refuse the candidate: a file that parsed only
  * partially stays in the graph with its unparsed ranges recorded, and the
  * selection treats a change to it as a parse gap (the file is seeded whole and
  * its language's lane runs whole). Every other bit refuses publication. */
@@ -241,6 +241,7 @@ cbm_pipeline_frozen_status_t cbm_pipeline_frozen_set_publish_hooks_for_tests(
 
 /* Frozen-only orchestration/manifest bridge; NULL/ordinary p are no-ops. */
 bool cbm_pipeline_is_frozen(const cbm_pipeline_t *p);
+bool cbm_pipeline_frozen_abort_on_diagnostics(cbm_pipeline_t *p);
 int cbm_pipeline_frozen_checkpoint(const cbm_pipeline_t *p);
 const cbm_git_context_t *cbm_pipeline_frozen_git(const cbm_pipeline_t *p);
 const cbm_userconfig_t *cbm_pipeline_frozen_config(const cbm_pipeline_t *p);
@@ -823,6 +824,7 @@ typedef struct {
      * that index it directly, so they keep results in memory (follow-up). */
     bool spill_allowed;
     bool incremental_declarations;
+    bool isolated_declarations; /* only untouched stand-ins may be ambiguous */
     bool mixed_declarations;
 
     /* Doc-comment references -> MENTIONS (doc_links.h). doc_links is the
@@ -3068,8 +3070,10 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *  71: retain direct Node initialization loads alongside proven module.filename reads.
  *  72: recognize constant relative paths in consumed CommonJS initialization loads.
  *  92: combine fork semantics through 72 with upstream semantics through 91.
+ *  93: rebuild semantic vectors and edges with decoded string arrays so quoted
+ *      parameter types cannot pull later properties into the vocabulary.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 92 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 93 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;

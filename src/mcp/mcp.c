@@ -288,6 +288,33 @@ unsigned cbm_mcp_take_request_parse_count_for_testing(void) {
 }
 #endif
 
+static cbm_jsonrpc_frontend_order_t jsonrpc_frontend_order(yyjson_val *root, yyjson_val *method);
+
+static bool jsonrpc_integer_id(yyjson_val *id) {
+    return yyjson_is_sint(id) || (yyjson_is_uint(id) && yyjson_get_uint(id) <= INT64_MAX);
+}
+
+/* Reject IDs that would alias a different request during cancellation. */
+static bool jsonrpc_parse_id(yyjson_val *id, cbm_jsonrpc_request_t *out) {
+    if (!id) {
+        return true;
+    }
+    if (jsonrpc_integer_id(id)) {
+        out->id = yyjson_get_sint(id);
+    } else {
+        const char *text = yyjson_get_str(id);
+        if (!text || strlen(text) != yyjson_get_len(id)) {
+            return false;
+        }
+        out->id_str = heap_strdup(text);
+        if (!out->id_str) {
+            return false;
+        }
+    }
+    out->has_id = true;
+    return true;
+}
+
 /* A serving tools/call request borrows parameters from the original message.
  * The public parser and frontend still return their owned serialized params. */
 static int jsonrpc_parse(const char *line, cbm_jsonrpc_request_t *out, bool *cancellation,
@@ -327,7 +354,7 @@ static int jsonrpc_parse(const char *line, cbm_jsonrpc_request_t *out, bool *can
     yyjson_val *v_method = yyjson_obj_get(root, "method");
     yyjson_val *v_id = yyjson_obj_get(root, "id");
 
-    if (!v_method || !yyjson_is_str(v_method)) {
+    if (!yyjson_is_str(v_method) || !jsonrpc_parse_id(v_id, out)) {
         yyjson_doc_free(doc);
         return CBM_NOT_FOUND;
     }
@@ -343,15 +370,8 @@ static int jsonrpc_parse(const char *line, cbm_jsonrpc_request_t *out, bool *can
         out->method = heap_strdup(method);
     }
 
-    if (v_id) {
-        out->has_id = true;
-        if (yyjson_is_int(v_id)) {
-            out->id = yyjson_get_int(v_id);
-        } else if (yyjson_is_str(v_id)) {
-            /* JSON-RPC 2.0 §4 permits string ids (Claude Desktop uses them).
-             * Preserve verbatim instead of coercing via strtol (issue #253). */
-            out->id_str = heap_strdup(yyjson_get_str(v_id));
-        }
+    if (out->has_id && !tool_doc) {
+        out->frontend_order = jsonrpc_frontend_order(root, v_method);
     }
 
     if (tool_doc && out->has_id && strcmp(method, "tools/call") == 0) {
@@ -607,15 +627,9 @@ bool cbm_mcp_cancel_request_matches(const char *params_json, int64_t active_id,
 
     yyjson_val *root = yyjson_doc_get_root(doc);
     yyjson_val *request_id = yyjson_obj_get(root, "requestId");
-    bool matches = false;
-    if (request_id) {
-        if (active_id_str) {
-            matches =
-                yyjson_is_str(request_id) && strcmp(yyjson_get_str(request_id), active_id_str) == 0;
-        } else {
-            matches = yyjson_is_int(request_id) && yyjson_get_int(request_id) == active_id;
-        }
-    }
+    bool matches = active_id_str
+                       ? yyjson_equals_str(request_id, active_id_str)
+                       : jsonrpc_integer_id(request_id) && yyjson_get_sint(request_id) == active_id;
 
     yyjson_doc_free(doc);
     return matches;
@@ -639,11 +653,12 @@ typedef struct {
 #define MCP_IF_NONE_MATCH_SCHEMA                                                               \
     "\"if_none_match\":{\"type\":\"string\",\"description\":\"'new': body+ETag. Reuse tag or " \
     "'auto'.\"},"
-#define MCP_COVERAGE_ETAGS_SCHEMA                                                             \
+#define MCP_COVERAGE_ETAGS_SCHEMA(hint)                                                       \
     "\"coverage_etags\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"maxItems\":20," \
-    "\"description\":\"[] gets tags for reuse.\"},"
-#define MCP_INCLUDE_COVERAGE_SCHEMA \
-    "\"include_coverage\":{\"type\":\"string\",\"enum\":[\"compact\"]}," MCP_COVERAGE_ETAGS_SCHEMA
+    "\"description\":\"[] gets tags." hint "\"},"
+#define MCP_INCLUDE_COVERAGE_SCHEMA                                     \
+    "\"include_coverage\":{\"type\":\"string\",\"enum\":[\"compact\"]}" \
+    "," MCP_COVERAGE_ETAGS_SCHEMA("")
 
 static const tool_def_t TOOLS[] = {
     {"index_repository",
@@ -913,8 +928,10 @@ static const tool_def_t TOOLS[] = {
 
     {"check_index_coverage",
      "Check coverage and freshness (needs paths/scopes), or recheck captured or archived calls.",
-     "{\"type\":\"object\",\"properties\":{" MCP_IF_NONE_MATCH_SCHEMA
-         MCP_COVERAGE_ETAGS_SCHEMA MCP_READ_PROJECT_PROP ","
+     "{\"type\":\"object\",\"properties\":{" MCP_IF_NONE_MATCH_SCHEMA MCP_COVERAGE_ETAGS_SCHEMA(
+         " Paths only. Omit with diagnostics=summary/full, scopes, call_sites or "
+         "runtime_sha256.") MCP_READ_PROJECT_PROP
+     ","
      "\"paths\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"maxItems\":128},"
      "\"path_encoding\":{\"type\":\"string\",\"enum\":[\"output\"]},"
      "\"path_limit\":{\"type\":\"integer\",\"default\":20,\"minimum\":1,\"maximum\":128},"
@@ -933,7 +950,9 @@ static const tool_def_t TOOLS[] = {
      "\"format\":{\"type\":\"string\",\"enum\":[\"tree\",\"json\"],\"default\":\"tree\"}}"
      "}"},
 
-    {"detect_changes", "Map a Git diff to files and impact. Page with snapshot cursors.",
+    {"detect_changes",
+     "Git diff impact. Local edits: base_branch=HEAD. Tests compare commits only. "
+     "Page with snapshot cursors.",
      "{\"type\":\"object\",\"properties\":{" MCP_READ_PROJECT_PROP ",\"scope\":{\"type\":"
      "\"string\",\"enum\":[\"files\",\"impact\",\"tests\"],\"default\":\"impact\"},"
      "\"direction\":{\"type\":\"string\",\"enum\":[\"inbound\",\"outbound\",\"both\"],\"default\":"
@@ -8184,22 +8203,17 @@ static coverage_path_result_t coverage_normalize_rel(const char *input, bool all
     return coverage_normalize_path(input, allow_root, out, out_size, "/\\");
 }
 
-static bool coverage_may_be_literal(const char *input) {
-#ifdef _WIN32
-    return false;
-#else
-    return strchr(input, '\\') != NULL;
-#endif
-}
-
 /* Captured locations must use the exact indexed path, never a separator alias. */
 static bool coverage_locator_path(const char *path) {
     char relative[CBM_SZ_4K];
     if (coverage_normalize_rel(path, false, relative, sizeof(relative)) != COVERAGE_PATH_OK)
         return false;
-    if (coverage_may_be_literal(path) &&
-        coverage_normalize_path(path, false, relative, sizeof(relative), "/") != COVERAGE_PATH_OK)
+#ifndef _WIN32
+    if (strchr(path, '\\') &&
+        coverage_normalize_path(path, false, relative, sizeof(relative), "/") != COVERAGE_PATH_OK) {
         return false;
+    }
+#endif
     return strcmp(path, relative) == 0;
 }
 
@@ -8209,10 +8223,21 @@ static bool decode_indexed_path(yyjson_val *value, char *path) {
 }
 
 /* After validation, prefer a literal POSIX filename to its Windows-style alias. */
+#ifdef _WIN32
+static int coverage_prefer_literal(cbm_store_t *store, const char *project, const char *input,
+                                   bool scope, const char normalized[CBM_SZ_4K]) {
+    (void)store;
+    (void)project;
+    (void)input;
+    (void)scope;
+    (void)normalized;
+    return CBM_STORE_OK;
+}
+#else
 static int coverage_prefer_literal(cbm_store_t *store, const char *project, const char *input,
                                    bool scope, char normalized[CBM_SZ_4K]) {
     char literal[CBM_SZ_4K];
-    if (coverage_may_be_literal(input) &&
+    if (strchr(input, '\\') &&
         coverage_normalize_path(input, scope, literal, sizeof(literal), "/") == COVERAGE_PATH_OK) {
         int rc = cbm_store_coverage_has_path(store, project, literal, scope);
         if (rc == CBM_STORE_ERR)
@@ -8222,6 +8247,7 @@ static int coverage_prefer_literal(cbm_store_t *store, const char *project, cons
     }
     return CBM_STORE_OK;
 }
+#endif
 
 /* #2585: the store generation ("u<db_uid>g<mutation_gen>") advances on every
  * index run, incremental ones included, and on every publication. It is read
@@ -19828,6 +19854,26 @@ static char *index_run_pipeline(cbm_mcp_server_t *srv, cbm_pipeline_t *p, const 
     return result;
 }
 
+/* A queued startup alias can lose ownership while waiting for a worker or a writer lease. */
+bool cbm_mcp_index_auto_owner_current(const char *args, const char *project, const char *root) {
+    yyjson_doc *document = yyjson_read(args, strlen(args), 0);
+    yyjson_val *request = yyjson_doc_get_root(document);
+    bool current = yyjson_is_obj(request);
+    if (yyjson_equals_str(yyjson_obj_get(request, "_cbm_index_origin"), "auto") &&
+        yyjson_obj_get(request, "name")) {
+        char path[CBM_SZ_4K];
+        char *owner = NULL;
+        char *error = NULL;
+        current = cbm_canonical_path(root, path, sizeof(path)) &&
+                  cbm_mcp_index_root_owner_resolve(cbm_normalize_path_sep(path), &owner, &error) &&
+                  owner && strcmp(owner, project) == 0;
+        cbm_project_name_free(owner);
+        cbm_free(CBM_MEM_CLASS_OTHER, error);
+    }
+    yyjson_doc_free(document);
+    return current;
+}
+
 /* Caller holds the project mutation lease until response construction and watch registration end.
  */
 static char *index_run_locked(cbm_mcp_server_t *srv, index_start_request_t *request,
@@ -19856,7 +19902,9 @@ static char *index_run_locked(cbm_mcp_server_t *srv, index_start_request_t *requ
     bool implicit_name = !name_override || !name_override[0] ||
                          cbm_mcp_get_bool_arg(request->args, "_cbm_implicit_name");
     bool implicit_worktree = !automatic && implicit_name && cbm_git_is_linked_worktree(repo_path);
-    if ((automatic && !auto_index_target_allowed(srv, mutation_project, repo_path)) ||
+    if ((automatic &&
+         (!auto_index_target_allowed(srv, mutation_project, repo_path) ||
+          !cbm_mcp_index_auto_owner_current(request->args, mutation_project, repo_path))) ||
         (implicit_worktree && !index_target_matches_root(mutation_project, repo_path))) {
         return cbm_mcp_text_result(
             automatic
@@ -29835,6 +29883,34 @@ static const char *mcp_canonical_tool_name(const char *tool_name) {
     return tool_name && strcmp(tool_name, "trace_call_path") == 0 ? "trace_path" : tool_name;
 }
 
+static cbm_jsonrpc_frontend_order_t jsonrpc_frontend_order(yyjson_val *root, yyjson_val *method) {
+    if (yyjson_equals_str(method, "tools/list") || yyjson_equals_str(method, "ping")) {
+        return CBM_JSONRPC_FRONTEND_QUERY;
+    }
+    if (!yyjson_equals_str(method, "tools/call")) {
+        return CBM_JSONRPC_FRONTEND_ORDERED;
+    }
+    yyjson_val *params = yyjson_obj_get(root, "params");
+    yyjson_val *tool = yyjson_obj_get(params, "name");
+    const char *name = yyjson_get_str(tool);
+    if (!name || strlen(name) != yyjson_get_len(tool)) {
+        return CBM_JSONRPC_FRONTEND_ORDERED;
+    }
+    if (yyjson_equals_str(tool, "detect_changes")) {
+        yyjson_val *scope = yyjson_obj_get(yyjson_obj_get(params, "arguments"), "scope");
+        if (yyjson_equals_str(scope, "tests")) {
+            return CBM_JSONRPC_FRONTEND_TEST_SELECTION;
+        }
+        /* Reserve the barrier for unexpected forms too. The tool handler
+         * validates its full argument schema and owns the error response. */
+        if (scope && !yyjson_equals_str(scope, "impact") && !yyjson_equals_str(scope, "files")) {
+            return CBM_JSONRPC_FRONTEND_ORDERED;
+        }
+    }
+    const tool_annotation_def_t *def = mcp_tool_annotations(mcp_canonical_tool_name(name));
+    return def && def->read_only ? CBM_JSONRPC_FRONTEND_QUERY : CBM_JSONRPC_FRONTEND_ORDERED;
+}
+
 static char *dispatch_tool(cbm_mcp_server_t *srv, const char *tool_name, const char *args_json) {
     if (!tool_name) {
         return cbm_mcp_text_result("missing tool name", true);
@@ -30400,7 +30476,9 @@ static char *dispatch_read_with_tags(cbm_mcp_server_t *srv, const char *tool, co
             yyjson_arr_size(yyjson_obj_get(root, "scopes")) ||
             (diagnostics && !yyjson_equals_str(diagnostics, "none")) ||
             (mode && !yyjson_equals_str(mode, "compact")))
-            error = "coverage_etags requires compact path coverage";
+            error = "coverage_etags requires compact path coverage. Omit coverage_etags to keep "
+                    "diagnostics, scopes, call_sites or runtime_sha256. Tags require diagnostics "
+                    "omitted or none and include_coverage omitted or compact.";
         if (!yyjson_is_arr(tags) || yyjson_arr_size(tags) > INLINE_COVERAGE_LIMIT)
             error = "coverage_etags must be an array of up to 20 tags";
         for (size_t i = 0; !error && i < yyjson_arr_size(tags); i++) {

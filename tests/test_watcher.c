@@ -4334,6 +4334,10 @@ TEST(watcher_reclaims_removed_worktree_index) {
     cbm_watcher_poll_once(w);
     ASSERT_TRUE(cbm_file_exists(db));
     ASSERT_EQ(cbm_watcher_watch_count(w), 0);
+    /* Restore can race the first reclaim and use Git's forward slashes. */
+    bool pending = false;
+    ASSERT_TRUE(cbm_daemon_application_restore_project_watch(app, "child", child, NULL, &pending));
+    ASSERT_TRUE(pending);
     cbm_daemon_application_retry_pending_project_watches(app);
     bool reclaimed = !cbm_file_exists(db) && cbm_file_exists(adr) &&
                      cbm_file_exists(main_db) && cbm_watcher_watch_count(w) == 0;
@@ -4348,8 +4352,8 @@ TEST(watcher_reclaims_removed_worktree_index) {
     cbm_store_adr_free(&decision);
     cbm_store_close(seed);
     ASSERT_EQ(th_rmtree(child), 0);
-    bool pending = false;
-    ASSERT_TRUE(cbm_daemon_application_restore_project_watch(app, "child", child, &pending));
+    pending = false;
+    ASSERT_TRUE(cbm_daemon_application_restore_project_watch(app, "child", child, NULL, &pending));
     ASSERT_TRUE(pending);
     for (int i = 0; i < 3; i++) {
         cbm_daemon_application_retry_pending_project_watches(app);
@@ -4387,7 +4391,7 @@ TEST(watcher_reclaims_removed_worktree_index) {
 #endif
     bool recovered = !cbm_file_exists(db) && cbm_file_exists(adr) && cbm_file_exists(child);
     ASSERT_EQ(th_rmtree(root), 0);
-    ASSERT_TRUE(cbm_daemon_application_restore_project_watch(app, "parent", root, &pending));
+    ASSERT_TRUE(cbm_daemon_application_restore_project_watch(app, "parent", root, NULL, &pending));
     for (int i = 0; i < 4; i++) {
         cbm_daemon_application_retry_pending_project_watches(app);
     }
@@ -5355,7 +5359,7 @@ static int watcher_check_packages(cbm_watcher_t *w, const char *root) {
 }
 
 TEST(watcher_non_git_detects_package_control_edits) {
-    char tmpdir[] = "/tmp/cbm_watcher_packages_XXXXXX";
+    char tmpdir[CBM_SZ_512] = "/tmp/cbm_watcher_packages_XXXXXX";
     ASSERT_NOT_NULL(cbm_mkdtemp(tmpdir));
     ASSERT_EQ(th_write_file(TH_PATH(tmpdir, "src/app.js"), "exports.run = () => 1;\n"), 0);
     ASSERT_EQ(th_write_file(TH_PATH(tmpdir, ".cbmignore"), "src/package.json\nignored/\n!obj/\n"),
@@ -5402,7 +5406,7 @@ static int watcher_check_git_packages(cbm_watcher_t *w, const char *root, const 
 }
 
 TEST(watcher_git_detects_ignored_package_control_edits) {
-    char root[] = "/tmp/cbm_watcher_git_packages_XXXXXX";
+    char root[CBM_SZ_512] = "/tmp/cbm_watcher_git_packages_XXXXXX";
     ASSERT_NOT_NULL(cbm_mkdtemp(root));
     const char *project = "git-packages";
     int prepared = watcher_prepare_git_packages(root);

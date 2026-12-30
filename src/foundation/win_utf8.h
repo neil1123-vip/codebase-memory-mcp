@@ -68,6 +68,15 @@ static inline wchar_t *cbm_utf8_to_wide_in(cbm_mem_class_t cls, const char *utf8
     return cbm_utf8_to_wide_heap(cbm_wide_heap_core(cls), utf8);
 }
 
+static inline bool cbm_win_paths_equal_nocase(const char *left, const char *right) {
+    wchar_t *a = cbm_utf8_to_wide_in(CBM_MEM_CLASS_OTHER, left);
+    wchar_t *b = cbm_utf8_to_wide_in(CBM_MEM_CLASS_OTHER, right);
+    bool match = a && b && CompareStringOrdinal(a, -1, b, -1, TRUE) == CSTR_EQUAL;
+    cbm_free(CBM_MEM_CLASS_OTHER, a);
+    cbm_free(CBM_MEM_CLASS_OTHER, b);
+    return match;
+}
+
 static inline int cbm_win_path_separator(wchar_t value) {
     return value == L'\\' || value == L'/';
 }

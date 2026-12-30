@@ -45,7 +45,9 @@ TEST(test_impact_artifact_receipt_round_trips) {
         cbm_ti_receipt_t in = tia_receipt(coverage);
         ASSERT_TRUE(cbm_ti_receipt_write(dir, &in));
         cbm_ti_receipt_t out;
-        ASSERT_EQ(cbm_ti_receipt_read(dir, &out), CBM_TI_RECEIPT_OK);
+        char pin[65];
+        ASSERT_TRUE(cbm_ti_sha256_file(TH_PATH(dir, CBM_TI_RECEIPT_FILE), pin));
+        ASSERT_EQ(cbm_ti_receipt_read(dir, pin, &out), CBM_TI_RECEIPT_OK);
         ASSERT_STR_EQ(out.commit, in.commit);
         ASSERT_STR_EQ(out.graph_sha256, in.graph_sha256);
         ASSERT_STR_EQ(out.graph_content_sha256, in.graph_content_sha256);
@@ -55,6 +57,9 @@ TEST(test_impact_artifact_receipt_round_trips) {
         ASSERT_STR_EQ(out.functions_sha256, in.functions_sha256);
         ASSERT_STR_EQ(out.compatibility_sha256, in.compatibility_sha256);
         ASSERT_EQ(out.oldest_observation_at, in.oldest_observation_at);
+        pin[0] = pin[0] == '0' ? '1' : '0';
+        ASSERT_EQ(cbm_ti_receipt_read(dir, pin, &out), CBM_TI_RECEIPT_MISMATCH);
+        ASSERT_EQ(out.commit[0], '\0');
     }
     th_rmtree(dir);
     PASS();
@@ -64,7 +69,7 @@ TEST(test_impact_artifact_receipt_is_strict) {
     char *dir = th_mktempdir("cbm_tia_strict");
     ASSERT_NOT_NULL(dir);
     cbm_ti_receipt_t out;
-    ASSERT_EQ(cbm_ti_receipt_read(dir, &out), CBM_TI_RECEIPT_ABSENT);
+    ASSERT_EQ(cbm_ti_receipt_read(dir, NULL, &out), CBM_TI_RECEIPT_ABSENT);
     static const char *const bad[] = {
         "not json",
         "{}",
@@ -107,7 +112,7 @@ TEST(test_impact_artifact_receipt_is_strict) {
     };
     for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
         ASSERT_TRUE(tia_write(dir, CBM_TI_RECEIPT_FILE, bad[i]));
-        ASSERT_EQ(cbm_ti_receipt_read(dir, &out), CBM_TI_RECEIPT_INVALID);
+        ASSERT_EQ(cbm_ti_receipt_read(dir, NULL, &out), CBM_TI_RECEIPT_INVALID);
         ASSERT_EQ(out.commit[0], '\0');
     }
     th_rmtree(dir);

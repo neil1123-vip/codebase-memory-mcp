@@ -21,6 +21,12 @@ struct cbm_config;                    /* from cli/cli.h */
 
 /* ── JSON-RPC types ───────────────────────────────────────────── */
 
+typedef enum {
+    CBM_JSONRPC_FRONTEND_ORDERED,
+    CBM_JSONRPC_FRONTEND_QUERY,
+    CBM_JSONRPC_FRONTEND_TEST_SELECTION,
+} cbm_jsonrpc_frontend_order_t;
+
 typedef struct {
     const char *jsonrpc;    /* "2.0" */
     const char *method;     /* e.g. "initialize", "tools/call" */
@@ -29,6 +35,7 @@ typedef struct {
     bool has_id;            /* false for notifications */
     bool initialize;        /* frontend request can establish a new session */
     const char *params_raw; /* raw JSON string of params */
+    cbm_jsonrpc_frontend_order_t frontend_order;
 } cbm_jsonrpc_request_t;
 
 typedef struct {
@@ -44,8 +51,8 @@ typedef struct {
 /* Parse a JSON-RPC request line. Returns 0 on success, -1 on error.
  * Caller must call cbm_jsonrpc_request_free(). */
 int cbm_jsonrpc_parse(const char *line, cbm_jsonrpc_request_t *out);
-/* Read only the request ID, initialization and cancellation flags. Only cancellation
- * notifications carry parsed params. Free the result as for cbm_jsonrpc_parse. */
+/* Read request identity, scheduling class, initialization and cancellation flags.
+ * Only cancellation notifications carry parsed params. Free as for cbm_jsonrpc_parse. */
 int cbm_jsonrpc_parse_frontend(const char *line, cbm_jsonrpc_request_t *out, bool *cancellation);
 void cbm_jsonrpc_request_free(cbm_jsonrpc_request_t *r);
 

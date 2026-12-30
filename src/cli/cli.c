@@ -529,7 +529,8 @@ static _Noreturn void cli_activation_cleanup_fail_stop(cli_activation_production
             context, "failed",
             "coordination cleanup timed out; process exit releases retained claims");
     }
-    cbm_log_error("coordination.cleanup_timeout", "component", component, "action", "process_exit");
+    cbm_log_error(context ? "coordination.cleanup_timeout" : "cli.activation_cleanup_failed",
+                  "component", component, "action", "process_exit");
     (void)fflush(stdout);
     (void)fflush(stderr);
     _Exit(EXIT_FAILURE);
@@ -1502,9 +1503,7 @@ static int cli_activation_transaction_finalize_close(
         const char *deferred = cbm_activation_transaction_deferred_path(*transaction_io);
         cbm_log_warn("cli.activation_backup_cleanup_deferred", "path",
                      deferred ? deferred : "unknown");
-        (void)fprintf(stderr,
-                      "warning: old executable cleanup was deferred until "
-                      "reboot: %s\n",
+        (void)fprintf(stderr, "warning: old executable cleanup was deferred: %s\n",
                       deferred ? deferred : "unknown path");
     }
     return cli_activation_transaction_abort(transaction_io);
@@ -1521,6 +1520,9 @@ static void cli_activation_transaction_finalize_committed_or_fail_stop(
         /* The committed executable is already the only state consistent with
          * any configuration writes that preceded this call. Never roll it
          * back after finalize itself reports an uncertain cleanup state. */
+        const char *backup = cbm_activation_transaction_backup_path(*transaction_io);
+        (void)fprintf(stderr, "error: executable cleanup failed; check retained backup at %s\n",
+                      backup ? backup : "unknown path");
         cli_activation_cleanup_fail_stop(NULL,
                                          component ? component : "activation_transaction_finalize");
     }
@@ -1528,9 +1530,7 @@ static void cli_activation_transaction_finalize_committed_or_fail_stop(
         const char *deferred = cbm_activation_transaction_deferred_path(*transaction_io);
         cbm_log_warn("cli.activation_backup_cleanup_deferred", "path",
                      deferred ? deferred : "unknown");
-        (void)fprintf(stderr,
-                      "warning: old executable cleanup was deferred until "
-                      "reboot: %s\n",
+        (void)fprintf(stderr, "warning: old executable cleanup was deferred: %s\n",
                       deferred ? deferred : "unknown path");
     }
     cli_activation_transaction_abort_or_fail_stop(transaction_io, component);
@@ -2412,7 +2412,7 @@ static const char released_skill_content_batched_source[] =
     "Use Hermes `delegate_task`'s `context`. A child without graph access uses that "
     "evidence and reads flagged ranges.\n";
 
-static const char skill_content[] =
+static const char released_skill_content_combined_lookup[] =
     "---\n"
     "name: codebase-memory\n"
     "description: \"Use the code knowledge graph for structural exploration. Triggers on: "
@@ -2471,6 +2471,74 @@ static const char skill_content[] =
     "pages, qualified symbols, paths, call chains, gaps, source checked and open questions. "
     "Use Hermes `delegate_task`'s `context`. A child without graph access uses that "
     "evidence and reads flagged ranges.\n";
+
+static const char skill_content[] =
+    "---\n"
+    "name: codebase-memory\n"
+    "description: \"Explore indexed code and assess Git changes. Triggers on: patch review, "
+    "affected tests, declarations, implementations, callers, dependencies, architecture, dead "
+    "code and Cypher. Use grep for simple literals.\"\n"
+    "---\n"
+    "\n"
+    "# Codebase Memory\n"
+    "\n"
+    "Reuse the known project and generation. Confirm them at session start or after compaction "
+    "with verified context or `index_status` (`compact=true`, absolute working directory). "
+    "If unresolved, use `list_projects` and pick the deepest indexed `root_path` that "
+    "contains your working directory. Pass its indexed name or the absolute directory as "
+    "`project`. Use the indexed name if roots tie. Recheck freshness after source, index "
+    "or project changes.\n"
+    "\n"
+    "## Tool choice\n"
+    "\n"
+    "- **Review a patch**: inspect the diff. Use `detect_changes` for affected symbols "
+    "(`base_branch=\"HEAD\"` for local edits, otherwise use the review base). For local edits, "
+    "trace functions inbound with `trace_path` and `include_tests=true`. For changed data "
+    "check references such as `USAGE` and `READS`. Verify candidate tests in source. "
+    "`detect_changes` with `scope=\"tests\"` covers commits from merge base to HEAD only. Honor "
+    "`run_all` fallbacks. Compare two indexed snapshots with `compare_graphs`.\n"
+    "- **Find code**: use `get_file_outline` for declarations in a large file, `search_code` "
+    "for graph-ranked implementation text or patterns (`regex=true` for regex), and grep for "
+    "literals or unindexed files. For an overview use `get_architecture`.\n"
+    "- **Known symbol**: use `search_graph` with `expand: {}` to read callers, callees and "
+    "source for a unique function or method. Use `get_code_snippet` for exact source or "
+    "`focus_line` with `context_mode=\"block\"` for a branch. Batch names with "
+    "`qualified_names` and resume with `batch_offset` from `next_batch_offset`.\n"
+    "- **Call chains**: start `trace_path` at depth 1, inbound for callers, outbound for "
+    "callees. Use `mode=\"data_flow\"` for values or `mode=\"cross_service\"` for service links. "
+    "Use `risk_labels` for uncertain edges.\n"
+    "- **Relationships**: use `query_graph` for Cypher joins and `get_graph_schema` only when "
+    "unfamiliar with the schema (`diagnostics=\"full\"` for properties). For dead code check "
+    "`CALLS` and `CALL_REFERENCE`, entry points, callbacks and dynamic dispatch.\n"
+    "\n"
+    "## Evidence\n"
+    "\n"
+    "- **Scout (Tier 1)**: provisional positive leads. Escalate absence, exhaustive, "
+    "dead-code and complete-impact claims.\n"
+    "- **Verify (Tier 2, default)**: follow relevant directions and pages. Verify material "
+    "claims in source.\n"
+    "- **Auditor (Tier 3)**: bound scope, confirm generation, exhaust relevant pages, follow "
+    "both directions where material and report limitations.\n"
+    "\n"
+    "Check every evidence path. Request `include_coverage=\"compact\"` on the last supporting "
+    "search_graph, trace_path or get_code_snippet call. Reuse explicitly listed paths at the "
+    "current generation with `generation_matches: true`. Batch missing or omitted paths in "
+    "`check_index_coverage`. For negative or exhaustive claims also check the relevant "
+    "scopes. A clean check means no recorded gap. Read flagged ranges or incomplete/stale "
+    "scope and qualify conclusions.\n"
+    "\n"
+    "Reuse an ETag only while you still hold its matching response body. Use `if_none_match: "
+    "\"auto\"` for identical reads in a persistent session, `if_none_match: \"new\"` to recover "
+    "the body. For repeated compact path checks, request `coverage_etags: []`. Omit this "
+    "field for scopes, summary/full diagnostics, call sites or archived reports. Send saved "
+    "tags only with retained diagnostics and reuse them on `coverage_not_modified: true`.\n"
+    "\n"
+    "## Sessions and Subagents\n"
+    "\n"
+    "Verify coverage before delegating. Pass tier, project, generation, freshness, scope, "
+    "queries, pages, qualified symbols, paths, call chains, gaps, source checked and open "
+    "questions. Use Hermes `delegate_task`'s `context`. A child without graph access uses "
+    "that evidence and reads flagged ranges.\n";
 
 static const char released_skill_content_v0_12_2_rc1[] =
     "---\n"
@@ -2781,6 +2849,8 @@ static const char *const released_skill_contents[] = {
     released_skill_content_role_guidance,
     /* Guidance before automatic query ETags and combined graph lookup. */
     released_skill_content_batched_source,
+    /* Before routing patch reviews and distinguishing committed test impact. */
+    released_skill_content_combined_lookup,
 };
 enum {
     RELEASED_SKILL_CONTENT_COUNT =
@@ -15156,9 +15226,12 @@ typedef struct {
  * a file we merely expect to find is how an uninstaller eats something it
  * shouldn't. Telling the user the exact path costs one line and leaves the
  * decision with them. */
-static void cli_uninstall_report_leftover_installer(const char *bin_path, bool dry_run) {
+static void cli_uninstall_report_files(const char *bin_path, bool binary_exists, bool dry_run) {
     if (!bin_path || !bin_path[0]) {
         return;
+    }
+    if (binary_exists) {
+        printf(dry_run ? "Would remove %s\n" : "Removed %s\n", bin_path);
     }
     const char *slash = strrchr(bin_path, '/');
 #ifdef _WIN32
@@ -15289,10 +15362,8 @@ static int cli_uninstall_activate(void *opaque) {
         cli_activation_transaction_finalize_committed_or_fail_stop(
             &activation->binary_transaction, "uninstall_transaction_removal_finalize");
     }
-    if (activation->binary_exists) {
-        printf("Removed %s\n", activation->bin_path);
-    }
-    cli_uninstall_report_leftover_installer(activation->bin_path, activation->dry_run);
+    cli_uninstall_report_files(activation->bin_path, activation->binary_exists,
+                               activation->dry_run);
     return CLI_OK;
 }
 
@@ -15355,6 +15426,77 @@ static void cli_uninstall_stage_path(const char *bin_path, char *out, size_t out
     }
 }
 
+static bool cli_uninstall_target_path(const char *requested_dir, const char *home, char *target,
+                                      char *owned_path, size_t out_sz) {
+    owned_path[0] = '\0';
+    if (requested_dir) {
+        return cli_install_target_path(requested_dir, target, out_sz);
+    }
+    char dir[CLI_BUF_1K];
+#ifdef _WIN32
+    /* install.ps1 passes --dir. Only choose its default for that running copy. */
+    char local[CLI_BUF_1K];
+    char self[CLI_BUF_1K];
+    if (cbm_safe_getenv("LOCALAPPDATA", local, sizeof(local), NULL) && local[0]) {
+        int n = snprintf(dir, sizeof(dir), "%s/Programs/codebase-memory-mcp", local);
+        if (n <= 0 || (size_t)n >= sizeof(dir) || !cli_install_target_path(dir, target, out_sz) ||
+            !cbm_detect_self_path(self, sizeof(self), home)) {
+            return false;
+        }
+        char actual[CLI_BUF_1K];
+        if (cbm_canonical_path(target, dir, sizeof(dir)) &&
+            cbm_canonical_path(self, actual, sizeof(actual)) && strcmp(dir, actual) == 0) {
+            /* Match config and PATH by the resolved spelling. The transaction
+             * must still check the original path for reparse points. */
+            (void)snprintf(owned_path, out_sz, "%s", actual);
+            cbm_normalize_path_sep(owned_path);
+            return true;
+        }
+        if (cbm_json_mcp_paths_equal(target, self)) {
+            return false;
+        }
+    }
+#endif
+    int written = snprintf(dir, sizeof(dir), "%s/.local/bin", home);
+    return written > 0 && (size_t)written < sizeof(dir) &&
+           cli_install_target_path(dir, target, out_sz);
+}
+
+static bool cli_uninstall_parse_options(int argc, char **argv, bool *dry_run, bool *delete_indexes,
+                                        const char **requested_bin_dir) {
+    for (int i = 0; i < argc; i++) {
+        /* The public command dispatcher passes option-only argv, while the
+         * long-standing direct API/tests include the subcommand at argv[0]. */
+        if (i == 0 && strcmp(argv[i], "uninstall") == 0) {
+            continue;
+        }
+        if (strcmp(argv[i], "--dry-run") == 0) {
+            *dry_run = true;
+        } else if (strcmp(argv[i], "--delete-indexes") == 0) {
+            *delete_indexes = true;
+        } else if (strncmp(argv[i], "--dir=", SLEN("--dir=")) == 0) {
+            const char *dir = argv[i] + SLEN("--dir=");
+            if (!dir[0]) {
+                (void)fprintf(stderr, "error: --dir requires a non-empty path\n");
+                return false;
+            }
+            *requested_bin_dir = dir;
+        } else if (strcmp(argv[i], "--dir") == 0) {
+            ++i;
+            if (i >= argc || !argv[i] || !argv[i][0] || argv[i][0] == '-') {
+                (void)fprintf(stderr, "error: --dir requires a non-empty path\n");
+                return false;
+            }
+            *requested_bin_dir = argv[i];
+        } else if (strcmp(argv[i], "-y") != 0 && strcmp(argv[i], "--yes") != 0 &&
+                   strcmp(argv[i], "-n") != 0 && strcmp(argv[i], "--no") != 0) {
+            (void)fprintf(stderr, "error: unknown uninstall option: %s\n", argv[i]);
+            return false;
+        }
+    }
+    return true;
+}
+
 int cbm_cmd_uninstall(int argc, char **argv) {
     if (argc < 0 || (argc > 0 && !argv)) {
         return CLI_ERR;
@@ -15397,33 +15539,9 @@ int cbm_cmd_uninstall(int argc, char **argv) {
      * without this, anyone who installed outside ~/.local/bin has no supported
      * uninstall path at all. Mirrors cbm_cmd_install's parsing. */
     const char *requested_bin_dir = NULL;
-    for (int i = 0; i < argc; i++) {
-        /* The public command dispatcher passes option-only argv, while the
-         * long-standing direct API/tests include the subcommand at argv[0]. */
-        if (i == 0 && strcmp(argv[i], "uninstall") == 0) {
-            continue;
-        }
-        if (strcmp(argv[i], "--dry-run") == 0) {
-            dry_run = true;
-        } else if (strcmp(argv[i], "--delete-indexes") == 0) {
-            delete_indexes_requested = true;
-        } else if (strncmp(argv[i], "--dir=", SLEN("--dir=")) == 0) {
-            requested_bin_dir = argv[i] + SLEN("--dir=");
-            if (!requested_bin_dir[0]) {
-                (void)fprintf(stderr, "error: --dir requires a non-empty path\n");
-                return CLI_TRUE;
-            }
-        } else if (strcmp(argv[i], "--dir") == 0) {
-            if (i + 1 >= argc || !argv[i + 1] || !argv[i + 1][0] || argv[i + 1][0] == '-') {
-                (void)fprintf(stderr, "error: --dir requires a non-empty path\n");
-                return CLI_TRUE;
-            }
-            requested_bin_dir = argv[++i];
-        } else if (strcmp(argv[i], "-y") != 0 && strcmp(argv[i], "--yes") != 0 &&
-                   strcmp(argv[i], "-n") != 0 && strcmp(argv[i], "--no") != 0) {
-            (void)fprintf(stderr, "error: unknown uninstall option: %s\n", argv[i]);
-            return CLI_TRUE;
-        }
+    if (!cli_uninstall_parse_options(argc, argv, &dry_run, &delete_indexes_requested,
+                                     &requested_bin_dir)) {
+        return CLI_TRUE;
     }
 
     const char *home = cbm_get_home_dir();
@@ -15443,25 +15561,18 @@ int cbm_cmd_uninstall(int argc, char **argv) {
     bool delete_indexes = uninstall_decide_index_deletion(home, delete_indexes_requested, dry_run);
 
     char bin_path_storage[CLI_BUF_1K];
-    const char *bin_path = bin_path_storage;
-#ifdef _WIN32
-    static const char kBinaryLeaf[] = "codebase-memory-mcp.exe";
-#else
-    static const char kBinaryLeaf[] = "codebase-memory-mcp";
-#endif
-    int bin_path_length = requested_bin_dir ? snprintf(bin_path_storage, sizeof(bin_path_storage),
-                                                       "%s/%s", requested_bin_dir, kBinaryLeaf)
-                                            : snprintf(bin_path_storage, sizeof(bin_path_storage),
-                                                       "%s/.local/bin/%s", home, kBinaryLeaf);
-    if (bin_path_length <= 0 || (size_t)bin_path_length >= sizeof(bin_path_storage)) {
-        (void)fprintf(stderr, "error: uninstall target path is too long\n");
+    char owned_path[CLI_BUF_1K];
+    if (!cli_uninstall_target_path(requested_bin_dir, home, bin_path_storage, owned_path,
+                                   sizeof(bin_path_storage))) {
+        (void)fprintf(stderr, "error: cannot determine uninstall target; check the path length "
+                              "or specify --dir\n");
         return CLI_TRUE;
     }
     cbm_normalize_path_sep(bin_path_storage);
     char removal_path[CLI_BUF_1K];
-    cli_uninstall_stage_path(bin_path, removal_path, sizeof(removal_path));
+    cli_uninstall_stage_path(bin_path_storage, removal_path, sizeof(removal_path));
     cbm_path_info_t binary_status;
-    bool binary_exists = cbm_path_info_utf8(bin_path, &binary_status) == 0;
+    bool binary_exists = cbm_path_info_utf8(bin_path_storage, &binary_status) == 0;
     cbm_activation_transaction_t *binary_transaction = NULL;
     if (!dry_run && binary_exists) {
         cbm_activation_transaction_status_t stage_status =
@@ -15475,7 +15586,7 @@ int cbm_cmd_uninstall(int argc, char **argv) {
     }
     cli_uninstall_activation_t activation = {
         .home = home,
-        .bin_path = bin_path,
+        .bin_path = owned_path[0] ? owned_path : bin_path_storage,
         .binary_transaction = binary_transaction,
         .agents = agents,
         .binary_exists = binary_exists,
@@ -15489,9 +15600,7 @@ int cbm_cmd_uninstall(int argc, char **argv) {
         activation_rc = cli_activation_guard(CBM_DAEMON_RUNTIME_ACTIVATION_UNINSTALL, NULL, NULL,
                                              cli_uninstall_activate, &activation);
     }
-    if (activation.binary_transaction) {
-        (void)cli_activation_transaction_abort(&activation.binary_transaction);
-    }
+    (void)cli_activation_transaction_abort(&activation.binary_transaction);
     if (activation_rc != CLI_OK) {
         agent_uninstall_failures_reset();
         return CLI_TRUE;

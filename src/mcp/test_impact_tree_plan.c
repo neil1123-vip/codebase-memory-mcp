@@ -1,4 +1,8 @@
 #include "mcp/test_impact_tree_internal.h"
+#include "foundation/constants.h"
+
+#include <stdint.h>
+#include <string.h>
 
 bool tpt_options_valid(const cbm_pinned_tree_options_t *o) {
     if (!o || !o->facts || !o->private_parent || !o->control.deadline_ms)
@@ -124,15 +128,39 @@ static bool tpt_counts(tpt_context *c, const cbm_git_tree_inventory_t *inventory
     return tpt_poll(c);
 }
 
-static size_t tpt_find_directory(tpt_context *c, const char *path, size_t n, size_t used) {
-    if (!n)
-        return 0;
-    for (size_t i = 1; i < used; i++) {
-        if (!tpt_poll(c))
+/* A directory enters the plan with its first descendant in Git path order,
+ * so its key ends with '/'. File keys end with NUL. */
+static int tpt_object_order(const tpt_object *o, const char *path, size_t length,
+                            unsigned char terminator) {
+    size_t common = o->length < length ? o->length : length;
+    int order = memcmp(o->path, path, common);
+    if (order || o->length == length) {
+        return order;
+    }
+    if (o->length < length) {
+        order = terminator - (unsigned char)path[o->length];
+        return order ? order : -SKIP_ONE;
+    }
+    order = (unsigned char)o->path[length] - terminator;
+    return order ? order : SKIP_ONE;
+}
+
+size_t tpt_lookup(tpt_context *c, const char *path, size_t length, size_t first, size_t end,
+                  unsigned char terminator) {
+    while (first < end) {
+        if (!tpt_poll(c)) {
             return SIZE_MAX;
-        tpt_object *d = &c->tree->objects[i];
-        if (d->length == n && tpt_equal(c, d->path, path, n))
-            return i;
+        }
+        size_t mid = first + ((end - first) / PAIR_LEN);
+        int order = tpt_object_order(&c->tree->objects[mid], path, length, terminator);
+        if (!order) {
+            return mid;
+        }
+        if (order < 0) {
+            first = mid + SKIP_ONE;
+        } else {
+            end = mid;
+        }
     }
     return SIZE_MAX;
 }
@@ -147,7 +175,7 @@ static bool tpt_plan_row(tpt_context *c, const cbm_git_tree_entry_t *entry, size
     for (size_t j = 0; j < entry->path_length; j++) {
         if (path[j] != '/')
             continue;
-        size_t found = tpt_find_directory(c, path, j, *used);
+        size_t found = tpt_lookup(c, path, j, SKIP_ONE, *used, '/');
         if (found == SIZE_MAX) {
             if (!tpt_poll(c) || *used >= t->view.directory_count)
                 return tpt_fail(c, CBM_PINNED_TREE_GIT, "directory plan inconsistency");

@@ -42,7 +42,9 @@ typedef struct {
      * artifact_commit. Its graph then becomes the build's incremental base
      * and its coverage map may be admitted (receipt policy, age, ancestry,
      * compatibility). Without it, or on any doubt, the graph is built from
-     * scratch and no coverage is admitted: every suite runs whole. */
+     * scratch and no coverage is admitted: every suite runs whole. With no
+     * config, artifact or platform override the host can instead pin the
+     * merge base's receipt for this worktree via CBM_TEST_IMPACT_* (README). */
     const char *artifact_dir;
     const char *artifact_commit;
     bool artifact_verified;

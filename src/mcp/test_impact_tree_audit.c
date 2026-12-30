@@ -1,5 +1,9 @@
 #include "mcp/test_impact_tree_internal.h"
+#include "foundation/constants.h"
 #include "foundation/secure_random.h"
+
+#include <stdint.h>
+#include <string.h>
 
 bool tpt_join(tpt_context *c, const tpt_object *o) {
     cbm_pinned_tree_t *t = c->tree;
@@ -52,17 +56,32 @@ bool tpt_chain(tpt_context *c, const tpt_object *o) {
 
 bool tpt_record_identity(tpt_context *c, tpt_object *o, tpt_identity identity) {
     cbm_pinned_tree_t *t = c->tree;
+    /* Record ownership before polling so cleanup can identify the new object. */
     o->identity = identity;
     o->identified = true;
-    for (size_t i = 0; i < t->object_count; i++) {
-        if (!tpt_poll(c))
-            return false;
-        const tpt_object *other = &t->objects[i];
-        if (other != o && other->identified && tpt_native_id_equal(other->identity, identity))
-            return tpt_fail(c, CBM_PINNED_TREE_COLLISION, "native object aliases tracked name");
+    if (!tpt_poll(c)) {
+        return false;
     }
-    o->identity = identity;
-    o->identified = true;
+#ifdef _WIN32
+    uint64_t key;
+    memcpy(&key, identity.file, sizeof(key));
+#else
+    uint64_t key = (uint64_t)identity.inode;
+#endif
+    tpt_object *bucket = &t->objects[key % t->object_count];
+    for (tpt_object *other = bucket->bucket_head; other; other = other->identity_next) {
+        if (!tpt_poll(c)) {
+            return false;
+        }
+        if (other == o) {
+            return true;
+        }
+        if (tpt_native_id_equal(other->identity, identity)) {
+            return tpt_fail(c, CBM_PINNED_TREE_COLLISION, "native object aliases tracked name");
+        }
+    }
+    o->identity_next = bucket->bucket_head;
+    bucket->bucket_head = o;
     return true;
 }
 
@@ -134,23 +153,34 @@ bool tpt_readback(tpt_context *c, tpt_object *o, const cbm_git_bytes_t *expected
 
 bool tpt_entry(tpt_context *c, size_t directory, const char *name, size_t length) {
     cbm_pinned_tree_t *t = c->tree;
-    for (size_t i = 1; i < t->object_count; i++) {
-        if (!tpt_poll(c))
-            return false;
-        tpt_object *o = &t->objects[i];
-        if (o->parent != directory)
-            continue;
-        const char *leaf = tpt_leaf(o);
-        size_t n = o->length - (size_t)(leaf - o->path);
-        if (n != length || !tpt_equal(c, leaf, name, n))
-            continue;
-        if (o->seen)
-            return tpt_fail(c, CBM_PINNED_TREE_CHANGED, "duplicate directory entry");
-        o->seen = true;
-        return o->directory ? tpt_native_check(c, o, false) : tpt_readback(c, o, NULL);
+    size_t end_dirs = t->view.directory_count;
+    size_t prefix = directory ? t->objects[directory].length + SKIP_ONE : 0;
+    size_t found = SIZE_MAX;
+    if (!tpt_poll(c)) {
+        return false;
     }
-    return tpt_fail(c, c->building ? CBM_PINNED_TREE_UNSUPPORTED : CBM_PINNED_TREE_CHANGED,
-                    "unexpected or nonroundtrip directory entry");
+    if (length < TPT_PATH_CAP - prefix) {
+        char *path = t->path_scratch;
+        if (prefix) {
+            memcpy(path, t->objects[directory].path, prefix - SKIP_ONE);
+            path[prefix - SKIP_ONE] = '/';
+        }
+        memcpy(path + prefix, name, length);
+        found = tpt_lookup(c, path, prefix + length, SKIP_ONE, end_dirs, '/');
+        if (found == SIZE_MAX) {
+            found = tpt_lookup(c, path, prefix + length, end_dirs, t->object_count, 0);
+        }
+    }
+    if (found == SIZE_MAX || t->objects[found].parent != directory) {
+        return tpt_fail(c, c->building ? CBM_PINNED_TREE_UNSUPPORTED : CBM_PINNED_TREE_CHANGED,
+                        "unexpected or nonroundtrip directory entry");
+    }
+    tpt_object *o = &t->objects[found];
+    if (o->seen) {
+        return tpt_fail(c, CBM_PINNED_TREE_CHANGED, "duplicate directory entry");
+    }
+    o->seen = true;
+    return o->directory ? tpt_native_check(c, o, false) : tpt_readback(c, o, NULL);
 }
 
 bool tpt_audit(tpt_context *c) {

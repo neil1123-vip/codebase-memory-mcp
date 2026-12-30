@@ -53,11 +53,14 @@ typedef enum {
     CBM_TI_RECEIPT_ABSENT,  /* no receipt.json */
     CBM_TI_RECEIPT_INVALID, /* unreadable shape, unknown schema, a malformed field */
     CBM_TI_RECEIPT_IO,
+    CBM_TI_RECEIPT_MISMATCH,
 } cbm_ti_receipt_status_t;
 
 /* Strict: every field present and well formed, no unknown schema. Clears *out
- * first; on any non-OK status *out stays zero. */
-cbm_ti_receipt_status_t cbm_ti_receipt_read(const char *bundle_dir, cbm_ti_receipt_t *out);
+ * first; on any non-OK status *out stays zero. A non-NULL pin must match
+ * the exact bytes parsed, before any fields become visible. */
+cbm_ti_receipt_status_t cbm_ti_receipt_read(const char *bundle_dir, const char *pin,
+                                            cbm_ti_receipt_t *out);
 
 /* Writes receipt.json atomically (temporary file + rename). */
 bool cbm_ti_receipt_write(const char *bundle_dir, const cbm_ti_receipt_t *receipt);

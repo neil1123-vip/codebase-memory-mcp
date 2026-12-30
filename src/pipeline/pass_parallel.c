@@ -1675,8 +1675,26 @@ static void log_extract_mem_stats(int worker_count) {
 CBMMacroTable *cbm_build_macro_table_from_files(const cbm_file_info_t *files, int count,
                                                 const char *repo_path);
 
+typedef struct {
+    const cbm_pipeline_ctx_t *ctx;
+    int status;
+} retained_qn_check_t;
+
+/* A merge reuses the proxy id even if the arriving definition loses. */
+static void check_retained_qn(const cbm_gbuf_node_t *node, void *userdata) {
+    retained_qn_check_t *check = userdata;
+    const cbm_gbuf_node_t *prior = cbm_gbuf_find_by_qn(check->ctx->gbuf, node->qualified_name);
+    if (prior && prior->id <= check->ctx->standin_max_id && !check->status) {
+        cbm_log_info("incremental.fallback", "reason", "retained_declaration_collision");
+        check->status = CBM_PIPELINE_FORCE_FULL_REINDEX;
+    }
+}
+
 static void merge_worker_buffer(const cbm_pipeline_ctx_t *ctx, cbm_gbuf_t *worker,
-                                _Atomic bool *failed) {
+                                _Atomic bool *failed, retained_qn_check_t *check) {
+    if (check && ctx->isolated_declarations) {
+        cbm_gbuf_foreach_node(worker, check_retained_qn, check);
+    }
     if (!atomic_load(failed) && !cbm_pipeline_check_cancel(ctx) &&
         cbm_gbuf_merge(ctx->gbuf, worker) != 0)
         atomic_store(failed, true);
@@ -1839,9 +1857,10 @@ int cbm_parallel_extract_ex(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *file
     CBM_PROF_START(t_merge);
     int total_nodes = 0;
     int total_errors = 0;
+    retained_qn_check_t check = {.ctx = ctx};
     for (int i = 0; i < worker_count; i++) {
         if (workers[i].local_gbuf) {
-            merge_worker_buffer(ctx, workers[i].local_gbuf, &ec.worker_buffer_failed);
+            merge_worker_buffer(ctx, workers[i].local_gbuf, &ec.worker_buffer_failed, &check);
             total_nodes += workers[i].nodes_created;
             total_errors += workers[i].errors;
         }
@@ -1895,7 +1914,7 @@ int cbm_parallel_extract_ex(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *file
 
     cbm_log_info("parallel.extract.done", "nodes", itoa_log(total_nodes), "errors",
                  itoa_log(total_errors));
-    return 0;
+    return check.status;
 }
 
 int cbm_parallel_extract(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files, int file_count,
@@ -6732,7 +6751,7 @@ int cbm_parallel_resolve(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files, 
         cbm_pipeline_site_memo_free(workers[i].site_memo);
         workers[i].site_memo = NULL;
         if (workers[i].local_edge_buf) {
-            merge_worker_buffer(ctx, workers[i].local_edge_buf, &rc.worker_buffer_failed);
+            merge_worker_buffer(ctx, workers[i].local_edge_buf, &rc.worker_buffer_failed, NULL);
             total_calls += workers[i].calls_resolved;
             total_usages += workers[i].usages_resolved;
             total_semantic += workers[i].semantic_resolved;

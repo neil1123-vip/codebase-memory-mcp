@@ -281,6 +281,7 @@ class Supervisor:
         self.waiting = deque()
         self.initialize = None
         self.initialized = None
+        self.notify_tools_changed = False
         self.ready = False
         self.bootstrap = None
         self.initializing = None
@@ -450,6 +451,8 @@ class Supervisor:
                 return
             if self.initialized is not None:
                 self.child.outbox.put(self.initialized)
+                if self.notify_tools_changed:
+                    self.output({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
             self.bootstrap = None
             self.ready = True
             self.failures = 0
@@ -468,6 +471,14 @@ class Supervisor:
             request, framed = self.pending[rid]
             response = dict(message)
             response["id"] = request["id"]
+            if rid == self.initializing and "error" not in response:
+                # Only the supervisor can replace the tool provider on an open pipe.
+                result = response.get("result")
+                caps = result.get("capabilities") if isinstance(result, dict) else None
+                tools = caps.get("tools") if isinstance(caps, dict) else None
+                if isinstance(tools, dict):
+                    tools["listChanged"] = True
+                    self.notify_tools_changed = True
             self.output(response, framed)
             del self.pending[rid]
             if rid == self.initializing:

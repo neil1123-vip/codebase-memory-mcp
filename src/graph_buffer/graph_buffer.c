@@ -2999,6 +2999,10 @@ static bool edge_props_should_replace(const char *type, const char *existing_jso
     if (!existing_json || strcmp(existing_json, "{}") == 0) {
         return true;
     }
+    int order = strcmp(incoming_json, existing_json);
+    if (order == 0) {
+        return false;
+    }
     double inc = edge_props_confidence(incoming_json);
     double cur = edge_props_confidence(existing_json);
     if (inc != cur) {
@@ -3014,7 +3018,7 @@ static bool edge_props_should_replace(const char *type, const char *existing_jso
             return inc_line < cur_line;
         }
     }
-    return strcmp(incoming_json, existing_json) > 0;
+    return order > 0;
 }
 
 /* Position of `id` in the sorted stand-in id list, or -1. */

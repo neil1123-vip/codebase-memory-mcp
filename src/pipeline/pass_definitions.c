@@ -18,6 +18,8 @@ enum { PD_RING = 4, PD_RING_MASK = 3, PD_JSON_MARGIN = 10, PD_ESC_MARGIN = 3, PD
 enum { PD_JSON_FIELD_OVERHEAD = 6 };
 enum { PD_SWIFT_PROPS_MARGIN = 80 };
 #include "pipeline/pipeline.h"
+#include "discover/discover.h"
+#include "discover/userconfig.h"
 #include <stdint.h>
 #include <ctype.h>
 #include "pipeline/pipeline_internal.h"
@@ -1288,9 +1290,35 @@ static int pd_prepare_declarations(cbm_pipeline_ctx_t *ctx, const cbm_file_info_
     return 0;
 }
 
+typedef struct {
+    int64_t retained_max_id;
+    int status;
+} pd_repair_check_t;
+
+static void pd_check_repaired_declaration(const cbm_gbuf_node_t *node, void *userdata) {
+    pd_repair_check_t *check = userdata;
+    if (node->id <= check->retained_max_id || check->status) {
+        return;
+    }
+    bool ambiguous = false;
+    if (!pd_decl_ambiguous(node, &ambiguous)) {
+        check->status = CBM_PIPELINE_ABORT_PRESERVE_DB;
+    } else if (ambiguous) {
+        check->status = CBM_PIPELINE_FORCE_FULL_REINDEX;
+    }
+}
+
 int cbm_pipeline_prepare_declarations(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files,
                                       int file_count, CBMFileResult **cache) {
-    int rc = pd_prepare_declarations(ctx, files, file_count, cache);
+    int rc;
+    if (ctx && ctx->isolated_declarations && ctx->gbuf && ctx->incremental_declarations &&
+        ctx->standin_max_id > 0 && file_count > 0 && files) {
+        pd_repair_check_t check = {.retained_max_id = ctx->standin_max_id};
+        cbm_gbuf_foreach_node(ctx->gbuf, pd_check_repaired_declaration, &check);
+        rc = check.status;
+    } else {
+        rc = pd_prepare_declarations(ctx, files, file_count, cache);
+    }
     if (rc == CBM_PIPELINE_ABORT_PRESERVE_DB && ctx)
         cbm_pipeline_mark_unresolved_capture_failed(ctx->pipeline);
     return rc;
@@ -2544,9 +2572,181 @@ CBMFileResult *cbm_pipeline_extract_objectscript_export(
 #undef OBJECTSCRIPT_EXPORT_APPEND_ARRAY
 
 static void pd_free_local_cache(CBMFileResult **cache, int count) {
+    if (!cache) {
+        return;
+    }
     for (int i = 0; i < count; i++)
         cbm_free_result(cache[i]);
     cbm_free(CBM_MEM_CLASS_EXTRACT, cache);
+}
+
+static bool pd_extract_one(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *file,
+                           CBMFileResult **out, int *errors) {
+    *out = NULL;
+    const char *path = file->path;
+    const char *rel = file->rel_path;
+    CBMLanguage lang = file->language;
+
+    /* Crash-quarantine skip (Stage 3c): the supervisor's single-threaded
+     * recovery re-run always lands on THIS sequential path (worker_count
+     * forced to 1). This first sequential pass REPORTS a crasher as a
+     * phase="crash" skip (surfacing it in skipped[]) and continues; later
+     * sequential passes (calls/usages/semantic) re-extract on a cache miss
+     * but hit the hard guard inside cbm_extract_file, so they no-op without
+     * re-crashing and without duplicating the skip. No-op unless
+     * CBM_INDEX_QUARANTINE_FILE is set. */
+    if (cbm_index_is_quarantined(rel)) {
+        cbm_pipeline_mark_unresolved_capture_failed(ctx->pipeline);
+        const char *phase = cbm_index_quarantine_phase(rel);
+        if (!phase) {
+            phase = "crash";
+        }
+        const char *reason = (strcmp(phase, "hang") == 0)    ? "quarantined after hang"
+                             : (strcmp(phase, "error") == 0) ? "quarantined after error"
+                                                             : "quarantined after crash";
+        cbm_pipeline_add_file_error(ctx->pipeline, rel, reason, phase);
+        (*errors)++;
+        return cbm_pipeline_test_extraction_ok(ctx, lang, NULL);
+    }
+
+    /* Read source file */
+    int source_len = 0;
+    long file_size = 0;
+    cbm_read_status_t rst = CBM_READ_OK;
+    char *source = read_file(path, &source_len, &file_size, &rst);
+    if (!source) {
+        cbm_pipeline_mark_unresolved_capture_failed(ctx->pipeline);
+        (*errors)++;
+        if (rst == CBM_READ_OVERSIZED) {
+            /* Never a silent drop: record the oversized skip + WARN so the
+             * file surfaces in the response/logfile with its sizes. */
+            long cap = cbm_max_file_bytes();
+            char reason[96];
+            snprintf(reason, sizeof(reason), "oversized (%lld MB > %lld MB)",
+                     (long long)(file_size / (CBM_SZ_1K * CBM_SZ_1K)),
+                     (long long)(cap / (CBM_SZ_1K * CBM_SZ_1K)));
+            cbm_pipeline_add_file_error(ctx->pipeline, rel, reason, "oversized");
+            cbm_log_warn("index.file_oversized", "path", rel, "size_mb",
+                         itoa_log((int)(file_size / (CBM_SZ_1K * CBM_SZ_1K))), "cap_mb",
+                         itoa_log((int)(cap / (CBM_SZ_1K * CBM_SZ_1K))));
+        } else if (rst == CBM_READ_OPEN_FAIL || rst == CBM_READ_OOM) {
+            cbm_pipeline_add_file_error(ctx->pipeline, rel, "read failed", "read");
+        }
+        /* Proven empty files contain no invocation; other missing source
+         * cannot certify an active configured-definition mapping. */
+        return rst == CBM_READ_EMPTY || cbm_pipeline_test_extraction_ok(ctx, lang, NULL);
+    }
+
+    /* Studio Export XML is transformed to one cacheable aggregate so later
+     * passes see the same calls/usages/semantic carriers as native UDL. */
+    CBMIncludeScope include_scope = cbm_pipeline_include_scope(ctx);
+    CBMFileResult *result =
+        cbm_pipeline_test_force_extract_null(ctx, lang) ? NULL
+        : lang == CBM_LANG_OBJECTSCRIPT_EXPORT
+            ? cbm_pipeline_extract_objectscript_export(source, source_len, ctx->project_name, rel,
+                                                       ctx->macro_table, NULL)
+            : cbm_extract_file_ex_with_tests(
+                  source, source_len, lang, ctx->project_name, rel, CBM_EXTRACT_BUDGET, NULL,
+                  NULL /* no extra defines or include paths */, ctx->macro_table, NULL,
+                  ctx->test_declarations, &include_scope);
+    cbm_free(CBM_MEM_CLASS_EXTRACT, source);
+
+    if (!cbm_pipeline_test_extraction_ok(ctx, lang, result)) {
+        cbm_free_result(result);
+        return false;
+    }
+    if (!result) {
+        cbm_pipeline_mark_unresolved_capture_failed(ctx->pipeline);
+        (*errors)++;
+        cbm_pipeline_add_file_error(ctx->pipeline, rel, "extract failed", "extract");
+        return true;
+    }
+    *out = result;
+    return true;
+}
+
+static bool pd_checked_result(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *file,
+                              CBMFileResult **out, int *errors) {
+    const char *rel = file->rel_path;
+    if (!pd_extract_one(ctx, file, out, errors)) {
+        return false;
+    }
+    CBMFileResult *result = *out;
+    if (!result) {
+        return true;
+    }
+    if (result->has_test_definition_owners && result->lsp_skipped) {
+        cbm_pipeline_test_owner_error(result);
+        cbm_test_declarations_degrade(result);
+    }
+    if (!cbm_pipeline_test_result_ok(ctx, result)) {
+        cbm_free_result(result);
+        *out = NULL;
+        return false;
+    }
+    /* Consume the previously-ignored has_error flag: a parse timeout /
+     * parse failure / unsupported-grammar result carries no defs but must
+     * still be reported (phase "extract", reason = the extractor's message).
+     * The empty result flows through unchanged (the defs loop is a no-op). */
+    if (result->has_error) {
+        cbm_pipeline_add_file_error(ctx->pipeline, rel,
+                                    result->error_msg ? result->error_msg : "extract failed",
+                                    "extract");
+        (*errors)++;
+    } else if (result->parse_incomplete) {
+        /* Best-effort parse-coverage signal (#963): indexed, but with
+         * ERROR/MISSING regions — see pass_parallel.c (keep in sync). */
+        cbm_pipeline_add_file_error(ctx->pipeline, rel,
+                                    result->error_ranges ? result->error_ranges : "unknown",
+                                    result->parse_unusable ? "parse_unusable" : "parse_partial");
+    }
+    if (result->test_declarations_degraded) {
+        /* Keep the file diagnostic even if independent tests kept their roles. */
+        cbm_pipeline_add_file_error(
+            ctx->pipeline, rel,
+            cbm_test_extract_status_message(result->test_declarations_degraded_status),
+            "test_declarations");
+    }
+
+    return true;
+}
+
+static void pd_compact_result(CBMFileResult *result, CBMLanguage lang) {
+    /* The cache lives through every later pass: hold the result as the
+     * parallel extract does (pass_parallel.c), without its tree (the
+     * cross-file LSP re-parses) and compacted. A PHP result keeps its
+     * tree: the vendor-import check reads each call and usage site's
+     * syntax from it (php_import_kind_at_site, pass_pkgmap.c), and this
+     * route keeps no source to fall back on. */
+    if (lang != CBM_LANG_PHP) {
+        cbm_free_tree(result);
+    }
+    cbm_result_compact(result);
+}
+
+/* A name shared by several languages can select a grammar that rejects the
+ * entire file. Parse these first, but register definitions in ledger order. */
+static int pd_prefetch_probed(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files, int count,
+                              CBMFileResult **cache, int *errors) {
+    const cbm_userconfig_t *config = cbm_pipeline_frozen_config(ctx->pipeline);
+    for (int i = 0; i < count; i++) {
+        if (cbm_pipeline_check_cancel(ctx)) {
+            return CBM_NOT_FOUND;
+        }
+        const char *rel = files[i].rel_path;
+        const char *slash = strrchr(rel, '/');
+        if (!cbm_language_probe_bytes_with(config, slash ? slash + SKIP_ONE : rel)) {
+            continue;
+        }
+        if (!pd_checked_result(ctx, &files[i], &cache[i], errors) ||
+            cbm_pipeline_frozen_abort_on_diagnostics(ctx->pipeline)) {
+            return CBM_PIPELINE_ABORT_PRESERVE_DB;
+        }
+        if (cache[i]) {
+            pd_compact_result(cache[i], files[i].language);
+        }
+    }
+    return 0;
 }
 
 int cbm_pipeline_pass_definitions(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files,
@@ -2572,11 +2772,21 @@ int cbm_pipeline_pass_definitions(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
      * target file's defs haven't been extracted yet. Result cache is
      * required for this two-phase ordering. */
     CBMFileResult **local_cache = ctx->result_cache;
-    bool owns_local_cache = false;
+    CBMFileResult **owned_cache = NULL;
+    int failure = CBM_PIPELINE_ABORT_PRESERVE_DB;
     if (!local_cache) {
         local_cache = (CBMFileResult **)cbm_calloc(CBM_MEM_CLASS_EXTRACT,
                                                    (size_t)file_count * sizeof(CBMFileResult *));
-        owns_local_cache = (local_cache != NULL);
+        owned_cache = local_cache;
+    }
+
+    bool prefetch = local_cache && cbm_pipeline_frozen_has_file_list(ctx->pipeline);
+    if (prefetch) {
+        int rc = pd_prefetch_probed(ctx, files, file_count, local_cache, &errors);
+        if (rc) {
+            failure = rc;
+            goto configured_failure;
+        }
     }
 
     /* Phase 1: extract every file and create def-derived nodes (Modules,
@@ -2584,126 +2794,22 @@ int cbm_pipeline_pass_definitions(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
      * complete in-memory graph in Phase 2. */
     for (int i = 0; i < file_count; i++) {
         if (cbm_pipeline_check_cancel(ctx)) {
-            if (owns_local_cache)
-                pd_free_local_cache(local_cache, file_count);
-            cbm_work_arena_release();
-            return CBM_NOT_FOUND;
+            failure = CBM_NOT_FOUND;
+            goto configured_failure;
+        }
+        if (cbm_pipeline_frozen_abort_on_diagnostics(ctx->pipeline)) {
+            goto configured_failure;
         }
 
-        const char *path = files[i].path;
         const char *rel = files[i].rel_path;
         CBMLanguage lang = files[i].language;
-
-        /* Crash-quarantine skip (Stage 3c): the supervisor's single-threaded
-         * recovery re-run always lands on THIS sequential path (worker_count
-         * forced to 1). This first sequential pass REPORTS a crasher as a
-         * phase="crash" skip (surfacing it in skipped[]) and continues; later
-         * sequential passes (calls/usages/semantic) re-extract on a cache miss
-         * but hit the hard guard inside cbm_extract_file, so they no-op without
-         * re-crashing and without duplicating the skip. No-op unless
-         * CBM_INDEX_QUARANTINE_FILE is set. */
-        if (cbm_index_is_quarantined(rel)) {
-            cbm_pipeline_mark_unresolved_capture_failed(ctx->pipeline);
-            const char *phase = cbm_index_quarantine_phase(rel);
-            if (!phase) {
-                phase = "crash";
-            }
-            const char *reason = (strcmp(phase, "hang") == 0)    ? "quarantined after hang"
-                                 : (strcmp(phase, "error") == 0) ? "quarantined after error"
-                                                                 : "quarantined after crash";
-            cbm_pipeline_add_file_error(ctx->pipeline, rel, reason, phase);
-            errors++;
-            if (!cbm_pipeline_test_extraction_ok(ctx, lang, NULL)) {
-                goto configured_failure;
-            }
-            continue;
-        }
-
-        /* Read source file */
-        int source_len = 0;
-        long file_size = 0;
-        cbm_read_status_t rst = CBM_READ_OK;
-        char *source = read_file(path, &source_len, &file_size, &rst);
-        if (!source) {
-            cbm_pipeline_mark_unresolved_capture_failed(ctx->pipeline);
-            errors++;
-            if (rst == CBM_READ_OVERSIZED) {
-                /* Never a silent drop: record the oversized skip + WARN so the
-                 * file surfaces in the response/logfile with its sizes. */
-                long cap = cbm_max_file_bytes();
-                char reason[96];
-                snprintf(reason, sizeof(reason), "oversized (%lld MB > %lld MB)",
-                         (long long)(file_size / (CBM_SZ_1K * CBM_SZ_1K)),
-                         (long long)(cap / (CBM_SZ_1K * CBM_SZ_1K)));
-                cbm_pipeline_add_file_error(ctx->pipeline, rel, reason, "oversized");
-                cbm_log_warn("index.file_oversized", "path", rel, "size_mb",
-                             itoa_log((int)(file_size / (CBM_SZ_1K * CBM_SZ_1K))), "cap_mb",
-                             itoa_log((int)(cap / (CBM_SZ_1K * CBM_SZ_1K))));
-            } else if (rst == CBM_READ_OPEN_FAIL || rst == CBM_READ_OOM) {
-                cbm_pipeline_add_file_error(ctx->pipeline, rel, "read failed", "read");
-            }
-            /* Proven empty files contain no invocation; other missing source
-             * cannot certify an active configured-definition mapping. */
-            if (rst != CBM_READ_EMPTY && !cbm_pipeline_test_extraction_ok(ctx, lang, NULL)) {
-                goto configured_failure;
-            }
-            continue;
-        }
-
-        /* Studio Export XML is transformed to one cacheable aggregate so later
-         * passes see the same calls/usages/semantic carriers as native UDL. */
-        CBMIncludeScope include_scope = cbm_pipeline_include_scope(ctx);
-        CBMFileResult *result =
-            cbm_pipeline_test_force_extract_null(ctx, lang) ? NULL
-            : lang == CBM_LANG_OBJECTSCRIPT_EXPORT
-                ? cbm_pipeline_extract_objectscript_export(source, source_len, ctx->project_name,
-                                                           rel, ctx->macro_table, NULL)
-                : cbm_extract_file_ex_with_tests(
-                      source, source_len, lang, ctx->project_name, rel, CBM_EXTRACT_BUDGET, NULL,
-                      NULL /* no extra defines or include paths */, ctx->macro_table, NULL,
-                      ctx->test_declarations, &include_scope);
-        cbm_free(CBM_MEM_CLASS_EXTRACT, source);
-
-        if (!cbm_pipeline_test_extraction_ok(ctx, lang, result)) {
-            cbm_free_result(result);
+        CBMFileResult *result = prefetch ? local_cache[i] : NULL;
+        bool cached = result != NULL;
+        if (!cached && !pd_checked_result(ctx, &files[i], &result, &errors)) {
             goto configured_failure;
         }
         if (!result) {
-            cbm_pipeline_mark_unresolved_capture_failed(ctx->pipeline);
-            errors++;
-            cbm_pipeline_add_file_error(ctx->pipeline, rel, "extract failed", "extract");
             continue;
-        }
-        if (result->has_test_definition_owners && result->lsp_skipped) {
-            cbm_pipeline_test_owner_error(result);
-            cbm_test_declarations_degrade(result);
-        }
-        if (!cbm_pipeline_test_result_ok(ctx, result)) {
-            cbm_free_result(result);
-            goto configured_failure;
-        }
-        /* Consume the previously-ignored has_error flag: a parse timeout /
-         * parse failure / unsupported-grammar result carries no defs but must
-         * still be reported (phase "extract", reason = the extractor's message).
-         * The empty result flows through unchanged (the defs loop is a no-op). */
-        if (result->has_error) {
-            cbm_pipeline_add_file_error(ctx->pipeline, rel,
-                                        result->error_msg ? result->error_msg : "extract failed",
-                                        "extract");
-            errors++;
-        } else if (result->parse_incomplete) {
-            /* Best-effort parse-coverage signal (#963): indexed, but with
-             * ERROR/MISSING regions — see pass_parallel.c (keep in sync). */
-            cbm_pipeline_add_file_error(
-                ctx->pipeline, rel, result->error_ranges ? result->error_ranges : "unknown",
-                result->parse_unusable ? "parse_unusable" : "parse_partial");
-        }
-        if (result->test_declarations_degraded) {
-            /* Keep the file diagnostic even if independent tests kept their roles. */
-            cbm_pipeline_add_file_error(
-                ctx->pipeline, rel,
-                cbm_test_extract_status_message(result->test_declarations_degraded_status),
-                "test_declarations");
         }
 
         /* Create nodes for each definition. A Python file's module QN bounds
@@ -2720,16 +2826,9 @@ int cbm_pipeline_pass_definitions(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
         total_calls += result->calls.count;
 
         if (local_cache) {
-            /* The cache lives through every later pass: hold the result as the
-             * parallel extract does (pass_parallel.c), without its tree (the
-             * cross-file LSP re-parses) and compacted. A PHP result keeps its
-             * tree: the vendor-import check reads each call and usage site's
-             * syntax from it (php_import_kind_at_site, pass_pkgmap.c), and this
-             * route keeps no source to fall back on. */
-            if (lang != CBM_LANG_PHP) {
-                cbm_free_tree(result);
+            if (!cached) {
+                pd_compact_result(result, lang);
             }
-            cbm_result_compact(result);
             local_cache[i] = result;
         } else {
             /* Cache unavailable: imports for this file can still only
@@ -2743,6 +2842,9 @@ int cbm_pipeline_pass_definitions(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
             cbm_pipeline_create_env_configures_for_file(ctx, result, rel);
             cbm_free_result(result);
         }
+    }
+    if (cbm_pipeline_frozen_abort_on_diagnostics(ctx->pipeline)) {
+        goto configured_failure;
     }
     cbm_work_arena_release(); /* the working arena compaction kept between files */
 
@@ -2773,8 +2875,7 @@ int cbm_pipeline_pass_definitions(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
     int decl_rc = cbm_pipeline_prepare_declarations(ctx, files, file_count, local_cache);
     if (decl_rc != 0) {
         cbm_pipeline_import_maps_free(namespace_map, scala_index);
-        if (owns_local_cache)
-            pd_free_local_cache(local_cache, file_count);
+        pd_free_local_cache(owned_cache, file_count);
         return decl_rc;
     }
 
@@ -2833,8 +2934,7 @@ int cbm_pipeline_pass_definitions(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
          * later passes only read the answers. */
         cbm_pxc_ts_barrels_resolve(barrels, ctx);
         cbm_pxc_ts_barrels_publish(barrels);
-        if (owns_local_cache)
-            pd_free_local_cache(local_cache, file_count);
+        pd_free_local_cache(owned_cache, file_count);
     } else if (!ctx->site_scope) {
         /* No result cache (its allocation failed): no scope of the shared
          * layer either, so every site keeps main's answer, as for a language
@@ -2856,8 +2956,7 @@ int cbm_pipeline_pass_definitions(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
     return 0;
 
 configured_failure:
-    if (owns_local_cache)
-        pd_free_local_cache(local_cache, file_count);
+    pd_free_local_cache(owned_cache, file_count);
     cbm_work_arena_release(); /* compaction keeps it between files: release on every exit */
-    return CBM_PIPELINE_ABORT_PRESERVE_DB;
+    return failure;
 }

@@ -5,10 +5,11 @@
  *   publish  builds the team artifact bundle of the checked-out commit;
  *   select   answers which tests to run for the change against a base ref.
  *
- * A bundle takes part in a selection only with --artifact-verified, which the
+ * An explicit bundle takes part only with --artifact-verified, which the
  * CI job passes after it fetched the bundle from this repository's
  * main-branch producer run whose head is --artifact-commit. Nothing inside a
- * bundle can assert that.
+ * bundle can assert that. Without explicit options the shared engine can
+ * use a host-pinned receipt for this worktree.
  */
 #include "mcp/test_impact_engine.h"
 

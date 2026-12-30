@@ -630,6 +630,7 @@ typedef struct {
     bool caller_test;        /* a test and a production function of one file share it too */
     CBMLanguage file_lang;   /* the index-scope owner check reads it (index_file_made) */
     const char *caller_file; /* the index-scope node check reads it (index_answer_is_callers) */
+    char name[];
 } resolve_cache_entry_t;
 
 static CBM_TLS CBMHashTable *_resolve_cache = NULL;
@@ -657,12 +658,30 @@ static bool index_answer_is_callers(const char *qualified_name) {
     const cbm_gbuf_node_t *node = cbm_gbuf_find_by_qn(_caller_graph, qualified_name);
     return node && node->file_path && strcmp(node->file_path, _caller_file) == 0;
 }
-/* Entries are malloc'd; keys are strdup'd. Both freed in _end. */
 
 static void resolve_cache_free_entry(const char *key, void *val, void *ud) {
+    (void)key;
     (void)ud;
-    free((char *)key);
-    free(val);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, val);
+}
+
+static resolve_cache_entry_t *resolve_cache_insert(const char *name) {
+    size_t size = strlen(name) + SKIP_ONE;
+    if (size > SIZE_MAX - sizeof(resolve_cache_entry_t)) {
+        return NULL;
+    }
+    resolve_cache_entry_t *entry = cbm_alloc(CBM_MEM_CLASS_RESOLVE, sizeof(*entry) + size);
+    if (!entry) {
+        return NULL;
+    }
+    memcpy(entry->name, name, size);
+    /* A new key and a failed table growth both return NULL from cbm_ht_set. */
+    cbm_ht_set(_resolve_cache, entry->name, entry);
+    if (cbm_ht_get(_resolve_cache, name) != entry) {
+        cbm_free(CBM_MEM_CLASS_RESOLVE, entry);
+        return NULL;
+    }
+    return entry;
 }
 
 void cbm_registry_resolve_cache_begin(int estimated_capacity) {
@@ -5157,8 +5176,10 @@ static cbm_resolution_t registry_resolve_scoped(const cbm_registry_t *r, const c
 
     /* Cache the result (including empty — caching the negative answer
      * is just as valuable; same name asks the same question). */
+    if (!cached && _resolve_cache) {
+        cached = resolve_cache_insert(callee_name);
+    }
     if (cached) {
-        /* Same key, different effective scope: reuse its owned entry/key. */
         cached->res = res;
         cached->scope_len = scope_len;
         cached->skip_members = skip_members;
@@ -5167,24 +5188,6 @@ static cbm_resolution_t registry_resolve_scoped(const cbm_registry_t *r, const c
         cached->caller_test = caller_test;
         cached->file_lang = file_lang;
         cached->caller_file = _caller_file;
-    } else if (_resolve_cache) {
-        resolve_cache_entry_t *e = (resolve_cache_entry_t *)malloc(sizeof(*e));
-        if (e) {
-            e->res = res;
-            e->scope_len = scope_len;
-            e->skip_members = skip_members;
-            e->calls_path = calls_path;
-            e->cs_keywords = cs_keywords;
-            e->caller_test = caller_test;
-            e->file_lang = file_lang;
-            e->caller_file = _caller_file;
-            char *kdup = strdup(callee_name);
-            if (kdup) {
-                cbm_ht_set(_resolve_cache, kdup, e);
-            } else {
-                free(e);
-            }
-        }
     }
     return res;
 }
